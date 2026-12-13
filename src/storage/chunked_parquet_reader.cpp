@@ -243,6 +243,7 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
       if (!iter_data->output_data_types.empty()) {
         return qep::make_empty_state_container(iter_data->output_data_types);
       }
+      gqe::utility::nvtx_mark("gqe_evidence:host_row_count:chunked_parquet_read");
       return qep::make_row_count_container(iter_data->count_only_rows);
     } else if (!iter_data->reader->has_next()) {
       return std::nullopt;

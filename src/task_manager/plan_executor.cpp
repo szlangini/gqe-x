@@ -200,6 +200,16 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
                                                     gqe::optimization_parameters opt_params)
 {
   GQE_LOG_INFO("Task manager rank {} executing query {}", _rank, query_id);
+  {
+    // GQE-X evidence instrumentation: identifies the query in NVTX traces. No behaviour change.
+    std::string const evidence_tag = "gqe_evidence:query:" + query_id.to_string();
+    gqe::utility::nvtx_mark(nvtx3::event_attributes{nvtx3::message{evidence_tag}});
+    GQE_LOG_INFO("GQE_EVIDENCE query={} backend={}",
+                 query_id,
+                 opt_params.execution_backend == execution_backend_type::qep_task_graph
+                   ? "qep_task_graph"
+                   : "legacy_task_graph");
+  }
   utility::nvtx_scoped_range execute_range("execute_plan");
 
   // Write plans (COPY) use ALL_TO_ALL so that every rank executes the write

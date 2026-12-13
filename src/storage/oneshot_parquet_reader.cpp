@@ -144,7 +144,10 @@ std::optional<qep::state_container> oneshot_parquet_read_task::next(
     iter_data->emitted = true;
   }
 
-  if (_column_names.empty()) { return qep::make_row_count_container(iter_data->count_only_rows); }
+  if (_column_names.empty()) {
+    gqe::utility::nvtx_mark("gqe_evidence:host_row_count:oneshot_parquet_read");
+    return qep::make_row_count_container(iter_data->count_only_rows);
+  }
 
   assert(iter_data->file_filter.has_value());
   auto table = detail::read_pruned_parquet(

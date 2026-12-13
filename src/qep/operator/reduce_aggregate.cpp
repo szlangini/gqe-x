@@ -216,6 +216,7 @@ void reduce_aggregate_task::next(state_container_view inputs,
               "reduce_aggregate_task::next: input is not a logical relation or count-only shape");
 
   if (count_only.has_value()) {
+    gqe::utility::nvtx_mark("gqe_evidence:host_row_count:reduce_aggregate_count_all");
     GQE_EXPECTS(std::ranges::all_of(_value_indices,
                                     [](auto const& value_index) {
                                       return value_index.first == cudf::aggregation::COUNT_ALL;
