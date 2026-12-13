@@ -22,6 +22,7 @@
 #include <gqe/executor/like.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 #include <gqe/utility/logger.hpp>
 
@@ -37,6 +38,7 @@
 #include <cudf/utilities/type_checks.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -402,6 +404,8 @@ namespace gqe {
 
 namespace {
 
+// ----- Evidence helpers -----
+
 /**
  * @brief Return the evidence name of an expression type.
  *
@@ -422,6 +426,48 @@ namespace {
     case expression::expression_type::gen_ident_col: return "gen_ident_col";
   }
   return "unknown";
+}
+
+/**
+ * @brief Open the evidence range of one top-level expression evaluation.
+ *
+ * Opens `gqe_expr:<task label>:<ordinal>:<expression type>:<mode>`. A non-null `outcome` names a
+ * legitimately kernel-free evaluation and is emitted inside the range as
+ * `gqe_evidence:expr_outcome:<task label>:<ordinal>:<expression type>:<mode>:<outcome>`. Inert
+ * when evidence is disabled.
+ */
+void open_expression_evidence(utility::evidence_range& range,
+                              expression::expression_type type,
+                              char const* mode,
+                              char const* outcome) noexcept
+{
+  if (!utility::evidence_enabled()) { return; }
+  auto const label     = utility::evidence_current_task_label();
+  auto const ordinal   = utility::evidence_number(utility::evidence_next_expression_ordinal());
+  auto const type_name = evidence_expression_type_name(type);
+  range.open("gqe_expr", label, ordinal, type_name, mode);
+  if (outcome != nullptr) {
+    utility::evidence_mark("expr_outcome", label, ordinal, type_name, mode, outcome);
+  }
+}
+
+/**
+ * @brief Emit an expression outcome without a range, for evaluations that never start.
+ *
+ * Emits `gqe_evidence:expr_outcome:<task label>:<ordinal>:<expression type>:<mode>:<outcome>`.
+ * Inert when evidence is disabled.
+ */
+void mark_expression_outcome(expression::expression_type type,
+                             char const* mode,
+                             char const* outcome) noexcept
+{
+  if (!utility::evidence_enabled()) { return; }
+  utility::evidence_mark("expr_outcome",
+                         utility::evidence_current_task_label(),
+                         utility::evidence_number(utility::evidence_next_expression_ordinal()),
+                         evidence_expression_type_name(type),
+                         mode,
+                         outcome);
 }
 
 }  // namespace
@@ -587,20 +633,21 @@ expression_evaluator::evaluate(bool use_like_shift_and,
     throw std::invalid_argument(
       "expression_evaluator: override must preserve input shape and types");
   }
-  // Opt-in evidence range for this top-level evaluation. The path names the branch taken below.
+  // Opt-in evidence range for this top-level evaluation. The mode names the branch taken below.
   //  - `forward` returns a borrowed input column without device work.
   //  - `empty` materializes an empty column for zero input rows.
   //  - `compute` evaluates the expression with cuDF.
-  char const* evidence_path = "compute";
+  utility::evidence_range evidence;
   if (utility::evidence_enabled()) {
-    if (_root_expression->type() == expression::expression_type::column_reference) {
-      evidence_path = "forward";
+    auto const type = _root_expression->type();
+    if (type == expression::expression_type::column_reference) {
+      open_expression_evidence(evidence, type, "forward", "forwarded");
     } else if (_input.row_count() == 0) {
-      evidence_path = "empty";
+      open_expression_evidence(evidence, type, "empty", "empty");
+    } else {
+      open_expression_evidence(evidence, type, "compute", nullptr);
     }
   }
-  utility::evidence_range const evidence{
-    "gqe_expr", evidence_expression_type_name(_root_expression->type()), evidence_path};
   if (_root_expression->type() == expression::expression_type::column_reference) {
     auto const index = _root_context->column_idx;
     if (!index || *index < 0 || *index >= table.num_columns()) {
@@ -922,12 +969,24 @@ std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked(
       _root_expression->type() == expression::expression_type::column_reference ||
       (mode == masked_evaluation_mode::filter &&
        _root_context->data_type().id() != cudf::type_id::BOOL8) ||
-      !cudf::is_fixed_width(_root_context->data_type()) || _table.num_columns() == 0)
+      !cudf::is_fixed_width(_root_context->data_type()) || _table.num_columns() == 0) {
+    // Opt-in evidence: the masked path declines, so the caller falls back to `evaluate`.
+    if (utility::evidence_enabled()) {
+      mark_expression_outcome(_root_expression->type(),
+                              mode == masked_evaluation_mode::filter ? "masked_filter"
+                                                                     : "masked_projection",
+                              "declined");
+    }
     return nullptr;
-  utility::evidence_range const evidence{
-    "gqe_expr",
-    evidence_expression_type_name(_root_expression->type()),
-    mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection"};
+  }
+  utility::evidence_range evidence;
+  if (utility::evidence_enabled()) {
+    open_expression_evidence(
+      evidence,
+      _root_expression->type(),
+      mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection",
+      nullptr);
+  }
   if (mode == masked_evaluation_mode::filter) {
     return detail::masked_filter_ast(_table,
                                      **_root_context->cudf_ast_expression,
@@ -1416,6 +1475,11 @@ evaluated_expressions evaluate_expressions(gqe::optimization_parameters const& p
       throw std::invalid_argument("evaluate_expressions: root expression must not be null");
     }
     if (expr->type() == expression::expression_type::column_reference) {
+      // Opt-in evidence: the column is forwarded without an evaluator or device work.
+      if (utility::evidence_enabled()) {
+        mark_expression_outcome(
+          expression::expression_type::column_reference, "direct", "forwarded");
+      }
       auto const* reference = static_cast<column_reference_expression const*>(expr);
       auto const column_idx = input.physical_column_index(reference->column_idx());
       results.evaluated_result.push_back(table.column(column_idx));

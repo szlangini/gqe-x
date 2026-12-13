@@ -24,8 +24,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
+#include <vector>
 
 namespace gqe::utility {
 namespace {
@@ -36,12 +39,40 @@ struct evidence_test_type {
 
 struct evidence_test_derived : evidence_test_type {};
 
-// ctest runs this binary once without `GQE_EVIDENCE` and once with `GQE_EVIDENCE=1`, so both the
-// disabled and the enabled paths execute.
+/** @brief Events recorded by `record_event` while a `sink_guard` is installed. */
+std::vector<std::pair<detail::evidence_event, std::string>>& recorded_events()
+{
+  static std::vector<std::pair<detail::evidence_event, std::string>> events;
+  return events;
+}
+
+void record_event(detail::evidence_event event, std::string_view message) noexcept
+{
+  try {
+    recorded_events().emplace_back(event, std::string{message});
+  } catch (...) {
+  }
+}
+
+/** @brief Install the recording sink for one test and remove it afterwards. */
+struct sink_guard {
+  sink_guard()
+  {
+    recorded_events().clear();
+    detail::set_evidence_sink(&record_event);
+  }
+  ~sink_guard() { detail::set_evidence_sink(nullptr); }
+  sink_guard(sink_guard const&)            = delete;
+  sink_guard& operator=(sink_guard const&) = delete;
+};
+
+using event = std::pair<detail::evidence_event, std::string>;
+
+// ctest runs this binary once with `GQE_EVIDENCE` unset and once with `GQE_EVIDENCE=1`, so both
+// the disabled and the enabled paths execute. Expectations depend on the cached flag.
 TEST(EvidenceTest, EnabledMatchesEnvironment)
 {
   EXPECT_EQ(evidence_enabled(), detail::parse_evidence_flag(std::getenv("GQE_EVIDENCE")));
-  // The value is cached, so repeated calls agree.
   EXPECT_EQ(evidence_enabled(), evidence_enabled());
 }
 
@@ -59,9 +90,9 @@ TEST(EvidenceTest, ParseFlag)
 TEST(EvidenceTest, JoinFields)
 {
   std::array<std::string_view, 4> const task_fields{
-    "gqe_task", "r12.join_probe", "next", "gqe::qep::hash_join_probe_task"};
+    "gqe_task", "r12.join_probe#3", "next", "gqe::qep::hash_join_probe_task"};
   EXPECT_EQ(detail::join_evidence_fields(task_fields),
-            "gqe_task:r12.join_probe:next:gqe::qep::hash_join_probe_task");
+            "gqe_task:r12.join_probe#3:next:gqe::qep::hash_join_probe_task");
 
   std::array<std::string_view, 3> const empty_middle{"a", "", "c"};
   EXPECT_EQ(detail::join_evidence_fields(empty_middle), "a::c");
@@ -72,6 +103,13 @@ TEST(EvidenceTest, JoinFields)
   EXPECT_EQ(detail::join_evidence_fields(std::span<std::string_view const>{}), "");
 }
 
+TEST(EvidenceTest, Number)
+{
+  EXPECT_EQ(std::string_view(evidence_number(0)), "0");
+  EXPECT_EQ(std::string_view(evidence_number(42)), "42");
+  EXPECT_EQ(std::string_view(evidence_number(18446744073709551615ULL)), "18446744073709551615");
+}
+
 TEST(EvidenceTest, NoexceptContract)
 {
   static_assert(noexcept(evidence_enabled()));
@@ -79,30 +117,124 @@ TEST(EvidenceTest, NoexceptContract)
   static_assert(noexcept(evidence_mark("category", std::string_view{"detail"})));
   static_assert(noexcept(evidence_log(std::string_view{"message"})));
   static_assert(noexcept(demangled_type_name(typeid(int))));
+  static_assert(noexcept(evidence_record_loss()));
+  static_assert(noexcept(evidence_begin_query()));
   static_assert(std::is_nothrow_constructible_v<evidence_range, char const*, std::string_view>);
+  static_assert(std::is_nothrow_default_constructible_v<evidence_range>);
   static_assert(std::is_nothrow_destructible_v<evidence_range>);
   static_assert(!std::is_copy_constructible_v<evidence_range>);
   static_assert(!std::is_move_constructible_v<evidence_range>);
+  static_assert(std::is_nothrow_constructible_v<evidence_task_call,
+                                                std::string_view,
+                                                char const*,
+                                                char const*>);
+  static_assert(std::is_nothrow_destructible_v<evidence_task_call>);
   SUCCEED();
 }
 
-TEST(EvidenceTest, MarksAndRangesDoNotThrow)
+TEST(EvidenceTest, MarksAreEmittedOnlyWhenEnabled)
 {
-  EXPECT_NO_THROW(evidence_mark("test"));
-  EXPECT_NO_THROW(evidence_mark("test", "detail"));
-  EXPECT_NO_THROW(evidence_mark("test", std::string(4096, 'x')));
-  EXPECT_NO_THROW(evidence_mark(nullptr, "ignored"));
-  EXPECT_NO_THROW(evidence_log("evidence_test"));
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  evidence_mark("test");
+  evidence_mark("test", "detail");
+  evidence_mark("test", std::string{"a"}, evidence_number(7), std::string_view{"b"});
+  evidence_mark(nullptr, "ignored");
+  evidence_log("evidence_test");
+  auto const after = evidence_counter_snapshot();
 
-  // Construction and destruction are `noexcept`, so reaching the end of the scope is the check.
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::mark, "gqe_evidence:test"},
+      {detail::evidence_event::mark, "gqe_evidence:test:detail"},
+      {detail::evidence_event::mark, "gqe_evidence:test:a:7:b"},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+    EXPECT_EQ(after.emitted - before.emitted, 3U);
+    // The null category is the only lost record.
+    EXPECT_EQ(after.lost - before.lost, 1U);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+    EXPECT_EQ(after.emitted, before.emitted);
+    EXPECT_EQ(after.lost, before.lost);
+  }
+}
+
+TEST(EvidenceTest, RangesAreBalanced)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
   std::string const key{"r1.read"};
   {
-    evidence_range const outer{"gqe_task", key, "next", std::string_view{"type"}};
+    evidence_range const outer{"gqe_expr", key, evidence_number(3), "binary_op", "compute"};
     {
-      evidence_range const inner{"gqe_expr", "binary_op", "compute"};
+      evidence_range inner;
+      inner.open("gqe_join_pred", "none", "site");
+      inner.close();
+      inner.close();
     }
   }
-  SUCCEED();
+  auto const after = evidence_counter_snapshot();
+
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_expr:r1.read:3:binary_op:compute"},
+      {detail::evidence_event::range_open, "gqe_join_pred:none:site"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+    EXPECT_EQ(after.emitted - before.emitted, 2U);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+    EXPECT_EQ(after.emitted, before.emitted);
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
+TEST(EvidenceTest, TaskCallSetsAndRestoresLabel)
+{
+  sink_guard const guard;
+  EXPECT_EQ(evidence_current_task_label(), "none");
+  std::string const outer_label{"r2.join_probe#0"};
+  std::string const inner_label{"x5@r2.join_probe#1"};
+  {
+    evidence_task_call outer{outer_label, "next", "outer_type"};
+    EXPECT_EQ(evidence_current_task_label(), evidence_enabled() ? "r2.join_probe#0" : "none");
+    {
+      evidence_task_call const inner{inner_label, "finalize", "inner_type"};
+      EXPECT_EQ(evidence_current_task_label(),
+                evidence_enabled() ? "x5@r2.join_probe#1" : "none");
+    }
+    EXPECT_EQ(evidence_current_task_label(), evidence_enabled() ? "r2.join_probe#0" : "none");
+    outer.close();
+    EXPECT_EQ(evidence_current_task_label(), "none");
+    outer.close();
+  }
+  EXPECT_EQ(evidence_current_task_label(), "none");
+
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_task:r2.join_probe#0:next:outer_type"},
+      {detail::evidence_event::range_open, "gqe_task:x5@r2.join_probe#1:finalize:inner_type"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+}
+
+TEST(EvidenceTest, QueryScopeResetsExpressionOrdinal)
+{
+  std::ignore = evidence_next_expression_ordinal();
+  auto const start = evidence_begin_query();
+  EXPECT_EQ(evidence_next_expression_ordinal(), 0U);
+  EXPECT_EQ(evidence_next_expression_ordinal(), 1U);
+  auto const now = evidence_counter_snapshot();
+  EXPECT_EQ(now.emitted, start.emitted);
+  EXPECT_EQ(now.lost, start.lost);
 }
 
 TEST(EvidenceTest, DemangledTypeName)

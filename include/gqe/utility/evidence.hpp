@@ -19,8 +19,11 @@
 
 #include <gqe/utility/cuda.hpp>
 
+#include <nvtx3/nvtx3.hpp>
+
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,29 +38,37 @@
  * # Purpose
  *
  * Evidence instrumentation lets an external trace parser attribute observed work to queries, QEP
- * tasks, expressions, and host-side paths. It is disabled unless the environment variable
- * `GQE_EVIDENCE` equals `1` when `evidence_enabled` is first called. The value is read once per
- * process.
+ * task calls, expressions, join predicates, and host-side paths. It is disabled unless the
+ * environment variable `GQE_EVIDENCE` equals `1` when `evidence_enabled` is first called. The
+ * value is read once per process. When evidence is disabled, no message is built, no NVTX call is
+ * made, and no counter changes.
  *
  * # Naming scheme
  *
  * Every message consists of fields separated by `:`. Only the last field may itself contain `:`
  * characters, for example a demangled C++ type name.
  *
- * - Marks have the form `gqe_evidence:<category>[:<detail>]`.
- * - Ranges have the form `<kind>:<field>...`, for example `gqe_task:<key>:<phase>:<type>` or
- *   `gqe_expr:<expression type>:<path>`.
+ * - Marks have the form `gqe_evidence:<category>[:<field>...]`.
+ * - Ranges have the form `<kind>:<field>...`, for example `gqe_task:<label>:<phase>:<type>`.
  *
- * # Failure isolation
+ * # Failure isolation and loss accounting
  *
  * Every function in this header is `noexcept` and catches all exceptions internally. A failed
- * allocation or NVTX call drops the evidence record and never changes engine control flow. When
- * evidence is disabled, no message is built and no NVTX call is made.
+ * allocation drops the evidence record and never changes engine control flow. Each dropped record
+ * increments a process-wide loss counter, and each emitted mark or opened range increments an
+ * emission counter. The query executor reports both deltas in its closing query mark, so a
+ * consumer can reject traces with lost records.
+ *
+ * # Thread-local task label
+ *
+ * `evidence_task_call` sets the calling thread's current task label for the duration of one QEP
+ * task call. Code that runs inside that call, such as expression evaluation, reads it with
+ * `evidence_current_task_label` instead of receiving it through engine interfaces.
  */
 
 namespace gqe::utility {
 
-// ----- Configuration -----
+// ----- Configuration and accounting -----
 
 /**
  * @brief Whether evidence instrumentation is enabled for this process.
@@ -66,6 +77,58 @@ namespace gqe::utility {
  * cached value is thread-safe.
  */
 [[nodiscard]] bool evidence_enabled() noexcept;
+
+/**
+ * @brief Process-wide evidence counters.
+ */
+struct evidence_counters {
+  /** @brief Number of marks emitted and ranges opened. */
+  std::uint64_t emitted = 0;
+
+  /** @brief Number of marks or ranges dropped because building them failed. */
+  std::uint64_t lost = 0;
+};
+
+/** @brief Return the current process-wide evidence counters. */
+[[nodiscard]] evidence_counters evidence_counter_snapshot() noexcept;
+
+/** @brief Record one dropped evidence record. A no-op when evidence is disabled. */
+void evidence_record_loss() noexcept;
+
+/**
+ * @brief Start the evidence scope of one query.
+ *
+ * Resets the expression ordinal and returns the counters at the start of the query. Queries are
+ * expected to execute one at a time. Overlapping queries share the counters, which can only
+ * attribute additional records or losses to a query.
+ */
+[[nodiscard]] evidence_counters evidence_begin_query() noexcept;
+
+/** @brief Return the next expression ordinal of the current query, starting at zero. */
+[[nodiscard]] std::uint64_t evidence_next_expression_ordinal() noexcept;
+
+/**
+ * @brief Return the task label of the innermost active `evidence_task_call` on this thread.
+ *
+ * Returns `none` if no task call is active.
+ */
+[[nodiscard]] std::string_view evidence_current_task_label() noexcept;
+
+/**
+ * @brief Decimal text of an unsigned integer, viewable as a message field without allocation.
+ */
+class evidence_number {
+ public:
+  /** @brief Format `value` in decimal. */
+  explicit evidence_number(std::uint64_t value) noexcept;
+
+  /** @brief Return the decimal text. */
+  operator std::string_view() const noexcept { return {_digits.data(), _size}; }
+
+ private:
+  std::array<char, 24> _digits{};  ///< Decimal digits, not null-terminated.
+  std::size_t _size = 0;           ///< Number of valid digits.
+};
 
 namespace detail {
 
@@ -89,19 +152,56 @@ namespace detail {
  */
 [[nodiscard]] std::string join_evidence_fields(std::span<std::string_view const> parts) noexcept;
 
-}  // namespace detail
+/** @brief Kind of an evidence event delivered to the test sink. */
+enum class evidence_event : std::uint8_t {
+  mark,         ///< A mark was emitted. The message is the full mark text.
+  range_open,   ///< A range was pushed. The message is the full range text.
+  range_close,  ///< A range was popped. The message is empty.
+};
 
-// ----- Marks and ranges -----
+/** @brief Test observer of emitted evidence events. Must not throw. */
+using evidence_sink = void (*)(evidence_event event, std::string_view message) noexcept;
 
 /**
- * @brief Emit the NVTX mark `gqe_evidence:<category>[:<detail>]` in the GQE domain when enabled.
+ * @brief Install a test observer, or remove it with null.
  *
- * The detail field and its separator are omitted when `detail` is empty.
- *
- * @param[in] category Evidence category. Must not be null and must not contain `:`.
- * @param[in] detail Optional detail.
+ * The sink is null in production. It is only consulted after an event was emitted while evidence
+ * is enabled, and it receives the same message that was passed to NVTX.
  */
-void evidence_mark(char const* category, std::string_view detail = {}) noexcept;
+void set_evidence_sink(evidence_sink sink) noexcept;
+
+/** @brief Emit one mark whose message joins `fields`. Counts the mark or its loss. */
+void emit_evidence_mark(std::span<std::string_view const> fields) noexcept;
+
+}  // namespace detail
+
+// ----- Marks -----
+
+/**
+ * @brief Emit the NVTX mark `gqe_evidence:<category>[:<part>...]` in the GQE domain when enabled.
+ *
+ * @tparam Parts Types convertible to `std::string_view` without allocation, such as string
+ * literals, `std::string`, `std::string_view`, and `evidence_number`.
+ *
+ * @param[in] category Evidence category. Must not contain `:`. A null category is counted as a
+ * lost record.
+ * @param[in] parts Detail fields in order.
+ */
+template <typename... Parts>
+  requires(
+    // Each field must be viewable as characters without allocation.
+    (std::is_convertible_v<Parts const&, std::string_view> && ...))
+void evidence_mark(char const* category, Parts const&... parts) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  if (category == nullptr) {
+    evidence_record_loss();
+    return;
+  }
+  std::array<std::string_view, sizeof...(Parts) + 2> const fields{
+    std::string_view{"gqe_evidence"}, std::string_view{category}, std::string_view(parts)...};
+  detail::emit_evidence_mark(std::span<std::string_view const>(fields));
+}
 
 /**
  * @brief Write the INFO log line `GQE_EVIDENCE <message>` when enabled.
@@ -119,23 +219,26 @@ void evidence_log(std::string_view message) noexcept;
  */
 [[nodiscard]] std::string demangled_type_name(std::type_info const& type) noexcept;
 
+// ----- Ranges -----
+
 /**
  * @brief Thread-local NVTX range in the GQE domain whose message is built only when enabled.
  *
- * The message joins the constructor arguments with `:`. The range is pushed in the constructor
- * and popped in the destructor on the same thread, as for `nvtx_scoped_range`. When evidence is
- * disabled, or building the message fails, the object is inert.
+ * The message joins the fields passed to `open` with `:`. The range is pushed by `open` and
+ * popped by `close` or the destructor on the same thread, as for `nvtx_scoped_range`. When
+ * evidence is disabled the object is inert. A failed message build is counted as lost.
  *
- * The message string only needs to live through the push call because NVTX copies the payload.
- * The object stores no reference to its arguments.
+ * NVTX copies the message during the push, so the fields only need to outlive the `open` call.
  */
 class evidence_range {
  public:
+  /** @brief Construct an inert range. */
+  evidence_range() noexcept = default;
+
   /**
-   * @brief Push the range `<parts[0]>:<parts[1]>:...` when evidence is enabled.
+   * @brief Construct and open the range `<parts[0]>:<parts[1]>:...` when evidence is enabled.
    *
-   * @tparam Parts Types convertible to `std::string_view`, such as string literals, `std::string`,
-   * and `std::string_view`. The constraint keeps the constructor from matching other types.
+   * @tparam Parts Types convertible to `std::string_view` without allocation.
    *
    * @param[in] parts The message fields in order.
    */
@@ -145,9 +248,7 @@ class evidence_range {
              (std::is_convertible_v<Parts const&, std::string_view> && ...))
   explicit evidence_range(Parts const&... parts) noexcept
   {
-    if (!evidence_enabled()) { return; }
-    std::array<std::string_view, sizeof...(Parts)> const fields{std::string_view(parts)...};
-    push(std::span<std::string_view const>(fields));
+    open(parts...);
   }
 
   evidence_range(evidence_range const&)            = delete;
@@ -155,14 +256,68 @@ class evidence_range {
   evidence_range(evidence_range&&)                 = delete;
   evidence_range& operator=(evidence_range&&)      = delete;
 
-  /** @brief Pop the range if it was pushed. */
-  ~evidence_range() = default;
+  /** @brief Pop the range if it is open. */
+  ~evidence_range() { close(); }
+
+  /**
+   * @brief Open the range when evidence is enabled and no range is open yet.
+   *
+   * @tparam Parts Types convertible to `std::string_view` without allocation.
+   *
+   * @param[in] parts The message fields in order.
+   */
+  template <typename... Parts>
+    requires(sizeof...(Parts) > 0 &&
+             // Each field must be viewable as characters without allocation.
+             (std::is_convertible_v<Parts const&, std::string_view> && ...))
+  void open(Parts const&... parts) noexcept
+  {
+    if (!evidence_enabled() || _range.has_value()) { return; }
+    std::array<std::string_view, sizeof...(Parts)> const fields{std::string_view(parts)...};
+    push(std::span<std::string_view const>(fields));
+  }
+
+  /** @brief Pop the range if it is open. Idempotent. */
+  void close() noexcept;
 
  private:
-  /** @brief Build the message and push the range. Leaves the object inert on failure. */
+  /** @brief Build the message and push the range. Counts the range or its loss. */
   void push(std::span<std::string_view const> fields) noexcept;
 
-  std::optional<nvtx_scoped_range> _range;  ///< Engaged exactly when a range was pushed.
+  std::optional<nvtx_scoped_range> _range;  ///< Engaged exactly while a range is open.
+};
+
+/**
+ * @brief Evidence range around one call into a QEP task, which also sets the thread's task label.
+ *
+ * Opens `gqe_task:<label>:<phase>:<type>` and makes `label` the thread's current task label until
+ * `close` or destruction, which restore the previous label. `label` must outlive this object.
+ * Inert when evidence is disabled.
+ */
+class evidence_task_call {
+ public:
+  /**
+   * @param[in] label Adapter label `<stable key>#<adapter index>`. Must outlive this object.
+   * @param[in] phase Call phase, such as `initialize`, `next`, or `finalize`.
+   * @param[in] type Name of the QEP task's dynamic type.
+   */
+  evidence_task_call(std::string_view label, char const* phase, std::string_view type) noexcept;
+
+  evidence_task_call(evidence_task_call const&)            = delete;
+  evidence_task_call& operator=(evidence_task_call const&) = delete;
+  evidence_task_call(evidence_task_call&&)                 = delete;
+  evidence_task_call& operator=(evidence_task_call&&)      = delete;
+
+  /** @brief Close the call if it is open. */
+  ~evidence_task_call() { close(); }
+
+  /** @brief Pop the range and restore the previous task label. Idempotent. */
+  void close() noexcept;
+
+ private:
+  evidence_range _range;             ///< The `gqe_task` range.
+  std::string_view _previous_label;  ///< Label restored by `close`.
+  bool _is_active = false;           ///< Whether the label must be restored.
 };
 
 }  // namespace gqe::utility

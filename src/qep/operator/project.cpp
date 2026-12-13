@@ -26,6 +26,7 @@
 #include <gqe/query_context.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 
 #include <algorithm>
@@ -134,6 +135,16 @@ std::optional<state_container> project_task::next(state_container_view inputs,
   for (std::size_t i = 0; i < _output_expressions.size(); ++i) {
     auto const& expression = _output_expressions[i];
     if (expression->type() == expression::expression_type::column_reference) {
+      // Opt-in evidence: the column state is forwarded without an evaluator or device work.
+      if (gqe::utility::evidence_enabled()) {
+        gqe::utility::evidence_mark(
+          "expr_outcome",
+          gqe::utility::evidence_current_task_label(),
+          gqe::utility::evidence_number(gqe::utility::evidence_next_expression_ordinal()),
+          "column_reference",
+          "project",
+          "forwarded");
+      }
       auto const index = static_cast<column_reference_expression const&>(*expression).column_idx();
       builder.add_state(logical->column_state(index));
     } else {

@@ -29,6 +29,7 @@
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/filling.hpp>
@@ -286,7 +287,16 @@ std::optional<state_container> mixed_semi_anti_join_probe_task::next(
 
   position_list_handle positions;
   if (!right.has_value() || right->num_rows() == 0) {
+    // Opt-in evidence: an empty input skips the join predicate.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "mixed_semi_anti_join",
+                                "skipped_empty");
     if (_join_type == join_type_type::left_semi) {
+      if (_projection_indices.empty()) {
+        // Opt-in evidence: a semi join against an empty build is a host-derived zero.
+        gqe::utility::evidence_mark("host_count", "mixed_semi_anti_join_semi_empty_build");
+      }
       return _projection_indices.empty() ? make_row_count_container(0)
                                          : make_empty_state_container(_output_data_types);
     }
@@ -295,6 +305,14 @@ std::optional<state_container> mixed_semi_anti_join_probe_task::next(
     auto selection =
       materialize_compacted_columns(*logical, {}, !_projection_indices.empty(), stream_handle, mr);
     if (_projection_indices.empty()) {
+      // Opt-in evidence: an anti join against an empty build returns the left row count. A masked
+      // input counts its surviving rows, otherwise the count is the input geometry.
+      if (gqe::utility::evidence_enabled()) {
+        gqe::utility::evidence_mark("host_count",
+                                    logical->valid_mask().has_value()
+                                      ? "mixed_semi_anti_join_anti_empty_build:masked"
+                                      : "mixed_semi_anti_join_anti_empty_build:geometry");
+      }
       order_deallocation_after_stream_use(inputs, stream_handle);
       return make_row_count_container(selection.row_count());
     }
@@ -315,6 +333,9 @@ std::optional<state_container> mixed_semi_anti_join_probe_task::next(
     auto const right_keys   = right->select(build.layout.remap(build.keys));
     expression_input const left_input(left_columns, _left_binding, left_columns.num_rows());
     expression_input const right_input(*right, build.binding, right->num_rows());
+    // Opt-in evidence: the range spans predicate construction and the predicate-evaluating join.
+    gqe::utility::evidence_range evidence_predicate{
+      "gqe_join_pred", gqe::utility::evidence_current_task_label(), "mixed_semi_anti_join"};
     auto const predicate = gqe::detail::make_join_predicate(
       *_residual, _left_column_count, left_input, right_input, stream, mr);
     auto matches = _join_type == join_type_type::left_semi
@@ -334,6 +355,7 @@ std::optional<state_container> mixed_semi_anti_join_probe_task::next(
                                                   build.null_equality,
                                                   stream,
                                                   mr);
+    evidence_predicate.close();
     GQE_EXPECTS(matches != nullptr, "mixed semi/anti returned null positions");
     order_deallocation_after_stream_use(build.columns, stream_handle);
     order_deallocation_after_stream_use(left.states(), stream_handle);

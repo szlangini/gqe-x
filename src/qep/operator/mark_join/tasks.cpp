@@ -441,6 +441,12 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
                 "mark join build/probe key types differ",
                 std::invalid_argument);
     if (left.num_rows() > 0 && right.num_rows() > 0) {
+      // Opt-in evidence: the fused probe kernel evaluates the residual predicate, if any. The
+      // probe also adds its GPU-counted marks to a host total that sizes the later scan.
+      gqe::utility::evidence_range evidence_predicate{
+        "gqe_join_pred",
+        gqe::utility::evidence_current_task_label(),
+        _predicate ? "mark_join_probe" : "mark_join_probe_keys_only"};
       core::probe_hash_index(*state->index,
                              left,
                              right,
@@ -454,7 +460,15 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
                              build.null_equality(),
                              stream,
                              mr);
+      evidence_predicate.close();
+      gqe::utility::evidence_mark("host_count", "mark_join_probe_mark_count");
       order_deallocation_after_stream_use(build.build_column_states(), stream_handle);
+    } else {
+      // Opt-in evidence: an empty input skips the join predicate.
+      gqe::utility::evidence_mark("join_pred_outcome",
+                                  gqe::utility::evidence_current_task_label(),
+                                  "mark_join_probe",
+                                  "skipped_empty");
     }
     order_deallocation_after_stream_use(materialized.states(), stream_handle);
   }
@@ -503,7 +517,11 @@ state_container mark_join_complete_task::finalize(state_container&& accumulator,
     for (auto const& [identity, probe] : state.probes) {
       GQE_EXPECTS(&get_task_private_state<build_state>(probe->build, 0) == &build,
                   "mark_join_complete_task: tokens belong to different builds");
-      if (probe->index) { core::scan_hash_index(*probe->index, state.marks->data(), stream, mr); }
+      if (probe->index) {
+        // Opt-in evidence: the scan output is sized from the host total of probe marks.
+        gqe::utility::evidence_mark("host_count", "mark_join_complete_scan_size");
+        core::scan_hash_index(*probe->index, state.marks->data(), stream, mr);
+      }
     }
     state.probes.clear();
   }

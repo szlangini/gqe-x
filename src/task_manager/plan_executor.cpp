@@ -48,6 +48,7 @@
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace gqe::task_manager {
 
@@ -193,38 +194,58 @@ table_statistics collect_qep_write_statistics(task_graph const& task_graph)
  * @brief Opt-in evidence marks that bracket one query execution.
  *
  * When evidence is enabled, the constructor emits `gqe_evidence:query:<uuid>` and the destructor
- * emits `gqe_evidence:query_end:<uuid>:ok` after `mark_succeeded`, or
- * `gqe_evidence:query_end:<uuid>:error` on any other exit, such as a propagating exception. The
- * guard is declared before the query's other locals, so the closing mark follows their teardown.
- * Every member is `noexcept`, so the guard never replaces or adds an exception.
+ * emits `gqe_evidence:query_end:<uuid>:<ok|error>:lost=<n>:emitted=<m>`. The status is `ok` after
+ * `mark_succeeded` and `error` on any other exit, such as a propagating exception. `lost` and
+ * `emitted` are the evidence counter deltas since the constructor, so `emitted` includes the
+ * opening query mark and excludes the closing one. The guard is declared before the query's other
+ * locals, so the closing mark follows their teardown. Every member is `noexcept`, so the guard
+ * never replaces or adds an exception.
  */
 class query_evidence_guard {
  public:
   query_evidence_guard(utility::uuid const& query_id, execution_backend_type backend) noexcept
   {
     if (!utility::evidence_enabled()) { return; }
+    _start = utility::evidence_begin_query();
     try {
       _query_id = query_id.to_string();
-      utility::evidence_mark("query", _query_id);
+    } catch (...) {
+      _query_id.clear();
+    }
+    if (_query_id.empty()) {
+      // Without an identity, neither query mark can be emitted.
+      utility::evidence_record_loss();
+      return;
+    }
+    utility::evidence_mark("query", _query_id);
+    try {
       utility::evidence_log(std::format("query={} backend={}",
                                         _query_id,
                                         backend == execution_backend_type::qep_task_graph
                                           ? "qep_task_graph"
                                           : "legacy_task_graph"));
     } catch (...) {
-      // Evidence is best effort and must never affect query execution.
+      // A log line is a secondary copy of the marks, so its failure is not counted as lost.
     }
   }
 
   ~query_evidence_guard() noexcept
   {
     if (_query_id.empty()) { return; }
+    auto const end     = utility::evidence_counter_snapshot();
+    auto const lost    = utility::evidence_number(end.lost - _start.lost);
+    auto const emitted = utility::evidence_number(end.emitted - _start.emitted);
     try {
-      auto const detail = _query_id + (_succeeded ? ":ok" : ":error");
-      utility::evidence_mark("query_end", detail);
-      utility::evidence_log(std::format("query_end={}", detail));
+      std::string lost_field{"lost="};
+      lost_field += std::string_view(lost);
+      std::string emitted_field{"emitted="};
+      emitted_field += std::string_view(emitted);
+      char const* const status = _succeeded ? "ok" : "error";
+      utility::evidence_mark("query_end", _query_id, status, lost_field, emitted_field);
+      utility::evidence_log(
+        std::format("query_end={}:{}:{}:{}", _query_id, status, lost_field, emitted_field));
     } catch (...) {
-      // Evidence is best effort and must never affect query execution.
+      // The closing mark itself is lost. Consumers treat a missing `query_end` as incomplete.
     }
   }
 
@@ -237,8 +258,9 @@ class query_evidence_guard {
   void mark_succeeded() noexcept { _succeeded = true; }
 
  private:
-  std::string _query_id;    ///< Empty when evidence is disabled or the identity was not recorded.
-  bool _succeeded = false;  ///< Whether the query reached successful result collection.
+  std::string _query_id;               ///< Empty when evidence is disabled or unidentified.
+  utility::evidence_counters _start;   ///< Evidence counters when the query started.
+  bool _succeeded = false;             ///< Whether the query reached successful result collection.
 };
 
 }  // namespace

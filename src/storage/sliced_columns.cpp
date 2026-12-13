@@ -23,6 +23,7 @@
 #include <gqe/storage/compression.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/utility/cuda.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/serialization.hpp>
@@ -511,6 +512,8 @@ void string_compressed_sliced_column_storage<large_string_mode, Allocator>::comp
 
   // Adjust the offset array and compress it. We can do the offset adjustment on the CPU because
   // the write task isn't timed.
+  // Opt-in evidence: string offsets are rebased per partition on the host (storage write path).
+  gqe::utility::evidence_mark("host_data", "sliced_columns_offset_rebase");
   input_ptrs.clear();
   input_sizes.clear();
   device_ptrs.clear();

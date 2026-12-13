@@ -22,6 +22,7 @@
 #include <gqe/qep/operator/intermediate_state_read.hpp>
 #include <gqe/qep/operator/intermediate_state_write.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -475,8 +476,11 @@ class normalizer {
     auto result = repair_bypasses(
       _builder.build(), _normalized_output_types, _normalized_stable_keys, _morsel_max_rows);
     auto metadata = analyze(result, _normalized_stable_keys);
-    return std::make_tuple(
-      std::move(result), std::move(metadata), std::move(_normalized_stable_keys));
+    // Keys are only retained for opt-in evidence. Otherwise they are destroyed with the
+    // normalizer as before.
+    auto stable_keys = gqe::utility::evidence_enabled() ? std::move(_normalized_stable_keys)
+                                                        : task_stable_keys{};
+    return std::make_tuple(std::move(result), std::move(metadata), std::move(stable_keys));
   }
 
  private:

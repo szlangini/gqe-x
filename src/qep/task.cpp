@@ -18,6 +18,7 @@
 #include <gqe/qep/task.hpp>
 
 #include <gqe/qep/query_execution_plan.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <utility>
 
@@ -41,6 +42,9 @@ state_container fold_task::finalize(state_container&& accumulator,
                                     query_stream const& /* stream_handle */,
                                     rmm::device_async_resource_ref /* mr */) const
 {
+  // Opt-in evidence: the default finalizer forwards the accumulator without device work.
+  gqe::utility::evidence_mark(
+    "call_outcome", gqe::utility::evidence_current_task_label(), "finalize", "trivial_finalize");
   return std::move(accumulator);
 }
 
@@ -57,6 +61,8 @@ void iterate_task::finalize(state_container&& iterator,
 {
   // Trivial finalizer: take ownership so the iterator state is destroyed when this
   // function returns.
+  gqe::utility::evidence_mark(
+    "call_outcome", gqe::utility::evidence_current_task_label(), "finalize", "trivial_finalize");
   [[maybe_unused]] auto consumed = std::move(iterator);
 }
 
@@ -73,6 +79,8 @@ void stateful_transform_task::finalize(state_container&& accumulator,
 {
   // Trivial finalizer: take ownership so the accumulator state is destroyed when this
   // function returns.
+  gqe::utility::evidence_mark(
+    "call_outcome", gqe::utility::evidence_current_task_label(), "finalize", "trivial_finalize");
   [[maybe_unused]] auto consumed = std::move(accumulator);
 }
 

@@ -28,6 +28,7 @@
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/filling.hpp>
@@ -217,6 +218,11 @@ std::optional<state_container> filter_join_indices_task::next(
                   "filter_join_indices_task: empty candidate schema has the wrong type");
     }
 
+    // Opt-in evidence: an empty input skips the join predicate.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "filter_join_indices",
+                                "skipped_empty");
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }
@@ -286,6 +292,9 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
 
   // Bind the combined residual schema to one table, retaining the join AST's cast semantics.
   expression_input const input(predicate_table, _combined_binding, predicate_table.num_rows());
+  // Opt-in evidence: the range spans predicate construction and evaluation.
+  gqe::utility::evidence_range evidence_predicate{
+    "gqe_join_pred", gqe::utility::evidence_current_task_label(), "filter_join_indices_gathered"};
   auto predicate = gqe::detail::make_join_predicate(*_residual,
                                                     _left_column_count + _right_column_count,
                                                     input,
@@ -293,6 +302,7 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
                                                     stream,
                                                     mr);
   auto mask      = cudf::compute_column(predicate_table, predicate.root(), stream, mr);
+  evidence_predicate.close();
 
   cudf::numeric_scalar<cudf::size_type> zero{0, true, stream, mr};
   auto positions =
@@ -388,6 +398,9 @@ state_container filter_join_indices_task::filter_with_source_positions(
   cudf::table_view const right_table(right.conditional_columns);
   expression_input const left_input(left_table, _left_binding, left_table.num_rows());
   expression_input const right_input(right_table, _right_binding, right_table.num_rows());
+  // Opt-in evidence: the range spans predicate construction and the predicate-evaluating filter.
+  gqe::utility::evidence_range evidence_predicate{
+    "gqe_join_pred", gqe::utility::evidence_current_task_label(), "filter_join_indices_sources"};
   auto const predicate = gqe::detail::make_join_predicate(
     *_residual, _left_column_count, left_input, right_input, stream, mr);
   auto [filtered_left, filtered_right] = cudf::filter_join_indices(
@@ -400,6 +413,7 @@ state_container filter_join_indices_task::filter_with_source_positions(
     std::nullopt,
     stream,
     mr);
+  evidence_predicate.close();
 
   auto filtered_left_positions  = make_filtered_positions(std::move(filtered_left), stream_handle);
   auto filtered_right_positions = make_filtered_positions(std::move(filtered_right), stream_handle);

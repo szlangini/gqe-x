@@ -64,7 +64,8 @@ class pipeline_normalization_result {
    * @brief Return the stable task keys of the tasks in `plan()` that were cloned from the source.
    *
    * Tasks inserted by normalization, such as intermediate writers, readers, and gathers, have no
-   * entry. Task pointers refer to `plan()`.
+   * entry. Task pointers refer to `plan()`. The keys are only retained when evidence
+   * instrumentation is enabled (see `gqe/utility/evidence.hpp`). Otherwise the map is empty.
    */
   [[nodiscard]] task_stable_keys const& stable_keys() const noexcept { return _stable_keys; }
 

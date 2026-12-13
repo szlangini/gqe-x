@@ -24,12 +24,44 @@
 
 #include <cxxabi.h>
 
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <typeinfo>
 
 namespace gqe::utility {
+
+namespace {
+
+std::atomic<std::uint64_t> evidence_emitted{0};             ///< Marks emitted and ranges opened.
+std::atomic<std::uint64_t> evidence_lost{0};                ///< Records dropped on failure.
+std::atomic<std::uint64_t> evidence_expression_ordinal{0};  ///< Next expression ordinal.
+std::atomic<detail::evidence_sink> evidence_test_sink{nullptr};  ///< Null in production.
+
+/** @brief Label of the innermost active `evidence_task_call` on this thread. Empty if none. */
+thread_local std::string_view current_task_label{};
+
+/** @brief Count one emitted record and forward it to the test sink, if any. */
+void notify_emitted(detail::evidence_event event, std::string_view message) noexcept
+{
+  if (event != detail::evidence_event::range_close) {
+    evidence_emitted.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (auto const sink = evidence_test_sink.load(std::memory_order_acquire); sink != nullptr) {
+    sink(event, message);
+  }
+}
+
+}  // namespace
 
 namespace detail {
 
@@ -57,6 +89,27 @@ std::string join_evidence_fields(std::span<std::string_view const> parts) noexce
   }
 }
 
+void set_evidence_sink(evidence_sink sink) noexcept
+{
+  evidence_test_sink.store(sink, std::memory_order_release);
+}
+
+void emit_evidence_mark(std::span<std::string_view const> fields) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  try {
+    auto const message = join_evidence_fields(fields);
+    if (message.empty()) {
+      evidence_record_loss();
+      return;
+    }
+    nvtx_mark(nvtx3::event_attributes{nvtx3::message{message.c_str()}});
+    notify_emitted(evidence_event::mark, message);
+  } catch (...) {
+    evidence_record_loss();
+  }
+}
+
 }  // namespace detail
 
 bool evidence_enabled() noexcept
@@ -65,20 +118,38 @@ bool evidence_enabled() noexcept
   return enabled;
 }
 
-void evidence_mark(char const* category, std::string_view detail) noexcept
+evidence_counters evidence_counter_snapshot() noexcept
 {
-  if (!evidence_enabled() || category == nullptr) { return; }
-  try {
-    std::string message{"gqe_evidence:"};
-    message.append(category);
-    if (!detail.empty()) {
-      message.push_back(':');
-      message.append(detail);
-    }
-    nvtx_mark(nvtx3::event_attributes{nvtx3::message{message.c_str()}});
-  } catch (...) {
-    // Evidence is best effort and must never affect the instrumented code path.
-  }
+  return evidence_counters{.emitted = evidence_emitted.load(std::memory_order_relaxed),
+                           .lost    = evidence_lost.load(std::memory_order_relaxed)};
+}
+
+void evidence_record_loss() noexcept
+{
+  if (!evidence_enabled()) { return; }
+  evidence_lost.fetch_add(1, std::memory_order_relaxed);
+}
+
+evidence_counters evidence_begin_query() noexcept
+{
+  evidence_expression_ordinal.store(0, std::memory_order_relaxed);
+  return evidence_counter_snapshot();
+}
+
+std::uint64_t evidence_next_expression_ordinal() noexcept
+{
+  return evidence_expression_ordinal.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::string_view evidence_current_task_label() noexcept
+{
+  return current_task_label.empty() ? std::string_view{"none"} : current_task_label;
+}
+
+evidence_number::evidence_number(std::uint64_t value) noexcept
+{
+  auto const [end, error] = std::to_chars(_digits.data(), _digits.data() + _digits.size(), value);
+  _size = error == std::errc{} ? static_cast<std::size_t>(end - _digits.data()) : 0;
 }
 
 void evidence_log(std::string_view message) noexcept
@@ -87,7 +158,7 @@ void evidence_log(std::string_view message) noexcept
   try {
     GQE_LOG_INFO("GQE_EVIDENCE {}", message);
   } catch (...) {
-    // Evidence is best effort and must never affect the instrumented code path.
+    // A log line is a secondary copy of the marks, so its failure is not counted as lost.
   }
 }
 
@@ -109,11 +180,41 @@ void evidence_range::push(std::span<std::string_view const> fields) noexcept
 {
   try {
     auto const message = detail::join_evidence_fields(fields);
-    if (message.empty()) { return; }
+    if (message.empty()) {
+      evidence_record_loss();
+      return;
+    }
     _range.emplace(nvtx3::event_attributes{nvtx3::message{message.c_str()}});
+    notify_emitted(detail::evidence_event::range_open, message);
   } catch (...) {
-    // Evidence is best effort and must never affect the instrumented code path.
+    evidence_record_loss();
   }
+}
+
+void evidence_range::close() noexcept
+{
+  if (!_range.has_value()) { return; }
+  _range.reset();
+  notify_emitted(detail::evidence_event::range_close, {});
+}
+
+evidence_task_call::evidence_task_call(std::string_view label,
+                                       char const* phase,
+                                       std::string_view type) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  _previous_label    = current_task_label;
+  current_task_label = label;
+  _is_active         = true;
+  _range.open("gqe_task", label, phase == nullptr ? "unknown" : phase, type);
+}
+
+void evidence_task_call::close() noexcept
+{
+  if (!_is_active) { return; }
+  _range.close();
+  current_task_label = _previous_label;
+  _is_active         = false;
 }
 
 }  // namespace gqe::utility

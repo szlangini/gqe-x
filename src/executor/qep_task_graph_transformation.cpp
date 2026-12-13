@@ -90,7 +90,7 @@ namespace {
  * @brief Evidence identity of one normalized QEP task.
  */
 struct evidence_task_label {
-  std::string key;     ///< Stable key, such as `r12.join_probe` or `i7@r12.join_probe`.
+  std::string key;     ///< Task key, such as `r12.join_probe` or `x7@r12.join_probe`.
   std::string anchor;  ///< Stable key of the task itself or of its nearest keyed ancestor.
   std::string type;    ///< Demangled dynamic type of the normalized QEP task.
 };
@@ -101,12 +101,15 @@ using evidence_task_labels = std::unordered_map<qep::task const*, evidence_task_
 /**
  * @brief Compute evidence identities for every task of a normalized QEP.
  *
- * A task cloned from the physical lowering has the key `r<relation id>.<lowering role>`. A task
- * inserted by normalization has no stable key. It is named `i<topological index>@<anchor>`, where
- * the anchor is the key inherited along first predecessors from the nearest keyed task. The
- * topological index is deterministic for a given normalized plan.
+ * A task cloned from the physical lowering has the stable key `r<relation id>.<lowering role>`.
+ * A task inserted by normalization has no stable key. It is named `x<topological index>@<anchor>`,
+ * where the anchor is the key inherited along first predecessors from the nearest keyed task.
+ * This name is execution-local. The topological index depends on the plan builder's task order,
+ * which is not reproducible across equivalent plan constructions, so consumers must not compare
+ * `x` names across executions.
  *
- * Returns an empty map when evidence is disabled or when building the identities fails.
+ * Returns an empty map when evidence is disabled. Returns an empty map and counts a lost record
+ * when building the identities fails.
  */
 [[nodiscard]] evidence_task_labels make_evidence_task_labels(
   qep::pipeline_normalization_result const& normalized) noexcept
@@ -133,13 +136,14 @@ using evidence_task_labels = std::unordered_map<qep::task const*, evidence_task_
             label.anchor = pred->second.anchor;
           }
         }
-        label.key = std::format("i{}@{}", index, label.anchor);
+        label.key = std::format("x{}@{}", index, label.anchor);
       }
       label.type = utility::demangled_type_name(typeid(*current));
       labels.emplace(current, std::move(label));
     }
   } catch (...) {
     labels.clear();
+    utility::evidence_record_loss();
   }
   return labels;
 }
@@ -298,8 +302,8 @@ class transform_visitor : public qep::qep_visitor {
         std::move(shared_deps),
         qep::clone_qep_task_as<qep::iterate_task>(qep_task)));
     }
-    for (auto const& adapter : adapters) {
-      assign_evidence_identity(qep_task, adapter.get());
+    for (std::size_t index = 0; index < adapters.size(); ++index) {
+      assign_evidence_identity(qep_task, adapters[index].get(), index);
     }
     GQE_LOG_TRACE(
       "qep_task_graph_transform: lowered iterate_task into {} adapter(s) (splittable={})",
@@ -352,8 +356,8 @@ class transform_visitor : public qep::qep_visitor {
         std::move(deps),
         qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task)));
     }
-    for (auto const& adapter : adapters) {
-      assign_evidence_identity(qep_task, adapter.get());
+    for (std::size_t index = 0; index < adapters.size(); ++index) {
+      assign_evidence_identity(qep_task, adapters[index].get(), index);
     }
     GQE_LOG_TRACE("qep_task_graph_transform: lowered stateless_transform_task into {} adapter(s)",
                   adapters.size());
@@ -409,7 +413,7 @@ class transform_visitor : public qep::qep_visitor {
         std::move(deps),
         shared_accumulator,
         qep::clone_qep_task_as<qep::fold_task>(qep_task));
-      assign_evidence_identity(qep_task, accumulate.get());
+      assign_evidence_identity(qep_task, accumulate.get(), chunk);
       _state->register_root(accumulate);
       accumulate_adapters.push_back(std::move(accumulate));
     }
@@ -420,7 +424,8 @@ class transform_visitor : public qep::qep_visitor {
       finalize_stage,
       accumulate_adapters,
       qep::clone_qep_task_as<qep::fold_task>(qep_task));
-    assign_evidence_identity(qep_task, finalize_adapter.get());
+    assign_evidence_identity(
+      qep_task, finalize_adapter.get(), evidence_task_identity::finalize_adapter_index);
     _state->register_root(finalize_adapter);
     GQE_LOG_TRACE(
       "qep_task_graph_transform: lowered fold_task into {} accumulate adapter(s) + 1 "
@@ -491,8 +496,8 @@ class transform_visitor : public qep::qep_visitor {
         shared_accumulator,
         qep::clone_qep_task_as<qep::stateful_transform_task>(qep_task)));
     }
-    for (auto const& adapter : adapters) {
-      assign_evidence_identity(qep_task, adapter.get());
+    for (std::size_t index = 0; index < adapters.size(); ++index) {
+      assign_evidence_identity(qep_task, adapters[index].get(), index);
     }
     GQE_LOG_TRACE(
       "qep_task_graph_transform: lowered stateful_transform_task into {} adapter(s) "
@@ -506,19 +511,23 @@ class transform_visitor : public qep::qep_visitor {
   /**
    * @brief Assign the evidence identity of `qep_task` to one of its adapters.
    *
-   * A no-op when evidence is disabled or the task has no identity.
+   * A no-op when evidence is disabled. A missing identity is counted as a lost record.
    */
-  void assign_evidence_identity(qep::task const& qep_task, task* adapter) const noexcept
+  void assign_evidence_identity(qep::task const& qep_task,
+                                task* adapter,
+                                std::size_t adapter_index) const noexcept
   {
     if (_evidence_labels == nullptr || _evidence_labels->empty() || adapter == nullptr) { return; }
     try {
       auto const label = _evidence_labels->find(&qep_task);
-      if (label == _evidence_labels->end()) { return; }
-      if (auto* const identity = dynamic_cast<evidence_task_identity*>(adapter)) {
-        identity->set_evidence_identity(label->second.key, label->second.type);
+      auto* const identity = dynamic_cast<evidence_task_identity*>(adapter);
+      if (label == _evidence_labels->end() || identity == nullptr) {
+        utility::evidence_record_loss();
+        return;
       }
+      identity->set_evidence_identity(label->second.key, adapter_index, label->second.type);
     } catch (...) {
-      // Evidence is best effort and must never affect graph construction.
+      utility::evidence_record_loss();
     }
   }
 
@@ -656,7 +665,7 @@ void emit_evidence_task_manifest(query_context const& query_ctx,
     }
     utility::evidence_log(log);
   } catch (...) {
-    // Evidence is best effort and must never affect graph construction.
+    utility::evidence_record_loss();
   }
 }
 

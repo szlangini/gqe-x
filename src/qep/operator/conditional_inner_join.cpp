@@ -29,6 +29,7 @@
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/join/conditional_join.hpp>
@@ -243,6 +244,11 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   GQE_EXPECTS(accumulator.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (build.columns.empty()) {
+    // Opt-in evidence: an empty input skips the join predicate.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "conditional_inner_join",
+                                "skipped_empty");
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }
@@ -258,6 +264,11 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   // A schema-bearing empty build cannot produce pairs. Validate metadata above without
   // gathering probe operands or constructing a predicate that will never be evaluated.
   if (build_columns->num_rows() == 0) {
+    // Opt-in evidence: an empty input skips the join predicate.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "conditional_inner_join",
+                                "skipped_empty");
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }
@@ -277,11 +288,15 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   // Bind compacted columns while keeping the predicate in logical left/right coordinates.
   expression_input const left_input(left, left_binding, left.num_rows());
   expression_input const right_input(right, right_binding, right.num_rows());
+  // Opt-in evidence: the range spans predicate construction and the predicate-evaluating join.
+  gqe::utility::evidence_range evidence_predicate{
+    "gqe_join_pred", gqe::utility::evidence_current_task_label(), "conditional_inner_join"};
   auto const predicate = gqe::detail::make_join_predicate(
     *_residual, _left_column_count, left_input, right_input, stream, mr);
 
   auto [left_matches, right_matches] =
     cudf::conditional_inner_join(left, right, predicate.root(), {}, stream, mr);
+  evidence_predicate.close();
   GQE_EXPECTS(left_matches != nullptr && right_matches != nullptr,
               "conditional inner returned null positions");
   order_deallocation_after_stream_use(build.columns, stream_handle);

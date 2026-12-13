@@ -132,10 +132,14 @@ add_test(NAME fault_injection_test COMMAND fault_injection_test)
 
 add_executable(evidence_test utility/evidence_test.cpp)
 target_link_libraries(evidence_test PRIVATE gqe GTest::gtest_main)
+# Run the binary with evidence explicitly disabled and enabled. The flag is cached at its first
+# use, so each registration exercises one path.
 add_test(NAME evidence_test COMMAND evidence_test)
-# Run the same binary with evidence enabled, which caches the flag at its first use.
+set_tests_properties(evidence_test PROPERTIES ENVIRONMENT_MODIFICATION
+                                              GQE_EVIDENCE=unset:)
 add_test(NAME evidence_test_enabled COMMAND evidence_test)
-set_tests_properties(evidence_test_enabled PROPERTIES ENVIRONMENT GQE_EVIDENCE=1)
+set_tests_properties(evidence_test_enabled PROPERTIES ENVIRONMENT_MODIFICATION
+                                                      GQE_EVIDENCE=set:1)
 
 add_library(logical_test_common logical/common.cpp)
 set_property(TARGET logical_test_common PROPERTY CUDA_ARCHITECTURES

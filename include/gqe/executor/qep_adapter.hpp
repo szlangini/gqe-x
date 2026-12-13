@@ -126,41 +126,51 @@ class cancellable_task_trait {
 };
 
 /**
- * @brief Opt-in evidence identity of the QEP task an adapter executes.
+ * @brief Opt-in evidence identity of the adapter that executes one QEP task instance.
  *
  * The task-graph transformation assigns the identity only when evidence instrumentation is
- * enabled (see `gqe/utility/evidence.hpp`). Adapters use it to name the evidence ranges around
- * each call into the wrapped QEP task:
+ * enabled (see `gqe/utility/evidence.hpp`). The adapter label is `<stable key>#<adapter index>`,
+ * where the index is the adapter's position among the adapters of the same QEP task and a fold's
+ * finalize adapter uses `f`. Adapters use the label to name the evidence ranges and outcome marks
+ * of each call into the wrapped QEP task:
  *
- *  - `gqe_task:<stable key>:<phase>:<task type>`
+ *  - `gqe_task:<label>:<phase>:<task type>`
+ *  - `gqe_evidence:call_outcome:<label>:<phase>:<outcome>`
  *
- * An adapter without an assigned identity reports `unlabeled` as its key and `unknown` as its
+ * An adapter without an assigned identity reports `unlabeled#?` as its label and `unknown` as its
  * type. The identity has no effect on execution.
  */
 class evidence_task_identity {
  public:
+  /** @brief Adapter index that denotes a fold's single finalize adapter. */
+  static constexpr std::size_t finalize_adapter_index = static_cast<std::size_t>(-1);
+
   virtual ~evidence_task_identity() = default;
 
   /**
-   * @brief Assign the evidence identity. Drops the identity if copying fails.
+   * @brief Assign the evidence identity. Drops the identity and counts a loss if copying fails.
    *
    * Must be called before the task graph executes.
    *
-   * @param[in] stable_key Query-scoped stable key of the QEP task.
+   * @param[in] stable_key Stable key of the QEP task.
+   * @param[in] adapter_index Position among the adapters of the same QEP task, or
+   * `finalize_adapter_index`.
    * @param[in] task_type Name of the QEP task's dynamic type.
    */
-  void set_evidence_identity(std::string_view stable_key, std::string_view task_type) noexcept;
+  void set_evidence_identity(std::string_view stable_key,
+                             std::size_t adapter_index,
+                             std::string_view task_type) noexcept;
 
  protected:
-  /** @brief Return the assigned stable key, or `unlabeled`. */
-  [[nodiscard]] std::string_view evidence_stable_key() const noexcept;
+  /** @brief Return the adapter label, or `unlabeled#?`. */
+  [[nodiscard]] std::string_view evidence_label() const noexcept;
 
   /** @brief Return the assigned task type, or `unknown`. */
   [[nodiscard]] std::string_view evidence_task_type() const noexcept;
 
  private:
-  std::string _evidence_stable_key;  ///< Empty until assigned.
-  std::string _evidence_task_type;   ///< Empty until assigned.
+  std::string _evidence_label;      ///< Empty until assigned.
+  std::string _evidence_task_type;  ///< Empty until assigned.
 };
 
 /**
