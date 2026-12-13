@@ -629,12 +629,36 @@ class transform_visitor : public qep::qep_visitor {
 }
 
 /**
+ * @brief Return the evidence family name of an adapter, after its class.
+ */
+[[nodiscard]] char const* evidence_adapter_family(task const* adapter) noexcept
+{
+  if (dynamic_cast<stateless_transform_adapter_task const*>(adapter) != nullptr) {
+    return "stateless";
+  }
+  if (dynamic_cast<fold_accumulate_adapter_task const*>(adapter) != nullptr) {
+    return "fold_accumulate";
+  }
+  if (dynamic_cast<fold_finalize_adapter_task const*>(adapter) != nullptr) {
+    return "fold_finalize";
+  }
+  if (dynamic_cast<iterate_adapter_task const*>(adapter) != nullptr) { return "iterate"; }
+  if (dynamic_cast<stateful_transform_adapter_task const*>(adapter) != nullptr) {
+    return "stateful_transform";
+  }
+  return "unknown";
+}
+
+/**
  * @brief Emit the opt-in evidence manifest of a lowered QEP.
  *
  * Emits the NVTX mark `gqe_evidence:task_manifest:<query uuid>:<task count>`, then one mark
- * `gqe_evidence:task:<key>:<adapter count>:<type>` per task in topological order, and one
- * `GQE_EVIDENCE task_manifest ...` log line listing the same entries. The adapter count of a fold
- * is its number of accumulate adapters. Each fold has one finalize adapter in addition.
+ * `gqe_evidence:task:<key>:<adapter count>:<type>:adapters=<index>/<family>,...` per task in
+ * topological order, and one `GQE_EVIDENCE task_manifest ...` log line listing the same entries.
+ * The adapter count of a fold is its number of accumulate adapters. Each fold has one finalize
+ * adapter in addition, listed as `f/fold_finalize`. Families are `stateless`, `fold_accumulate`,
+ * `fold_finalize`, `iterate`, and `stateful_transform`, after the adapter classes. Because `<type>`
+ * may contain `:`, consumers split the adapter list at the last `:adapters=`.
  */
 void emit_evidence_task_manifest(query_context const& query_ctx,
                                  std::span<qep::task const* const> order,
@@ -650,14 +674,24 @@ void emit_evidence_task_manifest(query_context const& query_ctx,
       auto const label = labels.find(current);
       if (label == labels.end()) { continue; }
       std::size_t adapter_count = 0;
+      std::string adapters{"adapters="};
       if (auto const fold = state.fold_input_adapter_counts.find(current);
           fold != state.fold_input_adapter_counts.end()) {
         adapter_count = static_cast<std::size_t>(fold->second);
+        for (std::size_t index = 0; index < adapter_count; ++index) {
+          adapters += std::format("{}/fold_accumulate,", index);
+        }
+        adapters += "f/fold_finalize";
       } else if (auto const outputs = state.outputs.find(current); outputs != state.outputs.end()) {
         adapter_count = outputs->second.size();
+        for (std::size_t index = 0; index < adapter_count; ++index) {
+          if (index > 0) { adapters += ','; }
+          adapters += std::format(
+            "{}/{}", index, evidence_adapter_family(outputs->second[index].get()));
+        }
       }
-      auto const detail =
-        std::format("{}:{}:{}", label->second.key, adapter_count, label->second.type);
+      auto const detail = std::format(
+        "{}:{}:{}:{}", label->second.key, adapter_count, label->second.type, adapters);
       utility::evidence_mark("task", detail);
       log += " [";
       log += detail;

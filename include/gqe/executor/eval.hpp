@@ -41,6 +41,7 @@
 #include <cudf/wrappers/timestamps.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -463,6 +464,10 @@ class expression_evaluator : public expression_visitor {
 
   std::unordered_map<expression const*, evaluation_context>
     _evaluation_contexts;  ///< Storage for the evaluation context of each sub-expression.
+
+  /// Opt-in evidence ordinal of the root expression, assigned on first use. A masked attempt and
+  /// its general-evaluator fallback share it. Unused when evidence is disabled.
+  mutable std::optional<std::uint64_t> _evidence_ordinal;
 };
 
 /** @brief Results from evaluating a list of expressions. */

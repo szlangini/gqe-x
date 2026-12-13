@@ -431,24 +431,48 @@ namespace {
 /**
  * @brief Open the evidence range of one top-level expression evaluation.
  *
- * Opens `gqe_expr:<task label>:<ordinal>:<expression type>:<mode>`. A non-null `outcome` names a
- * legitimately kernel-free evaluation and is emitted inside the range as
+ * Opens `gqe_expr:<task label>:<ordinal>:<expression type>:<mode>`. The ordinal identifies the
+ * evaluator's root expression: `ordinal_slot` is assigned on first use and reused afterwards, so
+ * a masked attempt and its fallback share one ordinal. A non-null `outcome` names a legitimately
+ * kernel-free evaluation and is emitted inside the range as
  * `gqe_evidence:expr_outcome:<task label>:<ordinal>:<expression type>:<mode>:<outcome>`. Inert
  * when evidence is disabled.
  */
 void open_expression_evidence(utility::evidence_range& range,
+                              std::optional<std::uint64_t>& ordinal_slot,
                               expression::expression_type type,
                               char const* mode,
                               char const* outcome) noexcept
 {
   if (!utility::evidence_enabled()) { return; }
+  if (!ordinal_slot.has_value()) { ordinal_slot = utility::evidence_next_expression_ordinal(); }
   auto const label     = utility::evidence_current_task_label();
-  auto const ordinal   = utility::evidence_number(utility::evidence_next_expression_ordinal());
+  auto const ordinal   = utility::evidence_number(*ordinal_slot);
   auto const type_name = evidence_expression_type_name(type);
   range.open("gqe_expr", label, ordinal, type_name, mode);
   if (outcome != nullptr) {
     utility::evidence_mark("expr_outcome", label, ordinal, type_name, mode, outcome);
   }
+}
+
+/**
+ * @brief Emit an outcome inside an open expression range, using the evaluator's ordinal.
+ *
+ * Emits `gqe_evidence:expr_outcome:<task label>:<ordinal>:<expression type>:<mode>:<outcome>`.
+ * Inert when evidence is disabled or no ordinal was assigned.
+ */
+void mark_expression_outcome_in_range(std::optional<std::uint64_t> const& ordinal_slot,
+                                      expression::expression_type type,
+                                      char const* mode,
+                                      char const* outcome) noexcept
+{
+  if (!utility::evidence_enabled() || !ordinal_slot.has_value()) { return; }
+  utility::evidence_mark("expr_outcome",
+                         utility::evidence_current_task_label(),
+                         utility::evidence_number(*ordinal_slot),
+                         evidence_expression_type_name(type),
+                         mode,
+                         outcome);
 }
 
 /**
@@ -641,11 +665,11 @@ expression_evaluator::evaluate(bool use_like_shift_and,
   if (utility::evidence_enabled()) {
     auto const type = _root_expression->type();
     if (type == expression::expression_type::column_reference) {
-      open_expression_evidence(evidence, type, "forward", "forwarded");
+      open_expression_evidence(evidence, _evidence_ordinal, type, "forward", "forwarded");
     } else if (_input.row_count() == 0) {
-      open_expression_evidence(evidence, type, "empty", "empty");
+      open_expression_evidence(evidence, _evidence_ordinal, type, "empty", "empty");
     } else {
-      open_expression_evidence(evidence, type, "compute", nullptr);
+      open_expression_evidence(evidence, _evidence_ordinal, type, "compute", nullptr);
     }
   }
   if (_root_expression->type() == expression::expression_type::column_reference) {
@@ -970,37 +994,52 @@ std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked(
       (mode == masked_evaluation_mode::filter &&
        _root_context->data_type().id() != cudf::type_id::BOOL8) ||
       !cudf::is_fixed_width(_root_context->data_type()) || _table.num_columns() == 0) {
-    // Opt-in evidence: the masked path declines, so the caller falls back to `evaluate`.
+    // Opt-in evidence: the masked path declines, so the caller falls back to `evaluate`. A short
+    // range encloses the declined attempt and shares its ordinal with the fallback.
     if (utility::evidence_enabled()) {
-      mark_expression_outcome(_root_expression->type(),
-                              mode == masked_evaluation_mode::filter ? "masked_filter"
-                                                                     : "masked_projection",
-                              "declined");
+      utility::evidence_range declined;
+      auto const* evidence_mode =
+        mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection";
+      open_expression_evidence(
+        declined, _evidence_ordinal, _root_expression->type(), evidence_mode, "declined");
     }
     return nullptr;
   }
   utility::evidence_range evidence;
+  char const* evidence_mode = nullptr;
   if (utility::evidence_enabled()) {
+    evidence_mode = mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection";
     open_expression_evidence(
-      evidence,
-      _root_expression->type(),
-      mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection",
-      nullptr);
+      evidence, _evidence_ordinal, _root_expression->type(), evidence_mode, nullptr);
   }
+  std::unique_ptr<cudf::column> result;
   if (mode == masked_evaluation_mode::filter) {
-    return detail::masked_filter_ast(_table,
-                                     **_root_context->cudf_ast_expression,
-                                     selection,
-                                     _root_context->data_type(),
-                                     _stream,
-                                     _result_mr);
-  }
-  return detail::masked_projection_ast(_table,
+    result = detail::masked_filter_ast(_table,
                                        **_root_context->cudf_ast_expression,
                                        selection,
                                        _root_context->data_type(),
                                        _stream,
                                        _result_mr);
+  } else {
+    result = detail::masked_projection_ast(_table,
+                                           **_root_context->cudf_ast_expression,
+                                           selection,
+                                           _root_context->data_type(),
+                                           _stream,
+                                           _result_mr);
+  }
+  // Opt-in evidence, inside the open range: a null result declines before any launch, and an
+  // empty table returns the allocated output without a launch.
+  if (evidence_mode != nullptr) {
+    if (result == nullptr) {
+      mark_expression_outcome_in_range(
+        _evidence_ordinal, _root_expression->type(), evidence_mode, "declined");
+    } else if (_table.num_rows() == 0) {
+      mark_expression_outcome_in_range(
+        _evidence_ordinal, _root_expression->type(), evidence_mode, "empty");
+    }
+  }
+  return result;
 }
 
 void expression_evaluator::visit(column_reference_expression const* expression)

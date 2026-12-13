@@ -27,6 +27,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/join/hash_join.hpp>
@@ -321,6 +322,10 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
   if (!build.has_build_relation()) {
     GQE_EXPECTS(_join_type == join_type_type::inner,
                 "hash_join_probe_task::next: a left join requires a schema-bearing build input");
+    if (_output_data_types.empty()) {
+      // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
+      gqe::utility::evidence_mark("host_count", "hash_join_empty_build");
+    }
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }

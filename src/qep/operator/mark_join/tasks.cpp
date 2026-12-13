@@ -441,12 +441,10 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
                 "mark join build/probe key types differ",
                 std::invalid_argument);
     if (left.num_rows() > 0 && right.num_rows() > 0) {
-      // Opt-in evidence: the fused probe kernel evaluates the residual predicate, if any. The
-      // probe also adds its GPU-counted marks to a host total that sizes the later scan.
-      gqe::utility::evidence_range evidence_predicate{
-        "gqe_join_pred",
-        gqe::utility::evidence_current_task_label(),
-        _predicate ? "mark_join_probe" : "mark_join_probe_keys_only"};
+      // Opt-in evidence: `probe_hash_index` encloses its row hashing and mask preparation in a
+      // `gqe_join_prep` range and the fused probe kernel, which evaluates the residual predicate
+      // if any, in a `gqe_join_pred` range. The probe also adds its GPU-counted marks to a host
+      // total that sizes the later scan.
       core::probe_hash_index(*state->index,
                              left,
                              right,
@@ -460,7 +458,6 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
                              build.null_equality(),
                              stream,
                              mr);
-      evidence_predicate.close();
       gqe::utility::evidence_mark("host_count", "mark_join_probe_mark_count");
       order_deallocation_after_stream_use(build.build_column_states(), stream_handle);
     } else {
@@ -471,6 +468,12 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
                                   "skipped_empty");
     }
     order_deallocation_after_stream_use(materialized.states(), stream_handle);
+  } else {
+    // Opt-in evidence: without a build relation the probe and its predicate are skipped.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "mark_join_probe",
+                                "skipped_empty");
   }
   order_deallocation_after_stream_use(inputs, stream_handle);
   return make_private_state_container<completion_token>(state);

@@ -249,6 +249,10 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
                                 gqe::utility::evidence_current_task_label(),
                                 "conditional_inner_join",
                                 "skipped_empty");
+    if (_output_data_types.empty()) {
+      // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
+      gqe::utility::evidence_mark("host_count", "conditional_inner_join_empty_build");
+    }
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }
@@ -269,6 +273,10 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
                                 gqe::utility::evidence_current_task_label(),
                                 "conditional_inner_join",
                                 "skipped_empty");
+    if (_output_data_types.empty()) {
+      // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
+      gqe::utility::evidence_mark("host_count", "conditional_inner_join_empty_build");
+    }
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }
@@ -291,6 +299,13 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   // Opt-in evidence: the range spans predicate construction and the predicate-evaluating join.
   gqe::utility::evidence_range evidence_predicate{
     "gqe_join_pred", gqe::utility::evidence_current_task_label(), "conditional_inner_join"};
+  if (left.num_rows() == 0 || right.num_rows() == 0) {
+    // Opt-in evidence: a side without rows after compaction evaluates no predicate row.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "conditional_inner_join",
+                                "skipped_empty");
+  }
   auto const predicate = gqe::detail::make_join_predicate(
     *_residual, _left_column_count, left_input, right_input, stream, mr);
 

@@ -20,9 +20,13 @@
 #include <gqe/qep/column_materialization.hpp>
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
+#include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
+
+#include <cudf/types.hpp>
 
 #include <algorithm>
 #include <memory>
@@ -30,6 +34,28 @@
 
 namespace gqe {
 namespace qep {
+namespace {
+
+/**
+ * @brief Opt-in evidence: whether materialization forwards every column state unchanged.
+ *
+ * An unmasked relation whose columns are all direct needs no gather or compaction.
+ */
+[[nodiscard]] bool evidence_forwards_columns(logical_table_view const& logical) noexcept
+{
+  try {
+    if (logical.valid_mask().has_value()) { return false; }
+    for (cudf::size_type index = 0; index < logical.num_columns(); ++index) {
+      if (!to_column_view(logical.column_state(index)).has_value()) { return false; }
+    }
+    return true;
+  } catch (...) {
+    utility::evidence_record_loss();
+    return false;
+  }
+}
+
+}  // namespace
 
 std::unique_ptr<task> gather_task::clone() const { return std::make_unique<gather_task>(); }
 
@@ -43,11 +69,20 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
   GQE_EXPECTS(std::ranges::none_of(inputs, [](auto const& slot) { return slot == nullptr; }),
               "qep::gather_task::next: input contains a null state slot");
 
-  if (try_row_count(inputs).has_value()) { return make_mutable_state_copy(inputs); }
+  if (try_row_count(inputs).has_value()) {
+    // Opt-in evidence: count-only input is forwarded without device work.
+    utility::evidence_mark(
+      "call_outcome", utility::evidence_current_task_label(), "next", "forward");
+    return make_mutable_state_copy(inputs);
+  }
 
   auto const logical = logical_table_view::try_from(inputs);
   GQE_EXPECTS(logical.has_value(),
               "qep::gather_task::next: input is not a supported relational shape");
+  if (utility::evidence_enabled() && evidence_forwards_columns(*logical)) {
+    utility::evidence_mark(
+      "call_outcome", utility::evidence_current_task_label(), "next", "forward");
+  }
   column_materialization result = materialize_all_compacted_columns(*logical, stream_handle, mr);
   return std::move(result).release_column_states();
 }

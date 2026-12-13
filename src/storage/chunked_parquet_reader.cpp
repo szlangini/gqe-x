@@ -242,6 +242,9 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
     } else if (iter_data->reader == nullptr) {
       iter_data->single_output_emitted = true;
       if (!iter_data->output_data_types.empty()) {
+        // Opt-in evidence: an empty relation is built from type metadata, without device work.
+        gqe::utility::evidence_mark(
+          "call_outcome", gqe::utility::evidence_current_task_label(), "next", "empty_input");
         return qep::make_empty_state_container(iter_data->output_data_types);
       }
       gqe::utility::evidence_mark("host_row_count", "chunked_parquet_read");
@@ -291,6 +294,9 @@ void chunked_parquet_read_task::finalize(qep::state_container&& iterator,
 
   // This gets called after all next calls have returned, so we don't need to synchronize here.
   iter_data->reader.reset();
+  // Opt-in evidence: finalize only releases the reader.
+  gqe::utility::evidence_mark(
+    "call_outcome", gqe::utility::evidence_current_task_label(), "finalize", "teardown");
 }
 
 std::size_t chunked_parquet_read_task::work_unit_count() const noexcept

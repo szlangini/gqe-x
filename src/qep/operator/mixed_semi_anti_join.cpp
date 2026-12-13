@@ -336,6 +336,13 @@ std::optional<state_container> mixed_semi_anti_join_probe_task::next(
     // Opt-in evidence: the range spans predicate construction and the predicate-evaluating join.
     gqe::utility::evidence_range evidence_predicate{
       "gqe_join_pred", gqe::utility::evidence_current_task_label(), "mixed_semi_anti_join"};
+    if (left_columns.num_rows() == 0) {
+      // Opt-in evidence: no left rows survive compaction, so no predicate row is evaluated.
+      gqe::utility::evidence_mark("join_pred_outcome",
+                                  gqe::utility::evidence_current_task_label(),
+                                  "mixed_semi_anti_join",
+                                  "skipped_empty");
+    }
     auto const predicate = gqe::detail::make_join_predicate(
       *_residual, _left_column_count, left_input, right_input, stream, mr);
     auto matches = _join_type == join_type_type::left_semi

@@ -25,6 +25,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -300,6 +301,9 @@ void hash_aggregate_task::next(state_container_view inputs,
     accumulator_data.chunks.push_back(make_mutable_state_copy(inputs));
     accumulator_data.input_row_count += input.table.num_rows();
   }
+  // Opt-in evidence: the chunk is retained for finalize, without device work.
+  utility::evidence_mark(
+    "call_outcome", utility::evidence_current_task_label(), "next", "deferred");
 
   GQE_LOG_TRACE("Fold QEP hash aggregate chunk: chunk_rows={}, chunk_columns={}",
                 input.table.num_rows(),

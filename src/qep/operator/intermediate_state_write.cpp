@@ -166,6 +166,9 @@ void intermediate_state_write_task::next(state_container_view inputs,
         state.chunks.push_back(make_mutable_state_copy(inputs));
       }
     }
+    // Opt-in evidence: the chunk is retained by reference, without device work.
+    gqe::utility::evidence_mark(
+      "call_outcome", gqe::utility::evidence_current_task_label(), "next", "retain");
   }
 }
 
@@ -194,7 +197,12 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
   auto& chunks = state.chunks;
   GQE_EXPECTS(!chunks.empty(),
               "intermediate_state_write_task::finalize: regular mode has no retained chunks");
-  if (chunks.size() == 1) { return std::move(chunks.front()); }
+  if (chunks.size() == 1) {
+    // Opt-in evidence: the single retained chunk is returned without device work.
+    gqe::utility::evidence_mark(
+      "call_outcome", gqe::utility::evidence_current_task_label(), "finalize", "retained_finalize");
+    return std::move(chunks.front());
+  }
 
   std::vector<cudf::table_view> tables;
   tables.reserve(chunks.size());

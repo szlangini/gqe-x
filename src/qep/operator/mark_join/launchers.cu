@@ -24,6 +24,7 @@
 #include <gqe/executor/eval.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cuco/operator.hpp>
 #include <cuco/probing_scheme.cuh>
@@ -407,6 +408,11 @@ void probe_hash_index(hash_index& index,
                       rmm::device_async_resource_ref mr)
 {
   if (left.num_rows() == 0 || right.num_rows() == 0) { return; }
+  // Opt-in evidence: preparation (descriptors, predicate parsing, row hashing, mask folding) runs
+  // in a `gqe_join_prep` range, and the fused probe kernel in a separate `gqe_join_pred` range.
+  char const* const evidence_site = predicate ? "mark_join_probe" : "mark_join_probe_keys_only";
+  utility::evidence_range evidence_prep{
+    "gqe_join_prep", utility::evidence_current_task_label(), evidence_site};
   auto left_keys  = cudf::table_device_view::create(left, stream);
   auto right_keys = cudf::table_device_view::create(right, stream);
   std::unique_ptr<gqe::detail::join_predicate> predicate_ast;
@@ -502,6 +508,9 @@ void probe_hash_index(hash_index& index,
       dispatch.template operator()<is_mixed, nullable, false>();
     }
   };
+  evidence_prep.close();
+  utility::evidence_range evidence_predicate{
+    "gqe_join_pred", utility::evidence_current_task_label(), evidence_site};
   if (!predicate) {
     dispatch_mask.template operator()<false, false>();
   } else if (has_nulls) {
@@ -509,6 +518,7 @@ void probe_hash_index(hash_index& index,
   } else {
     dispatch_mask.template operator()<true, false>();
   }
+  evidence_predicate.close();
 
   index.order_after(stream);
 }

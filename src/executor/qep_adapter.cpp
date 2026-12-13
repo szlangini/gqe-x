@@ -743,8 +743,8 @@ void stateful_transform_adapter_task::execute()
                              stream_handle,
                              mr);
     if (!result.has_value()) {
-      utility::evidence_mark("call_outcome", evidence_label(), "next", "end_of_stream");
       _shared_transform->exhausted.store(true, std::memory_order_release);
+      utility::evidence_mark("call_outcome", evidence_label(), "next", "end_of_stream");
     }
   } else {
     // Opt-in evidence: the input early-exited or a sibling exhausted the stream.

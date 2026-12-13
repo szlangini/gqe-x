@@ -28,6 +28,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
@@ -311,6 +312,10 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
               "unique_key_inner_join_probe_task::next: expected exactly one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (!build.has_build_relation()) {
+    if (_output_data_types.empty()) {
+      // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
+      gqe::utility::evidence_mark("host_count", "unique_key_inner_join_empty_build");
+    }
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }

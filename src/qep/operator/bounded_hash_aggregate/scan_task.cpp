@@ -24,6 +24,7 @@
 #include <gqe/qep/shapes/keyed_accumulator.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cuda/stream>
@@ -169,6 +170,12 @@ template <typename Key, typename Value>
   // for the window scan and read the device count back. That synchronizes only the calling
   // thread's stream, and workers on other streams overlap the wait.
   auto const compacted_rows = known_rows.has_value() ? *known_rows : counter.value(stream);
+  // Opt-in evidence: a skipped window scan or an occupancy-histogram sum gives a host row count.
+  if (!(window_slots > 0 && known_rows.value_or(1) != 0)) {
+    gqe::utility::evidence_mark("host_count", "bounded_hash_aggregate_scan_empty_window");
+  } else if (known_rows.has_value()) {
+    gqe::utility::evidence_mark("host_count", "bounded_hash_aggregate_scan_occupancy");
+  }
 
   auto total_rows = compacted_rows;
   if (out_of_band_rows > 0) {
