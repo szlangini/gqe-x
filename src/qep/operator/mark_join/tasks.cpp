@@ -28,6 +28,7 @@
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -617,6 +618,10 @@ std::optional<state_container> mark_join_scan_task::next(state_container_view it
     chunk_index = state.next_chunk++;
   }
   if (chunk_index >= chunks.size()) {
+    if (_projection_indices.empty()) {
+      // Opt-in evidence: an empty count-only scan is a host-derived zero.
+      gqe::utility::evidence_mark("host_count", "mark_join_scan_count_only_empty");
+    }
     return _projection_indices.empty() ? make_row_count_container(0)
                                        : make_empty_state_container(_output_data_types);
   }
@@ -659,6 +664,8 @@ std::optional<state_container> mark_join_scan_task::next(state_container_view it
     }
     order_deallocation_after_stream_use(chunk, stream_handle);
   }
+  // Opt-in evidence: the per-chunk sizes of GPU-selected rows are summed on the host.
+  gqe::utility::evidence_mark("host_count", "mark_join_scan_count_only");
   return make_row_count_container(total_count);
 }
 

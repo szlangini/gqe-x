@@ -28,6 +28,7 @@
 #include <gqe/storage/zone_map.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 
 #include <cudf/utilities/traits.hpp>
@@ -189,6 +190,7 @@ std::optional<qep::state_container> chunked_in_memory_read_task::next(
     if (iter_data->single_output_emitted.exchange(true, std::memory_order_relaxed)) {
       return std::nullopt;
     }
+    gqe::utility::evidence_mark("host_row_count", "chunked_in_memory_read");
     return qep::make_row_count_container(*iter_data->count_only_rows);
   }
 

@@ -20,6 +20,7 @@
 #include <gqe/storage/compression.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/utilities/pinned_memory.hpp>
@@ -439,6 +440,9 @@ std::vector<rmm::device_buffer> nvcomp_cpu_manager_adapter::compress_batch(
   rmm::device_async_resource_ref mr)
 {
   assert(device_uncompressed.size() == num_buffers);
+
+  // Opt-in evidence: column data is compressed on the CPU (`GQE_USE_CPU_COMPRESSION`).
+  gqe::utility::evidence_mark("host_data", "nvcomp_cpu_compress");
 
   compressed_sizes.clear();
   compressed_sizes.reserve(num_buffers);

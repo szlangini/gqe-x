@@ -60,6 +60,14 @@ class pipeline_normalization_result {
   /** @brief Return graph metadata whose task pointers refer to `plan()`. */
   [[nodiscard]] qep_metadata const& metadata() const noexcept { return _metadata; }
 
+  /**
+   * @brief Return the stable task keys of the tasks in `plan()` that were cloned from the source.
+   *
+   * Tasks inserted by normalization, such as intermediate writers, readers, and gathers, have no
+   * entry. Task pointers refer to `plan()`.
+   */
+  [[nodiscard]] task_stable_keys const& stable_keys() const noexcept { return _stable_keys; }
+
  private:
   friend pipeline_normalization_result pipeline_normalization(
     query_execution_plan const& source,
@@ -68,10 +76,13 @@ class pipeline_normalization_result {
     task_physical_relations const& physical_relations,
     std::optional<cudf::size_type> morsel_max_rows);
 
-  pipeline_normalization_result(query_execution_plan plan, qep_metadata metadata);
+  pipeline_normalization_result(query_execution_plan plan,
+                                qep_metadata metadata,
+                                task_stable_keys stable_keys);
 
   query_execution_plan _plan;
   qep_metadata _metadata;
+  task_stable_keys _stable_keys;
 };
 
 /**

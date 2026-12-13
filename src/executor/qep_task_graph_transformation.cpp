@@ -23,10 +23,12 @@
 #include <gqe/qep/algorithms.hpp>
 #include <gqe/qep/query_execution_plan.hpp>
 #include <gqe/qep/task.hpp>
+#include <gqe/qep/task_metadata.hpp>
 #include <gqe/qep/traits/splittable_source_trait.hpp>
 #include <gqe/qep/traits/static_iterate_split_trait.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/types.hpp>
@@ -34,10 +36,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <iterator>
 #include <memory>
 #include <ranges>
 #include <span>
+#include <string>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,6 +50,99 @@
 namespace gqe {
 
 namespace {
+
+// ----- Evidence identities -----
+
+/**
+ * @brief Return the evidence name of a lowering role.
+ *
+ * Names match the enumerator identifiers. A value without a name maps to `unknown_role`.
+ */
+[[nodiscard]] char const* evidence_role_name(qep::lowering_role role) noexcept
+{
+  switch (role) {
+    case qep::lowering_role::invalid: return "invalid";
+    case qep::lowering_role::read: return "read";
+    case qep::lowering_role::aggregate_reduce: return "aggregate_reduce";
+    case qep::lowering_role::aggregate_partial: return "aggregate_partial";
+    case qep::lowering_role::aggregate_final: return "aggregate_final";
+    case qep::lowering_role::aggregate_build: return "aggregate_build";
+    case qep::lowering_role::aggregate_scan: return "aggregate_scan";
+    case qep::lowering_role::top_k: return "top_k";
+    case qep::lowering_role::filter: return "filter";
+    case qep::lowering_role::project: return "project";
+    case qep::lowering_role::materialize_input: return "materialize_input";
+    case qep::lowering_role::write: return "write";
+    case qep::lowering_role::join_build: return "join_build";
+    case qep::lowering_role::join_probe: return "join_probe";
+    case qep::lowering_role::materialize_output: return "materialize_output";
+    case qep::lowering_role::sort: return "sort";
+    case qep::lowering_role::fetch: return "fetch";
+    case qep::lowering_role::join_complete: return "join_complete";
+    case qep::lowering_role::join_scan: return "join_scan";
+    case qep::lowering_role::read_resolve: return "read_resolve";
+    case qep::lowering_role::join_materialize: return "join_materialize";
+  }
+  return "unknown_role";
+}
+
+/**
+ * @brief Evidence identity of one normalized QEP task.
+ */
+struct evidence_task_label {
+  std::string key;     ///< Stable key, such as `r12.join_probe` or `i7@r12.join_probe`.
+  std::string anchor;  ///< Stable key of the task itself or of its nearest keyed ancestor.
+  std::string type;    ///< Demangled dynamic type of the normalized QEP task.
+};
+
+/** @brief Evidence identities keyed by normalized QEP task. */
+using evidence_task_labels = std::unordered_map<qep::task const*, evidence_task_label>;
+
+/**
+ * @brief Compute evidence identities for every task of a normalized QEP.
+ *
+ * A task cloned from the physical lowering has the key `r<relation id>.<lowering role>`. A task
+ * inserted by normalization has no stable key. It is named `i<topological index>@<anchor>`, where
+ * the anchor is the key inherited along first predecessors from the nearest keyed task. The
+ * topological index is deterministic for a given normalized plan.
+ *
+ * Returns an empty map when evidence is disabled or when building the identities fails.
+ */
+[[nodiscard]] evidence_task_labels make_evidence_task_labels(
+  qep::pipeline_normalization_result const& normalized) noexcept
+{
+  evidence_task_labels labels;
+  if (!utility::evidence_enabled()) { return labels; }
+  try {
+    auto const& plan        = normalized.plan();
+    auto const& stable_keys = normalized.stable_keys();
+    auto const& order       = normalized.metadata().topological_order;
+    labels.reserve(order.size());
+    for (std::size_t index = 0; index < order.size(); ++index) {
+      auto const* current = order[index];
+      evidence_task_label label;
+      if (auto const found = stable_keys.find(current); found != stable_keys.end()) {
+        label.key =
+          std::format("r{}.{}", found->second.relation_id, evidence_role_name(found->second.role));
+        label.anchor = label.key;
+      } else {
+        label.anchor            = "none";
+        auto const predecessors = plan.predecessors(current);
+        if (!predecessors.empty()) {
+          if (auto const pred = labels.find(predecessors.front()); pred != labels.end()) {
+            label.anchor = pred->second.anchor;
+          }
+        }
+        label.key = std::format("i{}@{}", index, label.anchor);
+      }
+      label.type = utility::demangled_type_name(typeid(*current));
+      labels.emplace(current, std::move(label));
+    }
+  } catch (...) {
+    labels.clear();
+  }
+  return labels;
+}
 
 /**
  * @brief Mutable state carried across per-task lowering steps.
@@ -130,8 +228,9 @@ class transform_visitor : public qep::qep_visitor {
  public:
   transform_visitor(qep::query_execution_plan const* qep,
                     transform_state* state,
-                    query_context const* query_ctx)
-    : _qep(qep), _state(state), _query_ctx(query_ctx)
+                    query_context const* query_ctx,
+                    evidence_task_labels const* evidence_labels)
+    : _qep(qep), _state(state), _query_ctx(query_ctx), _evidence_labels(evidence_labels)
   {
   }
 
@@ -199,6 +298,9 @@ class transform_visitor : public qep::qep_visitor {
         std::move(shared_deps),
         qep::clone_qep_task_as<qep::iterate_task>(qep_task)));
     }
+    for (auto const& adapter : adapters) {
+      assign_evidence_identity(qep_task, adapter.get());
+    }
     GQE_LOG_TRACE(
       "qep_task_graph_transform: lowered iterate_task into {} adapter(s) (splittable={})",
       adapters.size(),
@@ -249,6 +351,9 @@ class transform_visitor : public qep::qep_visitor {
         stage,
         std::move(deps),
         qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task)));
+    }
+    for (auto const& adapter : adapters) {
+      assign_evidence_identity(qep_task, adapter.get());
     }
     GQE_LOG_TRACE("qep_task_graph_transform: lowered stateless_transform_task into {} adapter(s)",
                   adapters.size());
@@ -304,6 +409,7 @@ class transform_visitor : public qep::qep_visitor {
         std::move(deps),
         shared_accumulator,
         qep::clone_qep_task_as<qep::fold_task>(qep_task));
+      assign_evidence_identity(qep_task, accumulate.get());
       _state->register_root(accumulate);
       accumulate_adapters.push_back(std::move(accumulate));
     }
@@ -314,6 +420,7 @@ class transform_visitor : public qep::qep_visitor {
       finalize_stage,
       accumulate_adapters,
       qep::clone_qep_task_as<qep::fold_task>(qep_task));
+    assign_evidence_identity(qep_task, finalize_adapter.get());
     _state->register_root(finalize_adapter);
     GQE_LOG_TRACE(
       "qep_task_graph_transform: lowered fold_task into {} accumulate adapter(s) + 1 "
@@ -384,6 +491,9 @@ class transform_visitor : public qep::qep_visitor {
         shared_accumulator,
         qep::clone_qep_task_as<qep::stateful_transform_task>(qep_task)));
     }
+    for (auto const& adapter : adapters) {
+      assign_evidence_identity(qep_task, adapter.get());
+    }
     GQE_LOG_TRACE(
       "qep_task_graph_transform: lowered stateful_transform_task into {} adapter(s) "
       "({} materialized input(s))",
@@ -393,9 +503,29 @@ class transform_visitor : public qep::qep_visitor {
   }
 
  private:
+  /**
+   * @brief Assign the evidence identity of `qep_task` to one of its adapters.
+   *
+   * A no-op when evidence is disabled or the task has no identity.
+   */
+  void assign_evidence_identity(qep::task const& qep_task, task* adapter) const noexcept
+  {
+    if (_evidence_labels == nullptr || _evidence_labels->empty() || adapter == nullptr) { return; }
+    try {
+      auto const label = _evidence_labels->find(&qep_task);
+      if (label == _evidence_labels->end()) { return; }
+      if (auto* const identity = dynamic_cast<evidence_task_identity*>(adapter)) {
+        identity->set_evidence_identity(label->second.key, label->second.type);
+      }
+    } catch (...) {
+      // Evidence is best effort and must never affect graph construction.
+    }
+  }
+
   qep::query_execution_plan const* _qep;
   transform_state* _state;
   query_context const* _query_ctx;
+  evidence_task_labels const* _evidence_labels;  ///< Empty when evidence is disabled.
 };
 
 /**
@@ -489,6 +619,47 @@ class transform_visitor : public qep::qep_visitor {
   return root_tasks;
 }
 
+/**
+ * @brief Emit the opt-in evidence manifest of a lowered QEP.
+ *
+ * Emits the NVTX mark `gqe_evidence:task_manifest:<query uuid>:<task count>`, then one mark
+ * `gqe_evidence:task:<key>:<adapter count>:<type>` per task in topological order, and one
+ * `GQE_EVIDENCE task_manifest ...` log line listing the same entries. The adapter count of a fold
+ * is its number of accumulate adapters. Each fold has one finalize adapter in addition.
+ */
+void emit_evidence_task_manifest(query_context const& query_ctx,
+                                 std::span<qep::task const* const> order,
+                                 evidence_task_labels const& labels,
+                                 transform_state const& state) noexcept
+{
+  if (labels.empty()) { return; }
+  try {
+    auto const query_id = query_ctx.query_id.to_string();
+    utility::evidence_mark("task_manifest", std::format("{}:{}", query_id, order.size()));
+    auto log = std::format("task_manifest query={} tasks={}", query_id, order.size());
+    for (auto const* current : order) {
+      auto const label = labels.find(current);
+      if (label == labels.end()) { continue; }
+      std::size_t adapter_count = 0;
+      if (auto const fold = state.fold_input_adapter_counts.find(current);
+          fold != state.fold_input_adapter_counts.end()) {
+        adapter_count = static_cast<std::size_t>(fold->second);
+      } else if (auto const outputs = state.outputs.find(current); outputs != state.outputs.end()) {
+        adapter_count = outputs->second.size();
+      }
+      auto const detail =
+        std::format("{}:{}:{}", label->second.key, adapter_count, label->second.type);
+      utility::evidence_mark("task", detail);
+      log += " [";
+      log += detail;
+      log += "]";
+    }
+    utility::evidence_log(log);
+  } catch (...) {
+    // Evidence is best effort and must never affect graph construction.
+  }
+}
+
 }  // namespace
 
 std::unique_ptr<task_graph> qep_task_graph_transform(
@@ -512,7 +683,8 @@ std::unique_ptr<task_graph> qep_task_graph_transform(
 
   transform_state state{
     .ctx_ref = ctx_ref, .partition = &partition, .pipeline_stage = std::move(pipeline_stage)};
-  transform_visitor visitor{&qep, &state, ctx_ref._query_context};
+  auto const evidence_labels = make_evidence_task_labels(normalized);
+  transform_visitor visitor{&qep, &state, ctx_ref._query_context, &evidence_labels};
 
   // Phase 2: lower each QEP task in topological order, so every predecessor's adapters are already
   // in `state.outputs` when its consumer is lowered. A breaker's visitor also registers its fan-in
@@ -524,6 +696,12 @@ std::unique_ptr<task_graph> qep_task_graph_transform(
   // Phase 3: register the terminal sink roots and collect the task graph's top-level root tasks.
   auto root_tasks = collect_root_tasks(qep, std::span<qep::task const* const>(all_tasks), state);
   GQE_EXPECTS(!root_tasks.empty(), "qep_task_graph_transform: QEP has no terminal tasks");
+
+  // Opt-in evidence: enumerate the lowered tasks with their stable keys and adapter counts.
+  emit_evidence_task_manifest(*ctx_ref._query_context,
+                              std::span<qep::task const* const>(global_topo),
+                              evidence_labels,
+                              state);
 
   return std::make_unique<task_graph>(
     task_graph{std::move(root_tasks), state.build_stage_root_tasks(), nullptr});

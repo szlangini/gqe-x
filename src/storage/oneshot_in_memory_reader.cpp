@@ -28,6 +28,7 @@
 #include <gqe/storage/zone_map.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 
 #include <cudf/utilities/traits.hpp>
@@ -209,7 +210,7 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
   }
 
   if (iter_data->column_indexes.empty()) {
-    gqe::utility::nvtx_mark("gqe_evidence:host_row_count:oneshot_in_memory_read");
+    gqe::utility::evidence_mark("host_row_count", "oneshot_in_memory_read");
     return qep::make_row_count_container(iter_data->count_only_rows);
   }
 

@@ -28,6 +28,7 @@
 #include <gqe/expression/unary_op.hpp>
 #include <gqe/memory_resource/system_memory_resource.hpp>
 #include <gqe/utility/cuda.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/serialization.hpp>
 
@@ -686,6 +687,8 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
   const arrow::compute::Expression& partial_filter) const
 {
   utility::nvtx_scoped_range range{"zone_map_evaluate"};
+  // Opt-in evidence: partition pruning evaluates a predicate over zone-map statistics on the host.
+  gqe::utility::evidence_mark("host_partition_filter", "zone_map");
 
   auto const& storage = _storage_handle.get();
   auto bound_expr     = partial_filter.Bind(*_zone_map_cache->schema()).ValueOrDie();

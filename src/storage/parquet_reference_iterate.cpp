@@ -26,6 +26,7 @@
 #include <gqe/storage/source_references.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -259,6 +260,7 @@ std::optional<qep::state_container> parquet_reference_iterate_task::next(
     if (iter_data.single_output_emitted.exchange(true, std::memory_order_relaxed)) {
       return std::nullopt;
     }
+    gqe::utility::evidence_mark("host_row_count", "parquet_reference_read");
     return qep::make_row_count_container(*iter_data.count_only_rows);
   } else if (iter_data.references.empty()) {
     if (iter_data.single_output_emitted.exchange(true, std::memory_order_relaxed)) {

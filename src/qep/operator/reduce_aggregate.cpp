@@ -25,6 +25,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -216,7 +217,6 @@ void reduce_aggregate_task::next(state_container_view inputs,
               "reduce_aggregate_task::next: input is not a logical relation or count-only shape");
 
   if (count_only.has_value()) {
-    gqe::utility::nvtx_mark("gqe_evidence:host_row_count:reduce_aggregate_count_all");
     GQE_EXPECTS(std::ranges::all_of(_value_indices,
                                     [](auto const& value_index) {
                                       return value_index.first == cudf::aggregation::COUNT_ALL;
@@ -282,6 +282,31 @@ void reduce_aggregate_task::next(state_container_view inputs,
 
   order_deallocation_after_stream_use(inputs, stream_handle);
 
+  // Opt-in evidence: this chunk's COUNT_ALL values are accumulated on the host below. The detail
+  // names where the host count came from and whether other aggregates share the chunk.
+  //  - `count_only`: the producer's host row count, without column data.
+  //  - `masked`: the chunk row count minus the rejected rows counted by `cudf::bools_to_mask`.
+  //  - `column_bearing`: the row count of an unmasked column-bearing chunk.
+  if (gqe::utility::evidence_enabled()) {
+    bool const has_count_all = std::ranges::any_of(_value_indices, [](auto const& value_index) {
+      return value_index.first == cudf::aggregation::COUNT_ALL;
+    });
+    if (has_count_all) {
+      bool const is_mixed = std::ranges::any_of(_value_indices, [](auto const& value_index) {
+        return value_index.first != cudf::aggregation::COUNT_ALL;
+      });
+      // Literal details avoid building a string on the engine path.
+      char const* const detail =
+        count_only.has_value()
+          ? "reduce_aggregate_count_all:count_only:pure"
+          : (chunk_is_masked ? (is_mixed ? "reduce_aggregate_count_all:masked:mixed"
+                                         : "reduce_aggregate_count_all:masked:pure")
+                             : (is_mixed ? "reduce_aggregate_count_all:column_bearing:mixed"
+                                         : "reduce_aggregate_count_all:column_bearing:pure"));
+      gqe::utility::evidence_mark("host_row_count", detail);
+    }
+  }
+
   std::lock_guard<std::mutex> const guard{accumulator_data->mutex};
 
   ++accumulator_data->chunk_count;
@@ -325,6 +350,12 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     auto const kind = _value_indices[i].first;
 
     if (kind == cudf::aggregation::COUNT_ALL) {
+      // Opt-in evidence: the result is the host running total. With no accumulated chunk it is a
+      // host-derived zero.
+      gqe::utility::evidence_mark("host_row_count",
+                                  accumulator_data->chunk_count == 0
+                                    ? "reduce_aggregate_count_all:empty_finalize"
+                                    : "reduce_aggregate_count_all:finalize");
       // Host-side fast path: emit the running total as a 1-row column whose type matches
       // the user-supplied output type (the active variant alternative).
       auto column = std::visit(
@@ -342,6 +373,9 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     if (partials.empty()) {
       // No chunks delivered. SQL semantics: COUNT returns 0, every other reduction returns NULL.
       if (kind == cudf::aggregation::COUNT_VALID) {
+        // Opt-in evidence: COUNT over no chunks is a host-derived zero.
+        gqe::utility::evidence_mark("host_row_count",
+                                    "reduce_aggregate_count_valid:empty_finalize");
         auto column = std::visit(
           [&](auto value) {
             using T     = std::decay_t<decltype(value)>;

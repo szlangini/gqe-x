@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace gqe {
@@ -124,6 +126,44 @@ class cancellable_task_trait {
 };
 
 /**
+ * @brief Opt-in evidence identity of the QEP task an adapter executes.
+ *
+ * The task-graph transformation assigns the identity only when evidence instrumentation is
+ * enabled (see `gqe/utility/evidence.hpp`). Adapters use it to name the evidence ranges around
+ * each call into the wrapped QEP task:
+ *
+ *  - `gqe_task:<stable key>:<phase>:<task type>`
+ *
+ * An adapter without an assigned identity reports `unlabeled` as its key and `unknown` as its
+ * type. The identity has no effect on execution.
+ */
+class evidence_task_identity {
+ public:
+  virtual ~evidence_task_identity() = default;
+
+  /**
+   * @brief Assign the evidence identity. Drops the identity if copying fails.
+   *
+   * Must be called before the task graph executes.
+   *
+   * @param[in] stable_key Query-scoped stable key of the QEP task.
+   * @param[in] task_type Name of the QEP task's dynamic type.
+   */
+  void set_evidence_identity(std::string_view stable_key, std::string_view task_type) noexcept;
+
+ protected:
+  /** @brief Return the assigned stable key, or `unlabeled`. */
+  [[nodiscard]] std::string_view evidence_stable_key() const noexcept;
+
+  /** @brief Return the assigned task type, or `unknown`. */
+  [[nodiscard]] std::string_view evidence_task_type() const noexcept;
+
+ private:
+  std::string _evidence_stable_key;  ///< Empty until assigned.
+  std::string _evidence_task_type;   ///< Empty until assigned.
+};
+
+/**
  * @brief Static task-graph adapter for `qep::stateless_transform_task`.
  *
  * Owns its own `qep::stateless_transform_task` instance (cloned by the builder) and runs its
@@ -149,7 +189,9 @@ class cancellable_task_trait {
  *  - A predecessor emitted an empty container (it exited) -> the adapter skips the wrapped `next`
  *    and emits an empty container.
  */
-class stateless_transform_adapter_task : public task, public cancellable_task_trait {
+class stateless_transform_adapter_task : public task,
+                                         public cancellable_task_trait,
+                                         public evidence_task_identity {
  public:
   stateless_transform_adapter_task(context_reference ctx_ref,
                                    int32_t task_id,
@@ -184,7 +226,7 @@ class stateless_transform_adapter_task : public task, public cancellable_task_tr
  * Downstream consumers depend on the paired `fold_finalize_adapter_task`, never directly on an
  * accumulate adapter.
  */
-class fold_accumulate_adapter_task : public task {
+class fold_accumulate_adapter_task : public task, public evidence_task_identity {
  public:
   fold_accumulate_adapter_task(context_reference ctx_ref,
                                int32_t task_id,
@@ -224,7 +266,7 @@ class fold_accumulate_adapter_task : public task {
  * (reachable via any predecessor's result) is fully populated. `execute()` calls
  * `_qep_task->finalize(std::move(accumulator), ...)` and emits the result.
  */
-class fold_finalize_adapter_task : public task {
+class fold_finalize_adapter_task : public task, public evidence_task_identity {
  public:
   fold_finalize_adapter_task(context_reference ctx_ref,
                              int32_t task_id,
@@ -281,7 +323,9 @@ class fold_finalize_adapter_task : public task {
  *    whether it executed or was cancelled (see `cancellable_task_trait`).
  *  - An accumulator that no adapter initialized holds no state and is not finalized.
  */
-class stateful_transform_adapter_task : public task, public cancellable_task_trait {
+class stateful_transform_adapter_task : public task,
+                                        public cancellable_task_trait,
+                                        public evidence_task_identity {
  public:
   stateful_transform_adapter_task(context_reference ctx_ref,
                                   int32_t task_id,
@@ -355,7 +399,9 @@ class stateful_transform_adapter_task : public task, public cancellable_task_tra
  * Dependencies are optional: a haystack predecessor's `qep_state_result()` is consumed as
  * the `initialize` input when present, or an empty container is passed otherwise.
  */
-class iterate_adapter_task : public task, public cancellable_task_trait {
+class iterate_adapter_task : public task,
+                             public cancellable_task_trait,
+                             public evidence_task_identity {
  public:
   iterate_adapter_task(context_reference ctx_ref,
                        int32_t task_id,

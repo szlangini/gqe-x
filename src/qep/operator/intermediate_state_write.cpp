@@ -19,6 +19,7 @@
 
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/concatenate.hpp>
 #include <cudf/table/table_view.hpp>
@@ -128,6 +129,8 @@ void intermediate_state_write_task::next(state_container_view inputs,
       state.mode = input_mode::count_only;
       state.row_count += *count;
     }
+    // Opt-in evidence: count-only chunks are summed on the host.
+    gqe::utility::evidence_mark("host_count", "intermediate_state_write_count_only");
   } else {
     auto const table = validate_regular_input(inputs);
     GQE_EXPECTS(!_output_data_types.empty(),
@@ -175,11 +178,16 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
   auto& state       = get_accumulator(accumulator);
 
   if (state.mode == input_mode::unset) {
+    if (_output_data_types.empty()) {
+      // Opt-in evidence: an empty count-only result is a host-derived zero.
+      gqe::utility::evidence_mark("host_count", "intermediate_state_write_empty_finalize");
+    }
     return _output_data_types.empty() ? make_row_count_container(0)
                                       : make_empty_state_container(_output_data_types);
   }
 
   if (state.mode == input_mode::count_only) {
+    gqe::utility::evidence_mark("host_count", "intermediate_state_write_finalize");
     return make_row_count_container(static_cast<cudf::size_type>(state.row_count));
   }
 

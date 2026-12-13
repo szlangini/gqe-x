@@ -24,6 +24,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 
 #include <cudf/io/parquet.hpp>
@@ -145,7 +146,7 @@ std::optional<qep::state_container> oneshot_parquet_read_task::next(
   }
 
   if (_column_names.empty()) {
-    gqe::utility::nvtx_mark("gqe_evidence:host_row_count:oneshot_parquet_read");
+    gqe::utility::evidence_mark("host_row_count", "oneshot_parquet_read");
     return qep::make_row_count_container(iter_data->count_only_rows);
   }
 

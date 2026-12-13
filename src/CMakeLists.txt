@@ -263,6 +263,7 @@ add_library(
   utility/tpcds.cpp
   utility/tpch.cpp
   utility/uuid.cpp
+  utility/evidence.cpp
   utility/multi_process_helpers.cpp
   utility/cudf_to_arrow.cpp
   utility/kernel_fusion_helpers.cpp

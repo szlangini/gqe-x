@@ -30,6 +30,7 @@
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -454,8 +455,8 @@ class normalizer {
                 std::invalid_argument);
   }
 
-  /** @brief Return an independently owned normalized plan and its graph metadata. */
-  [[nodiscard]] std::pair<query_execution_plan, qep_metadata> normalize()
+  /** @brief Return an independently owned normalized plan, its graph metadata, and stable keys. */
+  [[nodiscard]] std::tuple<query_execution_plan, qep_metadata, task_stable_keys> normalize()
   {
     auto const tasks = _source->tasks();
     _ordered         = derive_ordering(*_source, _physical_relations).ordered;
@@ -474,7 +475,8 @@ class normalizer {
     auto result = repair_bypasses(
       _builder.build(), _normalized_output_types, _normalized_stable_keys, _morsel_max_rows);
     auto metadata = analyze(result, _normalized_stable_keys);
-    return std::make_pair(std::move(result), std::move(metadata));
+    return std::make_tuple(
+      std::move(result), std::move(metadata), std::move(_normalized_stable_keys));
   }
 
  private:
@@ -648,8 +650,9 @@ class normalizer {
 }  // namespace
 
 pipeline_normalization_result::pipeline_normalization_result(query_execution_plan plan,
-                                                             qep_metadata metadata)
-  : _plan(std::move(plan)), _metadata(std::move(metadata))
+                                                             qep_metadata metadata,
+                                                             task_stable_keys stable_keys)
+  : _plan(std::move(plan)), _metadata(std::move(metadata)), _stable_keys(std::move(stable_keys))
 {
 }
 
@@ -675,10 +678,11 @@ pipeline_normalization_result pipeline_normalization(
     GQE_EXPECTS(inserted, "pipeline_normalization: duplicate stable task key", std::logic_error);
   }
 
-  auto [plan, metadata] =
+  auto [plan, metadata, normalized_stable_keys] =
     normalizer(&source, &output_data_types, &physical_relations, &stable_keys, morsel_max_rows)
       .normalize();
-  return pipeline_normalization_result(std::move(plan), std::move(metadata));
+  return pipeline_normalization_result(
+    std::move(plan), std::move(metadata), std::move(normalized_stable_keys));
 }
 
 }  // namespace qep

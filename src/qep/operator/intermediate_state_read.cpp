@@ -21,6 +21,7 @@
 #include <gqe/qep/shapes/masked_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 
 #include <cudf/copying.hpp>
@@ -333,6 +334,9 @@ std::optional<state_container> intermediate_state_read_task::next(
                         return make_mutable_state_copy(chunks.chunks[chunk_index]);
                       },
                       [&](count_only_chunks const& chunks) {
+                        // Opt-in evidence: replays a host row count, without row data.
+                        gqe::utility::evidence_mark("host_count",
+                                                    "intermediate_state_read_count_only");
                         return make_row_count_container(chunks.row_counts[chunk_index]);
                       },
                     },

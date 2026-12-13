@@ -180,6 +180,7 @@ export GQE_CLI=./rust/target/release/gqe-cli
 |---|---|---|
 | GQE_LOG_LEVEL | info | Enable log messages for this level or higher. |
 | GQE_LOG_FILE | — | Write log messages to this file path. |
+| GQE_EVIDENCE | unset | When `1`, emit execution-evidence NVTX marks and ranges in the GQE domain and `GQE_EVIDENCE` INFO log lines. Read once per process. See `include/gqe/utility/evidence.hpp`. |
 | GQE_EXECUTION_BACKEND | legacy_task_graph | Query-graph construction path. Values: `legacy_task_graph` (build the task graph directly) and `qep_task_graph` (lower and normalize a QEP, then adapt it to a task graph). The QEP path does not support multiple task-manager processes. |
 | GQE_SOURCE_READER | oneshot | Storage reader selected during QEP lowering. Values: `oneshot`, `chunked`, and `deferred` (a reference iterator followed by a resolver). `legacy_task_graph` ignores it. `qep_task_graph` rejects `deferred`, and accepts `chunked` but merges each split's chunks into one. |
 | GQE_NUM_WORKERS | 1 | Maximum number of worker threads per stage. |

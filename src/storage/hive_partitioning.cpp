@@ -19,6 +19,7 @@
 
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column_view.hpp>
@@ -79,6 +80,9 @@ struct hive_file_filter_functor {
           filtered_needles.emplace_back(needle.first, std::make_shared<int64_t>(needle.second));
         }
       }
+      // Opt-in evidence: subquery values were copied to the host and probed in a CPU hash set to
+      // select Hive partition files.
+      gqe::utility::evidence_mark("host_partition_filter", "hive");
     } else {
       GQE_LOG_WARN("Hive partition pruning does not support non-integral haystack of type {}",
                    cudf::type_to_name(acceptable_value_col.type()));

@@ -130,6 +130,13 @@ add_executable(fault_injection_test utility/fault_injection_test.cpp)
 target_link_libraries(fault_injection_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME fault_injection_test COMMAND fault_injection_test)
 
+add_executable(evidence_test utility/evidence_test.cpp)
+target_link_libraries(evidence_test PRIVATE gqe GTest::gtest_main)
+add_test(NAME evidence_test COMMAND evidence_test)
+# Run the same binary with evidence enabled, which caches the flag at its first use.
+add_test(NAME evidence_test_enabled COMMAND evidence_test)
+set_tests_properties(evidence_test_enabled PROPERTIES ENVIRONMENT GQE_EVIDENCE=1)
+
 add_library(logical_test_common logical/common.cpp)
 set_property(TARGET logical_test_common PROPERTY CUDA_ARCHITECTURES
                                                  ${GPU_ARCHS})

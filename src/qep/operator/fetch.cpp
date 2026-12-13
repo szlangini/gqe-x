@@ -22,6 +22,7 @@
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/table/table.hpp>
@@ -115,6 +116,8 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
 
   if (auto const count_only = try_row_count(inputs); count_only.has_value()) {
     auto const window = intersect_fetch_window(*count_only);
+    // Opt-in evidence: LIMIT/OFFSET applied to a host row count, without row data.
+    gqe::utility::evidence_mark("host_count", "fetch_count_only");
     if (!window.has_value()) { return std::nullopt; }
     return make_row_count_container(static_cast<cudf::size_type>(window->end - window->begin));
   }

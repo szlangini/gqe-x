@@ -30,6 +30,7 @@
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/multi_process_helpers.hpp>
 
@@ -46,6 +47,7 @@
 #include <cstdint>
 #include <format>
 #include <stdexcept>
+#include <string>
 
 namespace gqe::task_manager {
 
@@ -187,6 +189,58 @@ table_statistics collect_qep_write_statistics(task_graph const& task_graph)
   return std::move(*statistics);
 }
 
+/**
+ * @brief Opt-in evidence marks that bracket one query execution.
+ *
+ * When evidence is enabled, the constructor emits `gqe_evidence:query:<uuid>` and the destructor
+ * emits `gqe_evidence:query_end:<uuid>:ok` after `mark_succeeded`, or
+ * `gqe_evidence:query_end:<uuid>:error` on any other exit, such as a propagating exception. The
+ * guard is declared before the query's other locals, so the closing mark follows their teardown.
+ * Every member is `noexcept`, so the guard never replaces or adds an exception.
+ */
+class query_evidence_guard {
+ public:
+  query_evidence_guard(utility::uuid const& query_id, execution_backend_type backend) noexcept
+  {
+    if (!utility::evidence_enabled()) { return; }
+    try {
+      _query_id = query_id.to_string();
+      utility::evidence_mark("query", _query_id);
+      utility::evidence_log(std::format("query={} backend={}",
+                                        _query_id,
+                                        backend == execution_backend_type::qep_task_graph
+                                          ? "qep_task_graph"
+                                          : "legacy_task_graph"));
+    } catch (...) {
+      // Evidence is best effort and must never affect query execution.
+    }
+  }
+
+  ~query_evidence_guard() noexcept
+  {
+    if (_query_id.empty()) { return; }
+    try {
+      auto const detail = _query_id + (_succeeded ? ":ok" : ":error");
+      utility::evidence_mark("query_end", detail);
+      utility::evidence_log(std::format("query_end={}", detail));
+    } catch (...) {
+      // Evidence is best effort and must never affect query execution.
+    }
+  }
+
+  query_evidence_guard(query_evidence_guard const&)            = delete;
+  query_evidence_guard& operator=(query_evidence_guard const&) = delete;
+  query_evidence_guard(query_evidence_guard&&)                 = delete;
+  query_evidence_guard& operator=(query_evidence_guard&&)      = delete;
+
+  /** @brief Record that the query collected its result successfully. */
+  void mark_succeeded() noexcept { _succeeded = true; }
+
+ private:
+  std::string _query_id;    ///< Empty when evidence is disabled or the identity was not recorded.
+  bool _succeeded = false;  ///< Whether the query reached successful result collection.
+};
+
 }  // namespace
 
 plan_executor::plan_executor(task_manager_context* ctx, int rank, bool multi_process)
@@ -200,16 +254,9 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
                                                     gqe::optimization_parameters opt_params)
 {
   GQE_LOG_INFO("Task manager rank {} executing query {}", _rank, query_id);
-  {
-    // GQE-X evidence instrumentation: identifies the query in NVTX traces. No behaviour change.
-    std::string const evidence_tag = "gqe_evidence:query:" + query_id.to_string();
-    gqe::utility::nvtx_mark(nvtx3::event_attributes{nvtx3::message{evidence_tag}});
-    GQE_LOG_INFO("GQE_EVIDENCE query={} backend={}",
-                 query_id,
-                 opt_params.execution_backend == execution_backend_type::qep_task_graph
-                   ? "qep_task_graph"
-                   : "legacy_task_graph");
-  }
+  // Opt-in evidence (`GQE_EVIDENCE=1`): bracket the query with identity marks. The guard emits the
+  // closing mark on every exit path and never alters the propagated exception.
+  query_evidence_guard evidence_guard{query_id, opt_params.execution_backend};
   utility::nvtx_scoped_range execute_range("execute_plan");
 
   // Write plans (COPY) use ALL_TO_ALL so that every rank executes the write
@@ -354,6 +401,7 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
     }
   }
 
+  evidence_guard.mark_succeeded();
   return result;
 }
 

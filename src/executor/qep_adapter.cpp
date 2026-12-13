@@ -23,6 +23,7 @@
 #include <gqe/qep/task.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/concatenate.hpp>
 #include <cudf/table/table.hpp>
@@ -101,6 +102,7 @@ qep::state_container concatenate_chunks(std::vector<qep::state_container> chunks
     }
     GQE_EXPECTS(total <= std::numeric_limits<cudf::size_type>::max(),
                 "iterate_adapter_task: summed row count exceeds cudf::size_type");
+    utility::evidence_mark("host_count", "iterate_adapter_count_recombination");
     return qep::make_row_count_container(static_cast<cudf::size_type>(total));
   } else if (qep::to_table_view(qep::state_container_view(chunks.front())).has_value()) {
     // Column-bearing: concatenate the column data across chunks. Lifetimes:
@@ -283,6 +285,31 @@ struct shared_stateful_transform_accumulator : public qep::task_private_state {
 
 }  // namespace detail
 
+void evidence_task_identity::set_evidence_identity(std::string_view stable_key,
+                                                   std::string_view task_type) noexcept
+{
+  try {
+    _evidence_stable_key.assign(stable_key);
+    _evidence_task_type.assign(task_type);
+  } catch (...) {
+    // Evidence is best effort. Drop the identity instead of affecting graph construction.
+    _evidence_stable_key.clear();
+    _evidence_task_type.clear();
+  }
+}
+
+std::string_view evidence_task_identity::evidence_stable_key() const noexcept
+{
+  return _evidence_stable_key.empty() ? std::string_view{"unlabeled"}
+                                      : std::string_view{_evidence_stable_key};
+}
+
+std::string_view evidence_task_identity::evidence_task_type() const noexcept
+{
+  return _evidence_task_type.empty() ? std::string_view{"unknown"}
+                                     : std::string_view{_evidence_task_type};
+}
+
 stateless_transform_adapter_task::stateless_transform_adapter_task(
   context_reference ctx_ref,
   int32_t task_id,
@@ -324,6 +351,8 @@ void stateless_transform_adapter_task::execute()
     // runs below.
     auto next_input = concatenate_pipelined_results(deps, "stateless_transform_adapter_task");
     if (next_input.has_value()) {
+      utility::evidence_range const evidence{
+        "gqe_task", evidence_stable_key(), "next", evidence_task_type()};
       result = _qep_task->next(
         qep::state_container_view(*next_input), get_context_reference(), stream_handle, mr);
     }
@@ -403,6 +432,8 @@ void fold_accumulate_adapter_task::execute()
   // seed's device work may still be running on the seeding adapter's stream, so also record an
   // event for the cross-stream wait below.
   std::call_once(_shared_fold->init_flag, [&]() {
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "initialize", evidence_task_type()};
     _shared_fold->accumulator = _qep_task->initialize(get_context_reference(), stream_handle, mr);
     GQE_CUDA_TRY(cudaEventCreateWithFlags(&_shared_fold->init_done, cudaEventDisableTiming));
     GQE_CUDA_TRY(cudaEventRecord(_shared_fold->init_done, stream.get()));
@@ -426,6 +457,8 @@ void fold_accumulate_adapter_task::execute()
     // predecessor early-exited, so there is nothing to fold and the wrapped `next` is skipped.
     auto input = concatenate_pipelined_results(deps, "fold_accumulate_adapter_task");
     if (input.has_value()) {
+      utility::evidence_range const evidence{
+        "gqe_task", evidence_stable_key(), "next", evidence_task_type()};
       _qep_task->next(qep::state_container_view(*input),
                       qep::state_container_view(_shared_fold->accumulator),
                       get_context_reference(),
@@ -492,8 +525,11 @@ void fold_finalize_adapter_task::execute()
   // accumulate adapter is `finished`, and a task reaches `finished` only after its `emit_result`
   // host-syncs its stream (see `task::emit_result`). So every `next`'s device work has drained,
   // even though the adapters may have run concurrently on different streams.
-  auto result =
-    _qep_task->finalize(std::move(*accumulator), get_context_reference(), stream_handle, mr);
+  auto result = [&]() {
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "finalize", evidence_task_type()};
+    return _qep_task->finalize(std::move(*accumulator), get_context_reference(), stream_handle, mr);
+  }();
   _qep_task.reset();
 
   // Keep the moved accumulator alive through `emit_result`'s stream synchronization. A finalize
@@ -605,7 +641,9 @@ void stateful_transform_adapter_task::execute()
   // The build's device work may still be running on the building adapter's stream, so also record
   // an event for the cross-stream wait below.
   std::call_once(_shared_transform->init_flag, [&]() {
-    auto materialized              = concat_materialized_results();
+    auto materialized = concat_materialized_results();
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "initialize", evidence_task_type()};
     _shared_transform->accumulator = _qep_task->initialize(
       qep::state_container_view(materialized), get_context_reference(), stream_handle, mr);
     GQE_CUDA_TRY(cudaEventCreateWithFlags(&_shared_transform->init_done, cudaEventDisableTiming));
@@ -631,6 +669,8 @@ void stateful_transform_adapter_task::execute()
                                                  "stateful_transform_adapter_task");
   std::optional<qep::state_container> result;
   if (pipelined.has_value() && !_shared_transform->exhausted.load(std::memory_order_acquire)) {
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "next", evidence_task_type()};
     result = _qep_task->next(qep::state_container_view(*pipelined),
                              qep::state_container_view(_shared_transform->accumulator),
                              get_context_reference(),
@@ -698,6 +738,8 @@ void stateful_transform_adapter_task::shutdown(std::optional<qep::state_containe
   if (_shared_transform->pending_adapters.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
       _shared_transform->initialized.load(std::memory_order_acquire)) {
     GQE_CUDA_TRY(cudaStreamWaitEvent(stream.get(), _shared_transform->init_done));
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "finalize", evidence_task_type()};
     _qep_task->finalize(
       std::move(_shared_transform->accumulator), get_context_reference(), stream_handle, mr);
     stream.sync();
@@ -735,6 +777,8 @@ void iterate_adapter_task::execute()
                         std::make_move_iterator(pred_result->begin()),
                         std::make_move_iterator(pred_result->end()));
     }
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "initialize", evidence_task_type()};
     iter_state = _qep_task->initialize(
       qep::state_container_view(init_input), get_context_reference(), stream_handle, mr);
   }
@@ -742,12 +786,19 @@ void iterate_adapter_task::execute()
   // Drain the iterator into chunks; stop on the first `nullopt`.
   std::vector<qep::state_container> chunks;
   while (true) {
+    // The range spans one `next` call and, for an engaged chunk, the host-side append.
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "next", evidence_task_type()};
     auto chunk = _qep_task->next(
       qep::state_container_view(iter_state), get_context_reference(), stream_handle, mr);
     if (!chunk) break;
     chunks.emplace_back(std::move(*chunk));
   }
-  _qep_task->finalize(std::move(iter_state), get_context_reference(), stream_handle, mr);
+  {
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "finalize", evidence_task_type()};
+    _qep_task->finalize(std::move(iter_state), get_context_reference(), stream_handle, mr);
+  }
 
   // An empty stream loses the schema; the wrapped iterate task must emit at least one
   // schema-correct chunk (empty rows OK).
@@ -759,7 +810,12 @@ void iterate_adapter_task::execute()
   _qep_task.reset();
   remove_dependencies(stream_handle.ref());
 
-  emit_result(concatenate_chunks(std::move(chunks), stream_handle, mr), stream_handle.ref());
+  auto concatenated = [&]() {
+    utility::evidence_range const evidence{
+      "gqe_task", evidence_stable_key(), "adapter_concatenate", evidence_task_type()};
+    return concatenate_chunks(std::move(chunks), stream_handle, mr);
+  }();
+  emit_result(std::move(concatenated), stream_handle.ref());
 }
 
 void iterate_adapter_task::cancel()

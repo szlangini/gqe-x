@@ -400,6 +400,32 @@ class binary_op_data_conditioner {
 
 namespace gqe {
 
+namespace {
+
+/**
+ * @brief Return the evidence name of an expression type.
+ *
+ * Names match the enumerator identifiers. A value without a name maps to `unknown`.
+ */
+[[nodiscard]] char const* evidence_expression_type_name(expression::expression_type type) noexcept
+{
+  switch (type) {
+    case expression::expression_type::column_reference: return "column_reference";
+    case expression::expression_type::literal: return "literal";
+    case expression::expression_type::is_null: return "is_null";
+    case expression::expression_type::cast: return "cast";
+    case expression::expression_type::if_then_else: return "if_then_else";
+    case expression::expression_type::unary_op: return "unary_op";
+    case expression::expression_type::binary_op: return "binary_op";
+    case expression::expression_type::scalar_function: return "scalar_function";
+    case expression::expression_type::subquery: return "subquery";
+    case expression::expression_type::gen_ident_col: return "gen_ident_col";
+  }
+  return "unknown";
+}
+
+}  // namespace
+
 [[nodiscard]] cudf::ast::ast_operator cudf_to_ast_operator(
   std::variant<cudf::binary_operator, cudf::unary_operator> op)
 {
@@ -561,6 +587,20 @@ expression_evaluator::evaluate(bool use_like_shift_and,
     throw std::invalid_argument(
       "expression_evaluator: override must preserve input shape and types");
   }
+  // Opt-in evidence range for this top-level evaluation. The path names the branch taken below.
+  //  - `forward` returns a borrowed input column without device work.
+  //  - `empty` materializes an empty column for zero input rows.
+  //  - `compute` evaluates the expression with cuDF.
+  char const* evidence_path = "compute";
+  if (utility::evidence_enabled()) {
+    if (_root_expression->type() == expression::expression_type::column_reference) {
+      evidence_path = "forward";
+    } else if (_input.row_count() == 0) {
+      evidence_path = "empty";
+    }
+  }
+  utility::evidence_range const evidence{
+    "gqe_expr", evidence_expression_type_name(_root_expression->type()), evidence_path};
   if (_root_expression->type() == expression::expression_type::column_reference) {
     auto const index = _root_context->column_idx;
     if (!index || *index < 0 || *index >= table.num_columns()) {
@@ -884,6 +924,10 @@ std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked(
        _root_context->data_type().id() != cudf::type_id::BOOL8) ||
       !cudf::is_fixed_width(_root_context->data_type()) || _table.num_columns() == 0)
     return nullptr;
+  utility::evidence_range const evidence{
+    "gqe_expr",
+    evidence_expression_type_name(_root_expression->type()),
+    mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection"};
   if (mode == masked_evaluation_mode::filter) {
     return detail::masked_filter_ast(_table,
                                      **_root_context->cudf_ast_expression,
