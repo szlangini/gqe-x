@@ -320,4 +320,32 @@ class evidence_task_call {
   bool _is_active = false;           ///< Whether the label must be restored.
 };
 
+// ----- Expressions -----
+
+/**
+ * @brief Emit `gqe_evidence:expr_inventory:<task label>:<root count>` when enabled.
+ *
+ * Each expression-evaluation entry point emits it once, before evaluating any root. Each root then
+ * appears under its root index as ordinal, `0` to `root_count - 1`, in a `gqe_expr` range or a
+ * standalone `expr_outcome` mark. A masked attempt and its fallback share their root's ordinal.
+ *
+ * @param[in] root_count Number of root expressions the entry point evaluates.
+ */
+void evidence_expression_inventory(std::size_t root_count) noexcept;
+
+/**
+ * @brief Emit `gqe_evidence:expr_outcome:<task label>:<ordinal>:<type>:<mode>:<outcome>`.
+ *
+ * Inert when evidence is disabled.
+ *
+ * @param[in] ordinal Root index of the expression within its inventory.
+ * @param[in] type Expression type name.
+ * @param[in] mode Evaluation mode, such as `project` or `direct`.
+ * @param[in] outcome Kernel-free outcome, such as `forwarded`.
+ */
+void evidence_expression_outcome(std::uint64_t ordinal,
+                                 std::string_view type,
+                                 std::string_view mode,
+                                 std::string_view outcome) noexcept;
+
 }  // namespace gqe::utility

@@ -260,6 +260,16 @@ class expression_evaluator : public expression_visitor {
     cudf::column_view selection) const;
 
   /**
+   * @brief Opt-in evidence: set the ordinal of the root expression to its root index.
+   *
+   * Entry points that emit `expr_inventory` call this before evaluating. Without it, the first
+   * evidence range draws a query-wide ordinal. Does not affect evaluation.
+   *
+   * @param[in] ordinal Root index within the entry point's inventory.
+   */
+  void set_evidence_ordinal(std::uint64_t ordinal) noexcept { _evidence_ordinal = ordinal; }
+
+  /**
    * @copydoc gqe::expression_visitor::visit(column_reference_expression const*)
    */
   void visit(column_reference_expression const* expression) override;

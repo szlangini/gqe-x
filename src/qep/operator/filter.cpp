@@ -26,6 +26,7 @@
 #include <gqe/query_context.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column.hpp>
@@ -81,6 +82,11 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
                                  ctx_ref._query_context->parameters.use_ast_jit,
                                  stream,
                                  mr);
+  // Opt-in evidence: the condition is the single root, with ordinal 0.
+  if (utility::evidence_enabled()) {
+    utility::evidence_expression_inventory(1);
+    evaluator.set_evidence_ordinal(0);
+  }
   if (input_mask.has_value()) { output_mask = evaluator.try_evaluate_masked_filter(*input_mask); }
   if (!output_mask) {
     auto [predicate, predicate_owner] =

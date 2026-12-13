@@ -475,25 +475,6 @@ void mark_expression_outcome_in_range(std::optional<std::uint64_t> const& ordina
                          outcome);
 }
 
-/**
- * @brief Emit an expression outcome without a range, for evaluations that never start.
- *
- * Emits `gqe_evidence:expr_outcome:<task label>:<ordinal>:<expression type>:<mode>:<outcome>`.
- * Inert when evidence is disabled.
- */
-void mark_expression_outcome(expression::expression_type type,
-                             char const* mode,
-                             char const* outcome) noexcept
-{
-  if (!utility::evidence_enabled()) { return; }
-  utility::evidence_mark("expr_outcome",
-                         utility::evidence_current_task_label(),
-                         utility::evidence_number(utility::evidence_next_expression_ordinal()),
-                         evidence_expression_type_name(type),
-                         mode,
-                         outcome);
-}
-
 }  // namespace
 
 [[nodiscard]] cudf::ast::ast_operator cudf_to_ast_operator(
@@ -1509,16 +1490,18 @@ evaluated_expressions evaluate_expressions(gqe::optimization_parameters const& p
   results.evaluated_result.reserve(exprs.size());
   results.owned_result.reserve(exprs.size());
 
+  // Opt-in evidence: every root is counted, and its root index is its ordinal.
+  utility::evidence_expression_inventory(exprs.size());
+  std::size_t evidence_root_index = 0;
   for (auto expr : exprs) {
+    auto const evidence_ordinal = evidence_root_index++;
     if (expr == nullptr) {
       throw std::invalid_argument("evaluate_expressions: root expression must not be null");
     }
     if (expr->type() == expression::expression_type::column_reference) {
       // Opt-in evidence: the column is forwarded without an evaluator or device work.
-      if (utility::evidence_enabled()) {
-        mark_expression_outcome(
-          expression::expression_type::column_reference, "direct", "forwarded");
-      }
+      utility::evidence_expression_outcome(
+        evidence_ordinal, "column_reference", "direct", "forwarded");
       auto const* reference = static_cast<column_reference_expression const*>(expr);
       auto const column_idx = input.physical_column_index(reference->column_idx());
       results.evaluated_result.push_back(table.column(column_idx));
@@ -1527,6 +1510,7 @@ evaluated_expressions evaluate_expressions(gqe::optimization_parameters const& p
     }
 
     expression_evaluator evaluator(input, expr, parameters.use_ast_jit, stream, result_mr);
+    if (utility::evidence_enabled()) { evaluator.set_evidence_ordinal(evidence_ordinal); }
     auto [result, cache] = evaluator.evaluate(parameters.filter_use_like_shift_and);
     if (cache == nullptr) {
       throw std::logic_error("evaluate_expressions: computed expression has no owning result");

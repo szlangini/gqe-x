@@ -108,10 +108,22 @@ std::optional<state_container> project_task::next(state_container_view inputs,
   computed_results.reserve(computed_expressions.size());
   std::optional<null_mask_injection> injection;
 
+  // Opt-in evidence: every output root is counted, including forwarded column references, and
+  // its output index is its ordinal.
+  gqe::utility::evidence_expression_inventory(_output_expressions.size());
+  std::size_t evidence_root_index = 0;
   for (auto const* expression : computed_expressions) {
     std::unique_ptr<cudf::column> output;
     expression_evaluator evaluator(
       expression_columns, expression, ctx_ref._query_context->parameters.use_ast_jit, stream, mr);
+    if (gqe::utility::evidence_enabled()) {
+      // Computed roots keep output order, so advance to this root's output index.
+      while (evidence_root_index < _output_expressions.size() &&
+             _output_expressions[evidence_root_index].get() != expression) {
+        ++evidence_root_index;
+      }
+      evaluator.set_evidence_ordinal(evidence_root_index++);
+    }
     if (input_mask) { output = evaluator.try_evaluate_masked_projection(*input_mask); }
     if (!output) {
       if (!injection && input_mask && !_computed_column_indices.empty()) {
@@ -136,15 +148,7 @@ std::optional<state_container> project_task::next(state_container_view inputs,
     auto const& expression = _output_expressions[i];
     if (expression->type() == expression::expression_type::column_reference) {
       // Opt-in evidence: the column state is forwarded without an evaluator or device work.
-      if (gqe::utility::evidence_enabled()) {
-        gqe::utility::evidence_mark(
-          "expr_outcome",
-          gqe::utility::evidence_current_task_label(),
-          gqe::utility::evidence_number(gqe::utility::evidence_next_expression_ordinal()),
-          "column_reference",
-          "project",
-          "forwarded");
-      }
+      gqe::utility::evidence_expression_outcome(i, "column_reference", "project", "forwarded");
       auto const index = static_cast<column_reference_expression const&>(*expression).column_idx();
       builder.add_state(logical->column_state(index));
     } else {

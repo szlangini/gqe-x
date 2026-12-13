@@ -226,6 +226,62 @@ TEST(EvidenceTest, TaskCallSetsAndRestoresLabel)
   }
 }
 
+TEST(EvidenceTest, ExpressionInventoryCoversEveryRootOnce)
+{
+  static_assert(noexcept(evidence_expression_inventory(0)));
+  static_assert(noexcept(evidence_expression_outcome(0, "t", "m", "o")));
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r3.project#0"};
+  {
+    // A project call with three roots: a forwarded column, a computed root whose masked attempt
+    // declines before its fallback, and a computed root over empty input.
+    evidence_task_call const call{label, "next", "gqe::qep::project_task"};
+    evidence_expression_inventory(3);
+    evidence_expression_outcome(0, "column_reference", "project", "forwarded");
+    {
+      evidence_range const declined{
+        "gqe_expr", evidence_current_task_label(), evidence_number(1), "binary_op", "masked"};
+      evidence_expression_outcome(1, "binary_op", "masked", "declined");
+    }
+    {
+      evidence_range const fallback{
+        "gqe_expr", evidence_current_task_label(), evidence_number(1), "binary_op", "compute"};
+    }
+    {
+      evidence_range const empty{
+        "gqe_expr", evidence_current_task_label(), evidence_number(2), "cast", "empty"};
+      evidence_expression_outcome(2, "cast", "empty", "empty");
+    }
+  }
+  auto const after = evidence_counter_snapshot();
+
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_task:r3.project#0:next:gqe::qep::project_task"},
+      {detail::evidence_event::mark, "gqe_evidence:expr_inventory:r3.project#0:3"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:expr_outcome:r3.project#0:0:column_reference:project:forwarded"},
+      {detail::evidence_event::range_open, "gqe_expr:r3.project#0:1:binary_op:masked"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:expr_outcome:r3.project#0:1:binary_op:masked:declined"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_expr:r3.project#0:1:binary_op:compute"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_expr:r3.project#0:2:cast:empty"},
+      {detail::evidence_event::mark, "gqe_evidence:expr_outcome:r3.project#0:2:cast:empty:empty"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+    EXPECT_EQ(after.emitted - before.emitted, 8U);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+    EXPECT_EQ(after.emitted, before.emitted);
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
 TEST(EvidenceTest, QueryScopeResetsExpressionOrdinal)
 {
   std::ignore = evidence_next_expression_ordinal();

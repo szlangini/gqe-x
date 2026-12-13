@@ -217,4 +217,20 @@ void evidence_task_call::close() noexcept
   _is_active         = false;
 }
 
+void evidence_expression_inventory(std::size_t root_count) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  evidence_mark("expr_inventory", evidence_current_task_label(), evidence_number(root_count));
+}
+
+void evidence_expression_outcome(std::uint64_t ordinal,
+                                 std::string_view type,
+                                 std::string_view mode,
+                                 std::string_view outcome) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  evidence_mark(
+    "expr_outcome", evidence_current_task_label(), evidence_number(ordinal), type, mode, outcome);
+}
+
 }  // namespace gqe::utility
