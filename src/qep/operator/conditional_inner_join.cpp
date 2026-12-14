@@ -97,7 +97,7 @@ state_container conditional_inner_join_build_task::initialize(context_reference,
                                                               query_stream const&,
                                                               rmm::device_async_resource_ref) const
 {
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -121,7 +121,8 @@ void conditional_inner_join_build_task::next(state_container_view inputs,
   // Opt-in evidence: the compaction and gather sites of the build chunk.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
-      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true));
+      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true),
+      "view_only_input");
   }
   auto materialized =
     materialize_compacted_columns(*logical, layout.logical_indices(), stream_handle, mr);
@@ -143,7 +144,8 @@ state_container conditional_inner_join_build_task::finalize(state_container&& ac
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
   // Opt-in evidence: only the concatenation sites. The join builds nothing ahead of probing.
   if (utility::evidence_enabled()) {
-    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks));
+    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks),
+                                   "empty_input");
   }
 
   state_container columns;
@@ -232,7 +234,7 @@ state_container conditional_inner_join_probe_task::initialize(state_container_vi
                                                               query_stream const&,
                                                               rmm::device_async_resource_ref) const
 {
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_EXPECTS(inputs.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(inputs, 0);
   GQE_EXPECTS(build.layout.logical_column_count() ==
@@ -256,7 +258,7 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   GQE_EXPECTS(accumulator.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (build.columns.empty()) {
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "empty_build");
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -281,7 +283,7 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   // A schema-bearing empty build cannot produce pairs. Validate metadata above without
   // gathering probe operands or constructing a predicate that will never be evaluated.
   if (build_columns->num_rows() == 0) {
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "empty_build");
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -309,7 +311,8 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
     utility::evidence_op_inventory(
       evidence_materialization_op_count(
         *logical, probe_layout.logical_indices(), /*compacted=*/true, has_probe_projection) +
-      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites));
+      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites),
+      "join_pred_only");
   }
   auto probe = materialize_compacted_columns(
     *logical, probe_layout.logical_indices(), has_probe_projection, stream_handle, mr);

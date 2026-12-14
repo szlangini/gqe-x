@@ -18,6 +18,7 @@
 #include "masked_ast.hpp"
 
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/ast/detail/expression_evaluator.cuh>
 #include <cudf/ast/detail/expression_parser.hpp>
@@ -262,6 +263,8 @@ std::unique_ptr<cudf::column> masked_ast(cudf::table_view table,
         stream);
     }
   };
+  // Opt-in evidence: the masked AST kernel. Inert outside an expression dispatch scope.
+  gqe::utility::evidence_expr_dispatch("masked_ast");
   if (has_nulls) {
     if (parser.has_complex_type())
       launch.template operator()<true, true>();
@@ -274,6 +277,7 @@ std::unique_ptr<cudf::column> masked_ast(cudf::table_view table,
       launch.template operator()<false, false>();
   }
   if constexpr (mode == masked_ast_mode::projection) {
+    gqe::utility::evidence_expr_dispatch("null_count");
     output->set_null_count(
       cudf::null_count(output->view().null_mask(), 0, table.num_rows(), stream));
   }

@@ -26,6 +26,7 @@
 #include <gqe/device_properties.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 #include <gqe/utility/kernel_fusion_helpers.hpp>
 
@@ -789,6 +790,9 @@ rmm::device_uvector<cudf::size_type> compute_single_pass_set_aggs(
                            : cuda::std::optional<cudf::column_device_view>(
                                *cudf::column_device_view::create(active_mask, stream));
 
+  // Opt-in evidence: the key insertion stage. Its window also covers the sparse result
+  // initialization below. Inert outside an operator range.
+  gqe::utility::evidence_op_dispatch("insert");
   compute_mapping_indices<shared_set_ref_type, shared_set_num_elements, cardinality_threshold>
     <<<grid_size, block_size, 0, stream.get()>>>(global_set_ref,
                                                  num_input_rows,
@@ -818,6 +822,8 @@ rmm::device_uvector<cudf::size_type> compute_single_pass_set_aggs(
 
   auto d_sparse_table = cudf::mutable_table_device_view::create(sparse_table, stream);
 
+  // Opt-in evidence: the shared-memory aggregation stage.
+  gqe::utility::evidence_op_dispatch("compute_aggregates");
   launch_compute_aggregates<shared_set_num_elements, cardinality_threshold>(
     block_size,
     grid_size,
@@ -832,6 +838,8 @@ rmm::device_uvector<cudf::size_type> compute_single_pass_set_aggs(
 
   if (use_direct_aggregation) {
     int stride = block_size * grid_size;
+    // Opt-in evidence: the global-memory aggregation stage of overflowing blocks.
+    gqe::utility::evidence_op_dispatch("direct_aggregates");
     thrust::for_each_n(rmm::exec_policy_nosync(stream),
                        thrust::make_counting_iterator(0),
                        keys.num_rows(),
@@ -887,6 +895,8 @@ rmm::device_uvector<cudf::size_type> groupby(
   auto const num_active_keys = static_cast<std::size_t>(
     gqe::utility::get_num_active_keys(keys.num_rows(), active_mask, stream, mr));
 
+  // Opt-in evidence: the stage that initializes the global hash set's slots.
+  gqe::utility::evidence_op_dispatch("map_init");
   // size_t avoids overflow issues with large tables
   auto const global_agg_set = cuco::static_set{cuco::extent<std::size_t>{num_active_keys},
                                                load_factor,
@@ -910,6 +920,9 @@ rmm::device_uvector<cudf::size_type> groupby(
                                                  active_mask,
                                                  mr);
 
+  // Opt-in evidence: the extraction stage of the dense results and, in the caller, the unique keys.
+  // Without groups it gathers nothing, so the stage is only marked for at least one group.
+  if (gather_map.size() != 0) { gqe::utility::evidence_op_dispatch("extract"); }
   gqe::sparse_to_dense_results(keys,
                                requests,
                                &sparse_results,

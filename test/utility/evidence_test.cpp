@@ -339,7 +339,7 @@ TEST(EvidenceTest, OperatorPlanAssignsSequentialSites)
     }
     {
       evidence_op_range copy;
-      copy.open_copy(evidence_copy_direction::h2d, 4096);
+      copy.open_copy(evidence_copy_direction::h2d, 4096, evidence_copy_part::values);
     }
     {
       evidence_op_range reduce;
@@ -358,7 +358,8 @@ TEST(EvidenceTest, OperatorPlanAssignsSequentialSites)
       {detail::evidence_event::range_close, ""},
       {detail::evidence_event::mark,
        "gqe_evidence:op_outcome:r1.aggregate#0:1:mask_count:skipped_empty"},
-      {detail::evidence_event::range_open, "gqe_op:r1.aggregate#0:2:copy:dir=h2d:bytes=4096"},
+      {detail::evidence_event::range_open,
+       "gqe_op:r1.aggregate#0:2:copy:dir=h2d:bytes=4096:part=values"},
       {detail::evidence_event::range_close, ""},
       {detail::evidence_event::range_open, "gqe_op:r1.aggregate#0:3:reduce"},
       {detail::evidence_event::range_close, ""},
@@ -407,7 +408,7 @@ TEST(EvidenceTest, SuspendedPlanKeepsNestedSitesInert)
       evidence_op_plan_suspension const suspension;
       EXPECT_FALSE(evidence_op_plan_active());
       evidence_op_range nested;
-      nested.open_copy(evidence_copy_direction::h2d, 64);
+      nested.open_copy(evidence_copy_direction::h2d, 64, evidence_copy_part::chars);
     }
     EXPECT_EQ(evidence_op_plan_active(), evidence_enabled());
   }
@@ -437,6 +438,153 @@ TEST(EvidenceTest, QueryScopeResetsExpressionOrdinal)
   auto const now = evidence_counter_snapshot();
   EXPECT_EQ(now.emitted, start.emitted);
   EXPECT_EQ(now.lost, start.lost);
+  evidence_end_query(start);
+  EXPECT_EQ(evidence_counter_snapshot().lost, start.lost);
+}
+
+TEST(EvidenceTest, OverlappingQueriesAreLost)
+{
+  static_assert(noexcept(evidence_end_query(evidence_counters{})));
+  auto const before = evidence_counter_snapshot();
+  auto const first  = evidence_begin_query();
+  auto const second = evidence_begin_query();
+  evidence_end_query(second);
+  evidence_end_query(first);
+  // Both overlapping queries record a loss; a later serialized query records none.
+  auto const third = evidence_begin_query();
+  evidence_end_query(third);
+  auto const after = evidence_counter_snapshot();
+  EXPECT_EQ(after.lost - before.lost, evidence_enabled() ? 2U : 0U);
+}
+
+TEST(EvidenceTest, ZeroInventoryNamesItsReason)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r3.read#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::storage::read_task"};
+    evidence_op_inventory(0, "end_of_stream");
+  }
+  {
+    evidence_task_call const call{label, "next", "gqe::storage::read_task"};
+    evidence_op_inventory(0);
+  }
+  auto const after = evidence_counter_snapshot();
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_task:r3.read#0:next:gqe::storage::read_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r3.read#0:0"},
+      {detail::evidence_event::mark, "gqe_evidence:op_outcome:r3.read#0:-:none:end_of_stream"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_task:r3.read#0:next:gqe::storage::read_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r3.read#0:0"},
+      {detail::evidence_event::mark, "gqe_evidence:op_outcome:r3.read#0:-:none:unexplained"},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
+TEST(EvidenceTest, PartsMemsetAndDispatchMarks)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r4.join#0"};
+  {
+    evidence_task_call const call{label, "finalize", "gqe::qep::mark_join_task"};
+    evidence_op_inventory(5);
+    {
+      evidence_op_range memset;
+      memset.open_memset(1000);
+    }
+    {
+      evidence_op_range copy;
+      copy.open_copy(evidence_copy_direction::d2d,
+                     evidence_payload{.values = 80, .offsets = 44, .chars = 917});
+    }
+    {
+      evidence_op_range concatenate;
+      concatenate.open("concatenate", evidence_payload{.offsets = 8, .chars = 30});
+    }
+    {
+      evidence_op_range groupby;
+      groupby.open("groupby");
+      evidence_op_dispatch("map_init");
+      evidence_op_dispatch("compute_aggregates");
+    }
+    {
+      evidence_op_range skipped;
+      skipped.open_memset(0, /*skipped=*/true);
+    }
+    // Outside an operator range, dispatch marks are inert.
+    evidence_op_dispatch("map_init");
+  }
+  auto const after = evidence_counter_snapshot();
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open,
+       "gqe_task:r4.join#0:finalize:gqe::qep::mark_join_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r4.join#0:5"},
+      {detail::evidence_event::range_open, "gqe_op:r4.join#0:0:memset:bytes=1000"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open,
+       "gqe_op:r4.join#0:1:copy:dir=d2d:bytes=1041:part=values+offsets+chars"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r4.join#0:1:values:bytes=80"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r4.join#0:1:offsets:bytes=44"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r4.join#0:1:chars:bytes=917"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_op:r4.join#0:2:concatenate"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r4.join#0:2:offsets:bytes=8"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r4.join#0:2:chars:bytes=30"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_op:r4.join#0:3:groupby"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatch:r4.join#0:3:0:map_init"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_dispatch:r4.join#0:3:1:compute_aggregates"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatches:r4.join#0:3:2"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::mark, "gqe_evidence:op_outcome:r4.join#0:4:memset:skipped_empty"},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
+TEST(EvidenceTest, ExpressionDispatchScopeCountsDispatches)
+{
+  sink_guard const guard;
+  std::string const label{"r5.filter#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::qep::filter_task"};
+    // Outside a scope, expression dispatch marks are inert.
+    evidence_expr_dispatch("cast");
+    evidence_range expr{"gqe_expr", label, "7"};
+    evidence_expr_dispatch_scope const scope{7};
+    evidence_expr_dispatch("compute_column");
+    evidence_expr_dispatch("cast");
+  }
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_task:r5.filter#0:next:gqe::qep::filter_task"},
+      {detail::evidence_event::range_open, "gqe_expr:r5.filter#0:7"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:expr_dispatch:r5.filter#0:7:0:compute_column"},
+      {detail::evidence_event::mark, "gqe_evidence:expr_dispatch:r5.filter#0:7:1:cast"},
+      {detail::evidence_event::mark, "gqe_evidence:expr_dispatches:r5.filter#0:7:2"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
 }
 
 TEST(EvidenceTest, DemangledTypeName)

@@ -131,7 +131,8 @@ qep::state_container parquet_reference_iterate_task::initialize(
   auto private_state = std::make_unique<parquet_reference_iterator_private>();
   // Opt-in evidence: only Hive pruning dispatches; footers and row-group passes are host-only.
   utility::evidence_op_inventory(
-    (!_column_names.empty() && _pruner) ? detail::evidence_hive_filter_op_count : 0);
+    (!_column_names.empty() && _pruner) ? detail::evidence_hive_filter_op_count : 0,
+    "initialize_host_only");
 
   if (_column_names.empty()) {
     // Bound every partial sum by cudf's row limit so corrupt footers cannot drive the addition
@@ -255,7 +256,7 @@ std::optional<qep::state_container> parquet_reference_iterate_task::next(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"parquet_reference_iterate_task::next"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "host_reference");
 
   auto& iter_data = qep::get_task_private_state<parquet_reference_iterator_private>(iterator, 0);
 

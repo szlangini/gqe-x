@@ -187,7 +187,7 @@ state_container unique_key_inner_join_build_task::initialize(context_reference,
                                                              rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::unique_key_inner_join_build_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -218,7 +218,7 @@ void unique_key_inner_join_build_task::next(state_container_view inputs,
   // Opt-in evidence: the compaction and gather sites of the build chunk.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(evidence_materialization_op_count(
-      *logical, _column_layout.logical_indices(), /*compacted=*/true));
+      *logical, _column_layout.logical_indices(), /*compacted=*/true), "view_only_input");
   }
   column_materialization materialized =
     materialize_compacted_columns(*logical, _column_layout.logical_indices(), stream_handle, mr);
@@ -245,7 +245,7 @@ state_container unique_key_inner_join_build_task::finalize(state_container&& acc
     utility::evidence_op_inventory(
       state.chunks.empty() ? 0
                            : detail::evidence_materialized_chunks_op_count(state.chunks) +
-                               (_is_hash_map_cache_enabled ? 1 : 0));
+                               (_is_hash_map_cache_enabled ? 1 : 0), "empty_input");
   }
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
   state_container build_column_states;
@@ -307,7 +307,7 @@ state_container unique_key_inner_join_probe_task::initialize(state_container_vie
                                                              rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::unique_key_inner_join_probe_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_EXPECTS(inputs.size() == 1,
               "unique_key_inner_join_probe_task::initialize: expected exactly one build state");
   std::ignore = get_task_private_state<build_state>(inputs, 0);
@@ -330,7 +330,7 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
               "unique_key_inner_join_probe_task::next: expected exactly one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (!build.has_build_relation()) {
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "empty_build");
     if (_output_data_types.empty()) {
       // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
       gqe::utility::evidence_mark("host_count", "unique_key_inner_join_empty_build");

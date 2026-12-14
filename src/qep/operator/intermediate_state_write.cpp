@@ -97,7 +97,7 @@ state_container intermediate_state_write_task::initialize(context_reference,
                                                           rmm::device_async_resource_ref) const
 {
   // Opt-in evidence: initialization only builds host state.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, "initialize_host_only");
   auto accumulator = std::make_unique<intermediate_state_write_accumulator>();
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(accumulator)})
@@ -111,7 +111,7 @@ void intermediate_state_write_task::next(state_container_view inputs,
                                          rmm::device_async_resource_ref) const
 {
   // Opt-in evidence: `next` only retains chunks or sums host counts.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, inputs.empty() ? "empty_input" : "retain_chunk");
   if (inputs.empty()) { return; }
 
   auto& state = get_accumulator(accumulator);
@@ -185,7 +185,9 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
   auto& state       = get_accumulator(accumulator);
   // Opt-in evidence: one `concatenate` site for regular chunks. A single chunk is handed over.
   if (gqe::utility::evidence_enabled()) {
-    gqe::utility::evidence_op_inventory(state.mode == input_mode::regular ? 1 : 0);
+    gqe::utility::evidence_op_inventory(
+      state.mode == input_mode::regular ? 1 : 0,
+      state.mode == input_mode::count_only ? "count_only_input" : "empty_input");
   }
 
   if (state.mode == input_mode::unset) {

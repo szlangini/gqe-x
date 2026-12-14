@@ -68,7 +68,8 @@ struct hive_file_filter_functor {
       if (utility::evidence_op_plan_active()) {
         evidence_copy.open_copy(
           utility::evidence_copy_direction::d2h,
-          static_cast<std::uint64_t>(acceptable_value_col.size()) * sizeof(T));
+          static_cast<std::uint64_t>(acceptable_value_col.size()) * sizeof(T),
+          utility::evidence_copy_part::values);
       }
       GQE_CUDA_TRY(cudaMemcpyAsync(haystack.data(),
                                    acceptable_value_col.data<T>(),

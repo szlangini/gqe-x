@@ -267,9 +267,12 @@ state_container slice_indirect_table(indirect_table_view const& input,
       // Opt-in evidence: owning the sliced positions is one d2d copy site.
       utility::evidence_op_range evidence_copy;
       if (utility::evidence_op_plan_active()) {
-        evidence_copy.open_copy(utility::evidence_copy_direction::d2d,
-                                static_cast<std::uint64_t>(positions.size()) *
-                                  sizeof(cudf::size_type));
+        auto const rows = static_cast<std::uint64_t>(positions.size());
+        utility::evidence_payload payload;
+        payload.values = rows * sizeof(cudf::size_type);
+        // A nullable position list also copies its null mask, padded to 64 bytes.
+        if (positions.nullable() && rows > 0) { payload.validity = (rows + 511) / 512 * 64; }
+        evidence_copy.open_copy(utility::evidence_copy_direction::d2d, payload, rows == 0);
       }
       auto owned_positions = std::make_unique<cudf::column>(positions, stream, mr);
       evidence_copy.close();

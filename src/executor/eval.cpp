@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 
@@ -641,8 +642,11 @@ expression_evaluator::evaluate(bool use_like_shift_and,
   // Opt-in evidence range for this top-level evaluation. The mode names the branch taken below.
   //  - `forward` returns a borrowed input column without device work.
   //  - `empty` materializes an empty column for zero input rows.
-  //  - `compute` evaluates the expression with cuDF.
+  //  - `compute` evaluates the expression with cuDF. Each kernel dispatch below is preceded by an
+  //    `expr_dispatch` mark, and the range ends with the `expr_dispatches` count.
+  // The dispatch scope is declared after the range, so its count mark lies inside the range.
   utility::evidence_range evidence;
+  std::optional<utility::evidence_expr_dispatch_scope> evidence_dispatches;
   if (utility::evidence_enabled()) {
     auto const type = _root_expression->type();
     if (type == expression::expression_type::column_reference) {
@@ -651,6 +655,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
       open_expression_evidence(evidence, _evidence_ordinal, type, "empty", "empty");
     } else {
       open_expression_evidence(evidence, _evidence_ordinal, type, "compute", nullptr);
+      if (_evidence_ordinal.has_value()) { evidence_dispatches.emplace(*_evidence_ordinal); }
     }
   }
   if (_root_expression->type() == expression::expression_type::column_reference) {
@@ -699,9 +704,11 @@ expression_evaluator::evaluate(bool use_like_shift_and,
     if (can_use_cudf_ast) {
       // evaluate the the `cudf::ast` (sub-)expression using `cudf::compute_column`
       if (_use_ast_jit) {
+        utility::evidence_expr_dispatch("compute_column_jit");
         append_result(cudf::compute_column_jit(
           table, *context->cudf_ast_expression.value(), _stream, output_mr));
       } else {
+        utility::evidence_expr_dispatch("compute_column");
         append_result(
           cudf::compute_column(table, *context->cudf_ast_expression.value(), _stream, output_mr));
       }
@@ -721,6 +728,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
         }
         case gqe::expression::expression_type::literal: {
           // expand literal to a column
+          utility::evidence_expr_dispatch("fill");
           append_result(cudf::make_column_from_scalar(
             *context->cudf_scalar.value().get(), _input.row_count(), _stream, output_mr));
           break;
@@ -764,6 +772,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
 
           // If the expression is a binary op we can evaluate it using `cudf::binary_operation`.
           // Children can only be of type column_reference or literal -> 4 combinations.
+          if (lhs_ref || rhs_ref) { utility::evidence_expr_dispatch("binary_operation"); }
           if (lhs_ref && rhs_ref) {
             append_result(cudf::binary_operation(data_conditioner.lhs_col_view(),
                                                  data_conditioner.rhs_col_view(),
@@ -801,6 +810,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               children[0]->to_string());
           }
 
+          utility::evidence_expr_dispatch("unary_operation");
           append_result(cudf::unary_operation(
             table.column(col_ref->column_idx()), op->unary_operator(), _stream, output_mr));
           break;
@@ -822,6 +832,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
 
           // `cudf::copy_if_else` supports THEN and ELSE children to be either
           // of type column_reference or literal -> 4 combinations.
+          utility::evidence_expr_dispatch("copy_if_else");
           if (then_ref && else_ref) {
             append_result(cudf::copy_if_else(table.column(then_ref->column_idx()),
                                              table.column(else_ref->column_idx()),
@@ -862,6 +873,9 @@ expression_evaluator::evaluate(bool use_like_shift_and,
             "Input of `cudf::cast` must be a column reference but is " + children[0]->to_string());
           auto const out_type = dynamic_cast<gqe::cast_expression*>(expression)->out_type();
 
+          // A same-type cast copies the column instead of converting it.
+          utility::evidence_expr_dispatch(
+            table.column(child_ref->column_idx()).type() == out_type ? "cast_copy" : "cast");
           append_result(
             cudf::cast(table.column(child_ref->column_idx()), out_type, _stream, output_mr));
           break;
@@ -892,12 +906,14 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               if (use_like_shift_and) {
                 // if filter_use_like_shift_and is true,
                 // we use the like_shift_and kernel for better performance
+                utility::evidence_expr_dispatch("like_shift_and");
                 append_result(gqe::like(table.column(col_ref->column_idx()),
                                         like_expr->pattern(),
                                         escape_char,
                                         _stream,
                                         output_mr));
               } else {
+                utility::evidence_expr_dispatch("like");
                 append_result(cudf::strings::like(table.column(col_ref->column_idx()),
                                                   std::string_view{like_expr->pattern()},
                                                   std::string_view{like_expr->escape_character()},
@@ -913,6 +929,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               auto const end   = std::optional{substr_expr->start() + substr_expr->length()};
               auto const step  = std::optional<cudf::size_type>{1};
 
+              utility::evidence_expr_dispatch("slice_strings");
               append_result(cudf::strings::slice_strings(
                 table.column(col_ref->column_idx()), start, end, step, _stream, output_mr));
               break;
@@ -920,6 +937,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
             case gqe::scalar_function_expression::function_kind::datepart: {
               auto const dp_expr = dynamic_cast<gqe::datepart_expression*>(scalar_func);
 
+              utility::evidence_expr_dispatch("extract_datetime_component");
               append_result(cudf::datetime::extract_datetime_component(
                 table.column(col_ref->column_idx()), dp_expr->component(), _stream, output_mr));
               break;
@@ -947,6 +965,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
   }
   auto const expected_type = root_search->second.data_type();
   if (intermediate_results.back()->type() != expected_type) {
+    utility::evidence_expr_dispatch("cast");
     append_result(
       cudf::cast(intermediate_results.back()->view(), expected_type, _stream, _result_mr));
   }
@@ -986,12 +1005,16 @@ std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked(
     }
     return nullptr;
   }
+  // Opt-in evidence: the masked kernel and, for projections, its null count are preceded by
+  // `expr_dispatch` marks in `masked_ast`. A declined or empty evaluation has none.
   utility::evidence_range evidence;
+  std::optional<utility::evidence_expr_dispatch_scope> evidence_dispatches;
   char const* evidence_mode = nullptr;
   if (utility::evidence_enabled()) {
     evidence_mode = mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection";
     open_expression_evidence(
       evidence, _evidence_ordinal, _root_expression->type(), evidence_mode, nullptr);
+    if (_evidence_ordinal.has_value()) { evidence_dispatches.emplace(*_evidence_ordinal); }
   }
   std::unique_ptr<cudf::column> result;
   if (mode == masked_evaluation_mode::filter) {

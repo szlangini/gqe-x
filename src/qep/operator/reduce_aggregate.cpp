@@ -176,7 +176,7 @@ state_container reduce_aggregate_task::initialize(context_reference /* ctx_ref *
 {
   gqe::utility::nvtx_scoped_range range{"reduce_aggregate_task::initialize"};
   // Opt-in evidence: initialization only builds host state.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, "initialize_host_only");
 
   auto accumulator_data = std::make_unique<reduce_aggregate_accumulator>();
   accumulator_data->count_running_totals.reserve(_value_indices.size());
@@ -245,7 +245,8 @@ void reduce_aggregate_task::next(state_container_view inputs,
                         *logical, _materialized_indices, /*compacted=*/false)
                     : 0) +
       (materializes && chunk_is_masked ? 1 : 0) + (chunk_is_masked && count_all > 0 ? 1 : 0) +
-      2 * (_value_indices.size() - count_all));
+      2 * (_value_indices.size() - count_all),
+      count_only.has_value() ? "count_only_input" : "host_row_count");
   }
 
   std::optional<column_materialization> materialized_values;
@@ -306,12 +307,13 @@ void reduce_aggregate_task::next(state_container_view inputs,
     auto const reduce_op          = make_reduce_aggregation(kind);
     // Opt-in evidence: a column without valid rows has nothing to reduce. A COUNT_VALID reduction
     // is the host difference of the column's size and stored null count; cuDF only uploads the
-    // resulting scalar, which is metadata, so the site is a `count_only` outcome.
+    // resulting scalar, which is metadata, so the site is a `count_only:COUNT_VALID` outcome. No
+    // other aggregation kind takes this outcome.
     gqe::utility::evidence_op_range evidence_reduce;
     if (gqe::utility::evidence_op_plan_active()) {
       auto const column = values_table.column(materialized_index);
       if (kind == cudf::aggregation::COUNT_VALID) {
-        evidence_reduce.open("reduce", /*skipped=*/true, "count_only");
+        evidence_reduce.open("reduce", /*skipped=*/true, "count_only:COUNT_VALID");
       } else {
         evidence_reduce.open("reduce", column.size() == column.null_count());
       }
@@ -402,7 +404,7 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
                  ? 3
                  : 1;
     }
-    gqe::utility::evidence_op_inventory(sites);
+    gqe::utility::evidence_op_inventory(sites, "no_values");
   }
 
   for (std::size_t i = 0; i < _value_indices.size(); ++i) {

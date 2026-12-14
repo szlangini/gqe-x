@@ -70,14 +70,14 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
   chunks.clear();
 
   // Opt-in evidence: a lone input is copied by cuDF, so it takes a `single_chunk` outcome and a
-  // device-to-device copy site. The copy bytes count fixed-width data only.
+  // device-to-device copy site whose payload names values, offsets, characters and null masks.
   bool const evidence_single = tables.size() == 1;
   auto const evidence_open   = [evidence_single](utility::evidence_op_range& range,
-                                                std::uint64_t single_bytes) noexcept {
+                                                utility::evidence_payload const& single) noexcept {
     if (!utility::evidence_op_plan_active()) { return; }
     if (evidence_single) {
       utility::evidence_op_outcome("concatenate", "single_chunk");
-      range.open_copy(utility::evidence_copy_direction::d2d, single_bytes, single_bytes == 0);
+      range.open_copy(utility::evidence_copy_direction::d2d, single, single.total() == 0);
     } else {
       range.open("concatenate");
     }
@@ -87,12 +87,17 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
     {
       utility::evidence_op_range evidence_columns;
       evidence_open(evidence_columns,
-                    utility::evidence_enabled() ? evidence_fixed_width_bytes(tables.front()) : 0);
+                    evidence_single && utility::evidence_op_plan_active()
+                      ? evidence_table_payload(tables.front(), stream)
+                      : utility::evidence_payload{});
       result.table.emplace(std::move(*cudf::concatenate(tables, stream, mr)));
     }
     if (!masks.empty()) {
       utility::evidence_op_range evidence_masks;
-      evidence_open(evidence_masks, static_cast<std::uint64_t>(masks.front().size()));
+      evidence_open(evidence_masks,
+                    evidence_single && utility::evidence_op_plan_active()
+                      ? evidence_column_payload(masks.front(), stream)
+                      : utility::evidence_payload{});
       result.mask.emplace(std::move(*cudf::concatenate(masks, stream, mr)));
     }
   } catch (...) {

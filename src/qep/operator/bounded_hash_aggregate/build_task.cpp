@@ -773,7 +773,7 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
                           (_materialized_aggregation.argument_index.has_value() ? 1 : 0);
       }
     }
-    utility::evidence_op_inventory(evidence_count);
+    utility::evidence_op_inventory(evidence_count, "empty_input");
   }
   auto materialized     = materialize_columns(*logical, _materialized_indices, stream_handle, mr);
   auto const table      = materialized.table_view();
@@ -833,7 +833,7 @@ state_container bounded_hash_aggregate_build_task::finalize(
   auto const stream = stream_handle.ref();
   utility::nvtx_scoped_range range{"bounded_hash_aggregate_build_task::finalize"};
   // Opt-in evidence: reading the control region is a metadata copy, not an operator.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "metadata_only");
 
   auto const& map   = bha::get_accumulator(accumulator);
   auto const region = bha::read_control_region(map, stream);

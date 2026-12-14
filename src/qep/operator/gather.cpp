@@ -71,7 +71,7 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
 
   if (try_row_count(inputs).has_value()) {
     // Opt-in evidence: count-only input is forwarded without device work.
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "count_only_input");
     utility::evidence_mark(
       "call_outcome", utility::evidence_current_task_label(), "next", "forward");
     return make_mutable_state_copy(inputs);
@@ -83,7 +83,7 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
   if (utility::evidence_enabled()) {
     // Opt-in evidence: the materialization's gather and compaction sites.
     utility::evidence_op_inventory(evidence_materialization_op_count(
-      *logical, evidence_all_logical_indices(*logical), /*compacted=*/true));
+      *logical, evidence_all_logical_indices(*logical), /*compacted=*/true), "view_only_input");
     if (evidence_forwards_columns(*logical)) {
       utility::evidence_mark(
         "call_outcome", utility::evidence_current_task_label(), "next", "forward");

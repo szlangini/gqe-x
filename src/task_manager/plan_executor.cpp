@@ -207,6 +207,7 @@ class query_evidence_guard {
   {
     if (!utility::evidence_enabled()) { return; }
     _start = utility::evidence_begin_query();
+    _began = true;
     try {
       _query_id = query_id.to_string();
     } catch (...) {
@@ -231,6 +232,8 @@ class query_evidence_guard {
 
   ~query_evidence_guard() noexcept
   {
+    // Evidence requires serialized queries. Ending the scope first counts an overlap as lost.
+    if (_began) { utility::evidence_end_query(_start); }
     if (_query_id.empty()) { return; }
     auto const end     = utility::evidence_counter_snapshot();
     auto const lost    = utility::evidence_number(end.lost - _start.lost);
@@ -260,6 +263,7 @@ class query_evidence_guard {
  private:
   std::string _query_id;               ///< Empty when evidence is disabled or unidentified.
   utility::evidence_counters _start;   ///< Evidence counters when the query started.
+  bool _began = false;                 ///< Whether `evidence_begin_query` was called.
   bool _succeeded = false;             ///< Whether the query reached successful result collection.
 };
 

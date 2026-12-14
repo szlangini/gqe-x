@@ -84,7 +84,7 @@ state_container fetch_task::initialize(state_container_view inputs,
 {
   utility::nvtx_scoped_range range{"qep::fetch_task::initialize"};
   // Opt-in evidence: initialization only builds host state.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_EXPECTS(inputs.empty(), "fetch_task::initialize: fetch has no materialized inputs");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<fetch_accumulator>()})
@@ -119,7 +119,7 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
   if (auto const count_only = try_row_count(inputs); count_only.has_value()) {
     auto const window = intersect_fetch_window(*count_only);
     // Opt-in evidence: LIMIT/OFFSET applied to a host row count, without row data.
-    gqe::utility::evidence_op_inventory(0);
+    gqe::utility::evidence_op_inventory(0, "count_only_input");
     gqe::utility::evidence_mark("host_count", "fetch_count_only");
     if (!window.has_value()) { return std::nullopt; }
     return make_row_count_container(static_cast<cudf::size_type>(window->end - window->begin));
@@ -161,8 +161,11 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
                           .front();
     gqe::utility::evidence_op_range evidence_copy;
     if (gqe::utility::evidence_op_plan_active()) {
-      auto const bytes = evidence_fixed_width_bytes(sliced);
-      evidence_copy.open_copy(gqe::utility::evidence_copy_direction::d2d, bytes, bytes == 0);
+      // Values, string offsets and characters, and null masks are separate payload parts, so a
+      // nonempty strings-only window is never `skipped_empty`.
+      auto const payload = evidence_table_payload(sliced, stream);
+      evidence_copy.open_copy(
+        gqe::utility::evidence_copy_direction::d2d, payload, payload.total() == 0);
     }
     auto output =
       state_container_builder().add_state(cudf::table{sliced, stream, mr}, stream_handle).build();

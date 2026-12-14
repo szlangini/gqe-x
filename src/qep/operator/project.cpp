@@ -103,7 +103,7 @@ std::optional<state_container> project_task::next(state_container_view inputs,
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
       evidence_materialization_op_count(*logical, _computed_column_indices, /*compacted=*/false) +
-      (evidence_has_injection_site ? 1 : 0));
+      (evidence_has_injection_site ? 1 : 0), "expr_only");
   }
   column_materialization computed_operands =
     materialize_columns(*logical, _computed_column_indices, stream_handle, mr);

@@ -219,7 +219,7 @@ std::optional<state_container> filter_join_indices_task::next(
                   "filter_join_indices_task: empty candidate schema has the wrong type");
     }
 
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "empty_input");
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -374,7 +374,7 @@ state_container filter_join_indices_task::filter_with_source_positions(
 {
   auto const stream = stream_handle.ref();
   // Opt-in evidence: every dispatch stays in the `gqe_join_pred` range; positions are reused.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "join_pred_only");
   auto const left_relation  = left_source->relation_source()->contiguous_table_view();
   auto const right_relation = right_source->relation_source()->contiguous_table_view();
   for (std::size_t candidate_index = 0; candidate_index < _layout.logical_candidate_indices.size();

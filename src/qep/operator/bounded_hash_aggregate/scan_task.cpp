@@ -352,7 +352,7 @@ state_container bounded_hash_aggregate_scan_task::initialize(
 {
   utility::nvtx_scoped_range range{"bounded_hash_aggregate_scan_task::initialize"};
   // Opt-in evidence: reading the control region is a metadata copy, not an operator.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "metadata_only");
   auto const stream = stream_handle.ref();
 
   GQE_EXPECTS(inputs.size() == 1,
@@ -442,7 +442,7 @@ std::optional<state_container> bounded_hash_aggregate_scan_task::next(
   bool const emits_empty_slice_chunk =
     begin_slot == cursor.slice_begin && cursor.slice_begin == cursor.slice_end;
   if (begin_slot >= cursor.slice_end && !emits_empty_slice_chunk) {
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "end_of_stream");
     return std::nullopt;
   }
   auto const end_slot = std::min(begin_slot + cursor.window_slots, cursor.slice_end);

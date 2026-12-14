@@ -24,6 +24,7 @@
 
 #include <cxxabi.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -37,6 +38,7 @@
 #include <string_view>
 #include <system_error>
 #include <typeinfo>
+#include <utility>
 
 namespace gqe::utility {
 
@@ -45,12 +47,18 @@ namespace {
 std::atomic<std::uint64_t> evidence_emitted{0};             ///< Marks emitted and ranges opened.
 std::atomic<std::uint64_t> evidence_lost{0};                ///< Records dropped on failure.
 std::atomic<std::uint64_t> evidence_expression_ordinal{0};  ///< Next expression ordinal.
+std::atomic<std::uint64_t> evidence_active_queries{0};      ///< Queries between begin and end.
+std::atomic<std::uint64_t> evidence_query_overlaps{0};      ///< Overlapping query starts.
 std::atomic<detail::evidence_sink> evidence_test_sink{nullptr};  ///< Null in production.
 
 /** @brief Label of the innermost active `evidence_task_call` on this thread. Empty if none. */
 thread_local std::string_view current_task_label{};
 /// Operator plan of the innermost task call on this thread.
 thread_local detail::evidence_op_plan current_op_plan{};
+/// Dispatch context of the open operator range on this thread.
+thread_local detail::evidence_dispatch_context current_op_dispatch{};
+/// Dispatch context of the open computing expression range on this thread.
+thread_local detail::evidence_dispatch_context current_expr_dispatch{};
 
 /** @brief Count one emitted record and forward it to the test sink, if any. */
 void notify_emitted(detail::evidence_event event, std::string_view message) noexcept
@@ -122,8 +130,9 @@ bool evidence_enabled() noexcept
 
 evidence_counters evidence_counter_snapshot() noexcept
 {
-  return evidence_counters{.emitted = evidence_emitted.load(std::memory_order_relaxed),
-                           .lost    = evidence_lost.load(std::memory_order_relaxed)};
+  return evidence_counters{.emitted  = evidence_emitted.load(std::memory_order_relaxed),
+                           .lost     = evidence_lost.load(std::memory_order_relaxed),
+                           .overlaps = evidence_query_overlaps.load(std::memory_order_relaxed)};
 }
 
 void evidence_record_loss() noexcept
@@ -134,8 +143,25 @@ void evidence_record_loss() noexcept
 
 evidence_counters evidence_begin_query() noexcept
 {
+  // The snapshot keeps the overlap count from before this start, so a start that overlaps another
+  // query also differs at its own end.
+  auto const overlaps_before = evidence_query_overlaps.load(std::memory_order_acquire);
+  if (evidence_active_queries.fetch_add(1, std::memory_order_acq_rel) != 0) {
+    evidence_query_overlaps.fetch_add(1, std::memory_order_acq_rel);
+  }
   evidence_expression_ordinal.store(0, std::memory_order_relaxed);
-  return evidence_counter_snapshot();
+  auto counters     = evidence_counter_snapshot();
+  counters.overlaps = overlaps_before;
+  return counters;
+}
+
+void evidence_end_query(evidence_counters const& start) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  evidence_active_queries.fetch_sub(1, std::memory_order_acq_rel);
+  if (evidence_query_overlaps.load(std::memory_order_acquire) != start.overlaps) {
+    evidence_record_loss();
+  }
 }
 
 std::uint64_t evidence_next_expression_ordinal() noexcept
@@ -249,6 +275,68 @@ namespace {
   return "dir=unknown";
 }
 
+[[nodiscard]] char const* copy_part_name(evidence_copy_part part) noexcept
+{
+  switch (part) {
+    case evidence_copy_part::values: return "values";
+    case evidence_copy_part::offsets: return "offsets";
+    case evidence_copy_part::chars: return "chars";
+    case evidence_copy_part::validity: return "validity";
+    case evidence_copy_part::counts: return "counts";
+  }
+  return "unknown";
+}
+
+/** @brief Text `<prefix><value>` in a fixed buffer, such as `bytes=4096`. */
+class evidence_prefixed_number {
+ public:
+  evidence_prefixed_number(std::string_view prefix, std::uint64_t value) noexcept
+  {
+    if (prefix.size() > 8) { return; }
+    std::copy(prefix.begin(), prefix.end(), _text.begin());
+    auto const [end, error] =
+      std::to_chars(_text.data() + prefix.size(), _text.data() + _text.size(), value);
+    if (error == std::errc{}) {
+      _size  = static_cast<std::size_t>(end - _text.data());
+      _valid = true;
+    }
+  }
+
+  [[nodiscard]] bool valid() const noexcept { return _valid; }
+  [[nodiscard]] std::string_view view() const noexcept { return {_text.data(), _size}; }
+
+ private:
+  std::array<char, 32> _text{};  ///< Prefix and at most 20 digits.
+  std::size_t _size = 0;         ///< Number of valid characters.
+  bool _valid       = false;     ///< Whether formatting succeeded.
+};
+
+/** @brief The nonzero parts of a payload with their bytes, in a fixed order. */
+[[nodiscard]] std::array<std::pair<evidence_copy_part, std::uint64_t>, 5> payload_parts(
+  evidence_payload const& payload) noexcept
+{
+  return {{{evidence_copy_part::values, payload.values},
+           {evidence_copy_part::offsets, payload.offsets},
+           {evidence_copy_part::chars, payload.chars},
+           {evidence_copy_part::validity, payload.validity},
+           {evidence_copy_part::counts, payload.counts}}};
+}
+
+/** @brief Emit a dispatch mark in `context` and advance its count. */
+void emit_dispatch_mark(char const* category,
+                        detail::evidence_dispatch_context& context,
+                        char const* kind) noexcept
+{
+  if (!evidence_enabled() || !context.active) { return; }
+  if (kind == nullptr) {
+    evidence_record_loss();
+    return;
+  }
+  evidence_mark(
+    category, context.label, evidence_number(context.id), evidence_number(context.count), kind);
+  ++context.count;
+}
+
 }  // namespace
 
 evidence_op_plan_suspension::evidence_op_plan_suspension() noexcept : _suspended{current_op_plan}
@@ -265,7 +353,7 @@ evidence_op_plan_suspension::~evidence_op_plan_suspension()
   current_op_plan = _suspended;
 }
 
-void evidence_op_inventory(std::size_t count) noexcept
+void evidence_op_inventory(std::size_t count, char const* none_reason) noexcept
 {
   if (!evidence_enabled()) { return; }
   if (current_op_plan.active && current_op_plan.next != current_op_plan.count) {
@@ -273,6 +361,13 @@ void evidence_op_inventory(std::size_t count) noexcept
   }
   current_op_plan = detail::evidence_op_plan{true, count, 0};
   evidence_mark("op_inventory", evidence_current_task_label(), evidence_number(count));
+  if (count == 0) {
+    evidence_mark("op_outcome",
+                  evidence_current_task_label(),
+                  "-",
+                  "none",
+                  none_reason == nullptr ? "unexplained" : none_reason);
+  }
 }
 
 bool evidence_op_plan_active() noexcept { return evidence_enabled() && current_op_plan.active; }
@@ -289,6 +384,64 @@ void evidence_op_outcome(char const* kind, char const* reason) noexcept
     "op_outcome", evidence_current_task_label(), evidence_number(*index), kind, reason);
 }
 
+void evidence_op_dispatch(char const* kind) noexcept
+{
+  emit_dispatch_mark("op_dispatch", current_op_dispatch, kind);
+}
+
+void evidence_op_range::open_site(std::size_t index,
+                                  std::string_view kind,
+                                  std::string_view direction,
+                                  std::string_view bytes,
+                                  std::string_view part) noexcept
+{
+  auto const label = evidence_current_task_label();
+  auto const site  = evidence_number(index);
+  if (part.empty() && bytes.empty()) {
+    _range.open("gqe_op", label, site, kind);
+  } else if (direction.empty()) {
+    _range.open("gqe_op", label, site, kind, bytes);
+  } else {
+    _range.open("gqe_op", label, site, kind, direction, bytes, part);
+  }
+  _previous_context    = current_op_dispatch;
+  current_op_dispatch  = detail::evidence_dispatch_context{true, label, index, 0};
+  _owns_context        = true;
+}
+
+void evidence_op_range::mark_parts(evidence_payload const& payload) noexcept
+{
+  if (!_owns_context) { return; }
+  for (auto const& [part, bytes] : payload_parts(payload)) {
+    if (bytes == 0) { continue; }
+    evidence_prefixed_number const bytes_field{"bytes=", bytes};
+    if (!bytes_field.valid()) {
+      evidence_record_loss();
+      continue;
+    }
+    evidence_mark("op_part",
+                  current_op_dispatch.label,
+                  evidence_number(current_op_dispatch.id),
+                  copy_part_name(part),
+                  bytes_field.view());
+  }
+}
+
+void evidence_op_range::close() noexcept
+{
+  if (_owns_context) {
+    if (current_op_dispatch.active && current_op_dispatch.count > 0) {
+      evidence_mark("op_dispatches",
+                    current_op_dispatch.label,
+                    evidence_number(current_op_dispatch.id),
+                    evidence_number(current_op_dispatch.count));
+    }
+    current_op_dispatch = _previous_context;
+    _owns_context       = false;
+  }
+  _range.close();
+}
+
 void evidence_op_range::open(char const* kind, bool skipped, char const* reason) noexcept
 {
   if (skipped) {
@@ -301,11 +454,21 @@ void evidence_op_range::open(char const* kind, bool skipped, char const* reason)
     evidence_record_loss();
     return;
   }
-  _range.open("gqe_op", evidence_current_task_label(), evidence_number(*index), kind);
+  open_site(*index, kind);
+}
+
+void evidence_op_range::open(char const* kind,
+                             evidence_payload const& payload,
+                             bool skipped,
+                             char const* reason) noexcept
+{
+  open(kind, skipped, reason);
+  mark_parts(payload);
 }
 
 void evidence_op_range::open_copy(evidence_copy_direction direction,
                                   std::uint64_t bytes,
+                                  evidence_copy_part part,
                                   bool skipped,
                                   char const* reason) noexcept
 {
@@ -315,21 +478,68 @@ void evidence_op_range::open_copy(evidence_copy_direction direction,
   }
   auto const index = take_op_index();
   if (!index.has_value()) { return; }
-  // `bytes=` plus at most 20 digits.
-  std::array<char, 32> bytes_field{'b', 'y', 't', 'e', 's', '='};
-  auto const [end, error] =
-    std::to_chars(bytes_field.data() + 6, bytes_field.data() + bytes_field.size(), bytes);
-  if (error != std::errc{}) {
+  evidence_prefixed_number const bytes_field{"bytes=", bytes};
+  if (!bytes_field.valid()) {
     evidence_record_loss();
     return;
   }
-  auto const bytes_size = static_cast<std::size_t>(end - bytes_field.data());
-  _range.open("gqe_op",
-              evidence_current_task_label(),
-              evidence_number(*index),
-              "copy",
-              copy_direction_field(direction),
-              std::string_view{bytes_field.data(), bytes_size});
+  try {
+    std::string part_field{"part="};
+    part_field += copy_part_name(part);
+    open_site(*index, "copy", copy_direction_field(direction), bytes_field.view(), part_field);
+  } catch (...) {
+    evidence_record_loss();
+  }
+}
+
+void evidence_op_range::open_copy(evidence_copy_direction direction,
+                                  evidence_payload const& payload,
+                                  bool skipped,
+                                  char const* reason) noexcept
+{
+  if (skipped) {
+    evidence_op_outcome("copy", reason);
+    return;
+  }
+  auto const index = take_op_index();
+  if (!index.has_value()) { return; }
+  evidence_prefixed_number const bytes_field{"bytes=", payload.total()};
+  if (!bytes_field.valid()) {
+    evidence_record_loss();
+    return;
+  }
+  std::size_t nonzero_parts = 0;
+  try {
+    std::string part_field{"part="};
+    for (auto const& [part, bytes] : payload_parts(payload)) {
+      if (bytes == 0) { continue; }
+      if (nonzero_parts++ > 0) { part_field += '+'; }
+      part_field += copy_part_name(part);
+    }
+    // A copy without any payload part names `none`, which a verifier rejects.
+    if (nonzero_parts == 0) { part_field += "none"; }
+    open_site(*index, "copy", copy_direction_field(direction), bytes_field.view(), part_field);
+  } catch (...) {
+    evidence_record_loss();
+    return;
+  }
+  if (nonzero_parts > 1) { mark_parts(payload); }
+}
+
+void evidence_op_range::open_memset(std::uint64_t bytes, bool skipped, char const* reason) noexcept
+{
+  if (skipped) {
+    evidence_op_outcome("memset", reason);
+    return;
+  }
+  auto const index = take_op_index();
+  if (!index.has_value()) { return; }
+  evidence_prefixed_number const bytes_field{"bytes=", bytes};
+  if (!bytes_field.valid()) {
+    evidence_record_loss();
+    return;
+  }
+  open_site(*index, "memset", {}, bytes_field.view());
 }
 
 void evidence_expression_inventory(std::size_t root_count) noexcept
@@ -346,6 +556,30 @@ void evidence_expression_outcome(std::uint64_t ordinal,
   if (!evidence_enabled()) { return; }
   evidence_mark(
     "expr_outcome", evidence_current_task_label(), evidence_number(ordinal), type, mode, outcome);
+}
+
+evidence_expr_dispatch_scope::evidence_expr_dispatch_scope(std::uint64_t ordinal) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  _previous             = current_expr_dispatch;
+  current_expr_dispatch = detail::evidence_dispatch_context{
+    true, evidence_current_task_label(), ordinal, 0};
+  _is_active = true;
+}
+
+evidence_expr_dispatch_scope::~evidence_expr_dispatch_scope()
+{
+  if (!_is_active) { return; }
+  evidence_mark("expr_dispatches",
+                current_expr_dispatch.label,
+                evidence_number(current_expr_dispatch.id),
+                evidence_number(current_expr_dispatch.count));
+  current_expr_dispatch = _previous;
+}
+
+void evidence_expr_dispatch(char const* kind) noexcept
+{
+  emit_dispatch_mark("expr_dispatch", current_expr_dispatch, kind);
 }
 
 }  // namespace gqe::utility

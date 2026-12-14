@@ -20,6 +20,7 @@
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/query_context.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cuda/stream>
 #include <cudf/table/table_view.hpp>
@@ -299,11 +300,26 @@ class column_materialization {
   logical_table_view input) noexcept;
 
 /**
- * @brief Opt-in evidence: a lower bound of the payload bytes of a table copy.
+ * @brief Opt-in evidence: the payload bytes per part of a cuDF copy of `column`.
  *
- * Sums the data bytes of fixed-width columns. Null masks and variable-width data are excluded.
+ * Fixed-width data counts as `values`, a string column as `offsets` (`size + 1` offsets) and
+ * `chars`, and a nullable column adds its padded null mask as `validity`. An empty column has no
+ * payload. Reading the character extent of a string column copies its boundary offsets to the host,
+ * which is metadata. A nested column, or any failure, is counted as a lost record.
+ *
+ * @param[in] column Column to be copied.
+ * @param[in] stream CUDA stream for the metadata read.
  */
-[[nodiscard]] std::uint64_t evidence_fixed_width_bytes(cudf::table_view table) noexcept;
+[[nodiscard]] utility::evidence_payload evidence_column_payload(cudf::column_view column,
+                                                                cuda::stream_ref stream) noexcept;
+
+/**
+ * @brief Opt-in evidence: the payload bytes per part of a cuDF copy of `table`.
+ *
+ * Sums `evidence_column_payload` over the columns.
+ */
+[[nodiscard]] utility::evidence_payload evidence_table_payload(cudf::table_view table,
+                                                               cuda::stream_ref stream) noexcept;
 
 }  // namespace qep
 }  // namespace gqe

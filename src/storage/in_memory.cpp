@@ -60,6 +60,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/span.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <nvcomp/ans.hpp>
 #include <nvcomp/nvcompManagerFactory.hpp>
 #include <rmm/device_buffer.hpp>
@@ -1982,6 +1983,48 @@ void output_column_builder::submit_materialization_requests(utility::copy_batch&
 {
 }
 
+namespace {
+
+/**
+ * @brief Opt-in evidence: the payload parts that `cudf::concatenate` moves for `columns`.
+ *
+ * Fixed-width slices count as `values`, string slices as `offsets` (`size + 1` offsets each) and
+ * `chars`, and nullable inputs add the padded output null mask as `validity`. Reading a string
+ * slice's character extent copies its boundary offsets to the host, which is metadata. A nested
+ * column, or any failure, is counted as a lost record.
+ */
+[[nodiscard]] utility::evidence_payload evidence_concatenate_payload(
+  std::vector<cudf::column_view> const& columns, cuda::stream_ref stream) noexcept
+{
+  utility::evidence_payload payload;
+  try {
+    std::uint64_t rows = 0;
+    bool nullable      = false;
+    for (auto const& column : columns) {
+      auto const size = static_cast<std::uint64_t>(column.size());
+      rows += size;
+      nullable = nullable || column.nullable();
+      if (size == 0) { continue; }
+      if (column.type().id() == cudf::type_id::STRING) {
+        cudf::strings_column_view const strings{column};
+        payload.offsets += (size + 1) * cudf::size_of(strings.offsets().type());
+        auto const chars = strings.chars_size(stream);
+        payload.chars += chars > 0 ? static_cast<std::uint64_t>(chars) : 0;
+      } else if (cudf::is_fixed_width(column.type())) {
+        payload.values += size * cudf::size_of(column.type());
+      } else {
+        utility::evidence_record_loss();
+      }
+    }
+    if (nullable && rows > 0) { payload.validity = (rows + 511) / 512 * 64; }
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+  return payload;
+}
+
+}  // namespace
+
 std::unique_ptr<cudf::column> concatenating_output_column_builder::make_cudf_column(
   cuda::stream_ref concatenation_stream, rmm::device_async_resource_ref mr)
 {
@@ -2006,10 +2049,14 @@ std::unique_ptr<cudf::column> concatenating_output_column_builder::make_cudf_col
 
   // Construct the output column from the (partitioned) row group column views using
   // cudf::concatenate
-  // Opt-in evidence: one `concatenate` site per concatenated output column.
+  // Opt-in evidence: one `concatenate` site per concatenated output column. The partitions are
+  // read in place, so the site names its payload parts with `op_part` marks: for strings the
+  // offsets and the characters, which cuDF moves with copies or a fused character kernel.
   utility::evidence_op_range evidence_concatenate;
   if (utility::evidence_op_plan_active()) {
-    evidence_concatenate.open("concatenate", _num_rows == 0);
+    evidence_concatenate.open("concatenate",
+                              evidence_concatenate_payload(pruned_columns, concatenation_stream),
+                              _num_rows == 0);
   }
   std::unique_ptr<cudf::column> cudf_column =
     cudf::concatenate(pruned_columns, concatenation_stream, mr);
@@ -2383,6 +2430,9 @@ void string_compressed_sliced_output_column_builder<
       char_output_size += column.get_char_partition_output_size(partition_idx);
     }
 
+    // Opt-in evidence: the bytes queued for characters and for offsets are separate parts.
+    bool const evidence_parts       = utility::evidence_enabled();
+    auto const evidence_char_before = evidence_parts ? c_batch.total_bytes() : 0;
     submit_buffer_materialization_requests(c_batch,
                                            d_batch,
                                            _char_staging_buffers,
@@ -2394,6 +2444,10 @@ void string_compressed_sliced_output_column_builder<
                                            stream,
                                            mr);
     char_target_ptr += char_output_size;
+    auto const evidence_offset_before = evidence_parts ? c_batch.total_bytes() : 0;
+    if (evidence_parts) {
+      _evidence_char_copy_bytes += evidence_offset_before - evidence_char_before;
+    }
 
     const size_t offset_output_size     = pruning_result.num_rows() * sizeof(offsets_type);
     auto* offset_materialization_target = offset_target_ptr;
@@ -2422,6 +2476,9 @@ void string_compressed_sliced_output_column_builder<
                                            offset_materialization_target,
                                            stream,
                                            mr);
+    if (evidence_parts) {
+      _evidence_offset_copy_bytes += c_batch.total_bytes() - evidence_offset_before;
+    }
     offset_target_ptr += offset_output_size;
   }
 }
@@ -2651,8 +2708,21 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   // and enqueue copy/decompression requests, but do not create cuDF columns yet.
   utility::copy_batch c_batch;
   decompression_batch d_batch;
+  // Opt-in evidence: the queued copy bytes per payload part, summed over the builders.
+  bool const evidence_parts = _evidence_inventory_owner && utility::evidence_enabled();
+  utility::evidence_payload evidence_copy_payload;
   for (auto& output_column : _output_columns) {
+    auto const evidence_before = evidence_parts ? c_batch.total_bytes() : 0;
     output_column->submit_materialization_requests(c_batch, d_batch, copy_stream, mr);
+    if (evidence_parts) {
+      auto const part =
+        output_column->evidence_copy_payload(c_batch.total_bytes() - evidence_before);
+      evidence_copy_payload.values += part.values;
+      evidence_copy_payload.offsets += part.offsets;
+      evidence_copy_payload.chars += part.chars;
+      evidence_copy_payload.validity += part.validity;
+      evidence_copy_payload.counts += part.counts;
+    }
   }
 
   const bool has_compressed_buffers = !d_batch.empty();
@@ -2662,7 +2732,8 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   if (_evidence_inventory_owner && utility::evidence_enabled()) {
     utility::evidence_op_inventory(
       (c_batch.empty() ? 0 : 1) + d_batch.size() +
-      evidence_column_builder_op_count(_output_columns, *_pruning_results, _column_indexes));
+      evidence_column_builder_op_count(_output_columns, *_pruning_results, _column_indexes),
+      "no_columns");
   }
   if (_ctx_ref._query_context->parameters.use_overlap_mtx && !has_compressed_buffers) {
     // For contiguous columns, run cudf::concatenate on the shared stream since we do not have
@@ -2681,10 +2752,15 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
       if (locations == utility::copy_batch::location_class::unknown) {
         utility::evidence_record_loss();
       }
+      // One batched dispatch copies every builder's parts: fixed-width `values`, and string
+      // `chars` and `offsets`, each named with its bytes.
+      if (evidence_copy_payload.total() != c_batch.total_bytes()) {
+        utility::evidence_record_loss();
+      }
       evidence_copy.open_copy(locations == utility::copy_batch::location_class::device_to_device
                                 ? utility::evidence_copy_direction::d2d
                                 : utility::evidence_copy_direction::h2d,
-                              c_batch.total_bytes());
+                              evidence_copy_payload);
     }
     c_batch.execute(copy_stream,
                     _ctx_ref._query_context->parameters.in_memory_dummy_copy_multiplier);

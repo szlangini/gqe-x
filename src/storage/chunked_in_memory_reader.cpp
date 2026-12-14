@@ -104,7 +104,7 @@ qep::state_container chunked_in_memory_read_task::initialize(
 {
   utility::nvtx_scoped_range range{"chunked_in_memory_read_task::initialize"};
   // Opt-in evidence: zone-map pruning runs on the host.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, "initialize_host_only");
 
   GQE_EXPECTS(inputs.empty(),
               "chunked_in_memory_read_task: source task expects no initialize inputs",
@@ -190,7 +190,7 @@ std::optional<qep::state_container> chunked_in_memory_read_task::next(
 
   if (iter_data->count_only_rows) {
     // Opt-in evidence: a host row count has no operator site.
-    gqe::utility::evidence_op_inventory(0);
+    gqe::utility::evidence_op_inventory(0, "count_only_input");
     if (iter_data->single_output_emitted.exchange(true, std::memory_order_relaxed)) {
       return std::nullopt;
     }
@@ -216,7 +216,10 @@ std::optional<qep::state_container> chunked_in_memory_read_task::next(
   }
   // if we reach here, we're done emitting work, and since we're at end of stream, emit nullopt
   // Opt-in evidence: end of stream and the empty relation have no operator site.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, (iter_data->pruning_results->empty() &&
+         !iter_data->single_output_emitted.load(std::memory_order_relaxed))
+          ? "empty_input"
+          : "end_of_stream");
   if (!iter_data->pruning_results->empty()) { return std::nullopt; }
   // if we reach here, we never had any work, so emit a schema-correct empty container once
   if (!iter_data->single_output_emitted.exchange(true, std::memory_order_relaxed)) {

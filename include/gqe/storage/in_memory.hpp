@@ -34,6 +34,7 @@
 #include <gqe/task_manager_context.hpp>
 #include <gqe/types.hpp>
 #include <gqe/utility/cuda.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <boost/container/vector.hpp>
 #include <boost/interprocess/sync/interprocess_mutex.hpp>
@@ -2149,6 +2150,22 @@ class output_column_builder {
   [[nodiscard]] virtual std::unique_ptr<cudf::column> make_cudf_column(
     cuda::stream_ref concatenation_stream, rmm::device_async_resource_ref mr) = 0;
 
+  /**
+   * @brief Opt-in evidence: the payload parts of the bytes this builder queued for copying.
+   *
+   * Valid after `submit_materialization_requests()`. The default attributes all queued bytes to
+   * fixed-width `values`.
+   *
+   * @param[in] queued_bytes Bytes this builder appended to the copy batch.
+   */
+  [[nodiscard]] virtual utility::evidence_payload evidence_copy_payload(
+    std::uint64_t queued_bytes) const noexcept
+  {
+    utility::evidence_payload payload;
+    payload.values = queued_bytes;
+    return payload;
+  }
+
  protected:
   const cudf::data_type _cudf_type;
   std::shared_ptr<pruning_results_t> _pruning_results;
@@ -2298,6 +2315,21 @@ class string_compressed_sliced_output_column_builder : public output_column_buil
     return _offset_widening_requests.size() + 1;
   }
 
+  /**
+   * @brief Opt-in evidence: the queued character and offset bytes, as `chars` and `offsets`.
+   *
+   * @param[in] queued_bytes Bytes this builder appended to the copy batch. Unused, because the
+   * builder records both parts while queueing.
+   */
+  [[nodiscard]] utility::evidence_payload evidence_copy_payload(
+    std::uint64_t /* queued_bytes */) const noexcept override
+  {
+    utility::evidence_payload payload;
+    payload.chars   = _evidence_char_copy_bytes;
+    payload.offsets = _evidence_offset_copy_bytes;
+    return payload;
+  }
+
  private:
   /**
    * @brief Describes a pending widening of materialized 32-bit string offsets to 64 bits.
@@ -2328,6 +2360,8 @@ class string_compressed_sliced_output_column_builder : public output_column_buil
   std::deque<rmm::device_buffer> _offset_staging_buffers;
   std::deque<rmm::device_buffer> _offset_conversion_buffers;
   std::vector<offset_widening_request> _offset_widening_requests;
+  std::uint64_t _evidence_char_copy_bytes   = 0;  ///< Opt-in evidence: queued character bytes.
+  std::uint64_t _evidence_offset_copy_bytes = 0;  ///< Opt-in evidence: queued offset bytes.
 };
 
 extern template class string_compressed_sliced_output_column_builder<false>;

@@ -273,7 +273,7 @@ std::optional<qep::state_container> parquet_resolve_task::next(
 {
   utility::nvtx_scoped_range range{"parquet_resolve_task::next"};
   // Opt-in evidence: resolution is host-only; the deferred source decodes on its consumer.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "deferred_resolve");
 
   GQE_EXPECTS(ctx_ref._query_context != nullptr,
               "parquet_resolve_task: query context must not be null",

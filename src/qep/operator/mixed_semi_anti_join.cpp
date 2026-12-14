@@ -110,7 +110,7 @@ state_container mixed_semi_anti_join_build_task::initialize(context_reference,
                                                             query_stream const&,
                                                             rmm::device_async_resource_ref) const
 {
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -133,7 +133,8 @@ void mixed_semi_anti_join_build_task::next(state_container_view inputs,
   // Opt-in evidence: the compaction and gather sites of the build chunk.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
-      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true));
+      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true),
+      "view_only_input");
   }
   auto materialized =
     materialize_compacted_columns(*logical, layout.logical_indices(), stream_handle, mr);
@@ -155,7 +156,8 @@ state_container mixed_semi_anti_join_build_task::finalize(state_container&& accu
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
   // Opt-in evidence: only the concatenation sites. The mixed join hashes the build per probe.
   if (utility::evidence_enabled()) {
-    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks));
+    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks),
+                                   "empty_input");
   }
   state_container columns;
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
@@ -241,7 +243,7 @@ state_container mixed_semi_anti_join_probe_task::initialize(state_container_view
                                                             query_stream const&,
                                                             rmm::device_async_resource_ref) const
 {
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_EXPECTS(inputs.size() == 1, "mixed semi/anti probe expects one build state");
   auto const& build = get_task_private_state<build_state>(inputs, 0);
   GQE_EXPECTS(build.layout.logical_column_count() == _right_column_count &&
@@ -319,7 +321,7 @@ std::optional<state_container> mixed_semi_anti_join_probe_task::next(
         evidence_materialization_op_count(*logical, {}, /*compacted=*/true, has_projection) +
         (has_projection ? (masked ? 0 : 1) + evidence_output_sites : 0);
     }
-    utility::evidence_op_inventory(evidence_count);
+    utility::evidence_op_inventory(evidence_count, "join_pred_only");
   }
   position_list_handle positions;
   if (!right.has_value() || right->num_rows() == 0) {

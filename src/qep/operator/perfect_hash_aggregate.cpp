@@ -338,7 +338,7 @@ state_container perfect_hash_aggregate_task::initialize(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"perfect_hash_aggregate_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
 
   GQE_LOG_TRACE("Initialize QEP perfect-hash aggregate: key_count={}, aggregate_count={}",
                 _key_indices.size(),
@@ -355,7 +355,7 @@ void perfect_hash_aggregate_task::next(state_container_view inputs,
                                        rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"perfect_hash_aggregate_task::next"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "retain_chunk");
 
   auto const input = detail::resolve_aggregate_input(inputs, /*is_mask_allowed=*/true);
   validate_input(input, _key_indices, _value_indices, _output_data_types);
@@ -411,7 +411,7 @@ state_container perfect_hash_aggregate_task::finalize(state_container&& accumula
       accumulator_data->chunks.empty()
         ? 0
         : detail::evidence_materialized_chunks_op_count(accumulator_data->chunks) +
-            (accumulator_data->has_mask ? 1 : 0) + 2 + _value_indices.size());
+            (accumulator_data->has_mask ? 1 : 0) + 2 + _value_indices.size(), "empty_input");
   }
   if (accumulator_data->chunks.empty()) {
     GQE_LOG_TRACE(

@@ -353,7 +353,11 @@ state_container intermediate_state_read_task::initialize(state_container_view in
         },
         shape);
     }
-    gqe::utility::evidence_op_inventory(evidence_count);
+    char const* const evidence_none_reason =
+      std::holds_alternative<count_only>(shape)
+        ? "count_only_input"
+        : (num_chunks == 0 ? "empty_input" : "single_chunk");
+    gqe::utility::evidence_op_inventory(evidence_count, evidence_none_reason);
   }
   auto chunks =
     make_precomputed_chunks(shape, row_count, rows_per_chunk, num_chunks, stream_handle, mr);
@@ -375,7 +379,7 @@ std::optional<state_container> intermediate_state_read_task::next(
 {
   auto& state = get_iterator_state(iterator);
   // Opt-in evidence: `next` hands over precomputed chunks without operator sites.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, "replay");
 
   auto const num_chunks  = get_chunk_count(state.chunks);
   auto const chunk_index = state.next_chunk.fetch_add(1, std::memory_order_relaxed);

@@ -147,7 +147,7 @@ state_container top_k_task::initialize(context_reference,
 {
   utility::nvtx_scoped_range range{"qep::top_k_task::initialize"};
   // Opt-in evidence: initialization only builds host state.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   auto accumulator = std::make_unique<top_k_accumulator>();
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(accumulator)})
@@ -316,7 +316,10 @@ state_container top_k_task::finalize(state_container&& accumulator,
   utility::evidence_op_range evidence_copy;
   if (utility::evidence_op_plan_active()) {
     auto const bytes = static_cast<std::uint64_t>(end - begin) * sizeof(cudf::size_type);
-    evidence_copy.open_copy(utility::evidence_copy_direction::d2d, bytes, bytes == 0);
+    evidence_copy.open_copy(utility::evidence_copy_direction::d2d,
+                            bytes,
+                            utility::evidence_copy_part::values,
+                            bytes == 0);
   }
   auto positions =
     std::make_unique<cudf::column>(cudf::slice(ordered->view(), {begin, end}).front(), stream, mr);

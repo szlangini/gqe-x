@@ -80,7 +80,7 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
       evidence_materialization_op_count(*logical, _condition_column_indices, /*compacted=*/false) +
-      (evidence_has_mask_site ? 1 : 0));
+      (evidence_has_mask_site ? 1 : 0), "expr_only");
   }
   column_materialization predicate_columns =
     materialize_columns(*logical, _condition_column_indices, stream_handle, mr);
@@ -122,9 +122,10 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
       // Copy it because the filter output must own the valid-mask column.
       utility::evidence_op_range evidence_copy;
       if (utility::evidence_op_plan_active()) {
-        evidence_copy.open_copy(utility::evidence_copy_direction::d2d,
-                                static_cast<std::uint64_t>(predicate.size()),
-                                predicate.size() == 0);
+        // The BOOL8 values and, for a nullable predicate, its null mask.
+        auto const payload = evidence_column_payload(predicate, stream);
+        evidence_copy.open_copy(
+          utility::evidence_copy_direction::d2d, payload, payload.total() == 0);
       }
       output_mask = std::make_unique<cudf::column>(predicate, stream, mr);
       evidence_copy.close();

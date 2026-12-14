@@ -207,7 +207,7 @@ state_container equality_semi_anti_join_build_task::initialize(context_reference
                                                                rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::equality_semi_anti_join_build_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -237,7 +237,8 @@ void equality_semi_anti_join_build_task::next(state_container_view inputs,
   // Opt-in evidence: the compaction and gather sites of the key chunk.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
-      evidence_materialization_op_count(*logical, _build_key_indices, /*compacted=*/true));
+      evidence_materialization_op_count(*logical, _build_key_indices, /*compacted=*/true),
+      "view_only_input");
   }
   auto materialized =
     materialize_compacted_columns(*logical, _build_key_indices, stream_handle, mr);
@@ -261,7 +262,7 @@ state_container equality_semi_anti_join_build_task::finalize(
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
 
   // Opt-in evidence: one key concatenation and one `hash_build` when any chunk arrived.
-  utility::evidence_op_inventory(state.chunks.empty() ? 0 : 2);
+  utility::evidence_op_inventory(state.chunks.empty() ? 0 : 2, "empty_input");
   state_container build_key_states;
   if (!state.chunks.empty()) {
     std::vector<cudf::table_view> key_views;
@@ -343,7 +344,7 @@ state_container equality_semi_anti_join_probe_task::initialize(state_container_v
                                                                rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::equality_semi_anti_join_probe_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_EXPECTS(inputs.size() == 1,
               "equality_semi_anti_join_probe_task::initialize: expected exactly one build state");
   std::ignore = get_task_private_state<build_state>(inputs, 0);

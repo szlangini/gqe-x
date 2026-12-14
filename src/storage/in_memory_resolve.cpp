@@ -141,7 +141,7 @@ std::optional<qep::state_container> in_memory_resolve_task::next(
 {
   utility::nvtx_scoped_range range{"in_memory_resolve_task::next"};
   // Opt-in evidence: resolution is host-only; the deferred source reads on its consumer.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "deferred_resolve");
 
   GQE_EXPECTS(inputs.size() == 1,
               "in_memory_resolve_task: expected exactly one input state",

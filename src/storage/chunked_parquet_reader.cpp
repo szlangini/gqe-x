@@ -113,7 +113,7 @@ qep::state_container chunked_parquet_read_task::initialize(qep::state_container_
   utility::evidence_op_inventory(
     (!_file_paths.empty() && !_column_names.empty() && _pruner)
       ? detail::evidence_hive_filter_op_count
-      : 0);
+      : 0, "initialize_host_only");
   if (_file_paths.empty()) {
     return qep::state_container_builder()
       .add_state(qep::state_kind::task_private{std::move(private_state)})
@@ -244,10 +244,11 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
     std::lock_guard<std::mutex> const guard{iter_data->mutex};
 
     if (iter_data->reader == nullptr && iter_data->single_output_emitted) {
-      utility::evidence_op_inventory(0);
+      utility::evidence_op_inventory(0, "end_of_stream");
       return std::nullopt;
     } else if (iter_data->reader == nullptr) {
-      utility::evidence_op_inventory(0);
+      utility::evidence_op_inventory(
+        0, iter_data->output_data_types.empty() ? "count_only_input" : "empty_input");
       iter_data->single_output_emitted = true;
       if (!iter_data->output_data_types.empty()) {
         // Opt-in evidence: an empty relation is built from type metadata, without device work.
@@ -258,7 +259,7 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
       gqe::utility::evidence_mark("host_row_count", "chunked_parquet_read");
       return qep::make_row_count_container(iter_data->count_only_rows);
     } else if (!iter_data->reader->has_next()) {
-      utility::evidence_op_inventory(0);
+      utility::evidence_op_inventory(0, "end_of_stream");
       return std::nullopt;
     }
 
@@ -308,7 +309,7 @@ void chunked_parquet_read_task::finalize(qep::state_container&& iterator,
                                          gqe::query_stream const& /* stream_handle */,
                                          rmm::device_async_resource_ref /* mr */) const
 {
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "finalize_host_only");
   auto* private_state = std::get_if<qep::state_kind::task_private>(iterator[0].get());
   assert(private_state != nullptr);
   auto* iter_data = static_cast<parquet_iterator_private*>(private_state->data.get());

@@ -278,7 +278,7 @@ state_container mark_join_build_task::initialize(context_reference,
                                                  rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::mark_join_build_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return make_private_state_container<build_accumulator>();
 }
 
@@ -298,7 +298,8 @@ void mark_join_build_task::next(state_container_view inputs,
   // Opt-in evidence: the gather sites of the selected build columns.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
-      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/false));
+      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/false),
+      "view_only_input");
   }
   auto materialized = materialize_columns(*logical, layout.logical_indices(), stream_handle, mr);
   auto columns      = std::move(materialized).release_column_states();
@@ -346,7 +347,8 @@ state_container mark_join_build_task::finalize(state_container&& accumulator,
     } catch (...) {
       utility::evidence_record_loss();
     }
-    utility::evidence_op_inventory(evidence_count);
+    utility::evidence_op_inventory(evidence_count,
+                                   state.chunks.empty() ? "empty_input" : "single_chunk");
   }
   for (auto& chunk : state.chunks) {
     // The shared concatenation helper expects consistent shapes. An unmasked chunk contributes
@@ -425,7 +427,7 @@ state_container mark_join_probe_task::initialize(state_container_view inputs,
   GQE_EXPECTS(build.build_key_indices().size() == _probe_key_indices.size(),
               "mark_join_probe_task::initialize: build/probe key counts differ");
   // Opt-in evidence: the shared map is built once per probe execution.
-  utility::evidence_op_inventory(build.has_build_relation() ? 1 : 0);
+  utility::evidence_op_inventory(build.has_build_relation() ? 1 : 0, "empty_build");
   return make_private_state_container<probe_accumulator>(
     std::make_shared<probe_data>(inputs, stream_handle, mr));
 }
@@ -475,7 +477,8 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
     // `gqe_join_prep` and `gqe_join_pred` ranges, which op ranges must not nest with.
     if (utility::evidence_enabled()) {
       utility::evidence_op_inventory(
-        evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/false));
+        evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/false),
+        "join_pred_only");
     }
     auto materialized = materialize_columns(*logical, layout.logical_indices(), stream_handle, mr);
     auto const left   = build.build_keys();
@@ -512,7 +515,7 @@ std::optional<state_container> mark_join_probe_task::next(state_container_view i
     }
     order_deallocation_after_stream_use(materialized.states(), stream_handle);
   } else {
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "empty_build");
     // Opt-in evidence: without a build relation the probe and its predicate are skipped.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -530,7 +533,7 @@ state_container mark_join_complete_task::initialize(context_reference,
                                                     rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::mark_join_complete_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return make_private_state_container<completion_state>();
 }
 
@@ -541,7 +544,7 @@ void mark_join_complete_task::next(state_container_view inputs,
                                    rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::mark_join_complete_task::next"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "retain_chunk");
   GQE_EXPECTS(accumulator.size() == 1,
               "mark_join_complete_task::next: expected exactly one accumulator state");
   GQE_EXPECTS(inputs.size() == 1,
@@ -567,14 +570,15 @@ state_container mark_join_complete_task::finalize(state_container&& accumulator,
         : 1 + static_cast<std::size_t>(
                 std::ranges::count_if(state.probes, [](auto const& entry) {
                   return static_cast<bool>(entry.second->index);
-                })));
+                })), "empty_input");
   }
   if (!state.probes.empty()) {
     state.build       = state.probes.begin()->second->build;
     auto const& build = get_task_private_state<build_state>(state.build, 0);
     utility::evidence_op_range evidence_zero;
     if (utility::evidence_op_plan_active()) {
-      evidence_zero.open("other:memset", build.rows() == 0);
+      // `mark_bitmap` zeroes one byte per build row with `cudaMemsetAsync`, only for rows > 0.
+      evidence_zero.open_memset(static_cast<std::uint64_t>(build.rows()), build.rows() == 0);
     }
     state.marks.emplace(build.rows(), stream, mr);
     evidence_zero.close();
@@ -664,7 +668,7 @@ state_container mark_join_scan_task::initialize(state_container_view inputs,
                                                 rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::mark_join_scan_task::initialize"};
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_EXPECTS(inputs.size() == 2,
               "mark_join_scan_task::initialize: expected [build, completion] states");
   auto const& build    = get_task_private_state<build_state>(inputs, 0);
@@ -701,13 +705,13 @@ std::optional<state_container> mark_join_scan_task::next(state_container_view it
   {
     std::scoped_lock const guard{state.mutex};
     if (state.next_chunk == state.end_chunk) {
-      utility::evidence_op_inventory(0);
+      utility::evidence_op_inventory(0, "end_of_stream");
       return std::nullopt;
     }
     chunk_index = state.next_chunk++;
   }
   if (chunk_index >= chunks.size()) {
-    utility::evidence_op_inventory(0);
+    utility::evidence_op_inventory(0, "empty_input");
     if (_projection_indices.empty()) {
       // Opt-in evidence: an empty count-only scan is a host-derived zero.
       gqe::utility::evidence_mark("host_count", "mark_join_scan_count_only_empty");
@@ -748,7 +752,8 @@ std::optional<state_container> mark_join_scan_task::next(state_container_view it
     if (!complete.marks) {
       utility::evidence_op_range evidence_zero;
       if (utility::evidence_op_plan_active()) {
-        evidence_zero.open("other:memset", chunk_rows == 0);
+        // `mark_bitmap` zeroes one byte per row with `cudaMemsetAsync`, only for rows > 0.
+        evidence_zero.open_memset(static_cast<std::uint64_t>(chunk_rows), chunk_rows == 0);
       }
       unmarked.emplace(chunk_rows, stream, mr);
       evidence_zero.close();

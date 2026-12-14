@@ -26,6 +26,7 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -436,15 +437,46 @@ std::vector<cudf::size_type> evidence_all_logical_indices(logical_table_view inp
   }
 }
 
-std::uint64_t evidence_fixed_width_bytes(cudf::table_view table) noexcept
+utility::evidence_payload evidence_column_payload(cudf::column_view column,
+                                                  cuda::stream_ref stream) noexcept
 {
-  std::uint64_t bytes = 0;
-  for (auto const& column : table) {
-    if (cudf::is_fixed_width(column.type())) {
-      bytes += static_cast<std::uint64_t>(column.size()) * cudf::size_of(column.type());
+  utility::evidence_payload payload;
+  try {
+    auto const rows = static_cast<std::uint64_t>(column.size());
+    if (rows == 0) { return payload; }
+    // A copied null mask is padded to 64 bytes, as `cudf::bitmask_allocation_size_bytes`.
+    if (column.nullable()) { payload.validity = (rows + 511) / 512 * 64; }
+    if (column.type().id() == cudf::type_id::STRING) {
+      cudf::strings_column_view const strings{column};
+      payload.offsets = (rows + 1) * cudf::size_of(strings.offsets().type());
+      // Reading the character extent is a metadata copy of the boundary offsets.
+      auto const chars = strings.chars_size(stream);
+      payload.chars    = chars > 0 ? static_cast<std::uint64_t>(chars) : 0;
+    } else if (cudf::is_fixed_width(column.type())) {
+      payload.values = rows * cudf::size_of(column.type());
+    } else {
+      // Nested payloads are not described, so the evidence of this call is incomplete.
+      utility::evidence_record_loss();
     }
+  } catch (...) {
+    utility::evidence_record_loss();
   }
-  return bytes;
+  return payload;
+}
+
+utility::evidence_payload evidence_table_payload(cudf::table_view table,
+                                                 cuda::stream_ref stream) noexcept
+{
+  utility::evidence_payload payload;
+  for (auto const& column : table) {
+    auto const part = evidence_column_payload(column, stream);
+    payload.values += part.values;
+    payload.offsets += part.offsets;
+    payload.chars += part.chars;
+    payload.validity += part.validity;
+    payload.counts += part.counts;
+  }
+  return payload;
 }
 
 }  // namespace qep

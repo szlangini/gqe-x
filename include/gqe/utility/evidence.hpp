@@ -87,6 +87,9 @@ struct evidence_counters {
 
   /** @brief Number of marks or ranges dropped because building them failed. */
   std::uint64_t lost = 0;
+
+  /** @brief Number of query starts that overlapped another active query. */
+  std::uint64_t overlaps = 0;
 };
 
 /** @brief Return the current process-wide evidence counters. */
@@ -98,11 +101,23 @@ void evidence_record_loss() noexcept;
 /**
  * @brief Start the evidence scope of one query.
  *
- * Resets the expression ordinal and returns the counters at the start of the query. Queries are
- * expected to execute one at a time. Overlapping queries share the counters, which can only
- * attribute additional records or losses to a query.
+ * Resets the expression ordinal and returns the counters at the start of the query. Evidence
+ * requires serialized queries: the counters, the expression ordinal and the overlap count are
+ * process-wide, and the benchmark runner executes one query at a time. A query that starts while
+ * another one is active is counted as an overlap, and `evidence_end_query` then records a loss for
+ * every query whose lifetime saw an overlap.
  */
 [[nodiscard]] evidence_counters evidence_begin_query() noexcept;
+
+/**
+ * @brief End the evidence scope of a query started with `evidence_begin_query`.
+ *
+ * Records one lost record if any query overlapped this one, so overlapping queries never report
+ * complete evidence. Inert when evidence is disabled.
+ *
+ * @param[in] start The counters returned by `evidence_begin_query`.
+ */
+void evidence_end_query(evidence_counters const& start) noexcept;
 
 /** @brief Return the next expression ordinal of the current query, starting at zero. */
 [[nodiscard]] std::uint64_t evidence_next_expression_ordinal() noexcept;
@@ -172,6 +187,14 @@ void set_evidence_sink(evidence_sink sink) noexcept;
 
 /** @brief Emit one mark whose message joins `fields`. Counts the mark or its loss. */
 void emit_evidence_mark(std::span<std::string_view const> fields) noexcept;
+
+/** @brief Thread-local dispatch context of an open operator range or expression range. */
+struct evidence_dispatch_context {
+  bool active            = false;  ///< Whether dispatch marks attach to this context.
+  std::string_view label = {};     ///< Task label of the operator or expression.
+  std::uint64_t id       = 0;      ///< Operator index or expression ordinal.
+  std::uint64_t count    = 0;      ///< Dispatch marks emitted so far.
+};
 
 /** @brief Thread-local operator plan of the innermost task call. */
 struct evidence_op_plan {
@@ -359,9 +382,16 @@ class evidence_op_plan_suspension {
  * can be instrumented unconditionally. When the call closes with a different number of sites, or a
  * site exceeds `count`, the mismatch is counted as a lost record. Inert when evidence is disabled.
  *
+ * A zero inventory must be explained: it also emits
+ * `gqe_evidence:op_outcome:<task label>:-:none:<none_reason>` inside the call, where the reason
+ * names the code-proven branch without device work, such as `count_only_input`, `empty_input`,
+ * `end_of_stream`, `replay`, or `initialize_host_only`. A missing reason is emitted as
+ * `unexplained`, which a verifier must reject.
+ *
  * @param[in] count Number of dispatch sites the call executes or explicitly skips.
+ * @param[in] none_reason Reason of a zero inventory. Ignored when `count` is nonzero.
  */
-void evidence_op_inventory(std::size_t count) noexcept;
+void evidence_op_inventory(std::size_t count, char const* none_reason = nullptr) noexcept;
 
 /** @brief Whether the current task call has an active operator plan. */
 [[nodiscard]] bool evidence_op_plan_active() noexcept;
@@ -373,21 +403,63 @@ enum class evidence_copy_direction : std::uint8_t {
   d2d,  ///< Device to device.
 };
 
+/** @brief Payload part of a copy or payload-moving operator. */
+enum class evidence_copy_part : std::uint8_t {
+  values,    ///< Fixed-width element data.
+  offsets,   ///< Offsets of variable-width data.
+  chars,     ///< Characters of string data.
+  validity,  ///< Null masks.
+  counts,    ///< Row counts or other per-row integer bookkeeping.
+};
+
+/** @brief Payload bytes per part of one operator. */
+struct evidence_payload {
+  std::uint64_t values   = 0;  ///< Fixed-width element bytes.
+  std::uint64_t offsets  = 0;  ///< Offset bytes.
+  std::uint64_t chars    = 0;  ///< Character bytes.
+  std::uint64_t validity = 0;  ///< Null-mask bytes.
+  std::uint64_t counts   = 0;  ///< Count bytes.
+
+  /** @brief Sum of all parts. */
+  [[nodiscard]] std::uint64_t total() const noexcept
+  {
+    return values + offsets + chars + validity + counts;
+  }
+};
+
 /**
  * @brief Emit `gqe_evidence:op_outcome:<task label>:<index>:<kind>:<reason>` for the next site.
  *
  * Only for a branch that provably dispatches no device work. Inert without an operator plan.
  *
  * @param[in] kind Operator kind, such as `gather` or `copy`.
- * @param[in] reason `skipped_empty`, `single_chunk`, `count_only`, or `view_only`.
+ * @param[in] reason `skipped_empty`, `single_chunk`, `count_only:<aggregation kind>`, or
+ * `view_only`.
  */
 void evidence_op_outcome(char const* kind, char const* reason) noexcept;
 
 /**
+ * @brief Emit `gqe_evidence:op_dispatch:<task label>:<index>:<k>:<kind>` in the open operator.
+ *
+ * Marks one computation stage of a multi-stage operator range immediately before its dispatch,
+ * where `k` counts the stages from zero. Closing the range then emits
+ * `gqe_evidence:op_dispatches:<task label>:<index>:<n>` with the number of stage marks, if any.
+ * Inert outside an open `gqe_op` range.
+ *
+ * @param[in] kind Stage kind, such as `map_init`.
+ */
+void evidence_op_dispatch(char const* kind) noexcept;
+
+/**
  * @brief Range `gqe_op:<task label>:<index>:<kind>` around one device dispatch site.
  *
- * Copy sites use `gqe_op:<task label>:<index>:copy:dir=<direction>:bytes=<payload bytes>`. The
- * index is the next site of the thread's operator plan. Inert without an operator plan.
+ * Copy sites use `gqe_op:<task label>:<index>:copy:dir=<direction>:bytes=<n>:part=<part>`. One
+ * dispatch that copies several parts, such as a cuDF table copy, names the nonzero parts joined by
+ * `+`, for example `part=offsets+chars`, and `bytes` is their sum. Such a range, and a compute
+ * range given a payload, then emits `gqe_evidence:op_part:<task label>:<index>:<part>:bytes=<n>`
+ * for each nonzero part immediately after opening. Memset sites use
+ * `gqe_op:<task label>:<index>:memset:bytes=<n>`. The index is the next site of the thread's
+ * operator plan. Inert without an operator plan.
  */
 class evidence_op_range {
  public:
@@ -412,23 +484,77 @@ class evidence_op_range {
   void open(char const* kind, bool skipped = false, char const* reason = "skipped_empty") noexcept;
 
   /**
-   * @brief Take the next site and open a copy range, or emit `op_outcome` with `reason`.
+   * @brief Take the next site and open a compute range with payload part marks, or emit
+   * `op_outcome` with `reason`.
+   *
+   * @param[in] kind Compute operator kind.
+   * @param[in] payload Payload bytes the dispatch moves, per part.
+   * @param[in] skipped Whether the branch provably dispatches no device work.
+   * @param[in] reason Outcome reason used when `skipped`.
+   */
+  void open(char const* kind,
+            evidence_payload const& payload,
+            bool skipped       = false,
+            char const* reason = "skipped_empty") noexcept;
+
+  /**
+   * @brief Take the next site and open a single-part copy range, or emit `op_outcome` with
+   * `reason`.
    *
    * @param[in] direction Copy direction.
-   * @param[in] bytes Payload bytes, a lower bound of the bytes copied.
+   * @param[in] bytes Payload bytes of `part`.
+   * @param[in] part Copied payload part.
    * @param[in] skipped Whether the branch provably copies nothing.
    * @param[in] reason Outcome reason used when `skipped`.
    */
   void open_copy(evidence_copy_direction direction,
                  std::uint64_t bytes,
-                 bool skipped           = false,
-                 char const* reason     = "skipped_empty") noexcept;
+                 evidence_copy_part part,
+                 bool skipped       = false,
+                 char const* reason = "skipped_empty") noexcept;
 
-  /** @brief Pop the range if it is open. Idempotent. */
-  void close() noexcept { _range.close(); }
+  /**
+   * @brief Take the next site and open a copy range over several parts, or emit `op_outcome`
+   * with `reason`.
+   *
+   * @param[in] direction Copy direction.
+   * @param[in] payload Payload bytes per part.
+   * @param[in] skipped Whether the branch provably copies nothing.
+   * @param[in] reason Outcome reason used when `skipped`.
+   */
+  void open_copy(evidence_copy_direction direction,
+                 evidence_payload const& payload,
+                 bool skipped       = false,
+                 char const* reason = "skipped_empty") noexcept;
+
+  /**
+   * @brief Take the next site and open a memset range, or emit `op_outcome` with `reason`.
+   *
+   * @param[in] bytes Bytes set by the memset.
+   * @param[in] skipped Whether the branch provably sets nothing.
+   * @param[in] reason Outcome reason used when `skipped`.
+   */
+  void open_memset(std::uint64_t bytes,
+                   bool skipped       = false,
+                   char const* reason = "skipped_empty") noexcept;
+
+  /** @brief Emit the dispatch count of the range, if any, and pop it. Idempotent. */
+  void close() noexcept;
 
  private:
-  evidence_range _range;  ///< The `gqe_op` range.
+  /** @brief Open `gqe_op:<label>:<index>:<fields...>` and make it the dispatch context. */
+  void open_site(std::size_t index,
+                 std::string_view kind,
+                 std::string_view direction = {},
+                 std::string_view bytes     = {},
+                 std::string_view part      = {}) noexcept;
+
+  /** @brief Emit one `op_part` mark per nonzero part of `payload` in the open range. */
+  void mark_parts(evidence_payload const& payload) noexcept;
+
+  evidence_range _range;                                ///< The `gqe_op` range.
+  detail::evidence_dispatch_context _previous_context;  ///< Restored by `close`.
+  bool _owns_context = false;  ///< Whether this range is the dispatch context.
 };
 
 // ----- Expressions -----
@@ -458,5 +584,43 @@ void evidence_expression_outcome(std::uint64_t ordinal,
                                  std::string_view type,
                                  std::string_view mode,
                                  std::string_view outcome) noexcept;
+
+/**
+ * @brief Dispatch-mark scope of one computing expression range.
+ *
+ * While the scope is alive, `evidence_expr_dispatch` emits
+ * `gqe_evidence:expr_dispatch:<task label>:<ordinal>:<k>:<kind>` immediately before each kernel
+ * dispatch of the expression, with `k` counting from zero. The destructor emits
+ * `gqe_evidence:expr_dispatches:<task label>:<ordinal>:<n>` with the number of dispatch marks. The
+ * count is emitted at the end of the range, because the trailing type cast is only known after the
+ * last dispatch. Declare the scope after its `gqe_expr` range, so that both marks lie inside the
+ * range. Inert when evidence is disabled.
+ */
+class evidence_expr_dispatch_scope {
+ public:
+  /** @param[in] ordinal Ordinal of the expression range. */
+  explicit evidence_expr_dispatch_scope(std::uint64_t ordinal) noexcept;
+
+  evidence_expr_dispatch_scope(evidence_expr_dispatch_scope const&)            = delete;
+  evidence_expr_dispatch_scope& operator=(evidence_expr_dispatch_scope const&) = delete;
+  evidence_expr_dispatch_scope(evidence_expr_dispatch_scope&&)                 = delete;
+  evidence_expr_dispatch_scope& operator=(evidence_expr_dispatch_scope&&)      = delete;
+
+  /** @brief Emit the dispatch count and restore the previous scope. */
+  ~evidence_expr_dispatch_scope();
+
+ private:
+  detail::evidence_dispatch_context _previous;  ///< Scope restored on destruction.
+  bool _is_active = false;                      ///< Whether the scope was installed.
+};
+
+/**
+ * @brief Emit `gqe_evidence:expr_dispatch:<task label>:<ordinal>:<k>:<kind>` in the open scope.
+ *
+ * Inert outside an `evidence_expr_dispatch_scope`.
+ *
+ * @param[in] kind Dispatch kind, such as `compute_column` or `cast`.
+ */
+void evidence_expr_dispatch(char const* kind) noexcept;
 
 }  // namespace gqe::utility

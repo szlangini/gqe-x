@@ -104,7 +104,7 @@ state_container merge_sort_task::initialize(context_reference,
 {
   utility::nvtx_scoped_range range{"qep::merge_sort_task::initialize"};
   // Opt-in evidence: initialization only builds host state.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<merge_sort_accumulator>()})
     .build();
@@ -173,7 +173,7 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   // `merge:single_chunk` and a device-to-device `copy` site, because cuDF copies a lone input.
   if (utility::evidence_enabled()) {
     auto const chunks = accumulator_data.sorted_chunks.size();
-    utility::evidence_op_inventory(chunks == 0 ? 0 : (chunks == 1 ? 2 : 1));
+    utility::evidence_op_inventory(chunks == 0 ? 0 : (chunks == 1 ? 2 : 1), "empty_input");
   }
   if (accumulator_data.sorted_chunks.empty()) {
     return make_empty_state_container(_output_data_types);
@@ -189,8 +189,9 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   if (utility::evidence_op_plan_active()) {
     if (sorted_chunk_views.size() == 1) {
       utility::evidence_op_outcome("merge", "single_chunk");
-      auto const bytes = evidence_fixed_width_bytes(sorted_chunk_views.front());
-      evidence_merge.open_copy(utility::evidence_copy_direction::d2d, bytes, bytes == 0);
+      auto const payload = evidence_table_payload(sorted_chunk_views.front(), stream);
+      evidence_merge.open_copy(
+        utility::evidence_copy_direction::d2d, payload, payload.total() == 0);
     } else {
       bool const empty = std::ranges::all_of(
         sorted_chunk_views, [](cudf::table_view const& view) { return view.num_rows() == 0; });

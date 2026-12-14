@@ -115,7 +115,7 @@ qep::state_container oneshot_in_memory_read_task::initialize(
 {
   utility::nvtx_scoped_range range{"oneshot_in_memory_read_task::initialize"};
   // Opt-in evidence: zone-map pruning runs on the host.
-  gqe::utility::evidence_op_inventory(0);
+  gqe::utility::evidence_op_inventory(0, "initialize_host_only");
 
   GQE_EXPECTS(inputs.empty(),
               "oneshot_in_memory_read_task: source task expects no initialize inputs",
@@ -209,14 +209,14 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
     std::lock_guard const guard{iter_data->mutex};
     if (iter_data->emitted) {
       // Opt-in evidence: end of stream has no operator site.
-      gqe::utility::evidence_op_inventory(0);
+      gqe::utility::evidence_op_inventory(0, "end_of_stream");
       return std::nullopt;
     }
     iter_data->emitted = true;
   }
 
   if (iter_data->column_indexes.empty()) {
-    gqe::utility::evidence_op_inventory(0);
+    gqe::utility::evidence_op_inventory(0, "count_only_input");
     gqe::utility::evidence_mark("host_row_count", "oneshot_in_memory_read");
     return qep::make_row_count_container(iter_data->count_only_rows);
   }
@@ -224,7 +224,7 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
   assert(iter_data->pruning_results != nullptr);
   if (iter_data->pruning_results->empty()) {
     // Opt-in evidence: an empty relation is built from type metadata.
-    gqe::utility::evidence_op_inventory(0);
+    gqe::utility::evidence_op_inventory(0, "empty_input");
     return qep::make_empty_state_container(_output_data_types);
   }
 

@@ -239,6 +239,8 @@ std::optional<state_container> hash_partial_aggregate_task::next(
   validate_indices(input.table, _materialized_key_indices, _materialized_value_indices);
   auto normalized =
     detail::normalize_active_mask(input.mask, stream_handle, mr, /*evidence_site=*/input.has_mask);
+  // Opt-in evidence: the GQE hash group-by marks its stages inside this range with `op_dispatch`
+  // marks (`map_init`, `insert`, `compute_aggregates`, optional `direct_aggregates`, `extract`).
   utility::evidence_op_range evidence_groupby;
   if (utility::evidence_op_plan_active()) {
     evidence_groupby.open("groupby", input.table.num_rows() == 0);
@@ -288,7 +290,7 @@ state_container hash_aggregate_task::initialize(context_reference /* ctx_ref */,
 {
   utility::nvtx_scoped_range range{"hash_aggregate_task::initialize"};
   // Opt-in evidence: initialization only builds host state.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "initialize_host_only");
   GQE_LOG_TRACE("Initialize QEP hash aggregate: key_count={}, aggregate_count={}",
                 _key_indices.size(),
                 _value_indices.size());
@@ -305,7 +307,7 @@ void hash_aggregate_task::next(state_container_view inputs,
 {
   utility::nvtx_scoped_range range{"hash_aggregate_task::next"};
   // Opt-in evidence: `next` only retains the chunk.
-  utility::evidence_op_inventory(0);
+  utility::evidence_op_inventory(0, "retain_chunk");
   auto const input = detail::resolve_aggregate_input(inputs, /*is_mask_allowed=*/false);
   validate_fold_schema(input.table, _key_indices, _value_indices, _final_output_types);
   auto& accumulator_data = get_task_private_state<hash_aggregate_accumulator>(accumulator, 0);
@@ -343,7 +345,8 @@ state_container hash_aggregate_task::finalize(state_container&& accumulator,
     utility::evidence_op_inventory(
       accumulator_data.chunks.empty()
         ? 0
-        : detail::evidence_materialized_chunks_op_count(accumulator_data.chunks) + 1);
+        : detail::evidence_materialized_chunks_op_count(accumulator_data.chunks) + 1,
+        "empty_input");
   }
   if (accumulator_data.chunks.empty()) {
     GQE_LOG_TRACE("Finalize QEP hash aggregate: chunk_count=0, input_rows=0, output_groups=0");
