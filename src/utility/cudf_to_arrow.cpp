@@ -75,7 +75,10 @@ std::shared_ptr<arrow::Schema> build_arrow_schema(std::vector<std::string> const
           dec != nullptr && dec->precision() <= arrow::Decimal128Type::kMaxPrecision) {
         col_field = arrow::field(name, arrow::decimal128(dec->precision(), dec->scale()));
       }
-      fields.push_back(col_field);
+      // cudf derives the flag from a column's null count, so an empty column says NOT NULL.
+      // A catalog column can hold NULLs, and a client that trusts NOT NULL removes
+      // `IS NOT NULL` filters and joins keys with plain equality.
+      fields.push_back(col_field->WithNullable(true));
     }
   }
   return arrow::schema(std::move(fields));

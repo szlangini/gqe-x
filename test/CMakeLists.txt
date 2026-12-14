@@ -1275,6 +1275,13 @@ target_compile_definitions(
   PUBLIC TEST_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resource/")
 add_test(NAME substrait_output_names_test COMMAND substrait_output_names_test)
 
+add_executable(substrait_aggregate_test logical/substrait_aggregate_test.cpp)
+target_include_directories(substrait_aggregate_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(substrait_aggregate_test PUBLIC gqe)
+target_link_libraries(substrait_aggregate_test PUBLIC GTest::gtest_main GTest::gmock)
+add_test(NAME substrait_aggregate_test COMMAND substrait_aggregate_test)
+
 add_executable(substrait_json_test logical/substrait_json_test.cpp)
 target_include_directories(substrait_json_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

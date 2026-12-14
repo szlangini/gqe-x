@@ -21,6 +21,7 @@ pub mod flight_ext;
 pub mod functions;
 pub mod server;
 pub mod substrait_ext;
+pub mod validate;
 
 /// Generated bindings used only for the `prost::Name` impl; bytes stay opaque.
 /// Two modules because cross-package proto refs (`gqe.proto` → `proto`)

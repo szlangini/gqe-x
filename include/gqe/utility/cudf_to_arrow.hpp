@@ -58,7 +58,8 @@ namespace gqe::utility {
  * @brief Build an Arrow Schema from column names and cudf data types.
  *
  * Convenience wrapper around `cudf_schema_to_arrow` that constructs an empty
- * table_view from the given types.
+ * table_view from the given types. Every field is nullable, because the schema
+ * describes the catalog and not the data of one batch.
  *
  * @param column_names Column names for the output schema.
  * @param column_types Corresponding cudf data types.

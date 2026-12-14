@@ -512,7 +512,9 @@ async fn discover_tables(
         for i in 0..batch.num_rows() {
             let name = table_names.value(i).to_string();
             let schema_bytes = table_schemas.value(i);
-            let schema = try_schema_from_ipc_buffer(schema_bytes)?;
+            // Older GQE servers declare columns NOT NULL whatever they hold. DataFusion would then
+            // remove `IS NOT NULL` filters, so every discovered column is planned as nullable.
+            let schema = all_nullable(&try_schema_from_ipc_buffer(schema_bytes)?);
             let row_count = row_counts
                 .filter(|arr| !arr.is_null(i))
                 .map(|arr| arr.value(i) as usize);
@@ -524,6 +526,13 @@ async fn discover_tables(
         }
     }
     Ok(discovered_tables)
+}
+
+/// `schema` with every field nullable.
+pub fn all_nullable(schema: &Schema) -> Schema {
+    let fields: Vec<_> =
+        schema.fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
 async fn execute_physical_plan(
@@ -1026,6 +1035,19 @@ mod tests {
                 values: ns.to_vec(),
             })),
         }
+    }
+
+    #[test]
+    fn discovered_columns_are_planned_as_nullable() {
+        let declared = Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let planned = all_nullable(&declared);
+        assert_eq!(planned.fields().len(), 2);
+        assert!(planned.fields().iter().all(|f| f.is_nullable()));
+        assert_eq!(planned.field(0).data_type(), &DataType::Int32);
+        assert_eq!(planned.field(1).name(), "s");
     }
 
     #[test]

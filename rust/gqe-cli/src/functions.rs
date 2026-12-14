@@ -49,6 +49,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 
 use crate::distinct::RewriteDistinctAggregates;
+use crate::validate::RejectUnsupportedModifiers;
 
 /// The `any_value` aggregate. See the module documentation.
 #[derive(Debug, PartialEq, Eq, Hash, Default)]
@@ -122,13 +123,16 @@ pub fn any_value_udaf() -> AggregateUDF {
 
 /// Registers the GQE planning extensions with a planning context.
 ///
-/// These are the functions that DataFusion lacks and the optimizer rule
+/// These are the functions that DataFusion lacks, the optimizer rule
 /// [`RewriteDistinctAggregates`], which removes the DISTINCT aggregates that
-/// GQE cannot execute. Every client that plans SQL for GQE must call this on
-/// its `SessionContext` before planning.
+/// GQE cannot execute, and [`RejectUnsupportedModifiers`], which fails planning
+/// for modifiers that would be dropped on the way to GQE. Every client that
+/// plans SQL for GQE must call this on its `SessionContext` before planning.
 pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udaf(any_value_udaf());
+    ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));
+    ctx.add_optimizer_rule(Arc::new(RejectUnsupportedModifiers));
 }
 
 #[cfg(test)]
@@ -136,7 +140,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{Array, Int32Array, StringArray};
+    use datafusion::arrow::array::{Int32Array, StringArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
@@ -173,12 +177,10 @@ mod tests {
             .unwrap();
         assert_eq!(batch.num_rows(), 3);
         let values = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
-        // A group with non-NULL values returns one of them, never NULL.
-        assert!(values.is_valid(0));
-        assert!(["a", "b"].contains(&values.value(0)));
-        // A group without non-NULL values returns NULL.
-        assert!(values.is_null(1));
-        assert_eq!(values.value(2), "c");
+        // The planner computes the smallest non-NULL value, as GQE does (`MIN`). That is a legal
+        // `ANY_VALUE` result, though not DuckDB's (the first non-NULL value of the scan).
+        let values: Vec<Option<&str>> = values.iter().collect();
+        assert_eq!(values, vec![Some("a"), None, Some("c")]);
     }
 
     #[test]

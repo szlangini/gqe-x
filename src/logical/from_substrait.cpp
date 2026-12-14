@@ -995,6 +995,12 @@ gqe::substrait_parser::parse_aggregate_function(
     throw std::invalid_argument("SubstraitParser cannot parse aggregate function \"" +
                                 function_name + "\" with DISTINCT");
   }
+  // An ordered `ANY_VALUE` returns the first non-null value in that order, which `MIN` (below)
+  // does not compute.
+  if (function_name == "any_value" && aggregate_function.sorts_size() > 0) {
+    throw std::invalid_argument(
+      "SubstraitParser cannot parse aggregate function \"any_value\" with an ordering");
+  }
   // We use DataFusion aggregate function naming standard for producer/consumer compatibility.
   // The producer uses the lowercase version of `Expr::AggregateFunction::to_string` in the file
   // https://github.com/apache/arrow-datafusion/blob/main/datafusion/expr/src/aggregate_function.rs
