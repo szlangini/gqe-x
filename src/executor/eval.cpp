@@ -545,7 +545,8 @@ namespace {
  */
 void check_timestamp_cast_range(cudf::column_view const& input,
                                 cudf::data_type out_type,
-                                rmm::cuda_stream_view stream)
+                                cuda::stream_ref stream,
+                                rmm::device_async_resource_ref mr)
 {
   auto const from = nanoseconds_per_tick(input.type().id());
   auto const to   = nanoseconds_per_tick(out_type.id());
@@ -555,14 +556,15 @@ void check_timestamp_cast_range(cudf::column_view const& input,
   bool const days    = input.type().id() == cudf::type_id::TIMESTAMP_DAYS;
   auto const ticks   = cudf::bit_cast(
     input, cudf::data_type{days ? cudf::type_id::INT32 : cudf::type_id::INT64});
-  auto const extrema = cudf::minmax(ticks, stream);
+  auto const extrema = cudf::minmax(ticks, stream, mr);
   auto const value   = [&](cudf::scalar const& scalar) -> std::int64_t {
     if (days) {
       return static_cast<cudf::numeric_scalar<std::int32_t> const&>(scalar).value(stream);
     }
     return static_cast<cudf::numeric_scalar<std::int64_t> const&>(scalar).value(stream);
   };
-  for (auto const tick : {value(*extrema.first), value(*extrema.second)}) {
+  std::array<std::int64_t, 2> const bounds{value(*extrema.first), value(*extrema.second)};
+  for (auto const tick : bounds) {
     std::int64_t converted = 0;
     if (__builtin_mul_overflow(tick, factor, &converted)) {
       throw std::overflow_error(
@@ -944,7 +946,8 @@ expression_evaluator::evaluate(bool use_like_shift_and,
           // A same-type cast copies the column instead of converting it.
           utility::evidence_expr_dispatch(
             table.column(child_ref->column_idx()).type() == out_type ? "cast_copy" : "cast");
-          check_timestamp_cast_range(table.column(child_ref->column_idx()), out_type, _stream);
+          check_timestamp_cast_range(
+            table.column(child_ref->column_idx()), out_type, _stream, _temporary_mr);
           append_result(
             cudf::cast(table.column(child_ref->column_idx()), out_type, _stream, output_mr));
           break;
@@ -1035,7 +1038,8 @@ expression_evaluator::evaluate(bool use_like_shift_and,
   auto const expected_type = root_search->second.data_type();
   if (intermediate_results.back()->type() != expected_type) {
     utility::evidence_expr_dispatch("cast");
-    check_timestamp_cast_range(intermediate_results.back()->view(), expected_type, _stream);
+    check_timestamp_cast_range(
+      intermediate_results.back()->view(), expected_type, _stream, _temporary_mr);
     append_result(
       cudf::cast(intermediate_results.back()->view(), expected_type, _stream, _result_mr));
   }
