@@ -46,6 +46,7 @@ use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ReversedUDAF, Signature,
 };
+use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 
 use crate::distinct::RewriteDistinctAggregates;
@@ -130,9 +131,20 @@ pub fn any_value_udaf() -> AggregateUDF {
 /// plans SQL for GQE must call this on its `SessionContext` before planning.
 pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udaf(any_value_udaf());
-    ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers));
+    // The written plan is checked before type coercion, where every cast is explicit. DataFusion
+    // only appends analyzer rules, so the state is rebuilt with the check first.
+    {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        let mut builder = SessionStateBuilder::new_from_existing(state.clone());
+        if let Some(analyzer) = builder.analyzer() {
+            analyzer.rules.insert(0, Arc::new(RejectUnsupportedModifiers::written()));
+        }
+        *state = builder.build();
+    }
+    ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));
-    ctx.add_optimizer_rule(Arc::new(RejectUnsupportedModifiers));
+    ctx.add_optimizer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
 }
 
 #[cfg(test)]

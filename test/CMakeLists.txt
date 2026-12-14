@@ -1490,17 +1490,18 @@ target_link_libraries(flight_sql_tpch_test PRIVATE ${ARROW_FLIGHT_SQL_LIBS}
                                                    GTest::gtest Boost::process)
 target_compile_definitions(flight_sql_tpch_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
-add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test)
-# The GQE-X semantics tests (ANY_VALUE, DISTINCT, NULL window partitions, timestamp casts) run
-# on the committed SF0.01 fixture, so they never depend on an external dataset. A skipped test
-# fails the entry.
-set(GQEX_TPCH_FIXTURE ${CMAKE_CURRENT_SOURCE_DIR}/resource/gqex_tpch_sf0.01)
-add_test(
-  NAME flight_sql_gqex_semantics_test
-  COMMAND
-    flight_sql_tpch_test
-    --gtest_filter=QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts
+# The GQE-X semantics tests (ANY_VALUE, DISTINCT, NULL window partitions, timestamp casts) expect
+# the results of the committed SF0.01 fixture, so they never depend on an external dataset. They
+# run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
+# runs the other tests against the configured TPC-H data.
+set(GQEX_SEMANTICS_TESTS
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts"
 )
+add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
+                                           --gtest_filter=-${GQEX_SEMANTICS_TESTS})
+set(GQEX_TPCH_FIXTURE ${CMAKE_CURRENT_SOURCE_DIR}/resource/gqex_tpch_sf0.01)
+add_test(NAME flight_sql_gqex_semantics_test
+         COMMAND flight_sql_tpch_test --gtest_filter=${GQEX_SEMANTICS_TESTS})
 set_tests_properties(
   flight_sql_gqex_semantics_test
   PROPERTIES ENVIRONMENT_MODIFICATION

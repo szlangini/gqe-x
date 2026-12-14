@@ -59,6 +59,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -494,7 +495,9 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression
     case substrait::Expression_Literal::LiteralTypeCase::kBoolean:
       return std::make_unique<gqe::literal_expression<bool>>(literal_expression.boolean());
     case substrait::Expression_Literal::LiteralTypeCase::kI8:
-      return std::make_unique<gqe::literal_expression<int32_t>>(literal_expression.i8());
+      // INT8 like an i8 column and an i8 NULL, so that `CASE` branches have one type.
+      return std::make_unique<gqe::literal_expression<int8_t>>(
+        static_cast<int8_t>(literal_expression.i8()));
     case substrait::Expression_Literal::LiteralTypeCase::kI16:
       return std::make_unique<gqe::literal_expression<int32_t>>(literal_expression.i16());
     case substrait::Expression_Literal::LiteralTypeCase::kI32:
@@ -597,29 +600,60 @@ cudf::datetime::datetime_component datetime_component_from_str(std::string s)
     throw std::invalid_argument("Unsupported datetime component string: " + s);
 }
 
-// Helper function for extracting literal value
+/**
+ * @brief The value of a literal of the C++ type `U` as `T`, or nullopt if `expr` is not one.
+ */
+template <typename T, typename U>
+std::optional<T> literal_value_as(gqe::expression const* expr)
+{
+  auto const* lit = dynamic_cast<gqe::literal_expression<U> const*>(expr);
+  if (lit == nullptr) { return std::nullopt; }
+  if (lit->is_null()) {
+    // SQL functions return NULL for a NULL parameter, which a parameter baked into the expression
+    // cannot express.
+    throw std::invalid_argument(
+      "SubstraitParser does not support a NULL literal as a scalar function parameter");
+  }
+  return static_cast<T>(lit->value());
+}
+
+/**
+ * @brief The value of the non-NULL integral or string literal `expr`.
+ *
+ * @throws std::invalid_argument If `expr` is not a literal of a type convertible to `T`, or is
+ * NULL.
+ */
 template <typename T>
 T try_get_literal_value(std::shared_ptr<gqe::expression> expr)
 {
   auto expr_type = expr->type();
-  auto data_type = expr->data_type({});
-
-  if (expr_type == gqe::expression::expression_type::literal) {
-    if ((std::is_integral_v<T> && cudf::is_integral(data_type)) ||
-        (std::is_convertible_v<T, std::string> && (data_type.id() == cudf::type_id::STRING))) {
-      auto lit = dynamic_cast<gqe::literal_expression<T>*>(expr.get());
-      return lit->value();
-    } else {
-      throw std::invalid_argument(
-        "Either the expression output data type (" + cudf::type_to_name(data_type) +
-        ") is not suported by try_get_literal_value(), or the type " +
-        cudf::type_to_name(data_type) + " is incompatible with the template type");
-    }
-  } else {
+  if (expr_type != gqe::expression::expression_type::literal) {
     throw std::invalid_argument(
-      "try_get_integral_value() expects literal expresion, but got expression type " +
+      "try_get_literal_value() expects literal expression, but got expression type " +
       std::to_string(static_cast<int32_t>(expr_type)));
   }
+  auto const data_type = expr->data_type({});
+  std::optional<T> value;
+  if constexpr (std::is_integral_v<T>) {
+    // Integer literals of every width GQE parses, converted to `T` without loss.
+    switch (data_type.id()) {
+      case cudf::type_id::INT8: value = literal_value_as<T, int8_t>(expr.get()); break;
+      case cudf::type_id::INT32: value = literal_value_as<T, int32_t>(expr.get()); break;
+      case cudf::type_id::INT64:
+        value = literal_value_as<T, int64_t>(expr.get());
+        break;
+      default: break;
+    }
+  } else if constexpr (std::is_convertible_v<T, std::string>) {
+    if (data_type.id() == cudf::type_id::STRING) {
+      value = literal_value_as<T, std::string>(expr.get());
+    }
+  }
+  if (!value.has_value()) {
+    throw std::invalid_argument("The literal type " + cudf::type_to_name(data_type) +
+                                " is not supported by try_get_literal_value() for this parameter");
+  }
+  return *value;
 }
 
 // Helper function to maintain the mapping between function names in Substrait (DataFusion) and
@@ -712,8 +746,15 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
           std::invalid_argument);
         auto input   = parsed_arguments[0];
         auto pattern = try_get_literal_value<std::string>(parsed_arguments[1]);
-        auto escape_char =
-          nargs == 3 ? try_get_literal_value<std::string>(parsed_arguments[2]) : std::string{};
+        // The datafusion-substrait producer encodes a LIKE without an ESCAPE clause with a NULL
+        // escape argument, which therefore means no escape character.
+        auto const* escape_literal =
+          nargs == 3
+            ? dynamic_cast<gqe::literal_expression<std::string> const*>(parsed_arguments[2].get())
+            : nullptr;
+        auto escape_char = nargs == 3 && !(escape_literal && escape_literal->is_null())
+                             ? try_get_literal_value<std::string>(parsed_arguments[2])
+                             : std::string{};
         return std::make_unique<gqe::like_expression>(
           std::move(input), pattern, escape_char, function_name == "ilike" ? true : false);
       }

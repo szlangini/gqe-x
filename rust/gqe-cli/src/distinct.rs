@@ -179,7 +179,7 @@ fn is_injective_cast(from: &DataType, to: &DataType) -> bool {
 /// holds exactly.
 const EXACT_DECIMAL_COLUMN_DIGITS: u8 = FLOAT64_DIGITS;
 
-fn is_decimal(t: &DataType) -> bool {
+pub(crate) fn is_decimal(t: &DataType) -> bool {
     matches!(
         t,
         DataType::Decimal32(..)
@@ -200,141 +200,227 @@ fn is_decimal(t: &DataType) -> bool {
 /// - reads a stored DECIMAL column with more digits than FLOAT64 holds exactly;
 /// - cannot be traced (an unsupported plan node).
 pub(crate) fn check_distinct_domain(argument: &Expr, input: &LogicalPlan) -> Result<()> {
-    check_traced_expr(argument, input, argument, 0)
+    Tracer::new(argument, Domain::Distinct).expr(argument, input, 0)
 }
 
-/// The deepest plan that [`check_distinct_domain`] traces.
+/// Rejects a value whose identity GQE's physical DECIMAL representation (FLOAT64 by default) can
+/// change: a grouping key, which must split and merge groups as in SQL, or an `ANY_VALUE`
+/// argument, which must return one of the SQL values. The value is traced like a DISTINCT
+/// argument, but only DECIMAL values are restricted: a computed DECIMAL, a cast to DECIMAL from
+/// a type that FLOAT64 does not hold exactly, and a stored DECIMAL column with more digits than
+/// FLOAT64 holds. Other casts compute the same values as in SQL.
+pub(crate) fn check_physical_domain(
+    value: &Expr,
+    input: &LogicalPlan,
+    context: &str,
+) -> Result<()> {
+    Tracer::new(value, Domain::Physical(context)).expr(value, input, 0)
+}
+
+/// The deepest plan that a [`Tracer`] traces.
 const MAX_TRACE_DEPTH: usize = 256;
 
-fn domain_error<T>(argument: &Expr, why: String) -> Result<T> {
-    plan_err!(
-        "GQE does not support DISTINCT over {why}, whose values GQE can represent in another \
-         domain: {argument}"
-    )
+/// The most plan columns and expressions that one [`Tracer`] visits. With memoized columns this
+/// bounds the work for plans that reference a column many times.
+const MAX_TRACE_VISITS: usize = 100_000;
+
+/// What a [`Tracer`] checks.
+#[derive(Clone, Copy)]
+enum Domain<'a> {
+    /// A DISTINCT argument: see [`check_distinct_domain`].
+    Distinct,
+    /// A value in the named context: see [`check_physical_domain`].
+    Physical(&'a str),
 }
 
-fn check_traced_expr(expr: &Expr, plan: &LogicalPlan, argument: &Expr, depth: usize) -> Result<()> {
-    if depth > MAX_TRACE_DEPTH {
-        return domain_error(argument, "an expression too deep to trace".to_string());
+/// Traces one value through a plan. Columns that passed are memoized by plan node and index, so
+/// each is checked once however often it is referenced.
+struct Tracer<'a> {
+    argument: &'a Expr,
+    domain: Domain<'a>,
+    checked: std::collections::HashSet<(*const LogicalPlan, usize)>,
+    visits: usize,
+}
+
+impl<'a> Tracer<'a> {
+    fn new(argument: &'a Expr, domain: Domain<'a>) -> Self {
+        Self { argument, domain, checked: Default::default(), visits: 0 }
     }
-    let schema = plan.schema();
-    let mut result = Ok(());
-    expr.apply(|e| {
-        let checked = match e {
-            Expr::Alias(_) | Expr::Literal(..) => Ok(()),
-            Expr::Column(column) => match schema.index_of_column(column) {
-                Ok(index) => check_traced_column(plan, index, argument, depth + 1),
-                Err(_) => domain_error(argument, format!("the untraceable column {column}")),
-            },
-            // `MIN`, `MAX` and `ANY_VALUE` return one of their (traced) inputs.
-            Expr::AggregateFunction(f)
-                if ["min", "max", "any_value"].contains(&f.func.name()) =>
-            {
-                Ok(())
-            }
-            Expr::WindowFunction(f) if ["min", "max", "any_value"].contains(&f.fun.name()) => {
-                Ok(())
-            }
-            Expr::Cast(cast) => check_cast(&cast.expr, &cast.data_type, schema, argument),
-            Expr::TryCast(cast) => check_cast(&cast.expr, &cast.data_type, schema, argument),
-            _ => match e.get_type(schema) {
-                Ok(t) if is_decimal(&t) => {
-                    domain_error(argument, format!("a computed DECIMAL value ({e})"))
-                }
-                Ok(_) => Ok(()),
-                Err(_) => domain_error(argument, format!("the untraceable expression {e}")),
-            },
-        };
-        if checked.is_err() {
-            result = checked;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    result
-}
 
-fn check_cast(inner: &Expr, to: &DataType, schema: &DFSchema, argument: &Expr) -> Result<()> {
-    let from = inner.get_type(schema)?;
-    if is_injective_cast(&from, to) {
+    fn error<T>(&self, why: String) -> Result<T> {
+        match self.domain {
+            Domain::Distinct => plan_err!(
+                "GQE does not support DISTINCT over {why}, whose values GQE can represent in \
+                 another domain: {}",
+                self.argument
+            ),
+            Domain::Physical(context) => plan_err!(
+                "GQE does not support {context} over {why}, whose values GQE can represent in \
+                 another domain: {}",
+                self.argument
+            ),
+        }
+    }
+
+    fn visit(&mut self, depth: usize) -> Result<()> {
+        self.visits += 1;
+        if depth > MAX_TRACE_DEPTH {
+            return self.error("a plan too deep to trace".to_string());
+        }
+        if self.visits > MAX_TRACE_VISITS {
+            return self.error("a plan too large to trace".to_string());
+        }
         Ok(())
-    } else {
-        domain_error(argument, format!("a cast from {from} to {to}, which can merge values"))
+    }
+
+    fn expr(&mut self, expr: &Expr, plan: &LogicalPlan, depth: usize) -> Result<()> {
+        self.visit(depth)?;
+        let schema = plan.schema();
+        let domain = self.domain;
+        let mut result = Ok(());
+        expr.apply(|e| {
+            // A physical value only depends on the DECIMAL values that it is computed from as far
+            // as it is a DECIMAL itself: `COUNT` or `RANK` over DECIMAL values is an integer.
+            if let (Domain::Physical(_), Expr::AggregateFunction(_) | Expr::WindowFunction(_)) =
+                (domain, e)
+            {
+                if e.get_type(schema).is_ok_and(|t| !is_decimal(&t)) {
+                    return Ok(TreeNodeRecursion::Jump);
+                }
+            }
+            let checked = match e {
+                Expr::Alias(_) | Expr::Literal(..) => Ok(()),
+                Expr::Column(column) => match schema.index_of_column(column) {
+                    Ok(index) => self.column(plan, index, depth + 1),
+                    Err(_) => self.error(format!("the untraceable column {column}")),
+                },
+                // `MIN`, `MAX` and `ANY_VALUE` return one of their (traced) inputs.
+                Expr::AggregateFunction(f)
+                    if ["min", "max", "any_value"].contains(&f.func.name()) =>
+                {
+                    Ok(())
+                }
+                Expr::WindowFunction(f) if ["min", "max", "any_value"].contains(&f.fun.name()) => {
+                    Ok(())
+                }
+                Expr::Cast(cast) => self.cast(&cast.expr, &cast.data_type, schema),
+                Expr::TryCast(cast) => self.cast(&cast.expr, &cast.data_type, schema),
+                _ => match e.get_type(schema) {
+                    Ok(t) if is_decimal(&t) => {
+                        self.error(format!("a computed DECIMAL value ({e})"))
+                    }
+                    Ok(_) => Ok(()),
+                    Err(_) => self.error(format!("the untraceable expression {e}")),
+                },
+            };
+            if checked.is_err() {
+                result = checked;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        result
+    }
+
+    fn cast(&self, inner: &Expr, to: &DataType, schema: &DFSchema) -> Result<()> {
+        let from = inner.get_type(schema)?;
+        let exact = match self.domain {
+            Domain::Distinct => is_injective_cast(&from, to),
+            Domain::Physical(_) => !is_decimal(to) || is_exact_in_float64(&from),
+        };
+        if exact {
+            Ok(())
+        } else {
+            self.error(format!("a cast from {from} to {to}, which can merge values"))
+        }
+    }
+
+    /// Checks the expression that defines output column `index` of `plan`.
+    fn column(&mut self, plan: &LogicalPlan, index: usize, depth: usize) -> Result<()> {
+        use datafusion::logical_expr::Distinct;
+        self.visit(depth)?;
+        let key = (plan as *const LogicalPlan, index);
+        if self.checked.contains(&key) {
+            return Ok(());
+        }
+        match plan {
+            LogicalPlan::Projection(p) => self.expr(&p.expr[index], &p.input, depth)?,
+            LogicalPlan::Filter(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::Repartition(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Distinct(Distinct::All(_)) => {
+                self.column(plan.inputs()[0], index, depth + 1)?
+            }
+            LogicalPlan::Join(j) => {
+                let left = j.left.schema().fields().len();
+                let right = j.right.schema().fields().len();
+                let outputs = j.schema.fields().len();
+                if matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti) {
+                    self.column(&j.right, index, depth + 1)?
+                } else if index < left {
+                    self.column(&j.left, index, depth + 1)?
+                } else if outputs == left + right {
+                    self.column(&j.right, index - left, depth + 1)?
+                } else if outputs == left + 1
+                    && j.schema.field(index).data_type() == &DataType::Boolean
+                {
+                    // The mark column of a mark join.
+                } else {
+                    return self.error(format!("an untraceable {} join output", j.join_type));
+                }
+            }
+            LogicalPlan::Aggregate(a) => {
+                if a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_))) {
+                    return self.error("a grouping-set output".to_string());
+                }
+                let groups = a.group_expr.len();
+                if index < groups {
+                    self.expr(&a.group_expr[index], &a.input, depth)?
+                } else {
+                    self.expr(&a.aggr_expr[index - groups], &a.input, depth)?
+                }
+            }
+            LogicalPlan::Window(w) => {
+                let inputs = w.input.schema().fields().len();
+                if index < inputs {
+                    self.column(&w.input, index, depth + 1)?
+                } else {
+                    self.expr(&w.window_expr[index - inputs], &w.input, depth)?
+                }
+            }
+            LogicalPlan::Union(u) => {
+                for input in &u.inputs {
+                    self.column(input, index, depth + 1)?;
+                }
+            }
+            LogicalPlan::TableScan(scan) => match scan.projected_schema.field(index).data_type() {
+                DataType::Decimal128(p, _) | DataType::Decimal64(p, _) | DataType::Decimal32(p, _)
+                    if *p <= EXACT_DECIMAL_COLUMN_DIGITS => {}
+                t if is_decimal(t) => {
+                    return self.error(format!("a stored {t} column beyond FLOAT64 precision"));
+                }
+                _ => {}
+            },
+            LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => {}
+            other => return self.error(format!("an untraceable {} node", other.display())),
+        }
+        self.checked.insert(key);
+        Ok(())
     }
 }
 
-/// Checks the expression that defines output column `index` of `plan`.
-fn check_traced_column(
-    plan: &LogicalPlan,
-    index: usize,
-    argument: &Expr,
-    depth: usize,
-) -> Result<()> {
-    use datafusion::logical_expr::Distinct;
-    if depth > MAX_TRACE_DEPTH {
-        return domain_error(argument, "a plan too deep to trace".to_string());
-    }
-    match plan {
-        LogicalPlan::Projection(p) => check_traced_expr(&p.expr[index], &p.input, argument, depth),
-        LogicalPlan::Filter(_)
-        | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_)
-        | LogicalPlan::Repartition(_)
-        | LogicalPlan::SubqueryAlias(_)
-        | LogicalPlan::Distinct(Distinct::All(_)) => {
-            check_traced_column(plan.inputs()[0], index, argument, depth + 1)
+/// Whether FLOAT64, GQE's default DECIMAL representation, holds every value of `from` exactly, so
+/// that a cast to DECIMAL keeps it.
+pub(crate) fn is_exact_in_float64(from: &DataType) -> bool {
+    use DataType::*;
+    match from {
+        Null | Int8 | Int16 | Int32 | UInt8 | UInt16 | UInt32 | Float16 | Float32 | Float64 => true,
+        Decimal32(p, _) | Decimal64(p, _) | Decimal128(p, _) | Decimal256(p, _) => {
+            *p <= EXACT_DECIMAL_COLUMN_DIGITS
         }
-        LogicalPlan::Join(j) => {
-            let left = j.left.schema().fields().len();
-            let right = j.right.schema().fields().len();
-            let outputs = j.schema.fields().len();
-            if matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti) {
-                check_traced_column(&j.right, index, argument, depth + 1)
-            } else if index < left {
-                check_traced_column(&j.left, index, argument, depth + 1)
-            } else if outputs == left + right {
-                check_traced_column(&j.right, index - left, argument, depth + 1)
-            } else if outputs == left + 1 && j.schema.field(index).data_type() == &DataType::Boolean
-            {
-                Ok(()) // The mark column of a mark join.
-            } else {
-                domain_error(argument, format!("an untraceable {} join output", j.join_type))
-            }
-        }
-        LogicalPlan::Aggregate(a) => {
-            if a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_))) {
-                return domain_error(argument, "a grouping-set output".to_string());
-            }
-            let groups = a.group_expr.len();
-            if index < groups {
-                return check_traced_expr(&a.group_expr[index], &a.input, argument, depth);
-            }
-            check_traced_expr(&a.aggr_expr[index - groups], &a.input, argument, depth)
-        }
-        LogicalPlan::Window(w) => {
-            let inputs = w.input.schema().fields().len();
-            if index < inputs {
-                return check_traced_column(&w.input, index, argument, depth + 1);
-            }
-            check_traced_expr(&w.window_expr[index - inputs], &w.input, argument, depth)
-        }
-        LogicalPlan::Union(u) => u
-            .inputs
-            .iter()
-            .try_for_each(|input| check_traced_column(input, index, argument, depth + 1)),
-        LogicalPlan::TableScan(scan) => match scan.projected_schema.field(index).data_type() {
-            DataType::Decimal128(p, _) | DataType::Decimal64(p, _) | DataType::Decimal32(p, _)
-                if *p <= EXACT_DECIMAL_COLUMN_DIGITS =>
-            {
-                Ok(())
-            }
-            t if is_decimal(t) => {
-                domain_error(argument, format!("a stored {t} column beyond FLOAT64 precision"))
-            }
-            _ => Ok(()),
-        },
-        LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => Ok(()),
-        other => domain_error(argument, format!("an untraceable {} node", other.display())),
+        _ => false,
     }
 }
 
@@ -738,6 +824,12 @@ mod tests {
         format!("{:?}", to_substrait_plan(&plan, &ctx.state()).unwrap())
     }
 
+    /// Plans and serializes `sql`.
+    async fn ctx_plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<()> {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        to_substrait_plan(&plan, &ctx.state()).map(|_| ())
+    }
+
     /// The error of planning and serializing `sql`, which must fail.
     async fn planning_error(ctx: &SessionContext, sql: &str) -> String {
         let result = async {
@@ -886,7 +978,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 25] = [
+    const REJECTED: [(&str, &str); 32] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -937,11 +1029,48 @@ mod tests {
             "GQE does not support DISTINCT over a computed DECIMAL value",
         ),
         // DuckDB rounds 0.1 and 0.2 to DECIMAL(4, 0) zero and returns (5, 1); GQE keeps 0.1 and
-        // 0.2 in FLOAT64.
+        // 0.2 in FLOAT64. The explicit cast is rejected wherever it is.
         (
             "SELECT count(*), count(DISTINCT CAST(e AS DOUBLE)) FROM (SELECT \
              CAST(CAST(k1 AS DOUBLE) / 10 AS DECIMAL(4, 0)) AS e FROM t WHERE k1 IS NOT NULL)",
-            "GQE does not support DISTINCT over a cast from Float64 to Decimal128(4, 0)",
+            "GQE does not support a cast from Float64 to Decimal128(4, 0)",
+        ),
+        // r4 B1: an explicit DOUBLE-to-DECIMAL(30, 15) cast. DuckDB 1.5.6 rounds 3e-16 to zero
+        // and returns 0; FLOAT64 keeps 3e-16 > 0.
+        (
+            "SELECT count(*) FROM t WHERE CAST(CAST(v AS DOUBLE) / 1e16 AS DECIMAL(30, 15)) > 0",
+            "GQE does not support a cast from Float64 to Decimal128(30, 15)",
+        ),
+        // r4 B1: the comparison coercion against a computed DECIMAL. DuckDB sums 1.10 + 4.50
+        // exactly, GQE in FLOAT64.
+        (
+            "SELECT k1 FROM t GROUP BY k1 HAVING sum(d) > CAST(max(v) AS DOUBLE) / 10",
+            "GQE does not support a cast from Float64 to Decimal128(",
+        ),
+        // r4 B2: DuckDB rounds the literal to 1.01; DataFusion folds it to 1.00.
+        (
+            "SELECT k1, any_value(CAST(1.005 AS DECIMAL(15, 2))) FROM t GROUP BY k1",
+            "GQE does not support a cast from Float64 to Decimal128(15, 2)",
+        ),
+        // r4 B2: DataFusion folds the DOUBLE to DECIMAL 1.00, which excludes d = 1.00.
+        (
+            "SELECT count(*) FROM t WHERE d < 1.0000000000000002e0",
+            "GQE does not support a cast from Float64 to Decimal128(",
+        ),
+        // r4 M1: DuckDB groups 9007199254740992 and 9007199254740993 apart, FLOAT64 together.
+        (
+            "SELECT CAST(big AS DECIMAL(19, 0)) AS g, count(DISTINCT v), count(*) FROM t \
+             GROUP BY CAST(big AS DECIMAL(19, 0))",
+            "GQE does not support a grouping key over a cast from Int64 to Decimal128(19, 0)",
+        ),
+        (
+            "SELECT any_value(CAST(big AS DECIMAL(19, 0))) FROM t WHERE v = 1",
+            "GQE does not support ANY_VALUE over a cast from Int64 to Decimal128(19, 0)",
+        ),
+        // r4 M1: DuckDB's TRY_CAST returns NULL for 10 and above; GQE keeps the value.
+        (
+            "SELECT count(TRY_CAST(x AS DECIMAL(1, 0))) FROM t",
+            "GQE does not support a cast from Int32 to Decimal128(1, 0)",
         ),
         (
             "SELECT count(DISTINCT e) FROM (SELECT sum(d) AS e FROM t GROUP BY k1)",
@@ -1022,6 +1151,52 @@ mod tests {
             // DuckDB 1.5.6 returns 3.
             assert_eq!(rows(&gqe, sql).await, ["3"]);
         });
+    }
+
+    /// Casts to DECIMAL that need no rounding and cannot overflow, and the comparison coercion
+    /// against a stored DECIMAL, are planned.
+    #[test]
+    fn exact_decimal_casts_are_accepted() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for sql in [
+                "SELECT k1, any_value(CAST(1.5 AS DECIMAL(15, 2))) FROM t GROUP BY k1",
+                "SELECT count(*) FROM t WHERE d < 1.25",
+                "SELECT count(*) FROM t WHERE d BETWEEN CAST(v AS DOUBLE) AND \
+                 CAST(v AS DOUBLE) * 2",
+                "SELECT CAST(x AS DECIMAL(12, 2)), CAST(d AS DECIMAL(9, 3)) FROM t",
+                "SELECT k1, sum(d) FROM t GROUP BY k1 HAVING sum(d) > 2",
+            ] {
+                if let Err(e) = async { ctx_plan(&gqe, sql).await }.await {
+                    panic!("{sql}: {e}");
+                }
+            }
+        });
+    }
+
+    /// r4 M4: every column doubles the references to the one before it. Without memoization the
+    /// tracer would visit 2^20 columns, beyond its visit budget, and reject the query.
+    #[test]
+    fn tracing_shared_columns_is_linear() {
+        // DataFusion plans the nested subqueries recursively, beyond the default test stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let gqe = context(true);
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let mut sql = "SELECT x AS c FROM t".to_string();
+                for _ in 0..20 {
+                    sql = format!("SELECT c + c AS c FROM ({sql})");
+                }
+                let sql = format!("SELECT count(DISTINCT c), count(DISTINCT c * 2) FROM ({sql})");
+                runtime.block_on(async {
+                    substrait(&gqe, &sql).await;
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

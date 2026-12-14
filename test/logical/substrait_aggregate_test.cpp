@@ -23,6 +23,7 @@
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/logical/from_substrait.hpp>
+#include <gqe/logical/project.hpp>
 #include <gqe/storage/compression.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/utility/tpch.hpp>
@@ -69,6 +70,48 @@ std::string aggregate_plan(std::string const& function, int column, std::string 
 std::string const descending_nationkey =
   R"({"direction": "SORT_DIRECTION_DESC_NULLS_FIRST",
       "expr": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}}})";
+
+/**
+ * @brief `SELECT <expression> FROM nation`, with the scalar function `function` as extension
+ * function 0, in the shape the datafusion-substrait 52.5.0 producer emits.
+ */
+std::string project_plan(std::string const& function, std::string const& expression)
+{
+  return R"({"extensions": [{"extensionFunction": {"name": ")" + function + R"("}}],
+  "relations": [{"root": {"input": {"project": {
+    "common": {"emit": {"outputMapping": [3]}},
+    "expressions": [)" + expression + R"(],
+    "input": {"read": {
+      "baseSchema": {"names": ["n_nationkey", "n_name", "n_regionkey"],
+        "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"string": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}}]}},
+      "namedTable": {"names": ["nation"]},
+      "projection": {"select": {"structItems": [{}, {"field": 1}, {"field": 2}]}}}}}},
+    "names": ["e"]}}]})";
+}
+
+/** @brief A call of extension function 0 with `arguments`, of the output type `type`. */
+std::string call(std::string const& arguments, std::string const& type)
+{
+  return R"({"scalarFunction": {"arguments": [)" + arguments + R"(], "outputType": )" + type +
+         "}}";
+}
+
+std::string const name_argument =
+  R"({"value": {"selection": {"directReference": {"structField": {"field": 1}},
+                              "rootReference": {}}}})";
+std::string const key_argument =
+  R"({"value": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}}})";
+std::string const nullable_string = R"({"string": {"nullability": "NULLABILITY_NULLABLE"}})";
+std::string const nullable_i64     = R"({"i64": {"nullability": "NULLABILITY_NULLABLE"}})";
+
+/** @brief A literal argument. */
+std::string literal(std::string const& literal)
+{
+  return R"({"value": {"literal": )" + literal + "}}";
+}
 
 }  // namespace
 
@@ -118,4 +161,80 @@ TEST_F(SubstraitAggregateTest, OrderedOrderInsensitiveAggregatesAreParsed)
     EXPECT_EQ(parser.from_json(aggregate_plan(function, 0, descending_nationkey)).size(), 1u)
       << function;
   }
+}
+
+TEST_F(SubstraitAggregateTest, ScalarFunctionParametersOfEveryIntegerWidthAreParsed)
+{
+  // DataFusion emits INT32 `ROUND` precisions (Prod-DS query_10 and query_84) and INT64
+  // `SUBSTRING` positions. Each width is read as its own literal type.
+  for (auto const& [function, expression] :
+       {std::pair<std::string, std::string>{
+          "round", call(key_argument + ", " + literal(R"({"i32": 2})"), nullable_i64)},
+        std::pair<std::string, std::string>{
+          "round", call(key_argument + ", " + literal(R"({"i64": "2"})"), nullable_i64)},
+        std::pair<std::string, std::string>{
+          "substring",
+          call(name_argument + ", " + literal(R"({"i64": "1"})") + ", " +
+                 literal(R"({"i32": 3})"),
+               nullable_string)}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_EQ(parser.from_json(project_plan(function, expression)).size(), 1u) << expression;
+  }
+}
+
+TEST_F(SubstraitAggregateTest, NullScalarFunctionParametersAreRejected)
+{
+  // SQL returns NULL for `SUBSTRING(s, 1, NULL)` and `ROUND(x, NULL)`, which a parameter baked
+  // into the GQE expression cannot express. The placeholder value of the NULL must not be used.
+  auto const null_i64 = literal(R"({"null": {"i64": {"nullability": "NULLABILITY_NULLABLE"}}})");
+  auto const null_i32 = literal(R"({"null": {"i32": {"nullability": "NULLABILITY_NULLABLE"}}})");
+  for (auto const& [function, expression] :
+       {std::pair<std::string, std::string>{
+          "substring",
+          call(name_argument + ", " + literal(R"({"i64": "1"})") + ", " + null_i64,
+               nullable_string)},
+        std::pair<std::string, std::string>{"round",
+                                            call(key_argument + ", " + null_i32, nullable_i64)}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    try {
+      static_cast<void>(parser.from_json(project_plan(function, expression)));
+      ADD_FAILURE() << "a NULL parameter was parsed: " << expression;
+    } catch (std::invalid_argument const& error) {
+      EXPECT_EQ(std::string(error.what()),
+                "SubstraitParser does not support a NULL literal as a scalar function parameter");
+    }
+  }
+}
+
+TEST_F(SubstraitAggregateTest, LikeWithoutEscapeIsParsed)
+{
+  // The producer encodes `n_name LIKE '%A%'` (no ESCAPE clause) with a NULL escape argument, as in
+  // ClickBench q20 to q23 and Prod-DS query_13, query_64 and query_65.
+  auto const expression =
+    call(name_argument + ", " + literal(R"({"string": "%A%"})") + ", " +
+           literal(R"({"null": {"string": {"nullability": "NULLABILITY_NULLABLE"}}})"),
+         R"({"bool": {"nullability": "NULLABILITY_NULLABLE"}})");
+  gqe::substrait_parser parser(&catalog, &opms);
+  EXPECT_EQ(parser.from_json(project_plan("like", expression)).size(), 1u);
+}
+
+TEST_F(SubstraitAggregateTest, TinyintCaseBranchesHaveOneType)
+{
+  // `CASE WHEN ... THEN NULL ELSE CAST(1 AS TINYINT) END`: both literals are INT8.
+  auto const expression = R"({"ifThen": {
+    "ifs": [{"if": {"literal": {"boolean": true}},
+             "then": {"literal": {"null": {"i8": {"nullability": "NULLABILITY_NULLABLE"}}}}}],
+    "else": {"literal": {"i8": 1}}}})";
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const parsed = parser.from_json(project_plan("unused", expression));
+  ASSERT_EQ(parsed.size(), 1u);
+  auto const types = parsed[0].relation->data_types();
+  ASSERT_EQ(types.size(), 1u);
+  EXPECT_EQ(types[0], cudf::data_type{cudf::type_id::INT8});
+  auto const* project =
+    dynamic_cast<gqe::logical::project_relation const*>(parsed[0].relation.get());
+  ASSERT_NE(project, nullptr);
+  auto const branches = project->output_expressions_unsafe()[0]->children();
+  ASSERT_EQ(branches.size(), 3u);
+  EXPECT_EQ(branches[1]->data_type({}), branches[2]->data_type({}));
 }
