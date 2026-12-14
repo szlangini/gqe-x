@@ -401,9 +401,10 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
 
   // An empty projection is count-only, so avoid materializing match position lists.
   if (_projection_indices.empty()) {
+    // cuDF launches no probe kernel for an empty probe side.
     utility::evidence_op_range evidence_probe;
     if (utility::evidence_op_plan_active()) {
-      evidence_probe.open("hash_probe");
+      evidence_probe.open("hash_probe", probe_keys.num_rows() == 0);
     }
     auto const match_count = probe_hash_join_size(*join, probe_keys, _join_type, stream_handle);
     evidence_probe.close();
@@ -417,12 +418,18 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
     return make_row_count_container(static_cast<cudf::size_type>(match_count));
   }
 
+  // cuDF launches no probe kernel for an empty probe side.
   utility::evidence_op_range evidence_probe;
   if (utility::evidence_op_plan_active()) {
-    evidence_probe.open("hash_probe");
+    evidence_probe.open("hash_probe", probe_keys.num_rows() == 0);
   }
   auto [probe_matches, build_matches] =
     probe_hash_join(*join, probe_keys, _join_type, stream_handle, mr);
+  // Opt-in evidence: without matches cuDF skips the retrieve kernel after the count and the sizes
+  // scan. The mark lies inside the open probe range.
+  if (probe_keys.num_rows() > 0 && probe_matches != nullptr && probe_matches->size() == 0) {
+    gqe::utility::evidence_mark("host_count", "hash_join_probe_zero_matches");
+  }
   evidence_probe.close();
   GQE_EXPECTS(probe_matches != nullptr && build_matches != nullptr,
               "hash_join_probe_task::next: cuDF returned null match vectors");

@@ -411,7 +411,10 @@ std::optional<state_container> equality_semi_anti_join_probe_task::next(
   std::unique_ptr<cudf::column> compacted_probe_positions;
   if (build.has_filtered_join()) {
     utility::evidence_op_range evidence_probe;
-    if (utility::evidence_op_plan_active()) { evidence_probe.open("hash_probe"); }
+    // cuDF launches no probe kernel for an empty probe side.
+    if (utility::evidence_op_plan_active()) {
+      evidence_probe.open("hash_probe", input_keys.num_rows() == 0);
+    }
     auto positions = probe_filtered_join(build.join(), input_keys, _join_type, stream_handle, mr);
     evidence_probe.close();
     GQE_EXPECTS(positions != nullptr,

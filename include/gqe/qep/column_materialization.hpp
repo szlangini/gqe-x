@@ -23,6 +23,7 @@
 #include <gqe/utility/evidence.hpp>
 
 #include <cuda/stream>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -349,6 +350,31 @@ enum class evidence_offsets_adjust : std::uint8_t {
  */
 [[nodiscard]] utility::evidence_payload evidence_table_payload(cudf::table_view const& table,
                                                                cuda::stream_ref stream) noexcept;
+
+/**
+ * @brief Copy `table` as `cudf::table(table, stream, mr)` does, column by column, with the
+ * opt-in dispatch mark of each column before its copy.
+ *
+ * The marks follow `plan` (from `evidence_offsets_adjust_plan`):
+ *
+ * - `adjust`: `op_dispatch` `offsets_adjust`, or `offsets_adjust_null_count` for a nullable column,
+ *   because `strings::detail::copy_slice` then also counts the nulls with a kernel.
+ * - `zero_offset`: `op_dispatch` `null_count` for a nullable column, otherwise
+ *   `op_dispatch_outcome` `offsets_adjust:zero_offset`.
+ * - `empty`: `op_dispatch_outcome` `offsets_adjust:skipped_empty`.
+ *
+ * When `plan` does not have one entry per column, for example without evidence, the table is
+ * copied with one `cudf::table` constructor call and no mark.
+ *
+ * @param[in] table Table to be copied.
+ * @param[in] plan Offset adjustment of each column, or empty.
+ * @param[in] stream CUDA stream for the copies.
+ * @param[in] mr Memory resource for the output.
+ */
+[[nodiscard]] cudf::table copy_table_with_evidence(cudf::table_view const& table,
+                                                   std::span<evidence_offsets_adjust const> plan,
+                                                   cuda::stream_ref stream,
+                                                   rmm::device_async_resource_ref mr);
 
 }  // namespace qep
 }  // namespace gqe

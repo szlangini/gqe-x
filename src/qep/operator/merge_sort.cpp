@@ -185,11 +185,16 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
     sorted_chunk_views.push_back(chunk.view());
   }
 
+  // Opt-in evidence: cuDF merges a single table by copying it, so the evidence path copies that
+  // table column by column with each column's string dispatch mark (`copy_table_with_evidence`),
+  // which yields the same table.
   utility::evidence_op_range evidence_merge;
+  std::vector<evidence_offsets_adjust> evidence_adjust;
   if (utility::evidence_op_plan_active()) {
     if (sorted_chunk_views.size() == 1) {
       utility::evidence_op_outcome("merge", "single_chunk");
       auto const payload = evidence_table_payload(sorted_chunk_views.front(), stream);
+      evidence_adjust    = evidence_offsets_adjust_plan(sorted_chunk_views.front(), stream);
       evidence_merge.open_copy(
         utility::evidence_copy_direction::d2d, payload, payload.total() == 0);
     } else {
@@ -198,8 +203,12 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
       evidence_merge.open("merge", empty);
     }
   }
-  auto merged = cudf::merge(
-    sorted_chunk_views, _key_column_indices, _column_orders, _null_precedences, stream, mr);
+  auto merged =
+    sorted_chunk_views.size() == 1 && !evidence_adjust.empty()
+      ? std::make_unique<cudf::table>(
+          copy_table_with_evidence(sorted_chunk_views.front(), evidence_adjust, stream, mr))
+      : cudf::merge(
+          sorted_chunk_views, _key_column_indices, _column_orders, _null_precedences, stream, mr);
   evidence_merge.close();
 
   GQE_LOG_TRACE("Finalize QEP merge-sort: output_rows={}, output_cols={}, chunks={}",

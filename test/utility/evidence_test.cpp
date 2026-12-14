@@ -557,6 +557,94 @@ TEST(EvidenceTest, PartsMemsetAndDispatchMarks)
   EXPECT_EQ(after.lost, before.lost);
 }
 
+// The call sequences of the v7.9 coverage sites (fetch slice and copy, null-mask copy, null fill,
+// empty and zero-match probes, empty join predicate) with the existing protocol strings.
+TEST(EvidenceTest, CoverageSitesUseExistingProtocol)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r2.fetch#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::qep::fetch_task"};
+    evidence_op_inventory(6);
+    {
+      // `cudf::slice` without nullable columns.
+      evidence_op_range slice;
+      slice.open("other:slice", /*skipped=*/true, "view_only");
+    }
+    {
+      // The copy of a nullable string column at character zero, a nullable sliced one, and a
+      // string column without nulls at character zero.
+      evidence_op_range copy;
+      copy.open_copy(evidence_copy_direction::d2d, evidence_payload{.offsets = 8, .chars = 4});
+      evidence_op_dispatch("null_count");
+      evidence_op_dispatch("offsets_adjust_null_count");
+      evidence_op_dispatch_skipped("offsets_adjust", "zero_offset");
+    }
+    {
+      // `cudf::copy_bitmask` of an unsliced host mask.
+      evidence_op_range mask;
+      mask.open_copy(evidence_copy_direction::h2d, evidence_payload{.validity = 64});
+    }
+    {
+      // A null fixed-width reduce result.
+      evidence_op_range fill;
+      fill.open_memset(64);
+    }
+    {
+      // An empty probe side.
+      evidence_op_range probe;
+      probe.open("hash_probe", /*skipped=*/true);
+    }
+    {
+      // A probe without matches, and a join predicate without candidates.
+      evidence_op_range probe;
+      probe.open("hash_probe");
+      evidence_mark("host_count", "hash_join_probe_zero_matches");
+      evidence_mark("join_pred_outcome",
+                    evidence_current_task_label(),
+                    "filter_join_indices_sources",
+                    "skipped_empty");
+    }
+  }
+  auto const after = evidence_counter_snapshot();
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_task:r2.fetch#0:next:gqe::qep::fetch_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r2.fetch#0:6"},
+      {detail::evidence_event::mark, "gqe_evidence:op_outcome:r2.fetch#0:0:other:slice:view_only"},
+      {detail::evidence_event::range_open,
+       "gqe_op:r2.fetch#0:1:copy:dir=d2d:bytes=12:part=offsets+chars"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r2.fetch#0:1:offsets:bytes=8"},
+      {detail::evidence_event::mark, "gqe_evidence:op_part:r2.fetch#0:1:chars:bytes=4"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatch:r2.fetch#0:1:0:null_count"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_dispatch:r2.fetch#0:1:1:offsets_adjust_null_count"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_dispatch_outcome:r2.fetch#0:1:2:offsets_adjust:zero_offset"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatches:r2.fetch#0:1:3"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open,
+       "gqe_op:r2.fetch#0:2:copy:dir=h2d:bytes=64:part=validity"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_op:r2.fetch#0:3:memset:bytes=64"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_outcome:r2.fetch#0:4:hash_probe:skipped_empty"},
+      {detail::evidence_event::range_open, "gqe_op:r2.fetch#0:5:hash_probe"},
+      {detail::evidence_event::mark, "gqe_evidence:host_count:hash_join_probe_zero_matches"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:join_pred_outcome:r2.fetch#0:filter_join_indices_sources:skipped_empty"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
 TEST(EvidenceTest, ExpressionDispatchScopeCountsDispatches)
 {
   sink_guard const guard;

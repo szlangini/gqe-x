@@ -47,6 +47,7 @@
 #include <cudf_test/default_stream.hpp>
 
 #include <cuda/__barrier/barrier_arrive_tx.h>
+#include <cuda_runtime_api.h>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_stream.hpp>
@@ -2274,6 +2275,62 @@ void contiguous_output_column_builder<T>::submit_materialization_requests(
   }
 }
 
+namespace {
+
+/**
+ * @brief Opt-in evidence: the copy direction of a device copy from `source`.
+ *
+ * Mirrors `copy_batch::classify_locations` for one pointer. Returns no value for managed or
+ * unqueryable memory and while an engine error is pending.
+ */
+[[nodiscard]] std::optional<utility::evidence_copy_direction> evidence_source_direction(
+  void const* source) noexcept
+{
+  if (cudaPeekAtLastError() != cudaSuccess) { return std::nullopt; }
+  cudaPointerAttributes attributes{};
+  if (cudaPointerGetAttributes(&attributes, source) != cudaSuccess) {
+    // Clear the error this query raised. No engine error was pending before the query.
+    static_cast<void>(cudaGetLastError());
+    return std::nullopt;
+  }
+  switch (attributes.type) {
+    case cudaMemoryTypeUnregistered:
+    case cudaMemoryTypeHost: return utility::evidence_copy_direction::h2d;
+    case cudaMemoryTypeDevice: return utility::evidence_copy_direction::d2d;
+    default: return std::nullopt;
+  }
+}
+
+/**
+ * @brief Opt-in evidence: open the site of `cudf::copy_bitmask(view)` for one partition's mask.
+ *
+ * `cudf::copy_bitmask` launches no kernel for a view without a mask and copies the padded mask
+ * with one memcpy when the offset is zero. Only a nonzero offset launches the copy kernel.
+ */
+void evidence_open_copy_bitmask(utility::evidence_op_range& range,
+                                cudf::column_view const& view) noexcept
+{
+  if (!view.nullable()) {
+    range.open("other:copy_bitmask", true);
+    return;
+  }
+  if (view.offset() != 0) {
+    range.open("other:copy_bitmask", view.size() == 0);
+    return;
+  }
+  auto const direction = evidence_source_direction(view.null_mask());
+  if (!direction.has_value()) {
+    utility::evidence_record_loss();
+    range.open("other:copy_bitmask", view.size() == 0);
+    return;
+  }
+  utility::evidence_payload payload;
+  payload.validity = cudf::bitmask_allocation_size_bytes(view.size());
+  range.open_copy(*direction, payload, view.size() == 0);
+}
+
+}  // namespace
+
 template <typename T>
 std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_column(
   cuda::stream_ref concatenation_stream, rmm::device_async_resource_ref mr)
@@ -2310,8 +2367,11 @@ std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_col
   // single partition's mask one `other:copy_bitmask` site.
   utility::evidence_op_range evidence_masks;
   if (utility::evidence_op_plan_active()) {
-    evidence_masks.open(sliced_views.size() > 1 ? "concatenate" : "other:copy_bitmask",
-                        _num_rows == 0);
+    if (sliced_views.size() > 1) {
+      evidence_masks.open("concatenate", _num_rows == 0);
+    } else {
+      evidence_open_copy_bitmask(evidence_masks, sliced_views.front());
+    }
   }
   rmm::device_buffer null_mask =
     sliced_views.size() == 1 ? cudf::copy_bitmask(sliced_views.front(), concatenation_stream, mr)

@@ -30,10 +30,12 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -135,6 +137,29 @@ std::unique_ptr<cudf::reduce_aggregation> make_reduce_aggregation(cudf::aggregat
       throw std::runtime_error(std::format(
         "reduce_aggregate_task: unsupported reduce aggregation kind {}", static_cast<int>(kind)));
   }
+}
+
+/**
+ * @brief Opt-in evidence: open the site of `cudf::make_column_from_scalar(scalar, 1)`.
+ *
+ * A null fixed-width scalar makes an all-null column, whose null mask cuDF sets with one memset of
+ * the padded mask and no kernel. Any other scalar is filled by a kernel (`other:fill`). The
+ * validity check reads the scalar on the stream, so it runs only with evidence enabled.
+ */
+template <typename Stream>
+void evidence_open_fill(gqe::utility::evidence_op_range& range,
+                        cudf::scalar const& scalar,
+                        Stream stream) noexcept
+{
+  try {
+    if (cudf::is_fixed_width(scalar.type()) && !scalar.is_valid(stream)) {
+      range.open_memset(cudf::bitmask_allocation_size_bytes(1));
+      return;
+    }
+  } catch (...) {
+    gqe::utility::evidence_record_loss();
+  }
+  range.open("other:fill");
 }
 
 /** @brief Opt-in evidence: the name of a reduction kind in `op_inventory_detail` marks. */
@@ -347,7 +372,9 @@ void reduce_aggregate_task::next(state_container_view inputs,
       values_table.column(materialized_index), *reduce_op, _output_data_types[i], stream, mr);
     evidence_reduce.close();
     gqe::utility::evidence_op_range evidence_fill;
-    if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
+    if (gqe::utility::evidence_op_plan_active()) {
+      evidence_open_fill(evidence_fill, *scalar, stream);
+    }
     chunk_partials[i] = cudf::make_column_from_scalar(*scalar, 1, stream, mr);
     evidence_fill.close();
   }
@@ -479,8 +506,11 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
           make_count_zero(_output_data_types[i]));
         result_columns.push_back(std::move(column));
       } else {
+        // An all-null column sets its null mask with one memset and launches no kernel.
         gqe::utility::evidence_op_range evidence_fill;
-        if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
+        if (gqe::utility::evidence_op_plan_active()) {
+          evidence_fill.open_memset(cudf::bitmask_allocation_size_bytes(1));
+        }
         result_columns.push_back(cudf::make_fixed_width_column(
           _output_data_types[i], 1, cudf::mask_state::ALL_NULL, stream, mr));
         evidence_fill.close();
@@ -510,7 +540,9 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     auto scalar = cudf::reduce(concatenated->view(), *reduce_op, _output_data_types[i], stream, mr);
     evidence_reduce.close();
     gqe::utility::evidence_op_range evidence_fill;
-    if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
+    if (gqe::utility::evidence_op_plan_active()) {
+      evidence_open_fill(evidence_fill, *scalar, stream);
+    }
     result_columns.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
     evidence_fill.close();
   }

@@ -23,6 +23,7 @@
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -50,12 +51,20 @@ state_container materialize_selective_join_output(state_container_view inputs,
                                                   rmm::device_async_resource_ref mr)
 {
   validate_threshold(threshold);
-  if (try_row_count(inputs).has_value()) { return make_mutable_state_copy(inputs); }
+  // Opt-in evidence: one gather site per gather source of the selected columns, or none with the
+  // reason.
+  if (try_row_count(inputs).has_value()) {
+    utility::evidence_op_inventory(0, "count_only_input");
+    return make_mutable_state_copy(inputs);
+  }
   auto const logical = logical_table_view::try_from(inputs);
   GQE_EXPECTS(logical.has_value() && !logical->valid_mask().has_value(),
               "materialize_selective_join_output: input must be an unmasked logical relation");
   auto result = make_mutable_state_copy(inputs);
-  if (threshold == 0.0) { return result; }
+  if (threshold == 0.0) {
+    utility::evidence_op_inventory(0, "no_selective_column");
+    return result;
+  }
 
   std::vector<cudf::size_type> gathered_columns;
   for (cudf::size_type index = 0; index < logical->num_columns(); ++index) {
@@ -69,7 +78,14 @@ state_container materialize_selective_join_output(state_container_view inputs,
       gathered_columns.push_back(index);
     }
   }
-  if (gathered_columns.empty()) { return result; }
+  if (gathered_columns.empty()) {
+    utility::evidence_op_inventory(0, "no_selective_column");
+    return result;
+  }
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical, gathered_columns, /*compacted=*/false));
+  }
 
   // `materialize_columns` groups the requests by gather source and orders the release of source
   // storage after its reads, including when the caller releases `inputs` immediately.

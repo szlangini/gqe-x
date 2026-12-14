@@ -33,6 +33,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <cstddef>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -505,6 +506,51 @@ std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(cudf::table_vi
     utility::evidence_record_loss();
     return {};
   }
+}
+
+namespace {
+
+/** @brief Opt-in evidence: the dispatch mark of copying one column with offset plan `adjust`. */
+void evidence_copy_dispatch(evidence_offsets_adjust adjust,
+                            cudf::column_view const& column) noexcept
+{
+  // A nullable string column also has its nulls counted by a kernel after the offsets.
+  bool const counts_nulls = column.nullable();
+  switch (adjust) {
+    case evidence_offsets_adjust::adjust:
+      utility::evidence_op_dispatch(counts_nulls ? "offsets_adjust_null_count" : "offsets_adjust");
+      break;
+    case evidence_offsets_adjust::zero_offset:
+      if (counts_nulls) {
+        utility::evidence_op_dispatch("null_count");
+      } else {
+        utility::evidence_op_dispatch_skipped("offsets_adjust", "zero_offset");
+      }
+      break;
+    case evidence_offsets_adjust::empty:
+      utility::evidence_op_dispatch_skipped("offsets_adjust", "skipped_empty");
+      break;
+    case evidence_offsets_adjust::none: break;
+  }
+}
+
+}  // namespace
+
+cudf::table copy_table_with_evidence(cudf::table_view const& table,
+                                     std::span<evidence_offsets_adjust const> plan,
+                                     cuda::stream_ref stream,
+                                     rmm::device_async_resource_ref mr)
+{
+  if (plan.size() != static_cast<std::size_t>(table.num_columns()) || table.num_columns() == 0) {
+    return cudf::table{table, stream, mr};
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.reserve(plan.size());
+  for (cudf::size_type i = 0; i < table.num_columns(); ++i) {
+    evidence_copy_dispatch(plan[static_cast<std::size_t>(i)], table.column(i));
+    columns.push_back(std::make_unique<cudf::column>(table.column(i), stream, mr));
+  }
+  return cudf::table{std::move(columns), table.num_rows()};
 }
 
 utility::evidence_payload evidence_table_payload(cudf::table_view const& table,

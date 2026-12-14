@@ -427,6 +427,13 @@ state_container filter_join_indices_task::filter_with_source_positions(
   // Opt-in evidence: the range spans predicate construction and the predicate-evaluating filter.
   gqe::utility::evidence_range evidence_predicate{
     "gqe_join_pred", gqe::utility::evidence_current_task_label(), "filter_join_indices_sources"};
+  if (left_positions->column().size() == 0) {
+    // Opt-in evidence: without candidate pairs cuDF evaluates no predicate row.
+    gqe::utility::evidence_mark("join_pred_outcome",
+                                gqe::utility::evidence_current_task_label(),
+                                "filter_join_indices_sources",
+                                "skipped_empty");
+  }
   auto const predicate = gqe::detail::make_join_predicate(
     *_residual, _left_column_count, left_input, right_input, stream, mr);
   auto [filtered_left, filtered_right] = cudf::filter_join_indices(
