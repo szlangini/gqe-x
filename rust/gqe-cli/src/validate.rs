@@ -72,13 +72,24 @@ const ORDER_INSENSITIVE: [&str; 3] = ["min", "max", "count"];
 pub enum Pass {
     /// Before type coercion: every cast is written in the query.
     Written,
-    /// After type coercion: casts may be DataFusion's.
+    /// After type coercion and before optimization: casts may be DataFusion's, and each
+    /// comparison coercion is still next to its comparison.
     Coerced,
+    /// The optimized plan that is serialized. The optimizer can move a comparison coercion away
+    /// from its comparison (into the projection of a decorrelated subquery, for example), so its
+    /// shape is accepted here: the [`Pass::Written`] check rejected every such cast written in the
+    /// query, and the [`Pass::Coerced`] check every coercion outside an accepted comparison.
+    Optimized,
 }
 
 /// Returns an error for the first expression of `plan` (including subqueries) that GQE would
 /// execute with different semantics.
 pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
+    let allowed_casts = if pass == Pass::Coerced {
+        comparison_casts(plan)
+    } else {
+        HashSet::new()
+    };
     plan.apply_with_subqueries(|node| {
         // Aggregate arguments refer to the input schema.
         let inputs = node.inputs();
@@ -86,20 +97,11 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
             [input] => (input.schema(), Some(*input)),
             _ => (node.schema(), None),
         };
-        // The plan whose output the expressions of `node` reference, to trace their columns. A
-        // join's expressions reference its own output (left and right columns).
-        let traced = match node {
-            LogicalPlan::Join(_) => Some(node),
-            _ => input,
-        };
         let context = Context {
             schema,
-            input: if pass == Pass::Coerced { input } else { None },
-            allowed_casts: if pass == Pass::Coerced {
-                comparison_casts(node, schema, traced)
-            } else {
-                HashSet::new()
-            },
+            input: if pass == Pass::Written { None } else { input },
+            pass,
+            allowed_casts: &allowed_casts,
         };
         node.apply_expressions(|expr| {
             expr.apply(|e| {
@@ -109,7 +111,7 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
         })?;
         // Before type coercion an expression may not have a type yet, so values are traced only in
         // the coerced plan.
-        if let (Pass::Coerced, LogicalPlan::Aggregate(aggregate)) = (pass, node) {
+        if let (Pass::Coerced | Pass::Optimized, LogicalPlan::Aggregate(aggregate)) = (pass, node) {
             for key in &aggregate.group_expr {
                 let keys = match key {
                     Expr::GroupingSet(set) => set.distinct_expr(),
@@ -129,10 +131,11 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
 struct Context<'a> {
     /// The schema that the expression references.
     schema: &'a DFSchema,
-    /// The single input of the node, in the coerced plan only.
+    /// The single input of the node, in the coerced plans only.
     input: Option<&'a LogicalPlan>,
-    /// The DOUBLE-to-DECIMAL casts that [`comparison_casts`] accepts.
-    allowed_casts: HashSet<*const Expr>,
+    pass: Pass,
+    /// The DOUBLE-to-DECIMAL casts that [`comparison_casts`] accepts, in [`Pass::Coerced`].
+    allowed_casts: &'a HashSet<*const Expr>,
 }
 
 fn check_expr(expr: &Expr, context: &Context) -> Result<()> {
@@ -220,9 +223,11 @@ fn check_decimal_cast(
         };
         match &from {
             DataType::Null => true,
-            DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                context.allowed_casts.contains(&(cast as *const Expr))
-            }
+            DataType::Float16 | DataType::Float32 | DataType::Float64 => match context.pass {
+                Pass::Written => false,
+                Pass::Coerced => context.allowed_casts.contains(&(cast as *const Expr)),
+                Pass::Optimized => is_comparison_coercion(to),
+            },
             DataType::Decimal32(p, s)
             | DataType::Decimal64(p, s)
             | DataType::Decimal128(p, s)
@@ -333,63 +338,193 @@ const FLOAT_COMPARISON_SCALE: i8 = 15;
 /// The precisions of DataFusion's DOUBLE-to-DECIMAL comparison coercion.
 const FLOAT_COMPARISON_PRECISIONS: [u8; 2] = [30, 38];
 
-/// The DOUBLE-to-DECIMAL casts among the expressions of `node` that GQE executes as SQL does.
+/// Whether `to` is the target of DataFusion's DOUBLE-to-DECIMAL comparison coercion.
+fn is_comparison_coercion(to: &DataType) -> bool {
+    matches!(to, DataType::Decimal128(p, s)
+        if *s == FLOAT_COMPARISON_SCALE && FLOAT_COMPARISON_PRECISIONS.contains(p))
+}
+
+/// The DOUBLE-to-DECIMAL casts in `plan` (including subqueries) that GQE executes as DuckDB does.
 ///
 /// DataFusion compares a DECIMAL with a DOUBLE by casting the DOUBLE to DECIMAL(30 or 38, 15).
-/// DuckDB compares both as DOUBLE, and so does GQE, which holds DECIMAL as FLOAT64, provided the
-/// other operand has the same FLOAT64 value in GQE as in SQL: a literal, a DOUBLE, or a DECIMAL
-/// value that [`check_physical_domain`] accepts (a stored column of at most 15 digits, but not for
-/// example a `SUM`, which GQE computes in FLOAT64). Such a cast is accepted only as a direct
-/// operand of a comparison or `BETWEEN`.
-fn comparison_casts(
-    node: &LogicalPlan,
-    schema: &DFSchema,
-    traced: Option<&LogicalPlan>,
-) -> HashSet<*const Expr> {
+/// DuckDB compares both as DOUBLE (`CAST(sum(d) AS DOUBLE) > avg(d) * 1.2`), and so does GQE,
+/// which holds DECIMAL as FLOAT64. The cast must be a direct operand of a comparison or
+/// `BETWEEN`, or the output of a scalar subquery that is one, and one of these must hold:
+///
+/// - The other operand has the same FLOAT64 value in GQE as in SQL: a literal, a DOUBLE, or a
+///   DECIMAL value that [`check_physical_domain`] accepts (a stored column of at most 15 digits).
+/// - The DOUBLE is computed from an `AVG` (`avg(total) * 1.2`), whose DOUBLE value DuckDB itself
+///   rounds. The other operand may then be a computed DECIMAL such as a `SUM`, which DuckDB
+///   compares as a DOUBLE.
+///
+/// A DOUBLE from an exact value, such as `CAST(v AS DOUBLE) / 10` against `SUM(d)`, can equal
+/// the exact DECIMAL while GQE's FLOAT64 sum differs from it, and is rejected.
+fn comparison_casts(plan: &LogicalPlan) -> HashSet<*const Expr> {
     let mut allowed = HashSet::new();
-    let mut consider = |cast: &Expr, other: &Expr| {
-        let Expr::Cast(c) = cast else { return };
-        let DataType::Decimal128(p, s) = c.data_type else { return };
-        if s != FLOAT_COMPARISON_SCALE || !FLOAT_COMPARISON_PRECISIONS.contains(&p) {
-            return;
-        }
-        let Ok(from) = c.expr.get_type(schema) else { return };
-        if matches!(from, DataType::Float16 | DataType::Float32 | DataType::Float64)
-            && is_exact_operand(other, schema, traced)
-        {
-            allowed.insert(cast as *const Expr);
-        }
-    };
-    // The expressions of `node` itself, so that the accepted casts are found by address.
-    let _ = node.apply_expressions(|expr| {
-        expr.apply(|e| {
-            match e {
-                Expr::BinaryExpr(b)
-                    if matches!(
-                        b.op,
-                        Operator::Eq
-                            | Operator::NotEq
-                            | Operator::Lt
-                            | Operator::LtEq
-                            | Operator::Gt
-                            | Operator::GtEq
-                            | Operator::IsDistinctFrom
-                            | Operator::IsNotDistinctFrom
-                    ) =>
-                {
-                    consider(&b.left, &b.right);
-                    consider(&b.right, &b.left);
-                }
-                Expr::Between(b) => {
-                    consider(&b.low, &b.expr);
-                    consider(&b.high, &b.expr);
-                }
-                _ => {}
+    let _ = plan.apply_with_subqueries(|node| {
+        let inputs = node.inputs();
+        let (schema, input): (&DFSchema, Option<&LogicalPlan>) = match inputs.as_slice() {
+            [input] => (input.schema(), Some(*input)),
+            _ => (node.schema(), None),
+        };
+        // The plan whose output the expressions of `node` reference, to trace their columns. A
+        // join's expressions reference its own output (left and right columns).
+        let traced = match node {
+            LogicalPlan::Join(_) => Some(node),
+            _ => input,
+        };
+        let mut consider = |operand: &Expr, other: &Expr| {
+            if let Some(cast) = accepted_cast(operand, other, schema, traced) {
+                allowed.insert(cast as *const Expr);
             }
-            Ok(TreeNodeRecursion::Continue)
+        };
+        // The expressions of `node` itself, so that the accepted casts are found by address.
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                match e {
+                    Expr::BinaryExpr(b)
+                        if matches!(
+                            b.op,
+                            Operator::Eq
+                                | Operator::NotEq
+                                | Operator::Lt
+                                | Operator::LtEq
+                                | Operator::Gt
+                                | Operator::GtEq
+                                | Operator::IsDistinctFrom
+                                | Operator::IsNotDistinctFrom
+                        ) =>
+                    {
+                        consider(&b.left, &b.right);
+                        consider(&b.right, &b.left);
+                    }
+                    Expr::Between(b) => {
+                        consider(&b.low, &b.expr);
+                        consider(&b.high, &b.expr);
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
         })
     });
     allowed
+}
+
+/// The comparison coercion of `operand` that [`comparison_casts`] accepts against `other`: the
+/// operand itself, or the output of a scalar subquery operand.
+fn accepted_cast<'a>(
+    operand: &'a Expr,
+    other: &Expr,
+    schema: &DFSchema,
+    traced: Option<&LogicalPlan>,
+) -> Option<&'a Expr> {
+    let operand = strip_alias(operand);
+    let (cast, schema, plan): (&Expr, &DFSchema, Option<&LogicalPlan>) = match operand {
+        Expr::Cast(_) => (operand, schema, traced),
+        // DataFusion coerces a scalar subquery by casting its single output.
+        Expr::ScalarSubquery(subquery) => match subquery.subquery.as_ref() {
+            LogicalPlan::Projection(p) if p.expr.len() == 1 => {
+                (strip_alias(&p.expr[0]), p.input.schema().as_ref(), Some(p.input.as_ref()))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Expr::Cast(c) = cast else { return None };
+    if !is_comparison_coercion(&c.data_type) {
+        return None;
+    }
+    let Ok(from) = c.expr.get_type(schema) else { return None };
+    if !matches!(from, DataType::Float16 | DataType::Float32 | DataType::Float64) {
+        return None;
+    }
+    let mut budget = MAX_AVG_TRACE;
+    // The other operand references the schema of the comparison, not of the subquery.
+    let other_schema = match operand {
+        Expr::ScalarSubquery(_) => None,
+        _ => Some(schema),
+    };
+    let exact_other = match other_schema {
+        Some(schema) => is_exact_operand(other, schema, traced),
+        None => false,
+    };
+    (exact_other || derives_from_avg(&c.expr, plan, &mut budget)).then_some(cast)
+}
+
+fn strip_alias(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Alias(alias) => strip_alias(&alias.expr),
+        _ => expr,
+    }
+}
+
+/// The most plan columns that [`derives_from_avg`] visits for one expression.
+const MAX_AVG_TRACE: usize = 10_000;
+
+/// Whether `expr` (over the output of `plan`) is computed from an `AVG` aggregate or window value,
+/// through columns, subqueries and arithmetic.
+fn derives_from_avg(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> bool {
+    expr.exists(|e| {
+        Ok(match e {
+            Expr::AggregateFunction(f) => f.func.name() == "avg",
+            Expr::WindowFunction(f) => f.fun.name() == "avg",
+            Expr::ScalarSubquery(subquery) => column_from_avg(&subquery.subquery, 0, budget),
+            Expr::Column(column) => plan.is_some_and(|plan| {
+                plan.schema()
+                    .index_of_column(column)
+                    .is_ok_and(|index| column_from_avg(plan, index, budget))
+            }),
+            _ => false,
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Whether output column `index` of `plan` is computed from an `AVG`.
+fn column_from_avg(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
+    use datafusion::logical_expr::Distinct;
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match plan {
+        LogicalPlan::Projection(p) => derives_from_avg(&p.expr[index], Some(&p.input), budget),
+        LogicalPlan::Aggregate(a) => {
+            let groups = a.group_expr.len();
+            let expr = if index < groups {
+                &a.group_expr[index]
+            } else {
+                &a.aggr_expr[index - groups]
+            };
+            derives_from_avg(expr, Some(&a.input), budget)
+        }
+        LogicalPlan::Window(w) => {
+            let inputs = w.input.schema().fields().len();
+            if index < inputs {
+                column_from_avg(&w.input, index, budget)
+            } else {
+                derives_from_avg(&w.window_expr[index - inputs], Some(&w.input), budget)
+            }
+        }
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Distinct(Distinct::All(_)) => column_from_avg(plan.inputs()[0], index, budget),
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            if index < left {
+                column_from_avg(&j.left, index, budget)
+            } else if j.schema.fields().len() == left + j.right.schema().fields().len() {
+                column_from_avg(&j.right, index - left, budget)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Whether `operand` has the same FLOAT64 value in GQE as in SQL. Widening DECIMAL casts, which
@@ -468,9 +603,14 @@ impl RejectUnsupportedModifiers {
         Self { pass: Pass::Written }
     }
 
-    /// The check of the coerced plan, for the end of the analyzer and of the optimizer.
+    /// The check of the coerced plan, for the end of the analyzer.
     pub fn coerced() -> Self {
         Self { pass: Pass::Coerced }
+    }
+
+    /// The check of the optimized plan, for the end of the optimizer.
+    pub fn optimized() -> Self {
+        Self { pass: Pass::Optimized }
     }
 }
 
@@ -483,7 +623,7 @@ impl AnalyzerRule for RejectUnsupportedModifiers {
     fn name(&self) -> &str {
         match self.pass {
             Pass::Written => "gqe_reject_unsupported_modifiers_written",
-            Pass::Coerced => "gqe_reject_unsupported_modifiers",
+            Pass::Coerced | Pass::Optimized => "gqe_reject_unsupported_modifiers",
         }
     }
 }

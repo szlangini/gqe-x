@@ -978,7 +978,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 32] = [
+    const REJECTED: [(&str, &str); 33] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1045,6 +1045,13 @@ mod tests {
         // exactly, GQE in FLOAT64.
         (
             "SELECT k1 FROM t GROUP BY k1 HAVING sum(d) > CAST(max(v) AS DOUBLE) / 10",
+            "GQE does not support a cast from Float64 to Decimal128(",
+        ),
+        // r5: the near miss of `avg_comparisons_are_accepted`. The DOUBLE is an exact value,
+        // not an AVG, and the SUM is computed in FLOAT64.
+        (
+            "WITH r AS (SELECT k1, k2, sum(d) AS total, max(v) AS m FROM t GROUP BY k1, k2) \
+             SELECT k1, k2 FROM r WHERE total > CAST(m AS DOUBLE) / 10 ORDER BY k1, k2",
             "GQE does not support a cast from Float64 to Decimal128(",
         ),
         // r4 B2: DuckDB rounds the literal to 1.01; DataFusion folds it to 1.00.
@@ -1171,6 +1178,43 @@ mod tests {
                 if let Err(e) = async { ctx_plan(&gqe, sql).await }.await {
                     panic!("{sql}: {e}");
                 }
+            }
+        });
+    }
+
+    /// r5: DECIMAL values compared with a DOUBLE computed from an AVG, the shapes of Prod-DS
+    /// query_37 and query_75 (a SUM against a correlated `avg(...) * 1.2`), query_44 (a column
+    /// against a correlated `1.3 * avg(...)`) and query_71 (a SUM against `0.1 * ave`). DuckDB
+    /// 1.5.6 types the AVG side DOUBLE and compares `CAST(sum AS DOUBLE)` with it, as GQE does in
+    /// FLOAT64. The results are DuckDB 1.5.6's over the same rows.
+    #[test]
+    fn avg_comparisons_are_accepted() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let cases: [(&str, &[&str]); 3] = [
+                (
+                    "WITH r AS (SELECT k1, k2, sum(d) AS total FROM t GROUP BY k1, k2) \
+                     SELECT k1, k2, total FROM r AS r1 WHERE total > \
+                     (SELECT avg(total) * 1.1 FROM r AS r2 WHERE r1.k1 = r2.k1) ORDER BY k1, k2",
+                    &["1|a|4.45"],
+                ),
+                (
+                    "SELECT count(*) FROM t WHERE d > \
+                     (SELECT 1.3 * avg(d) FROM t AS u WHERE u.k1 = t.k1)",
+                    &["1"],
+                ),
+                (
+                    "SELECT sc.k1, sc.k2, sc.revenue FROM (SELECT k1, avg(revenue) AS ave FROM \
+                     (SELECT k1, k2, sum(d) AS revenue FROM t GROUP BY k1, k2) GROUP BY k1) AS sb, \
+                     (SELECT k1, k2, sum(d) AS revenue FROM t GROUP BY k1, k2) AS sc \
+                     WHERE sb.k1 = sc.k1 AND sc.revenue <= 0.9 * sb.ave ORDER BY sc.k1, sc.k2",
+                    &["1|NULL|3.00"],
+                ),
+            ];
+            for (sql, expected) in cases {
+                assert!(substrait(&gqe, sql).await.contains("Decimal"), "{sql}");
+                assert_eq!(rows(&gqe, sql).await, expected, "{sql}");
             }
         });
     }
