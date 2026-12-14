@@ -1002,7 +1002,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 41] = [
+    const REJECTED: [(&str, &str); 50] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1210,34 +1210,71 @@ mod tests {
             "SELECT k1 FROM t GROUP BY k1 HAVING avg(d) * 2 > 0.1 + 0.2",
             "GQE does not support a cast from Float64",
         ),
+        // r6: DuckDB 1.5.6 returns 99999999999999900; DataFusion's DOUBLE literal is
+        // 99999999999999904, which has 15 significant digits in its shortest form.
+        (
+            "SELECT k1, any_value(CAST(CAST(99999999999999900.0 AS DECIMAL(17, 0)) AS BIGINT)) \
+             FROM t GROUP BY k1",
+            "GQE does not support a cast from Float64 to Decimal128(17, 0)",
+        ),
+        // r6: DuckDB 1.5.6 returns no row for d = 0.25, 0.25 and v = 1, 1 (the CASE is DECIMAL);
+        // the explicit DOUBLE cast does not make it an accepted shape.
+        (
+            "SELECT k1, any_value(v) FROM t GROUP BY k1 HAVING sum(d) > \
+             avg(v) * CAST(CASE WHEN avg(v) > 0 THEN 0.7 - 0.2 ELSE 0.6 END AS DOUBLE)",
+            "GQE does not support a cast from Float64",
+        ),
+        // r6: DuckDB 1.5.6 returns 1 for d = 0.25; DataFusion folds the projected constant.
+        (
+            "SELECT any_value(v) FROM (SELECT d, v, CAST(0.25 + 1e-16 AS DOUBLE) AS a FROM t) \
+             AS u WHERE d < a",
+            "GQE does not support a cast from Float64",
+        ),
+        // r6: a projected constant in a comparison without a DECIMAL coercion.
+        (
+            "SELECT count(*) FROM (SELECT v, 0.1 + 0.2 AS a FROM t) AS u \
+             WHERE CAST(v AS DOUBLE) / 10 > a",
+            "GQE does not support a comparison with the constant",
+        ),
+        // r6: only the AVG shapes are accepted against a DECIMAL, not other DOUBLEs.
+        (
+            "SELECT count(*) FROM t WHERE d > CAST(v AS DOUBLE) * CAST(0.5 AS DOUBLE)",
+            "GQE does not support a cast from Float64",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE d > (SELECT max(CAST(v AS DOUBLE)) / 10 FROM t)",
+            "GQE does not support a cast from Float64",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE d BETWEEN CAST(v AS DOUBLE) AND CAST(v AS DOUBLE) * 2",
+            "GQE does not support a cast from Float64",
+        ),
+        (
+            "SELECT k1 FROM t GROUP BY k1 HAVING sum(d) > avg(v) / 10",
+            "GQE does not support a cast from Float64",
+        ),
+        (
+            "SELECT k1 FROM t GROUP BY k1 HAVING sum(d) * 2 > avg(v) * 1.2",
+            "GQE does not support a cast from Float64",
+        ),
     ];
 
-    /// DataFusion compares DECIMAL with DOUBLE by casting both to DECIMAL(30, 15). That cast does
-    /// not round visibly and is accepted, unlike a cast to a small scale.
+    /// r6: DOUBLE constants that DuckDB computes in DOUBLE too, the shape of Prod-DS query_14,
+    /// are planned when compared without a DECIMAL coercion.
     #[test]
-    fn decimal_comparison_coercions_are_accepted() {
+    fn double_constants_are_accepted() {
         let gqe = context(true);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            // DuckDB 1.5.6 returns 3 and 7.
-            for (sql, expected) in [
-                (
-                    "SELECT count(*) FROM t WHERE d > CAST(v AS DOUBLE) * CAST(0.5 AS DOUBLE)",
-                    "3",
-                ),
-                (
-                    "SELECT count(*) FROM t WHERE d > (SELECT max(CAST(v AS DOUBLE)) / 10 FROM t)",
-                    "7",
-                ),
-            ] {
-                assert!(substrait(&gqe, sql).await.contains("Decimal"), "{sql}");
-                assert_eq!(rows(&gqe, sql).await, [expected], "{sql}");
-            }
+            let sql = "SELECT count(*) FROM t WHERE CAST(x AS DOUBLE) / CAST(v AS DOUBLE) \
+                       BETWEEN CAST(4.0 AS DOUBLE) / CAST(1.0 AS DOUBLE) \
+                       AND CAST(9.0 AS DOUBLE) / CAST(2.0 AS DOUBLE)";
+            // DuckDB 1.5.6 returns 2 (x / v = 4.0 and 4.44...).
+            assert_eq!(rows(&gqe, sql).await, ["2"]);
         });
     }
 
-    /// Casts to DECIMAL that need no rounding and cannot overflow, and the comparison coercion
-    /// against a stored DECIMAL, are planned.
+    /// Casts to DECIMAL that need no rounding and cannot overflow are planned.
     #[test]
     fn exact_decimal_casts_are_accepted() {
         let gqe = context(true);
@@ -1246,8 +1283,6 @@ mod tests {
             for sql in [
                 "SELECT k1, any_value(CAST(1.5 AS DECIMAL(15, 2))) FROM t GROUP BY k1",
                 "SELECT count(*) FROM t WHERE d < 1.25",
-                "SELECT count(*) FROM t WHERE d BETWEEN CAST(v AS DOUBLE) AND \
-                 CAST(v AS DOUBLE) * 2",
                 "SELECT CAST(x AS DECIMAL(12, 2)), CAST(d AS DECIMAL(9, 3)) FROM t",
                 "SELECT k1, sum(d) FROM t GROUP BY k1 HAVING sum(d) > 2",
             ] {
@@ -1305,13 +1340,16 @@ mod tests {
             "SELECT count(*) FROM t WHERE d < 0.25000000000000001",
             "SELECT CAST(9007199254740993.0 AS DECIMAL(19, 0))",
             "SELECT 1.0000000000000002e0",
+            "SELECT 99999999999999900.0",
+            "SELECT 1e16",
+            "SELECT 1.5e300",
             "SELECT -1234567890.1234567",
         ] {
             let error = check_sql_literals(sql).unwrap_err().to_string();
             assert!(error.contains("GQE does not support the numeric literal"), "{sql}: {error}");
         }
         for sql in [
-            "SELECT 0.1 + 0.2, 1e-16, 1.5e300, -0.5, 123456789012345.0",
+            "SELECT 0.1 + 0.2, 1e-16, 1.5e15, -0.5, 123456789012345.0",
             "SELECT 9007199254740993, 18446744073709551615",
             "SELECT 1.10 FROM t WHERE d < 0.250000000000000000",
         ] {

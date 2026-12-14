@@ -218,20 +218,20 @@ INSTANTIATE_TEST_SUITE_P(
           std::make_shared<gqe::literal_expression<double>>(1.0)))),
       .expected = ac::call("invert",
                            {ac::call("invert", {ac::call("less", {min_ref(), lit_dbl(1.0)})})})},
-    // The child of substr is transformed. Testing this by using the substr expression inside a
-    // comparison. substr(column) < value → substr(MIN) < value
+    // The child of a prefix substr is transformed. Testing this by using the substr expression
+    // inside a comparison. substr(column) < value → substr(MIN) < value
     // gqe::substr_expression(input, start, length) uses start + length semantics,
     // while arrow::compute::SliceOptions(start, stop) uses start + stop (exclusive).
-    // The transformer converts: substr(col, 2, 3) → utf8_slice_codeunits(MIN, {start=2, stop=5})
+    // The transformer converts: substr(col, 0, 3) → utf8_slice_codeunits(MIN, {start=0, stop=3})
     test_parameters{.name  = "substr",
                     .input = std::make_shared<gqe::less_expression>(
                       std::make_shared<gqe::substr_expression>(
-                        std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 2, 3),
+                        std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 0, 3),
                       std::make_shared<gqe::literal_expression<std::string>>("value")),
                     .expected = ac::call("less",
                                          {ac::call("utf8_slice_codeunits",
                                                    {min_ref()},
-                                                   std::make_shared<ac::SliceOptions>(2, 5)),
+                                                   std::make_shared<ac::SliceOptions>(0, 3)),
                                           lit_str("value")})}),
   test_parameters::to_string);
 
@@ -308,6 +308,14 @@ INSTANTIATE_TEST_SUITE_P(
   UnsupportedTransformationTests,
   ZoneMapExpressionUnsupportedTransformationTest,
   testing::Values(
+    // A substr that does not start at the first character does not keep the order of strings:
+    // SUBSTR(s, 2, 1) > 'y' holds for 'az' in a partition with MIN 'az' and MAX 'ba', where the
+    // slice of MAX is 'a'.
+    test_parameters{.name  = "substrNotPrefix",
+                    .input = std::make_shared<gqe::greater_expression>(
+                      std::make_shared<gqe::substr_expression>(
+                        std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
+                      std::make_shared<gqe::literal_expression<std::string>>("y"))},
     // column LIKE pattern
     test_parameters{.name  = "like",
                     .input = std::make_shared<gqe::like_expression>(

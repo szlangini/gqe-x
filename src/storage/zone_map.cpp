@@ -363,6 +363,13 @@ void gqe::zone_map_expression_transformer::visit(const scalar_function_expressio
     case gqe::scalar_function_expression::function_kind::substr: {
       const auto* substr_expr = dynamic_cast<const gqe::substr_expression*>(expression);
       const auto* child       = substr_expr->children()[0];
+      // Only a prefix keeps the order of strings, so that it maps the partition's MIN and MAX to
+      // bounds of its values: SUBSTR(s, 2, 1) of 'az' and 'ba' is 'z' and 'a'.
+      if (substr_expr->start() != 0) {
+        GQE_LOG_DEBUG("Ignoring non-prefix substr expression during zone map transformation");
+        _transformation_map.emplace(expression, std::nullopt);
+        break;
+      }
       child->accept(*this);
       auto& child_transformed = _transformation_map[child];
       if (!child_transformed) {
