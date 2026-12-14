@@ -26,6 +26,7 @@
 
 #include <cudf/binaryop.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -114,6 +115,17 @@ void complex_expression_extraction_into_project::extract_aggregate(
   auto const keys     = agg->keys_unsafe();
   auto const measures = agg->measures_unsafe();
   auto const num_keys = static_cast<cudf::size_type>(keys.size());
+
+  // An ungrouped aggregate of only `COUNT_ALL` reads no column: its scalar lowering ignores the
+  // measure expressions, and its input may be a column-less read or join whose count-only output
+  // a project cannot consume. Projecting the `COUNT(*)` literal would put such a project in
+  // between, so leave the aggregate unchanged.
+  if (num_keys == 0 && !measures.empty() &&
+      std::ranges::all_of(measures, [](auto const& measure) {
+        return measure.first == cudf::aggregation::COUNT_ALL;
+      })) {
+    return;
+  }
 
   // Canonicalize: fire unless the keys/measures are already bare column references at the
   // canonical positions (keys at [0..k-1], measure args at [k..k+m-1]).

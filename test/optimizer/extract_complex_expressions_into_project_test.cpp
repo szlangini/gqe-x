@@ -18,6 +18,7 @@
 #include <gqe/catalog.hpp>
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/literal.hpp>
 #include <gqe/logical/aggregate.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/project.hpp>
@@ -287,6 +288,60 @@ TEST_F(ExtractComplexExpressionsIntoProjectTest, AggregateAlreadyCanonicalNoOp)
 
   EXPECT_NE(dynamic_cast<gqe::logical::read_relation*>(out->children_safe()[0].get()), nullptr);
   EXPECT_EQ(optimizer_->get_rule_count(rule_t::complex_expression_extraction_into_project), 0u);
+}
+
+/**
+ * @brief count(*) with no group keys over a column-less read -> untouched. The read emits a
+ * count-only container, which the scalar reduction consumes and a project cannot.
+ */
+TEST_F(ExtractComplexExpressionsIntoProjectTest, AggregateCountAllNoKeysNoOp)
+{
+  std::vector<std::shared_ptr<gqe::logical::relation>> sq;
+  std::vector<std::unique_ptr<gqe::expression>> keys;
+  std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> measures;
+  measures.emplace_back(cudf::aggregation::COUNT_ALL,
+                        std::make_unique<gqe::literal_expression<int64_t>>(1));
+  measures.emplace_back(cudf::aggregation::COUNT_ALL,
+                        std::make_unique<gqe::literal_expression<int64_t>>(1));
+  auto agg = std::make_shared<gqe::logical::aggregate_relation>(
+    make_read(0), sq, std::move(keys), std::move(measures));
+
+  auto expected_types = agg->data_types();
+  auto optimized      = optimizer_->optimize(agg);
+  auto* out           = static_cast<gqe::logical::aggregate_relation*>(optimized.get());
+
+  EXPECT_NE(dynamic_cast<gqe::logical::read_relation*>(out->children_safe()[0].get()), nullptr);
+  EXPECT_EQ(out->data_types(), expected_types);
+  EXPECT_EQ(optimizer_->get_rule_count(rule_t::complex_expression_extraction_into_project), 0u);
+}
+
+/**
+ * @brief count(*) and sum(a) with no group keys -> still extracted: the input has a column, so
+ * the project is column-bearing. project(read, [1, a]); measures=[(COUNT_ALL,col_ref(0)),
+ * (SUM,col_ref(1))].
+ */
+TEST_F(ExtractComplexExpressionsIntoProjectTest, AggregateCountAllWithOtherMeasureExtracted)
+{
+  std::vector<std::shared_ptr<gqe::logical::relation>> sq;
+  std::vector<std::unique_ptr<gqe::expression>> keys;
+  std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> measures;
+  measures.emplace_back(cudf::aggregation::COUNT_ALL,
+                        std::make_unique<gqe::literal_expression<int64_t>>(1));
+  measures.emplace_back(cudf::aggregation::SUM,
+                        std::make_unique<gqe::column_reference_expression>(0));
+  auto agg = std::make_shared<gqe::logical::aggregate_relation>(
+    make_read(1), sq, std::move(keys), std::move(measures));
+
+  auto optimized = optimizer_->optimize(agg);
+  auto* out      = static_cast<gqe::logical::aggregate_relation*>(optimized.get());
+
+  auto* proj = dynamic_cast<gqe::logical::project_relation*>(out->children_safe()[0].get());
+  ASSERT_NE(proj, nullptr);
+  ASSERT_EQ(proj->output_expressions_unsafe().size(), 2u);
+  EXPECT_EQ(proj->output_expressions_unsafe()[0]->type(), expr_t::literal);
+  EXPECT_EQ(proj_col_idx(proj, 1), 0);
+  EXPECT_EQ(operand_col_idx(out->measures_unsafe()[1].second), 1);
+  EXPECT_EQ(optimizer_->get_rule_count(rule_t::complex_expression_extraction_into_project), 1u);
 }
 
 // ---------------------------------------------------------------------------
