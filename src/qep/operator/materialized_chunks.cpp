@@ -24,6 +24,8 @@
 #include <gqe/qep/column_materialization.hpp>
 
 #include <cudf/concatenate.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,65 @@
 #include <utility>
 
 namespace gqe::qep::detail {
+
+namespace {
+
+/**
+ * @brief Opt-in evidence: open the site of one `cudf::concatenate` call over `tables`.
+ *
+ * cuDF 26.10 concatenates each column separately (copying/concatenate.cu:564-576). A fixed-width
+ * column without nulls over at most four inputs takes `for_each_concatenate`
+ * (concatenate.cu:55-57, 345-348), which copies with `memcpy_batch_async` (concatenate.cu:318-319).
+ * When every column takes that path, the site is a device-to-device `copy` of `part=values`.
+ * Otherwise it is a compute `concatenate` site: string offsets are written by a fused kernel and
+ * characters by a kernel unless large (strings/copying/concatenate.cu), and nulls or more inputs
+ * select the fused fixed-width kernel. Its `op_part` marks name the values, string offsets and
+ * characters of the slices, and the output null mask when any input has nulls. Reading a string
+ * slice's character extent is a metadata copy. Columns without rows are not concatenated
+ * (concatenate.cu:518-522), so a call without rows is `skipped_empty`. Inert without a plan or
+ * without tables.
+ */
+void evidence_open_concatenation(utility::evidence_op_range& range,
+                                 std::vector<cudf::table_view> const& tables,
+                                 cuda::stream_ref stream) noexcept
+{
+  if (!utility::evidence_op_plan_active() || tables.empty()) { return; }
+  utility::evidence_payload payload;
+  bool memcpy_only         = tables.size() <= 4;
+  std::uint64_t total_rows = 0;
+  try {
+    auto const num_columns = tables.front().num_columns();
+    for (cudf::size_type i = 0; i < num_columns; ++i) {
+      bool has_nulls     = false;
+      std::uint64_t rows = 0;
+      auto const type    = tables.front().column(i).type();
+      for (auto const& table : tables) {
+        auto const column = table.column(i);
+        has_nulls         = has_nulls || column.has_nulls();
+        rows += static_cast<std::uint64_t>(column.size());
+        auto const part = evidence_column_payload(column, stream);
+        payload.values += part.values;
+        payload.offsets += part.offsets;
+        payload.chars += part.chars;
+      }
+      total_rows += rows;
+      if (has_nulls && rows > 0) { payload.validity += (rows + 511) / 512 * 64; }
+      memcpy_only = memcpy_only && cudf::is_fixed_width(type) && !has_nulls;
+    }
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+  if (memcpy_only) {
+    range.open_copy(utility::evidence_copy_direction::d2d,
+                    payload.values,
+                    utility::evidence_copy_part::values,
+                    payload.values == 0);
+  } else {
+    range.open("concatenate", payload, total_rows == 0);
+  }
+}
+
+}  // namespace
 
 materialized_chunks_result concatenate_materialized_chunks(std::vector<state_container>& chunks,
                                                            query_stream const& stream_handle,
@@ -69,35 +130,25 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
   }
   chunks.clear();
 
-  // Opt-in evidence: a lone input is copied by cuDF, so it takes a `single_chunk` outcome and a
-  // device-to-device copy site whose payload names values, offsets, characters and null masks.
-  bool const evidence_single = tables.size() == 1;
-  auto const evidence_open   = [evidence_single](utility::evidence_op_range& range,
-                                                utility::evidence_payload const& single) noexcept {
-    if (!utility::evidence_op_plan_active()) { return; }
-    if (evidence_single) {
-      utility::evidence_op_outcome("concatenate", "single_chunk");
-      range.open_copy(utility::evidence_copy_direction::d2d, single, single.total() == 0);
-    } else {
-      range.open("concatenate");
-    }
-  };
+  // Opt-in evidence: each `cudf::concatenate` call is one site, described by
+  // `evidence_open_concatenation`.
   materialized_chunks_result result;
   try {
     {
       utility::evidence_op_range evidence_columns;
-      evidence_open(evidence_columns,
-                    evidence_single && utility::evidence_op_plan_active()
-                      ? evidence_table_payload(tables.front(), stream)
-                      : utility::evidence_payload{});
+      evidence_open_concatenation(evidence_columns, tables, stream);
       result.table.emplace(std::move(*cudf::concatenate(tables, stream, mr)));
     }
     if (!masks.empty()) {
       utility::evidence_op_range evidence_masks;
-      evidence_open(evidence_masks,
-                    evidence_single && utility::evidence_op_plan_active()
-                      ? evidence_column_payload(masks.front(), stream)
-                      : utility::evidence_payload{});
+      std::vector<cudf::table_view> mask_tables;
+      if (utility::evidence_op_plan_active()) {
+        mask_tables.reserve(masks.size());
+        for (auto const& mask : masks) {
+          mask_tables.push_back(cudf::table_view{{mask}});
+        }
+      }
+      evidence_open_concatenation(evidence_masks, mask_tables, stream);
       result.mask.emplace(std::move(*cudf::concatenate(masks, stream, mr)));
     }
   } catch (...) {
@@ -115,9 +166,8 @@ std::size_t evidence_materialized_chunks_op_count(
 {
   try {
     if (chunks.empty()) { return 0; }
-    std::size_t const per_concatenation = chunks.size() == 1 ? 2 : 1;
     bool const masked = masked_table_view::try_from(chunks.front()).has_value();
-    return per_concatenation * (masked ? 2 : 1);
+    return masked ? 2 : 1;
   } catch (...) {
     utility::evidence_record_loss();
     return 0;

@@ -428,6 +428,18 @@ struct evidence_payload {
 };
 
 /**
+ * @brief Character bytes of a string slice from its first and last offset.
+ *
+ * For a sliced strings column these are `offsets[offset()]` and `offsets[offset() + size()]`, as
+ * cuDF's string concatenation computes them; `strings_column_view::chars_size` ignores slicing.
+ * Returns `last - first`, or zero after a counted loss if `last < first`.
+ *
+ * @param[in] first Offset of the slice's first character.
+ * @param[in] last Offset one past the slice's last character.
+ */
+[[nodiscard]] std::uint64_t evidence_offset_span(std::int64_t first, std::int64_t last) noexcept;
+
+/**
  * @brief Emit `gqe_evidence:op_outcome:<task label>:<index>:<kind>:<reason>` for the next site.
  *
  * Only for a branch that provably dispatches no device work. Inert without an operator plan.

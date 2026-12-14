@@ -26,6 +26,7 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -449,9 +450,10 @@ utility::evidence_payload evidence_column_payload(cudf::column_view column,
     if (column.type().id() == cudf::type_id::STRING) {
       cudf::strings_column_view const strings{column};
       payload.offsets = (rows + 1) * cudf::size_of(strings.offsets().type());
-      // Reading the character extent is a metadata copy of the boundary offsets.
-      auto const chars = strings.chars_size(stream);
-      payload.chars    = chars > 0 ? static_cast<std::uint64_t>(chars) : 0;
+      // The slice's characters span offsets[offset()] to offsets[offset() + size()]. Reading the
+      // two boundary offsets is a metadata copy. `chars_size` would ignore the slice.
+      auto const [first, last] = cudf::strings::detail::get_first_and_last_offset(strings, stream);
+      payload.chars            = utility::evidence_offset_span(first, last);
     } else if (cudf::is_fixed_width(column.type())) {
       payload.values = rows * cudf::size_of(column.type());
     } else {

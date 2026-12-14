@@ -384,6 +384,15 @@ void evidence_op_outcome(char const* kind, char const* reason) noexcept
     "op_outcome", evidence_current_task_label(), evidence_number(*index), kind, reason);
 }
 
+std::uint64_t evidence_offset_span(std::int64_t first, std::int64_t last) noexcept
+{
+  if (last < first) {
+    evidence_record_loss();
+    return 0;
+  }
+  return static_cast<std::uint64_t>(last - first);
+}
+
 void evidence_op_dispatch(char const* kind) noexcept
 {
   emit_dispatch_mark("op_dispatch", current_op_dispatch, kind);

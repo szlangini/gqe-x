@@ -387,3 +387,24 @@ TEST(QepColumnMaterialization, RetainedRowPositionsHandleEmptyAndUnmaskedInputs)
     EXPECT_EQ(selected.row_count(), keep ? 2 : 0);
   }
 }
+
+TEST(QepColumnMaterialization, EvidencePayloadCountsOnlyTheSlicedCharacters)
+{
+  // 1 + 3 + 6 + 1 characters; the slice [1, 3) holds "bcd" and "efghij", 9 characters.
+  string_column_wrapper const strings({"a", "bcd", "efghij", "k"});
+  auto const stream = gqe::query_stream::default_stream().ref();
+  auto const sliced = cudf::slice(cudf::column_view{strings}, {1, 3}).front();
+
+  auto const payload = gqe::qep::evidence_column_payload(sliced, stream);
+  EXPECT_EQ(payload.chars, 9U);
+  EXPECT_EQ(payload.offsets, 3U * sizeof(int32_t));
+  EXPECT_EQ(payload.values, 0U);
+  EXPECT_EQ(payload.validity, 0U);
+
+  auto const whole = gqe::qep::evidence_column_payload(cudf::column_view{strings}, stream);
+  EXPECT_EQ(whole.chars, 11U);
+  EXPECT_EQ(whole.offsets, 5U * sizeof(int32_t));
+
+  auto const empty = cudf::slice(cudf::column_view{strings}, {2, 2}).front();
+  EXPECT_EQ(gqe::qep::evidence_column_payload(empty, stream).total(), 0U);
+}

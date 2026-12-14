@@ -60,9 +60,10 @@ struct materialized_chunks_result {
 /**
  * @brief Opt-in evidence: count the operator sites of `concatenate_materialized_chunks`.
  *
- * Several chunks take one `concatenate` site for the columns and one for masked input's masks. A
- * single chunk takes `concatenate:single_chunk` followed by a `copy` site for each, because cuDF
- * copies a lone input. No chunks take no site.
+ * Each `cudf::concatenate` call is one site: one for the columns and one for masked input's masks,
+ * also for a single chunk, which cuDF copies. A call is a `copy` site when cuDF provably copies
+ * every column with memcpy, and a compute `concatenate` site with `op_part` marks otherwise. No
+ * chunks take no site.
  */
 [[nodiscard]] std::size_t evidence_materialized_chunks_op_count(
   std::vector<state_container> const& chunks) noexcept;

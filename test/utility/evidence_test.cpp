@@ -587,6 +587,19 @@ TEST(EvidenceTest, ExpressionDispatchScopeCountsDispatches)
   }
 }
 
+TEST(EvidenceTest, OffsetSpanCountsSlicedCharacters)
+{
+  static_assert(noexcept(evidence_offset_span(0, 0)));
+  auto const before = evidence_counter_snapshot();
+  // A slice whose characters start at offset 1000 and end at 1450 spans 450 bytes.
+  EXPECT_EQ(evidence_offset_span(1000, 1450), 450U);
+  EXPECT_EQ(evidence_offset_span(0, 0), 0U);
+  EXPECT_EQ(evidence_counter_snapshot().lost, before.lost);
+  // Decreasing offsets are invalid: zero bytes and, when enabled, a lost record.
+  EXPECT_EQ(evidence_offset_span(10, 4), 0U);
+  EXPECT_EQ(evidence_counter_snapshot().lost - before.lost, evidence_enabled() ? 1U : 0U);
+}
+
 TEST(EvidenceTest, DemangledTypeName)
 {
   evidence_test_derived const derived{};

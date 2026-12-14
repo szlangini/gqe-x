@@ -55,6 +55,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -2008,8 +2009,11 @@ namespace {
       if (column.type().id() == cudf::type_id::STRING) {
         cudf::strings_column_view const strings{column};
         payload.offsets += (size + 1) * cudf::size_of(strings.offsets().type());
-        auto const chars = strings.chars_size(stream);
-        payload.chars += chars > 0 ? static_cast<std::uint64_t>(chars) : 0;
+        // The slice's characters span offsets[offset()] to offsets[offset() + size()].
+        // `chars_size` would ignore the slice.
+        auto const [first, last] =
+          cudf::strings::detail::get_first_and_last_offset(strings, stream);
+        payload.chars += utility::evidence_offset_span(first, last);
       } else if (cudf::is_fixed_width(column.type())) {
         payload.values += size * cudf::size_of(column.type());
       } else {
