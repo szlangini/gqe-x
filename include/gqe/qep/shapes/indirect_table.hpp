@@ -312,5 +312,18 @@ struct indirect_table_view {
                                                    query_stream const& stream_handle,
                                                    rmm::device_async_resource_ref mr);
 
+/**
+ * @brief Opt-in evidence: count the sites of `slice_indirect_table` for `[begin, end)`.
+ *
+ * A complete range declares none. Any other range declares one `other:slice` site for the mask
+ * and for each direct column, and for each distinct gather source one `other:slice` site for its
+ * positions and one d2d copy site for the owned position list.
+ *
+ * @return The site count, or zero after a counted loss if the arguments are invalid.
+ */
+[[nodiscard]] std::size_t evidence_slice_indirect_table_op_count(indirect_table_view const& input,
+                                                                 cudf::size_type begin,
+                                                                 cudf::size_type end) noexcept;
+
 }  // namespace qep
 }  // namespace gqe

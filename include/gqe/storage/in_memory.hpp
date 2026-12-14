@@ -2287,6 +2287,17 @@ class string_compressed_sliced_output_column_builder : public output_column_buil
   [[nodiscard]] std::unique_ptr<cudf::column> make_cudf_column(
     cuda::stream_ref concatenation_stream, rmm::device_async_resource_ref mr) override;
 
+  /**
+   * @brief Opt-in evidence: the device sites of `make_cudf_column`.
+   *
+   * One `other:widen_offsets` site per pending widening request, then one `other:adjust_offsets`
+   * site. Valid after `submit_materialization_requests()`.
+   */
+  [[nodiscard]] std::size_t evidence_op_count() const noexcept
+  {
+    return _offset_widening_requests.size() + 1;
+  }
+
  private:
   /**
    * @brief Describes a pending widening of materialized 32-bit string offsets to 64 bits.

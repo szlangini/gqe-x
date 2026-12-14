@@ -19,13 +19,16 @@
 
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/types.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -218,7 +221,13 @@ state_container slice_indirect_table(indirect_table_view const& input,
   if (input.mask.has_value()) {
     GQE_EXPECTS(input.mask_state != nullptr,
                 "slice_indirect_table: validated mask has no source state");
+    // Opt-in evidence: slicing counts nulls on the device only for a nullable column.
+    utility::evidence_op_range evidence_slice;
+    if (utility::evidence_op_plan_active()) {
+      evidence_slice.open("other:slice", !input.mask->nullable(), "view_only");
+    }
     auto const mask = cudf::slice(*input.mask, {begin, end}, stream).front();
+    evidence_slice.close();
     output.push_back(make_anchored_state(input.mask_state, state_kind::valid_mask_view{mask}));
   }
 
@@ -233,7 +242,12 @@ state_container slice_indirect_table(indirect_table_view const& input,
       auto const direct = to_column_view(input.columns[output_index]);
       GQE_EXPECTS(direct.has_value(),
                   "slice_indirect_table: validated direct column is no longer concrete");
+      utility::evidence_op_range evidence_slice;
+      if (utility::evidence_op_plan_active()) {
+        evidence_slice.open("other:slice", !direct->nullable(), "view_only");
+      }
       auto const sliced = cudf::slice(*direct, {begin, end}, stream).front();
+      evidence_slice.close();
       output.push_back(
         make_anchored_state(input.columns[output_index], state_kind::cudf_column_view{sliced}));
       continue;
@@ -242,9 +256,23 @@ state_container slice_indirect_table(indirect_table_view const& input,
     auto const source = indirect_column->gather_source;
     auto rebuilt      = sliced_source_indices.find(source.get());
     if (rebuilt == sliced_source_indices.end()) {
+      auto const source_positions = source->position_list()->column().view();
+      utility::evidence_op_range evidence_slice;
+      if (utility::evidence_op_plan_active()) {
+        evidence_slice.open("other:slice", !source_positions.nullable(), "view_only");
+      }
       auto const positions =
         cudf::slice(source->position_list()->column().view(), {begin, end}, stream).front();
+      evidence_slice.close();
+      // Opt-in evidence: owning the sliced positions is one d2d copy site.
+      utility::evidence_op_range evidence_copy;
+      if (utility::evidence_op_plan_active()) {
+        evidence_copy.open_copy(utility::evidence_copy_direction::d2d,
+                                static_cast<std::uint64_t>(positions.size()) *
+                                  static_cast<std::uint64_t>(cudf::size_of(positions.type())));
+      }
       auto owned_positions = std::make_unique<cudf::column>(positions, stream, mr);
+      evidence_copy.close();
       auto sliced_source   = indirect_gather_source_state::make(
         source->relation_source(),
         make_position_list(std::move(owned_positions), stream_handle),
@@ -262,6 +290,24 @@ state_container slice_indirect_table(indirect_table_view const& input,
   GQE_EXPECTS(indirect_column == input.indirect_columns.end(),
               "slice_indirect_table: failed to rebuild every indirect column");
   return output;
+}
+
+std::size_t evidence_slice_indirect_table_op_count(indirect_table_view const& input,
+                                                   cudf::size_type begin,
+                                                   cudf::size_type end) noexcept
+{
+  try {
+    if (begin == 0 && end == input.row_count) { return 0; }
+    std::unordered_set<indirect_gather_source_state const*> sources;
+    for (auto const& indirect_column : input.indirect_columns) {
+      sources.insert(indirect_column.gather_source.get());
+    }
+    auto const direct_columns = input.columns.size() - input.indirect_columns.size();
+    return (input.mask.has_value() ? 1 : 0) + direct_columns + 2 * sources.size();
+  } catch (...) {
+    utility::evidence_record_loss();
+    return 0;
+  }
 }
 
 }  // namespace qep

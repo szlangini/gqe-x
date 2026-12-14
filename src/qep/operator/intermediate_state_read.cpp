@@ -25,9 +25,11 @@
 #include <gqe/utility/helpers.hpp>
 
 #include <cudf/copying.hpp>
+#include <cudf/table/table_view.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -188,12 +190,31 @@ struct row_range {
     utility::overloaded{
       [&](plain_table const& table) -> precomputed_chunks {
         auto const indices = make_slice_indices(num_chunks, total_rows, rows_per_chunk);
-        return plain_chunks{cudf::slice(table.columns, indices, stream)};
+        // Opt-in evidence: slicing counts nulls on the device only for nullable columns.
+        utility::evidence_op_range evidence_slice;
+        if (utility::evidence_op_plan_active()) {
+          evidence_slice.open(
+            "other:slice", !cudf::has_nullable_columns(table.columns), "view_only");
+        }
+        auto columns = cudf::slice(table.columns, indices, stream);
+        evidence_slice.close();
+        return plain_chunks{std::move(columns)};
       },
       [&](masked_table const& table) -> precomputed_chunks {
         auto const indices = make_slice_indices(num_chunks, total_rows, rows_per_chunk);
-        auto masks         = cudf::slice(table.mask, indices, stream);
-        auto columns       = cudf::slice(table.columns, indices, stream);
+        utility::evidence_op_range evidence_mask_slice;
+        if (utility::evidence_op_plan_active()) {
+          evidence_mask_slice.open("other:slice", !table.mask.nullable(), "view_only");
+        }
+        auto masks = cudf::slice(table.mask, indices, stream);
+        evidence_mask_slice.close();
+        utility::evidence_op_range evidence_slice;
+        if (utility::evidence_op_plan_active()) {
+          evidence_slice.open(
+            "other:slice", !cudf::has_nullable_columns(table.columns), "view_only");
+        }
+        auto columns = cudf::slice(table.columns, indices, stream);
+        evidence_slice.close();
         return masked_chunks{std::move(masks), std::move(columns)};
       },
       [&](indirect_table const& table) -> precomputed_chunks {
@@ -303,16 +324,36 @@ state_container intermediate_state_read_task::initialize(state_container_view in
   auto const rows_per_chunk =
     _max_rows_per_output.value_or(std::max(row_count, cudf::size_type{1}));
   auto const num_chunks = compute_num_chunks(shape, row_count, rows_per_chunk);
+  // Opt-in evidence: a single chunk borrows the whole input (plain or masked views, the unsliced
+  // indirect states, or the host row count), so initialization does no device work. Several
+  // chunks slice plain and masked inputs once per table, and indirect inputs per chunk.
+  if (gqe::utility::evidence_enabled()) {
+    std::size_t evidence_count = 0;
+    if (num_chunks > 1) {
+      evidence_count = std::visit(
+        utility::overloaded{
+          [](plain_table const&) -> std::size_t { return 1; },
+          [](masked_table const&) -> std::size_t { return 2; },
+          [&](indirect_table const& table) -> std::size_t {
+            std::size_t count = 0;
+            for (std::size_t chunk_index = 0; chunk_index < num_chunks; ++chunk_index) {
+              auto const range = get_row_range(chunk_index, row_count, rows_per_chunk);
+              count += evidence_slice_indirect_table_op_count(table.table, range.begin, range.end);
+            }
+            return count;
+          },
+          [](count_only const&) -> std::size_t { return 0; },
+        },
+        shape);
+    }
+    gqe::utility::evidence_op_inventory(evidence_count);
+  }
   auto chunks =
     make_precomputed_chunks(shape, row_count, rows_per_chunk, num_chunks, stream_handle, mr);
   auto iterator =
     std::make_unique<intermediate_state_read_state>(std::move(input), std::move(chunks));
-  // Opt-in evidence: a single chunk borrows the whole input (plain or masked views, the unsliced
-  // indirect states, or the host row count), so initialization does no device work. Several
-  // chunks slice with cuDF, which may count nulls on the device, or copy indirect positions.
+  // Opt-in evidence: a single chunk replays the input.
   if (num_chunks == 1) {
-    // No operator sites. Several chunks emit no inventory, because their slicing is not declared.
-    gqe::utility::evidence_op_inventory(0);
     gqe::utility::evidence_mark(
       "call_outcome", gqe::utility::evidence_current_task_label(), "initialize", "replay");
   }

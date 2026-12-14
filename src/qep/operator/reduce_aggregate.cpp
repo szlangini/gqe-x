@@ -233,7 +233,7 @@ void reduce_aggregate_task::next(state_container_view inputs,
 
   // Opt-in evidence: the value materialization sites, one null-injection site for masked values,
   // one `mask_count` site for masked COUNT_ALL, and one `reduce` site per non-COUNT_ALL value.
-  // Building the 1-row partial columns from the reduced scalars is not declared.
+  // Each reduced scalar then becomes a 1-row partial column through one `other:fill` site.
   if (gqe::utility::evidence_enabled()) {
     bool const materializes = logical.has_value() && !_materialized_indices.empty();
     auto const count_all    = static_cast<std::size_t>(
@@ -245,7 +245,7 @@ void reduce_aggregate_task::next(state_container_view inputs,
                         *logical, _materialized_indices, /*compacted=*/false)
                     : 0) +
       (materializes && chunk_is_masked ? 1 : 0) + (chunk_is_masked && count_all > 0 ? 1 : 0) +
-      (_value_indices.size() - count_all));
+      2 * (_value_indices.size() - count_all));
   }
 
   std::optional<column_materialization> materialized_values;
@@ -313,7 +313,10 @@ void reduce_aggregate_task::next(state_container_view inputs,
     auto scalar = cudf::reduce(
       values_table.column(materialized_index), *reduce_op, _output_data_types[i], stream, mr);
     evidence_reduce.close();
+    gqe::utility::evidence_op_range evidence_fill;
+    if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
     chunk_partials[i] = cudf::make_column_from_scalar(*scalar, 1, stream, mr);
+    evidence_fill.close();
   }
 
   order_deallocation_after_stream_use(inputs, stream_handle);
@@ -382,17 +385,18 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
   std::vector<std::unique_ptr<cudf::column>> result_columns;
   result_columns.reserve(_value_indices.size());
 
-  // Opt-in evidence: one `reduce` site per non-COUNT_ALL value with partials. Scalar-to-column
-  // materialization and the concatenation of the 1-row partials are not declared.
+  // Opt-in evidence: each value with partials concatenates them, reduces, and fills its 1-row
+  // result, one `concatenate`, `reduce` and `other:fill` site. Every other value fills its 1-row
+  // result from the host total, a zero count or an all-null row, one `other:fill` site.
   if (gqe::utility::evidence_enabled()) {
-    std::size_t reduce_sites = 0;
+    std::size_t sites = 0;
     for (std::size_t i = 0; i < _value_indices.size(); ++i) {
-      if (_value_indices[i].first != cudf::aggregation::COUNT_ALL &&
-          !accumulator_data->partials[i].empty()) {
-        ++reduce_sites;
-      }
+      sites += (_value_indices[i].first != cudf::aggregation::COUNT_ALL &&
+                !accumulator_data->partials[i].empty())
+                 ? 3
+                 : 1;
     }
-    gqe::utility::evidence_op_inventory(reduce_sites);
+    gqe::utility::evidence_op_inventory(sites);
   }
 
   for (std::size_t i = 0; i < _value_indices.size(); ++i) {
@@ -411,7 +415,11 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
         [&](auto total) {
           using T     = std::decay_t<decltype(total)>;
           auto scalar = cudf::make_fixed_width_scalar<T>(total, stream, mr);
-          return cudf::make_column_from_scalar(*scalar, 1, stream, mr);
+          gqe::utility::evidence_op_range evidence_fill;
+          if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
+          auto filled = cudf::make_column_from_scalar(*scalar, 1, stream, mr);
+          evidence_fill.close();
+          return filled;
         },
         accumulator_data->count_running_totals[i]);
       result_columns.push_back(std::move(column));
@@ -429,13 +437,20 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
           [&](auto value) {
             using T     = std::decay_t<decltype(value)>;
             auto scalar = cudf::make_fixed_width_scalar<T>(value, stream, mr);
-            return cudf::make_column_from_scalar(*scalar, 1, stream, mr);
+            gqe::utility::evidence_op_range evidence_fill;
+            if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
+            auto filled = cudf::make_column_from_scalar(*scalar, 1, stream, mr);
+            evidence_fill.close();
+            return filled;
           },
           make_count_zero(_output_data_types[i]));
         result_columns.push_back(std::move(column));
       } else {
+        gqe::utility::evidence_op_range evidence_fill;
+        if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
         result_columns.push_back(cudf::make_fixed_width_column(
           _output_data_types[i], 1, cudf::mask_state::ALL_NULL, stream, mr));
+        evidence_fill.close();
       }
       continue;
     }
@@ -447,7 +462,10 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     for (auto& p : partials) {
       views.push_back(p->view());
     }
-    auto concatenated    = cudf::concatenate(views, stream, mr);
+    gqe::utility::evidence_op_range evidence_concatenate;
+    if (gqe::utility::evidence_op_plan_active()) { evidence_concatenate.open("concatenate"); }
+    auto concatenated = cudf::concatenate(views, stream, mr);
+    evidence_concatenate.close();
     auto const reduce_op = make_reduce_aggregation(get_second_aggregation_kind(kind));
     gqe::utility::evidence_op_range evidence_reduce;
     if (gqe::utility::evidence_op_plan_active()) {
@@ -455,7 +473,10 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     }
     auto scalar = cudf::reduce(concatenated->view(), *reduce_op, _output_data_types[i], stream, mr);
     evidence_reduce.close();
+    gqe::utility::evidence_op_range evidence_fill;
+    if (gqe::utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
     result_columns.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
+    evidence_fill.close();
   }
 
   cudf::table result_table{std::move(result_columns)};

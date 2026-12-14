@@ -2255,11 +2255,12 @@ std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_col
   // A single partition needs no merge, so its mask is copied directly. This avoids the stream
   // synchronization that cudf::concatenate_masks performs to compute a null count that this caller
   // already has from the zone map.
-  // Opt-in evidence: merging several partition masks is one `concatenate` site. Copying a single
-  // partition's mask is not declared.
+  // Opt-in evidence: merging several partition masks is one `concatenate` site, and copying a
+  // single partition's mask one `other:copy_bitmask` site.
   utility::evidence_op_range evidence_masks;
-  if (sliced_views.size() > 1 && utility::evidence_op_plan_active()) {
-    evidence_masks.open("concatenate", _num_rows == 0);
+  if (utility::evidence_op_plan_active()) {
+    evidence_masks.open(sliced_views.size() > 1 ? "concatenate" : "other:copy_bitmask",
+                        _num_rows == 0);
   }
   rmm::device_buffer null_mask =
     sliced_views.size() == 1 ? cudf::copy_bitmask(sliced_views.front(), concatenation_stream, mr)
@@ -2437,8 +2438,12 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
               "Compressed-sliced materialization does not support nullable string columns yet");
 
   for (auto const& request : _offset_widening_requests) {
+    // Opt-in evidence: each widening is one `other:widen_offsets` site.
+    utility::evidence_op_range evidence_widen;
+    if (utility::evidence_op_plan_active()) { evidence_widen.open("other:widen_offsets"); }
     widen_string_offsets(
       request.destination, request.source, request.num_offsets, concatenation_stream);
+    evidence_widen.close();
   }
 
   // Adjust offsets
@@ -2515,6 +2520,10 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
                                                                       concatenation_stream);
   auto d_partition_row_offsets = d_partition_row_offsets_buffer.data();
 
+  // Opt-in evidence: rebasing the partition offsets is one `other:adjust_offsets` site. Uploading
+  // the partition row offsets above is metadata.
+  utility::evidence_op_range evidence_adjust;
+  if (utility::evidence_op_plan_active()) { evidence_adjust.open("other:adjust_offsets"); }
   adjust_offsets(reinterpret_cast<offsets_type*>(_offset_buffer.data()),
                  _num_rows,
                  num_partitions,
@@ -2522,6 +2531,7 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
                  partition_char_offsets,
                  _char_buffer.size(),
                  concatenation_stream);
+  evidence_adjust.close();
   GQE_LOG_DEBUG(
     "Adjusted offsets; _column_idx = {}, num_partitions = {}, char_offset = {}, row_offset = {}, "
     "_num_rows = {}, _char_buffer.size() = {}",
@@ -2552,10 +2562,11 @@ template class string_compressed_sliced_output_column_builder<true>;
 namespace {
 
 /**
- * @brief Opt-in evidence: count the `concatenate` sites of the selected column builders.
+ * @brief Opt-in evidence: count the `make_cudf_column` sites of the selected column builders.
  *
- * A concatenating builder takes one site. A contiguous builder takes one site when it merges the
- * null masks of several partitions. Other builders declare no site.
+ * A concatenating builder takes one site. A contiguous builder takes one site when it rebuilds a
+ * null mask. A compressed-sliced string builder takes its offset sites. Other builders declare no
+ * site. Valid after the builders submitted their materialization requests.
  */
 [[nodiscard]] std::size_t evidence_column_builder_op_count(
   std::vector<std::unique_ptr<output_column_builder>> const& output_columns,
@@ -2563,10 +2574,6 @@ namespace {
   std::span<cudf::size_type const> column_indexes) noexcept
 {
   try {
-    std::size_t partitions = 0;
-    for (auto const& [/* row_group */ _, pruning_result] : pruning_results) {
-      partitions += pruning_result.consolidated_partitions().size();
-    }
     std::size_t sites = 0;
     for (std::size_t i = 0; i < output_columns.size() && i < column_indexes.size(); ++i) {
       auto const* builder = output_columns[i].get();
@@ -2574,8 +2581,18 @@ namespace {
         ++sites;
       } else if (dynamic_cast<contiguous_output_column_builder<contiguous_column_interface> const*>(
                    builder) != nullptr &&
-                 partitions > 1 && count_nulls(pruning_results, column_indexes[i]) > 0) {
+                 count_nulls(pruning_results, column_indexes[i]) > 0) {
         ++sites;
+      } else if (auto const* string_builder =
+                   dynamic_cast<string_compressed_sliced_output_column_builder<false> const*>(
+                     builder);
+                 string_builder != nullptr) {
+        sites += string_builder->evidence_op_count();
+      } else if (auto const* large_string_builder =
+                   dynamic_cast<string_compressed_sliced_output_column_builder<true> const*>(
+                     builder);
+                 large_string_builder != nullptr) {
+        sites += large_string_builder->evidence_op_count();
       }
     }
     return sites;
@@ -2641,7 +2658,7 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   const bool has_compressed_buffers = !d_batch.empty();
 
   // Opt-in evidence: one payload `copy` site for the batched copy, one `decompress` site per
-  // compressed buffer, and the `concatenate` sites of the column builders.
+  // compressed buffer, and the `make_cudf_column` sites of the column builders.
   if (_evidence_inventory_owner && utility::evidence_enabled()) {
     utility::evidence_op_inventory(
       (c_batch.empty() ? 0 : 1) + d_batch.size() +
