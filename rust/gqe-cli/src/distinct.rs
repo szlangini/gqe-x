@@ -1002,7 +1002,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 59] = [
+    const REJECTED: [(&str, &str); 62] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1305,6 +1305,23 @@ mod tests {
             "SELECT CAST(1.5 AS BIGINT)",
             "GQE does not support a cast from Float64 to Int64",
         ),
+        // r8: DuckDB 1.5.6 returns no row for v = 1 (the quotient is 1.0000000000000002).
+        (
+            "SELECT v FROM t WHERE CAST(v AS DOUBLE) = \
+             CAST(1e-23 AS DOUBLE) / CAST(1e-23 AS DOUBLE)",
+            "GQE does not support a comparison with the constant",
+        ),
+        // r8: DataFusion maps FLOAT(53), a DOUBLE in DuckDB, to FLOAT32 (16777217 -> 16777216).
+        (
+            "SELECT v FROM t WHERE CAST(v AS DOUBLE) = CAST(16777217 AS FLOAT(53))",
+            "GQE does not support a comparison with the constant",
+        ),
+        // r8: DuckDB 1.5.6 returns no row for an empty input; DataFusion drops the constant key and
+        // returns one row with count 0.
+        (
+            "SELECT count(v) FROM t WHERE k1 = 42 GROUP BY 1 + 1",
+            "GQE does not support grouping by constants only",
+        ),
     ];
 
     /// r6: DOUBLE constants that DuckDB computes in DOUBLE too, the shape of Prod-DS query_14,
@@ -1391,6 +1408,8 @@ mod tests {
             "SELECT 99999999999999900.0",
             "SELECT 1e16",
             "SELECT 1.5e300",
+            // r8: scale 23; DuckDB 1.5.6 converts it to DOUBLE by an inexact division.
+            "SELECT CAST(0.00000000000000000000001 AS DOUBLE) / CAST(1e-23 AS DOUBLE)",
             "SELECT 1.10 FROM t WHERE d < 0.250000000000000000",
             // r7: DuckDB 1.5.6 reads this as a DECIMAL of scale 24, whose DOUBLE is
             // 0.09999999999999999.
@@ -1401,7 +1420,7 @@ mod tests {
             assert!(error.contains("GQE does not support the numeric literal"), "{sql}: {error}");
         }
         for sql in [
-            "SELECT 0.1 + 0.2, 1e-16, 1.5e15, -0.5, 12345678901234.5",
+            "SELECT 0.1 + 0.2, 1e-15, 1.5e15, -0.5, 12345678901234.5",
             "SELECT 9007199254740993, 18446744073709551615",
             "SELECT 1.10 FROM t WHERE d < 0.25000000000000",
         ] {

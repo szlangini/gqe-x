@@ -495,7 +495,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesTimestampCasts)
     std::string_view sql;
     std::string_view expected;
   };
-  constexpr std::array<timestamp_case, 2> cases{{
+  constexpr std::array<timestamp_case, 3> cases{{
     // Grouped maximum of a timestamp cast.
     // DataFusion names an aggregate of a cast like the aggregate of its input, so the date is
     // aggregated under a second name.
@@ -507,6 +507,11 @@ TEST_F(QepFlightSqlTpchTest, ExecutesTimestampCasts)
     {"SELECT * FROM (SELECT min(CAST(d1 AS TIMESTAMP)) AS t, min(d2) AS d FROM (SELECT "
      "o_orderdate AS d1, o_orderdate AS d2 FROM orders) s) x WHERE CAST(t AS DATE) = d",
      "(1 rows)"},
+    // The last day that nanoseconds since 1970 represent (up to 2262-04-11T23:47:16). The CASE
+    // keeps DataFusion from folding the cast into a literal.
+    {"SELECT * FROM (SELECT max(CAST(CASE WHEN o_orderkey > 0 THEN DATE '2262-04-10' ELSE "
+     "o_orderdate END AS TIMESTAMP)) AS t FROM orders) x WHERE CAST(t AS DATE) = DATE '2262-04-10'",
+     "(1 rows)"},
   }};
   for (auto const& query : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
@@ -515,6 +520,28 @@ TEST_F(QepFlightSqlTpchTest, ExecutesTimestampCasts)
       << "Expected " << query.expected << " for: " << query.sql << "\nOutput:\n"
       << output;
   }
+}
+
+/**
+ * @brief A `CAST(date AS TIMESTAMP)` beyond the range of nanoseconds since 1970 fails.
+ *
+ * DuckDB 1.5.6 returns 2500-01-01 00:00:00. As nanoseconds, the date (16725225600000000000) is
+ * beyond INT64; an unchecked `cudf::cast` wraps it to 1915-06-14. GQE fails instead.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsTimestampCastOverflow)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  auto [exit_code, output] =
+    run_sql(g_config.client_bin,
+            g_server.port(),
+            "SELECT max(CAST(CASE WHEN o_orderkey > 0 THEN DATE '2500-01-01' ELSE o_orderdate END "
+            "AS TIMESTAMP)) AS t FROM orders");
+  EXPECT_NE(exit_code, 0) << "Output:\n" << output;
+  EXPECT_NE(output.find("outside the range of the target type"), std::string::npos) << output;
+  EXPECT_EQ(output.find("1915-06-14"), std::string::npos) << output;
 }
 
 INSTANTIATE_TEST_SUITE_P(

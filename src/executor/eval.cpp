@@ -31,6 +31,8 @@
 #include <cudf/copying.hpp>
 #include <cudf/datetime.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/transform.hpp>
@@ -43,6 +45,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 #include <stdexcept>
 #include <type_traits>
@@ -514,6 +517,65 @@ void mark_expression_outcome_in_range(std::optional<std::uint64_t> const& ordina
   return search->second;
 }
 
+namespace {
+
+/** @brief The nanoseconds of one tick of a timestamp type, or nullopt for another type. */
+[[nodiscard]] std::optional<std::int64_t> nanoseconds_per_tick(cudf::type_id id)
+{
+  switch (id) {
+    case cudf::type_id::TIMESTAMP_DAYS: return std::int64_t{86'400'000'000'000};
+    case cudf::type_id::TIMESTAMP_SECONDS: return std::int64_t{1'000'000'000};
+    case cudf::type_id::TIMESTAMP_MILLISECONDS: return std::int64_t{1'000'000};
+    case cudf::type_id::TIMESTAMP_MICROSECONDS: return std::int64_t{1'000};
+    case cudf::type_id::TIMESTAMP_NANOSECONDS: return std::int64_t{1};
+    default: return std::nullopt;
+  }
+}
+
+/**
+ * @brief Throws if a cast of `input` to the finer timestamp type `out_type` overflows.
+ *
+ * `cudf::cast` multiplies the ticks of a coarser timestamp without a range check, so DATE
+ * '2500-01-01' as nanoseconds (16725225600000000000, beyond INT64) would wrap to 1915-06-14. SQL
+ * engines either represent it or fail; GQE fails. The check reduces the input's minimum and
+ * maximum on the device.
+ *
+ * @throws std::overflow_error If a value is outside the range of `out_type` (for nanoseconds,
+ * 1677-09-21 to 2262-04-11).
+ */
+void check_timestamp_cast_range(cudf::column_view const& input,
+                                cudf::data_type out_type,
+                                rmm::cuda_stream_view stream)
+{
+  auto const from = nanoseconds_per_tick(input.type().id());
+  auto const to   = nanoseconds_per_tick(out_type.id());
+  if (!from || !to || *from <= *to || input.size() == input.null_count()) { return; }
+  auto const factor = *from / *to;
+  // The ticks of TIMESTAMP_DAYS are INT32, those of the other timestamps INT64.
+  bool const days    = input.type().id() == cudf::type_id::TIMESTAMP_DAYS;
+  auto const ticks   = cudf::bit_cast(
+    input, cudf::data_type{days ? cudf::type_id::INT32 : cudf::type_id::INT64});
+  auto const extrema = cudf::minmax(ticks, stream);
+  auto const value   = [&](cudf::scalar const& scalar) -> std::int64_t {
+    if (days) {
+      return static_cast<cudf::numeric_scalar<std::int32_t> const&>(scalar).value(stream);
+    }
+    return static_cast<cudf::numeric_scalar<std::int64_t> const&>(scalar).value(stream);
+  };
+  for (auto const tick : {value(*extrema.first), value(*extrema.second)}) {
+    std::int64_t converted = 0;
+    if (__builtin_mul_overflow(tick, factor, &converted)) {
+      throw std::overflow_error(
+        "Cannot cast " + gqe::utility::data_type_to_string(input.type()) + " to " +
+        gqe::utility::data_type_to_string(out_type) + ": the value of " + std::to_string(tick) +
+        " ticks since 1970-01-01 is outside the range of the target type (1677-09-21 to "
+        "2262-04-11 for nanoseconds)");
+    }
+  }
+}
+
+}  // namespace
+
 [[nodiscard]] std::optional<cudf::ast::ast_operator> cast_to_ast_operator(cudf::data_type type)
 {
   switch (type.id()) {
@@ -882,6 +944,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
           // A same-type cast copies the column instead of converting it.
           utility::evidence_expr_dispatch(
             table.column(child_ref->column_idx()).type() == out_type ? "cast_copy" : "cast");
+          check_timestamp_cast_range(table.column(child_ref->column_idx()), out_type, _stream);
           append_result(
             cudf::cast(table.column(child_ref->column_idx()), out_type, _stream, output_mr));
           break;
@@ -972,6 +1035,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
   auto const expected_type = root_search->second.data_type();
   if (intermediate_results.back()->type() != expected_type) {
     utility::evidence_expr_dispatch("cast");
+    check_timestamp_cast_range(intermediate_results.back()->view(), expected_type, _stream);
     append_result(
       cudf::cast(intermediate_results.back()->view(), expected_type, _stream, _result_mr));
   }

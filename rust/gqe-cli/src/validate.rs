@@ -121,6 +121,7 @@ fn is_exact_sql_number(text: &str) -> bool {
         return false;
     };
     is_exact_value_text(text)
+        && has_bounded_exponent(text)
         && written_digits(text).is_some_and(|n| n <= FLOAT64_EXACT_DIGITS)
         && normalized_decimal(text).is_some()
         && normalized_decimal(text) == normalized_decimal(&format!("{value:e}"))
@@ -238,11 +239,41 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
+    if pass == Pass::Written {
+        check_constant_grouping(plan)?;
+    }
     if pass == Pass::Coerced {
         for_each_comparison(plan, |operand, _, schema, traced| {
             check_constant_operand(operand, schema, traced)
         })?;
     }
+    Ok(())
+}
+
+/// Rejects an aggregate whose grouping keys are all constants (`GROUP BY 1 + 1`). DataFusion
+/// drops such keys, so an empty input returns one row (`count` 0) where SQL returns none. A
+/// numeric `GROUP BY` ordinal is a column by this point.
+fn check_constant_grouping(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(a) = node {
+            let mut budget = MAX_AVG_TRACE;
+            let keys: Vec<&Expr> = a
+                .group_expr
+                .iter()
+                .flat_map(|g| match g {
+                    Expr::GroupingSet(set) => set.distinct_expr(),
+                    key => vec![key],
+                })
+                .collect();
+            if !keys.is_empty() && keys.iter().all(|key| is_constant(key, None, &mut budget)) {
+                return plan_err!(
+                    "GQE does not support grouping by constants only: DataFusion drops the keys, \
+                     so an empty input returns one row where SQL returns none"
+                );
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
     Ok(())
 }
 
@@ -767,10 +798,22 @@ fn is_exact_literal(expr: &Expr) -> bool {
     };
     match literal_text(expr) {
         Some(Some(text)) => {
-            numeric_literal(expr) && decimal_digits(&text).is_some() && is_exact_value_text(&text)
+            numeric_literal(expr)
+                && decimal_digits(&text).is_some()
+                && is_exact_value_text(&text)
+                && has_bounded_exponent(&text)
         }
         _ => false,
     }
+}
+
+/// Whether the last digit of a numeric text is at least 10^-15. DuckDB converts a DECIMAL to
+/// DOUBLE by dividing by a power of ten, which is exact (and the quotient correctly rounded) only
+/// for small scales: `CAST(0.00000000000000000000001 AS DOUBLE) / CAST(1e-23 AS DOUBLE)` is
+/// 1.0000000000000002 in DuckDB 1.5.6 and 1 in DataFusion.
+fn has_bounded_exponent(text: &str) -> bool {
+    let least = -(FLOAT64_EXACT_DIGITS as i64);
+    normalized_decimal(text).is_some_and(|(_, _, exponent)| exponent >= least)
 }
 
 /// Whether `expr` is a literal (possibly aliased or negated) of a numeric type.
@@ -808,14 +851,29 @@ fn check_constant_operand(
     traced: Option<&LogicalPlan>,
 ) -> Result<()> {
     let mut inner = operand;
+    // DataFusion maps `FLOAT(53)`, a DOUBLE in DuckDB, to FLOAT32.
+    let mut to_float32 = false;
     loop {
         match inner {
             Expr::Alias(alias) => inner = &alias.expr,
-            Expr::Cast(c) => inner = &c.expr,
-            Expr::TryCast(c) => inner = &c.expr,
+            Expr::Cast(c) => {
+                to_float32 |= matches!(c.data_type, DataType::Float16 | DataType::Float32);
+                inner = &c.expr;
+            }
+            Expr::TryCast(c) => {
+                to_float32 |= matches!(c.data_type, DataType::Float16 | DataType::Float32);
+                inner = &c.expr;
+            }
             Expr::Negative(e) => inner = e,
             _ => break,
         }
+    }
+    let mut budget = MAX_AVG_TRACE;
+    if to_float32 && is_constant(inner, traced, &mut budget) {
+        return plan_err!(
+            "GQE does not support a comparison with the constant {operand} cast to FLOAT32: \
+             DuckDB reads FLOAT(53) as DOUBLE"
+        );
     }
     let Ok(t) = inner.get_type(schema) else {
         return Ok(());

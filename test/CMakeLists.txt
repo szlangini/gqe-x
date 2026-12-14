@@ -1495,7 +1495,7 @@ target_compile_definitions(flight_sql_tpch_test
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
 # runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
-    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts"
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow"
 )
 add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
                                            --gtest_filter=-${GQEX_SEMANTICS_TESTS})
@@ -1507,7 +1507,7 @@ set_tests_properties(
   PROPERTIES ENVIRONMENT_MODIFICATION
              "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
-             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 5 tests")
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 6 tests")
 
 add_executable(
   flight_sql_physical_plan_tpch_test
