@@ -304,11 +304,17 @@ void reduce_aggregate_task::next(state_container_view inputs,
 
     auto const materialized_index = *_materialized_positions[i];
     auto const reduce_op          = make_reduce_aggregation(kind);
-    // Opt-in evidence: a column without valid rows has nothing to reduce.
+    // Opt-in evidence: a column without valid rows has nothing to reduce. A COUNT_VALID reduction
+    // is the host difference of the column's size and stored null count; cuDF only uploads the
+    // resulting scalar, which is metadata, so the site is a `count_only` outcome.
     gqe::utility::evidence_op_range evidence_reduce;
     if (gqe::utility::evidence_op_plan_active()) {
       auto const column = values_table.column(materialized_index);
-      evidence_reduce.open("reduce", column.size() == column.null_count());
+      if (kind == cudf::aggregation::COUNT_VALID) {
+        evidence_reduce.open("reduce", /*skipped=*/true, "count_only");
+      } else {
+        evidence_reduce.open("reduce", column.size() == column.null_count());
+      }
     }
     auto scalar = cudf::reduce(
       values_table.column(materialized_index), *reduce_op, _output_data_types[i], stream, mr);
