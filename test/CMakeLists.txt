@@ -1024,6 +1024,13 @@ target_link_libraries(substrait_if_then_test PUBLIC GTest::gtest_main
 target_link_libraries(substrait_if_then_test PRIVATE logical_test_common)
 add_test(NAME substrait_if_then_test COMMAND substrait_if_then_test)
 
+add_executable(substrait_cast_test logical/substrait_cast_test.cpp)
+target_include_directories(substrait_cast_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(substrait_cast_test PUBLIC gqe)
+target_link_libraries(substrait_cast_test PUBLIC GTest::gtest_main GTest::gmock)
+add_test(NAME substrait_cast_test COMMAND substrait_cast_test)
+
 add_executable(relation_equal_test logical/relation_equal_test.cpp)
 target_include_directories(relation_equal_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

@@ -405,6 +405,21 @@ cudf::data_type substrait_to_cudf_type(substrait::Type const& substrait_type,
     case substrait::Type::kString:
     case substrait::Type::kVarchar: return cudf::data_type(cudf::type_id::STRING);
     case substrait::Type::kDate: return cudf::data_type(cudf::type_id::TIMESTAMP_DAYS);
+    case substrait::Type::kPrecisionTimestamp: {
+      // A timestamp without time zone, counted in 10^-precision seconds since the UNIX epoch.
+      // cuDF has exactly the precisions 0, 3, 6 and 9 (seconds to nanoseconds). Another
+      // precision has no exact cuDF type and is rejected.
+      switch (substrait_type.precision_timestamp().precision()) {
+        case 0: return cudf::data_type(cudf::type_id::TIMESTAMP_SECONDS);
+        case 3: return cudf::data_type(cudf::type_id::TIMESTAMP_MILLISECONDS);
+        case 6: return cudf::data_type(cudf::type_id::TIMESTAMP_MICROSECONDS);
+        case 9: return cudf::data_type(cudf::type_id::TIMESTAMP_NANOSECONDS);
+        default:
+          throw std::invalid_argument(
+            "SubstraitParser cannot convert precision_timestamp with precision " +
+            std::to_string(substrait_type.precision_timestamp().precision()) + " to cuDF type");
+      }
+    }
     case substrait::Type::kDecimal: {
       if (opt_params.decimal_type == gqe::decimal_type::decimal) {
         auto const precision = substrait_type.decimal().precision();
