@@ -50,6 +50,7 @@
 #include <google/protobuf/util/json_util.h>
 #include <substrait/algebra.pb.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -485,12 +486,81 @@ std::unique_ptr<gqe::expression> null_decimal(cudf::data_type type)
 
 }  // namespace
 
+namespace {
+
+/**
+ * @brief An unsigned integer literal (DataFusion's type variation 1) as the narrowest wider signed
+ * literal: UINT8 and UINT16 as INT32, UINT32 and UINT64 as INT64.
+ *
+ * @throws std::invalid_argument For a UINT64 beyond INT64.
+ */
+std::unique_ptr<gqe::expression> parse_unsigned_literal(
+  substrait::Expression_Literal const& literal)
+{
+  switch (literal.literal_type_case()) {
+    case substrait::Expression_Literal::LiteralTypeCase::kI8:
+      return std::make_unique<gqe::literal_expression<int32_t>>(
+        static_cast<uint8_t>(literal.i8()));
+    case substrait::Expression_Literal::LiteralTypeCase::kI16:
+      return std::make_unique<gqe::literal_expression<int32_t>>(
+        static_cast<uint16_t>(literal.i16()));
+    case substrait::Expression_Literal::LiteralTypeCase::kI32:
+      return std::make_unique<gqe::literal_expression<int64_t>>(
+        static_cast<uint32_t>(literal.i32()));
+    case substrait::Expression_Literal::LiteralTypeCase::kI64: {
+      auto const value = static_cast<uint64_t>(literal.i64());
+      if (value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw std::invalid_argument("SubstraitParser cannot represent the UINT64 literal " +
+                                    std::to_string(value));
+      }
+      return std::make_unique<gqe::literal_expression<int64_t>>(static_cast<int64_t>(value));
+    }
+    default: throw std::logic_error("parse_unsigned_literal expects an integer literal");
+  }
+}
+
+/**
+ * @brief The type variation of an integer Substrait type, or 0 for other types.
+ */
+std::uint32_t integer_type_variation(substrait::Type const& type)
+{
+  switch (type.kind_case()) {
+    case substrait::Type::kI8: return type.i8().type_variation_reference();
+    case substrait::Type::kI16: return type.i16().type_variation_reference();
+    case substrait::Type::kI32: return type.i32().type_variation_reference();
+    case substrait::Type::kI64: return type.i64().type_variation_reference();
+    default: return 0;
+  }
+}
+
+}  // namespace
+
 std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression(
   substrait::Expression_Literal const& literal_expression) const
 {
   // TODO:
   // - Add unit test for all cases. For now, only i32, decimal, and NULL has been validated with
   // real plan
+  // DataFusion marks unsigned integers with this type variation, with the unsigned value's bits
+  // in the signed payload of the same width.
+  constexpr std::uint32_t unsigned_integer_variation = 1;
+  auto const variation = literal_expression.type_variation_reference();
+  switch (literal_expression.literal_type_case()) {
+    case substrait::Expression_Literal::LiteralTypeCase::kI8:
+    case substrait::Expression_Literal::LiteralTypeCase::kI16:
+    case substrait::Expression_Literal::LiteralTypeCase::kI32:
+    case substrait::Expression_Literal::LiteralTypeCase::kI64:
+      if (variation == unsigned_integer_variation) {
+        return parse_unsigned_literal(literal_expression);
+      }
+      if (variation != 0) {
+        throw std::invalid_argument(
+          "SubstraitParser cannot parse an integer literal with type variation " +
+          std::to_string(variation));
+      }
+      break;
+    default: break;
+  }
   switch (literal_expression.literal_type_case()) {
     case substrait::Expression_Literal::LiteralTypeCase::kBoolean:
       return std::make_unique<gqe::literal_expression<bool>>(literal_expression.boolean());
@@ -542,6 +612,15 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression
           std::to_string(null_type.kind_case()));
       };
       cudf::data_type type{cudf::type_id::EMPTY};
+      auto const null_variation = integer_type_variation(null_type);
+      if (null_variation == unsigned_integer_variation) {
+        // The widths of the unsigned literals of `parse_unsigned_literal`.
+        if (null_type.has_i8() || null_type.has_i16()) {
+          return std::make_unique<gqe::literal_expression<int32_t>>(0, true);
+        }
+        return std::make_unique<gqe::literal_expression<int64_t>>(0, true);
+      }
+      if (null_variation != 0) { return fail(); }
       try {
         type = null_type.has_fixed_char()
                  ? cudf::data_type{cudf::type_id::STRING}
@@ -765,7 +844,12 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
                     std::invalid_argument);
         auto input          = parsed_arguments[0];
         auto decimal_places = try_get_literal_value<std::int64_t>(parsed_arguments[1]);
-        return std::make_unique<gqe::round_expression>(std::move(input), decimal_places);
+        GQE_EXPECTS(decimal_places >= std::numeric_limits<cudf::size_type>::min() &&
+                      decimal_places <= std::numeric_limits<cudf::size_type>::max(),
+                    "round() precision " + std::to_string(decimal_places) + " is out of range",
+                    std::invalid_argument);
+        return std::make_unique<gqe::round_expression>(
+          std::move(input), static_cast<cudf::size_type>(decimal_places));
       }
       case gqe::scalar_function_expression::function_kind::substr: {
         GQE_EXPECTS(nargs == 3,
@@ -774,7 +858,20 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         auto input  = parsed_arguments[0];
         auto start  = try_get_literal_value<std::int64_t>(parsed_arguments[1]);
         auto length = try_get_literal_value<std::int64_t>(parsed_arguments[2]);
-        return std::make_unique<gqe::substr_expression>(std::move(input), start - 1, length);
+        // SQL counts from 1 and ends past a string's end at its end. A start before 1 or a negative
+        // length has other semantics in SQL than in `cudf::strings::slice_strings`, and is
+        // rejected. Positions beyond any string (cuDF's size type) are clamped, so that the
+        // zero-based start plus the length cannot overflow.
+        GQE_EXPECTS(start >= 1 && length >= 0,
+                    "substr() supports only a start of at least 1 and a non-negative length, got " +
+                      std::to_string(start) + " and " + std::to_string(length),
+                    std::invalid_argument);
+        constexpr std::int64_t max_position = std::numeric_limits<cudf::size_type>::max();
+        auto const begin = std::min(start - 1, max_position);
+        auto const count = std::min(length, max_position - begin);
+        return std::make_unique<gqe::substr_expression>(std::move(input),
+                                                        static_cast<cudf::size_type>(begin),
+                                                        static_cast<cudf::size_type>(count));
       }
       default:
         throw std::invalid_argument("ScalarFunction " + function_name + "() is not supported");
@@ -1176,12 +1273,13 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_fetch_relat
 {
   auto input_relation = parse_relation(fetch_relation.input());
 
-  // Helper to retrieve the integer value from an OFFSET or LIMIT expression
-  auto fold_expression = [this](const substrait::Expression& expression) -> int64_t {
+  // Helper to retrieve the integer value from an OFFSET or LIMIT expression, or nullopt for NULL
+  auto fold_expression = [this](const substrait::Expression& expression) -> std::optional<int64_t> {
     auto subquery_relations      = std::vector<std::shared_ptr<gqe::logical::relation>>{};
     const auto parsed_expression = parse_expression(expression, subquery_relations);
     if (const auto integer_literal_expression =
           dynamic_cast<gqe::literal_expression<int64_t>*>(parsed_expression.get())) {
+      if (integer_literal_expression->is_null()) { return std::nullopt; }
       return integer_literal_expression->value();
     }
     throw std::invalid_argument(
@@ -1196,7 +1294,8 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_fetch_relat
     case substrait::FetchRel::kOffset: offset = fetch_relation.offset(); break;
 #pragma GCC diagnostic pop
     case substrait::FetchRel::kOffsetExpr:
-      offset = fold_expression(fetch_relation.offset_expr());
+      // A NULL offset skips no rows (Substrait; DuckDB 1.5.6 `OFFSET CAST(NULL AS BIGINT)`).
+      offset = fold_expression(fetch_relation.offset_expr()).value_or(0);
       break;
     case substrait::FetchRel::OFFSET_MODE_NOT_SET: break;  // Use default
   }
@@ -1206,7 +1305,8 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_fetch_relat
     case substrait::FetchRel::kCount: count = fetch_relation.count(); break;
 #pragma GCC diagnostic pop
     case substrait::FetchRel::kCountExpr:
-      count = fold_expression(fetch_relation.count_expr());
+      // A NULL count is ALL (Substrait; DuckDB 1.5.6 `LIMIT CAST(NULL AS BIGINT)`).
+      count = fold_expression(fetch_relation.count_expr()).value_or(-1);
       break;
     case substrait::FetchRel::COUNT_MODE_NOT_SET: break;  // Use default
   }

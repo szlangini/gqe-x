@@ -22,6 +22,9 @@
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/expression/literal.hpp>
+#include <gqe/expression/scalar_function.hpp>
+#include <gqe/logical/fetch.hpp>
 #include <gqe/logical/from_substrait.hpp>
 #include <gqe/logical/project.hpp>
 #include <gqe/storage/compression.hpp>
@@ -31,8 +34,10 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -91,6 +96,26 @@ std::string project_plan(std::string const& function, std::string const& express
       "projection": {"select": {"structItems": [{}, {"field": 1}, {"field": 2}]}}}}}},
     "names": ["e"]}}]})";
 }
+
+/** @brief `SELECT * FROM nation LIMIT <count> OFFSET <offset>` with literal expressions. */
+std::string fetch_plan(std::string const& offset, std::string const& count)
+{
+  return R"({"relations": [{"root": {"input": {"fetch": {
+    "offsetExpr": {"literal": )" + offset + R"(},
+    "countExpr": {"literal": )" + count + R"(},
+    "input": {"read": {
+      "baseSchema": {"names": ["n_nationkey", "n_name", "n_regionkey"],
+        "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"string": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}}]}},
+      "namedTable": {"names": ["nation"]},
+      "projection": {"select": {"structItems": [{}, {"field": 1}, {"field": 2}]}}}}}},
+    "names": ["n_nationkey", "n_name", "n_regionkey"]}}]})";
+}
+
+std::string const null_i64_literal =
+  R"({"null": {"i64": {"nullability": "NULLABILITY_NULLABLE"}}})";
 
 /** @brief A call of extension function 0 with `arguments`, of the output type `type`. */
 std::string call(std::string const& arguments, std::string const& type)
@@ -237,4 +262,82 @@ TEST_F(SubstraitAggregateTest, TinyintCaseBranchesHaveOneType)
   auto const branches = project->output_expressions_unsafe()[0]->children();
   ASSERT_EQ(branches.size(), 3u);
   EXPECT_EQ(branches[1]->data_type({}), branches[2]->data_type({}));
+}
+
+TEST_F(SubstraitAggregateTest, NullFetchCountIsAllAndNullOffsetIsZero)
+{
+  // DuckDB 1.5.6 returns 2, 3 for `SELECT k FROM t ORDER BY k LIMIT CAST(NULL AS BIGINT) OFFSET 1`
+  // over 1, 2, 3, and 1, 2 for `LIMIT 2 OFFSET CAST(NULL AS BIGINT)`. The placeholder value 0 of a
+  // NULL count would return no rows.
+  for (auto const& [offset, count, expected_offset, expected_count] :
+       {std::tuple<std::string, std::string, int64_t, int64_t>{
+          R"({"i64": "1"})", null_i64_literal, 1, -1},
+        std::tuple<std::string, std::string, int64_t, int64_t>{
+          null_i64_literal, R"({"i64": "2"})", 0, 2},
+        std::tuple<std::string, std::string, int64_t, int64_t>{
+          null_i64_literal, null_i64_literal, 0, -1}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const parsed = parser.from_json(fetch_plan(offset, count));
+    ASSERT_EQ(parsed.size(), 1u);
+    auto const* fetch = dynamic_cast<gqe::logical::fetch_relation const*>(parsed[0].relation.get());
+    ASSERT_NE(fetch, nullptr);
+    EXPECT_EQ(fetch->offset(), expected_offset) << offset;
+    EXPECT_EQ(fetch->count(), expected_count) << count;
+  }
+}
+
+TEST_F(SubstraitAggregateTest, UnsignedLiteralsKeepTheirValue)
+{
+  // DataFusion encodes UINT8 255 as i8 255 with type variation 1. It is INT32 255, not INT8 -1,
+  // and an unsigned NULL of the same type has the same width.
+  auto const expression = R"({"ifThen": {
+    "ifs": [{"if": {"literal": {"boolean": true}},
+             "then": {"literal": {"null": {"i8": {"typeVariationReference": 1,
+                                                  "nullability": "NULLABILITY_NULLABLE"}}}}}],
+    "else": {"literal": {"i8": 255, "typeVariationReference": 1}}}})";
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const parsed = parser.from_json(project_plan("unused", expression));
+  ASSERT_EQ(parsed.size(), 1u);
+  auto const* project =
+    dynamic_cast<gqe::logical::project_relation const*>(parsed[0].relation.get());
+  ASSERT_NE(project, nullptr);
+  auto const branches = project->output_expressions_unsafe()[0]->children();
+  ASSERT_EQ(branches.size(), 3u);
+  EXPECT_EQ(branches[1]->data_type({}), cudf::data_type{cudf::type_id::INT32});
+  EXPECT_EQ(branches[2]->data_type({}), cudf::data_type{cudf::type_id::INT32});
+  auto const* value = dynamic_cast<gqe::literal_expression<int32_t> const*>(branches[2]);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->value(), 255);
+}
+
+TEST_F(SubstraitAggregateTest, SubstringPositionsAreChecked)
+{
+  // DuckDB 1.5.6 returns 'bc' for SUBSTRING('abc', 2, 2147483647). The length is clamped so that
+  // the zero-based start plus the length does not overflow cuDF's size type.
+  {
+    auto const expression =
+      call(name_argument + ", " + literal(R"({"i64": "2"})") + ", " +
+             literal(R"({"i64": "2147483647"})"),
+           nullable_string);
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const parsed = parser.from_json(project_plan("substring", expression));
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(parsed[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    auto const* substr =
+      dynamic_cast<gqe::substr_expression const*>(project->output_expressions_unsafe()[0]);
+    ASSERT_NE(substr, nullptr);
+    EXPECT_EQ(substr->start(), 1);
+    EXPECT_EQ(static_cast<int64_t>(substr->start()) + substr->length(),
+              std::numeric_limits<cudf::size_type>::max());
+  }
+  // A start before 1 counts differently in SQL and is rejected.
+  {
+    auto const expression = call(
+      name_argument + ", " + literal(R"({"i64": "0"})") + ", " + literal(R"({"i64": "2"})"),
+      nullable_string);
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_THROW(static_cast<void>(parser.from_json(project_plan("substring", expression))),
+                 std::invalid_argument);
+  }
 }

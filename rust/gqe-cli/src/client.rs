@@ -163,6 +163,7 @@ pub async fn execute(
     // 4. Parse SQL into individual statements and execute
     // Some TPC-H queries (e.g. Q15) contain multiple statements (CREATE VIEW, SELECT, DROP VIEW)
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)?;
+    crate::validate::check_statement_literals(&statements)?;
     let mut last_result = ExecuteResult::Query(vec![]);
 
     // Normalize DDL table names the way the query planner does, so CREATE/COPY

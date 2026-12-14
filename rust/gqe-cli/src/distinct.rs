@@ -274,17 +274,27 @@ impl<'a> Tracer<'a> {
     }
 
     fn expr(&mut self, expr: &Expr, plan: &LogicalPlan, depth: usize) -> Result<()> {
+        /// Aggregate and window functions whose result is one of their argument values.
+        const VALUE_FUNCTIONS: [&str; 8] =
+            ["min", "max", "any_value", "first_value", "last_value", "nth_value", "lag", "lead"];
         self.visit(depth)?;
         let schema = plan.schema();
         let domain = self.domain;
         let mut result = Ok(());
         expr.apply(|e| {
-            // A physical value only depends on the DECIMAL values that it is computed from as far
-            // as it is a DECIMAL itself: `COUNT` or `RANK` over DECIMAL values is an integer.
-            if let (Domain::Physical(_), Expr::AggregateFunction(_) | Expr::WindowFunction(_)) =
-                (domain, e)
-            {
-                if e.get_type(schema).is_ok_and(|t| !is_decimal(&t)) {
+            // `COUNT` or `RANK` over DECIMAL values is an integer that is not traced. Functions
+            // that return one of their inputs are traced whatever their type: `MIN(CAST(CAST(x
+            // AS DECIMAL(19, 0)) AS BIGINT))` returns a value of the lossy cast. Other non-DECIMAL
+            // aggregates of such values are a known limit (experiment/design/KNOWN-GQE-LIMITS.md).
+            let function = match e {
+                Expr::AggregateFunction(f) => Some(f.func.name()),
+                Expr::WindowFunction(f) => Some(f.fun.name()),
+                _ => None,
+            };
+            if let (Domain::Physical(_), Some(function)) = (domain, function) {
+                if !VALUE_FUNCTIONS.contains(&function)
+                    && e.get_type(schema).is_ok_and(|t| !is_decimal(&t))
+                {
                     return Ok(TreeNodeRecursion::Jump);
                 }
             }
@@ -343,8 +353,15 @@ impl<'a> Tracer<'a> {
         if self.checked.contains(&key) {
             return Ok(());
         }
+        // Every index below is within the output of `plan`, which is laid out as matched.
+        if index >= plan.schema().fields().len() {
+            return self.error(format!("a column beyond the output of a {} node", plan.display()));
+        }
         match plan {
-            LogicalPlan::Projection(p) => self.expr(&p.expr[index], &p.input, depth)?,
+            LogicalPlan::Projection(p) => match p.expr.get(index) {
+                Some(e) => self.expr(e, &p.input, depth)?,
+                None => return self.error("an untraceable projection output".to_string()),
+            },
             LogicalPlan::Filter(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Limit(_)
@@ -376,10 +393,14 @@ impl<'a> Tracer<'a> {
                     return self.error("a grouping-set output".to_string());
                 }
                 let groups = a.group_expr.len();
-                if index < groups {
-                    self.expr(&a.group_expr[index], &a.input, depth)?
+                let e = if index < groups {
+                    a.group_expr.get(index)
                 } else {
-                    self.expr(&a.aggr_expr[index - groups], &a.input, depth)?
+                    a.aggr_expr.get(index - groups)
+                };
+                match e {
+                    Some(e) => self.expr(e, &a.input, depth)?,
+                    None => return self.error("an untraceable aggregate output".to_string()),
                 }
             }
             LogicalPlan::Window(w) => {
@@ -387,7 +408,10 @@ impl<'a> Tracer<'a> {
                 if index < inputs {
                     self.column(&w.input, index, depth + 1)?
                 } else {
-                    self.expr(&w.window_expr[index - inputs], &w.input, depth)?
+                    match w.window_expr.get(index - inputs) {
+                        Some(e) => self.expr(e, &w.input, depth)?,
+                        None => return self.error("an untraceable window output".to_string()),
+                    }
                 }
             }
             LogicalPlan::Union(u) => {
@@ -978,7 +1002,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 33] = [
+    const REJECTED: [(&str, &str); 41] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1144,6 +1168,48 @@ mod tests {
             "SELECT k1, string_agg(DISTINCT y, ','), count(DISTINCT x) FROM t GROUP BY k1",
             "GQE does not support string_agg(DISTINCT ...) with this form",
         ),
+        // r5 B1: DuckDB 1.5.6 types the CASE DECIMAL(3,1) and returns no row for d = 0.25, 0.25
+        // and v = 3, 3, where DataFusion compares with FLOAT64 0.49999999999999994.
+        (
+            "SELECT count(*) FROM t HAVING sum(d) > \
+             CASE WHEN avg(v) > 0 THEN 0.7 - 0.2 ELSE 0.6 END",
+            "GQE does not support a cast from Float64",
+        ),
+        // r5: DuckDB computes `v * 0.5` in DECIMAL. Its coercion is indistinguishable from an
+        // explicit `CAST(v AS DOUBLE) * 0.5`, which is therefore rejected too.
+        ("SELECT count(*) FROM t WHERE d > v * 0.5", "GQE does not support a cast from Float64"),
+        (
+            "SELECT count(*) FROM t WHERE d > CAST(v AS DOUBLE) * 0.5",
+            "GQE does not support a cast from Float64",
+        ),
+        // r5 B2: DuckDB 1.5.6 counts d = 0.25 here; DataFusion folds the bound to DECIMAL 0.25.
+        (
+            "SELECT count(*) FROM t WHERE d < 0.25 + 1e-16",
+            "GQE does not support a cast from Float64",
+        ),
+        // r5 B2: DuckDB 1.5.6 returns 9007199254740993, DataFusion's literal is 9007199254740992.
+        (
+            "SELECT k1, any_value(CAST(9007199254740993.0 AS DECIMAL(19, 0))) FROM t GROUP BY k1",
+            "GQE does not support a cast from Float64",
+        ),
+        // r5: grouping sets emit an internal grouping id, which the AVG tracer does not map. This
+        // panicked in r5.
+        (
+            "SELECT k1, sum(d) FROM t GROUP BY ROLLUP(k1) HAVING sum(d) > avg(v) / 10",
+            "GQE does not support a cast from Float64",
+        ),
+        // r5 M1: DuckDB 1.5.6 returns two groups for x = 9007199254740992, 9007199254740993 with
+        // distinct k, where FLOAT64 merges them.
+        (
+            "SELECT val, count(*) FROM (SELECT k1, min(CAST(CAST(big AS DECIMAL(19, 0)) AS \
+             BIGINT)) AS val FROM t GROUP BY k1) GROUP BY val",
+            "GQE does not support",
+        ),
+        // r5: an AVG of DECIMALs against a constant computed in FLOAT64.
+        (
+            "SELECT k1 FROM t GROUP BY k1 HAVING avg(d) * 2 > 0.1 + 0.2",
+            "GQE does not support a cast from Float64",
+        ),
     ];
 
     /// DataFusion compares DECIMAL with DOUBLE by casting both to DECIMAL(30, 15). That cast does
@@ -1153,10 +1219,20 @@ mod tests {
         let gqe = context(true);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let sql = "SELECT count(*) FROM t WHERE d > CAST(v AS DOUBLE) * 0.5";
-            assert!(substrait(&gqe, sql).await.contains("Decimal"));
-            // DuckDB 1.5.6 returns 3.
-            assert_eq!(rows(&gqe, sql).await, ["3"]);
+            // DuckDB 1.5.6 returns 3 and 7.
+            for (sql, expected) in [
+                (
+                    "SELECT count(*) FROM t WHERE d > CAST(v AS DOUBLE) * CAST(0.5 AS DOUBLE)",
+                    "3",
+                ),
+                (
+                    "SELECT count(*) FROM t WHERE d > (SELECT max(CAST(v AS DOUBLE)) / 10 FROM t)",
+                    "7",
+                ),
+            ] {
+                assert!(substrait(&gqe, sql).await.contains("Decimal"), "{sql}");
+                assert_eq!(rows(&gqe, sql).await, [expected], "{sql}");
+            }
         });
     }
 
@@ -1217,6 +1293,30 @@ mod tests {
                 assert_eq!(rows(&gqe, sql).await, expected, "{sql}");
             }
         });
+    }
+
+    /// r5 B2: DataFusion reads a non-integer literal as FLOAT64 before planning, so its digits
+    /// beyond FLOAT64 are checked in the SQL text. DuckDB 1.5.6 reads these as exact DECIMALs
+    /// (`d < 0.25000000000000001` includes d = 0.25).
+    #[test]
+    fn literals_beyond_float64_are_rejected_in_sql_text() {
+        use crate::validate::check_sql_literals;
+        for sql in [
+            "SELECT count(*) FROM t WHERE d < 0.25000000000000001",
+            "SELECT CAST(9007199254740993.0 AS DECIMAL(19, 0))",
+            "SELECT 1.0000000000000002e0",
+            "SELECT -1234567890.1234567",
+        ] {
+            let error = check_sql_literals(sql).unwrap_err().to_string();
+            assert!(error.contains("GQE does not support the numeric literal"), "{sql}: {error}");
+        }
+        for sql in [
+            "SELECT 0.1 + 0.2, 1e-16, 1.5e300, -0.5, 123456789012345.0",
+            "SELECT 9007199254740993, 18446744073709551615",
+            "SELECT 1.10 FROM t WHERE d < 0.250000000000000000",
+        ] {
+            assert!(check_sql_literals(sql).is_ok(), "{sql}");
+        }
     }
 
     /// r4 M4: every column doubles the references to the one before it. Without memoization the

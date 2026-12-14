@@ -279,12 +279,22 @@ void gqe::zone_map_expression_transformer::visit(const column_reference_expressi
 
 void gqe::zone_map_expression_transformer::visit(const literal_expression<int8_t>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   _transformation_map.emplace(expression,
                               arrow::compute::literal(arrow::MakeScalar(expression->value())));
 }
 
 void gqe::zone_map_expression_transformer::visit(const literal_expression<int32_t>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   // Pre-downcast to the smallest int type that fits. Arrow's binder otherwise picks
   // a decimal target precision from the downcast type but casts the original int32,
   // tripping `IntegerToDecimal`'s precision check.
@@ -303,6 +313,11 @@ void gqe::zone_map_expression_transformer::visit(const literal_expression<int32_
 
 void gqe::zone_map_expression_transformer::visit(const literal_expression<double>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   _transformation_map.emplace(expression,
                               arrow::compute::literal(arrow::MakeScalar(expression->value())));
 }
@@ -310,6 +325,11 @@ void gqe::zone_map_expression_transformer::visit(const literal_expression<double
 void gqe::zone_map_expression_transformer::visit(
   const literal_expression<cudf::timestamp_D>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   cudf::timestamp_D const val = expression->value();
   int32_t const days          = static_cast<int32_t>(val.time_since_epoch().count());
   auto scalar                 = arrow::MakeScalar(arrow::date32(), days).ValueOrDie();
@@ -318,6 +338,11 @@ void gqe::zone_map_expression_transformer::visit(
 
 void gqe::zone_map_expression_transformer::visit(const literal_expression<std::string>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   _transformation_map.emplace(expression,
                               arrow::compute::literal(arrow::MakeScalar(expression->value())));
 }
@@ -387,18 +412,33 @@ void gqe::zone_map_expression_transformer::visit(const literal_expression<float>
 void gqe::zone_map_expression_transformer::visit(
   const literal_expression<numeric::decimal32>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   _transformation_map.emplace(expression, make_zone_map_decimal_literal(expression));
 }
 
 void gqe::zone_map_expression_transformer::visit(
   const literal_expression<numeric::decimal64>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   _transformation_map.emplace(expression, make_zone_map_decimal_literal(expression));
 }
 
 void gqe::zone_map_expression_transformer::visit(
   const literal_expression<numeric::decimal128>* expression)
 {
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
   _transformation_map.emplace(expression, make_zone_map_decimal_literal(expression));
 }
 

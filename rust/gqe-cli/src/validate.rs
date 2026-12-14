@@ -51,7 +51,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, Result, plan_err};
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::expr::{NullTreatment, WindowFunction};
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -63,6 +63,67 @@ use datafusion::logical_expr::Operator;
 use crate::distinct::{
     check_distinct_domain, check_physical_domain, is_decimal, needs_distinct,
 };
+
+/// The significant digits that FLOAT64 holds for every decimal: two different decimals of at most
+/// 15 significant digits are two different FLOAT64 values, and each prints back as itself.
+const FLOAT64_EXACT_DIGITS: i16 = 15;
+
+/// Rejects a non-integer numeric literal of `sql` with more significant digits than FLOAT64 holds.
+///
+/// DataFusion reads such a literal as a DOUBLE before any plan exists (`0.25000000000000001` is
+/// 0.25, `9007199254740993.0` is 9007199254740992), while DuckDB reads it as an exact DECIMAL. The
+/// plan cannot show the difference, so every client that plans SQL for GQE must check its text:
+/// `gqe_cli::client::execute` does. Integer literals are exact (BIGINT or UBIGINT) and pass.
+pub fn check_sql_literals(sql: &str) -> Result<()> {
+    use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+    // A text that does not parse fails in the planner with its own error.
+    match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        Ok(statements) => check_statement_literals(&statements),
+        Err(_) => Ok(()),
+    }
+}
+
+/// [`check_sql_literals`] of parsed statements.
+pub fn check_statement_literals(
+    statements: &[datafusion::sql::sqlparser::ast::Statement],
+) -> Result<()> {
+    use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Value, visit_expressions};
+    use std::ops::ControlFlow;
+    let found = statements.iter().try_for_each(|statement| {
+        visit_expressions(statement, |expr| {
+            if let SqlExpr::Value(value) = expr {
+                if let Value::Number(text, _) = &value.value {
+                    let integer = text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok();
+                    let digits = significant_digits(text);
+                    if !integer && digits.is_none_or(|n| n > FLOAT64_EXACT_DIGITS) {
+                        return ControlFlow::Break(text.clone());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        })
+    });
+    match found {
+        ControlFlow::Break(text) => plan_err!(
+            "GQE does not support the numeric literal {text}: DataFusion reads it as a DOUBLE, \
+             which does not hold more than {FLOAT64_EXACT_DIGITS} significant digits"
+        ),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// The significant digits of a numeric text (digits, an optional point and an optional exponent),
+/// or `None` for another text.
+fn significant_digits(text: &str) -> Option<i16> {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let mantissa = unsigned.split(['e', 'E']).next()?;
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.trim_start_matches('0').trim_end_matches('0').len() as i16)
+}
 
 /// Aggregates whose result does not depend on the order of their input, even in floating point.
 const ORDER_INSENSITIVE: [&str; 3] = ["min", "max", "count"];
@@ -209,8 +270,12 @@ fn check_decimal_cast(
         match text {
             None => true, // NULL
             Some(text) => match decimal_digits(&text) {
+                // A value with more significant digits than FLOAT64 holds comes from a longer
+                // literal that DataFusion already rounded (see `check_sql_literals`).
                 Some((int, frac)) => {
-                    frac <= scale.max(0) && (!try_cast || int <= integer_digits)
+                    frac <= scale.max(0)
+                        && (!try_cast || int <= integer_digits)
+                        && significant_digits(&text).is_some_and(|n| n <= FLOAT64_EXACT_DIGITS)
                 }
                 None => false,
             },
@@ -420,6 +485,7 @@ fn accepted_cast<'a>(
     traced: Option<&LogicalPlan>,
 ) -> Option<&'a Expr> {
     let operand = strip_alias(operand);
+    let outer_schema = schema;
     let (cast, schema, plan): (&Expr, &DFSchema, Option<&LogicalPlan>) = match operand {
         Expr::Cast(_) => (operand, schema, traced),
         // DataFusion coerces a scalar subquery by casting its single output.
@@ -439,17 +505,40 @@ fn accepted_cast<'a>(
     if !matches!(from, DataType::Float16 | DataType::Float32 | DataType::Float64) {
         return None;
     }
+    // DataFusion folds a constant before serialization, rounding it to the scale 15 of the
+    // coercion (`0.25 + 1e-16` becomes 0.25), where GQE would compare the FLOAT64 value. A single
+    // literal is checked as a literal cast instead.
+    if is_constant(&c.expr) {
+        return None;
+    }
     let mut budget = MAX_AVG_TRACE;
-    // The other operand references the schema of the comparison, not of the subquery.
-    let other_schema = match operand {
-        Expr::ScalarSubquery(_) => None,
-        _ => Some(schema),
-    };
-    let exact_other = match other_schema {
-        Some(schema) => is_exact_operand(other, schema, traced),
-        None => false,
-    };
-    (exact_other || derives_from_avg(&c.expr, plan, &mut budget)).then_some(cast)
+    // The other operand references the schema of the comparison, not of a subquery operand.
+    // DuckDB compares a DOUBLE operand with a DECIMAL one in DOUBLE, which GQE does exactly if the
+    // DECIMAL is exact in FLOAT64. An `AVG` is accepted against any DECIMAL, whose FLOAT64 value
+    // GQE computes (see experiment/design/KNOWN-GQE-LIMITS.md for the boundary cases).
+    match duckdb_double(&c.expr, plan, &mut budget) {
+        Some(true) => Some(cast),
+        Some(false) => is_exact_operand(other, outer_schema, traced).then_some(cast),
+        None => None,
+    }
+}
+
+/// Whether `expr` has no column, subquery, aggregate or window input, so the optimizer can fold
+/// it.
+fn is_constant(expr: &Expr) -> bool {
+    !expr
+        .exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::Column(_)
+                    | Expr::OuterReferenceColumn(..)
+                    | Expr::ScalarSubquery(_)
+                    | Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+                    | Expr::ScalarVariable(..)
+            ) || e.is_volatile())
+        })
+        .unwrap_or(true)
 }
 
 fn strip_alias(expr: &Expr) -> &Expr {
@@ -459,52 +548,115 @@ fn strip_alias(expr: &Expr) -> &Expr {
     }
 }
 
-/// The most plan columns that [`derives_from_avg`] visits for one expression.
+/// The most plan columns that [`duckdb_double`] visits for one expression.
 const MAX_AVG_TRACE: usize = 10_000;
 
-/// Whether `expr` (over the output of `plan`) is computed from an `AVG` aggregate or window value,
-/// through columns, subqueries and arithmetic.
-fn derives_from_avg(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> bool {
-    expr.exists(|e| {
-        Ok(match e {
-            Expr::AggregateFunction(f) => f.func.name() == "avg",
-            Expr::WindowFunction(f) => f.fun.name() == "avg",
-            Expr::ScalarSubquery(subquery) => column_from_avg(&subquery.subquery, 0, budget),
-            Expr::Column(column) => plan.is_some_and(|plan| {
-                plan.schema()
-                    .index_of_column(column)
-                    .is_ok_and(|index| column_from_avg(plan, index, budget))
-            }),
-            _ => false,
-        })
-    })
-    .unwrap_or(false)
+/// Whether `expr` (over the output of `plan`) is a DOUBLE in DuckDB by construction and, if so,
+/// whether an `AVG` produces it: `Some(true)` for an `AVG`, `Some(false)` for another DOUBLE,
+/// `None` if DuckDB may type it otherwise.
+///
+/// A DOUBLE by construction is an `AVG` aggregate or window value (DuckDB computes `AVG` as
+/// DOUBLE), a `MIN` or `MAX` of a DOUBLE, a stored floating-point column, a column or scalar
+/// subquery that is one, a cast to a floating-point type, or arithmetic (`+ - * /`, negation) of
+/// one with another or with a numeric literal. Anything else is not, even if it depends on one:
+/// DuckDB types `CASE WHEN AVG(v) > 0 THEN 0.7 - 0.2 ELSE 0.6 END` as DECIMAL(3,1), where
+/// DataFusion computes FLOAT64 0.49999999999999994. The type coercion of DataFusion turns
+/// `v * 1.2` (a DECIMAL in DuckDB) into `CAST(v AS DOUBLE) * 1.2`, so a cast of a value that is
+/// not a DOUBLE by construction does not make arithmetic with a literal a DOUBLE.
+fn duckdb_double(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> Option<bool> {
+    match expr {
+        Expr::Alias(alias) => duckdb_double(&alias.expr, plan, budget),
+        Expr::AggregateFunction(f) => match (f.func.name(), f.params.args.as_slice()) {
+            ("avg", _) => Some(true),
+            // DuckDB keeps the type of the argument of MIN and MAX.
+            ("min" | "max", [arg]) => duckdb_double(arg, plan, budget),
+            _ => None,
+        },
+        Expr::WindowFunction(f) => (f.fun.name() == "avg").then_some(true),
+        Expr::Cast(c) if matches!(c.data_type, DataType::Float32 | DataType::Float64) => {
+            Some(duckdb_double(&c.expr, plan, budget).unwrap_or(false))
+        }
+        Expr::Negative(inner) => duckdb_double(inner, plan, budget),
+        Expr::BinaryExpr(b)
+            if matches!(
+                b.op,
+                Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide
+            ) =>
+        {
+            let left = duckdb_double(&b.left, plan, budget);
+            let right = duckdb_double(&b.right, plan, budget);
+            let mut with_literal = |double: &Expr, literal: &Expr| {
+                is_numeric_literal(literal) && !is_float_cast_of_other(double, plan, budget)
+            };
+            match (left, right) {
+                (Some(l), Some(r)) => Some(l || r),
+                (Some(l), None) if with_literal(&b.left, &b.right) => Some(l),
+                (None, Some(r)) if with_literal(&b.right, &b.left) => Some(r),
+                _ => None,
+            }
+        }
+        Expr::ScalarSubquery(subquery) => column_double(&subquery.subquery, 0, budget),
+        Expr::Column(column) => plan.and_then(|plan| {
+            let index = plan.schema().index_of_column(column).ok()?;
+            column_double(plan, index, budget)
+        }),
+        _ => None,
+    }
 }
 
-/// Whether output column `index` of `plan` is computed from an `AVG`.
-fn column_from_avg(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
+/// Whether `expr` is a cast to a floating-point type of a value that is not a DOUBLE by
+/// construction ([`duckdb_double`]), which the type coercion of DataFusion may have inserted.
+fn is_float_cast_of_other(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_float_cast_of_other(&alias.expr, plan, budget),
+        Expr::Negative(inner) => is_float_cast_of_other(inner, plan, budget),
+        Expr::Cast(c) if matches!(c.data_type, DataType::Float32 | DataType::Float64) => {
+            duckdb_double(&c.expr, plan, budget).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a non-NULL numeric literal, possibly negated or cast.
+fn is_numeric_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_numeric_literal(&alias.expr),
+        Expr::Negative(inner) => is_numeric_literal(inner),
+        Expr::Cast(c) => is_numeric_literal(&c.expr),
+        Expr::Literal(value, _) => !value.is_null() && value.data_type().is_numeric(),
+        _ => false,
+    }
+}
+
+/// [`duckdb_double`] of output column `index` of `plan`. Plans whose output layout is not known
+/// here, such as grouping sets, are `None`.
+fn column_double(plan: &LogicalPlan, index: usize, budget: &mut usize) -> Option<bool> {
     use datafusion::logical_expr::Distinct;
-    if *budget == 0 {
-        return false;
+    if *budget == 0 || index >= plan.schema().fields().len() {
+        return None;
     }
     *budget -= 1;
     match plan {
-        LogicalPlan::Projection(p) => derives_from_avg(&p.expr[index], Some(&p.input), budget),
+        LogicalPlan::Projection(p) => duckdb_double(p.expr.get(index)?, Some(&p.input), budget),
         LogicalPlan::Aggregate(a) => {
+            // Grouping sets add an internal grouping id after the keys.
+            if a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_))) {
+                return None;
+            }
             let groups = a.group_expr.len();
             let expr = if index < groups {
-                &a.group_expr[index]
+                a.group_expr.get(index)?
             } else {
-                &a.aggr_expr[index - groups]
+                a.aggr_expr.get(index - groups)?
             };
-            derives_from_avg(expr, Some(&a.input), budget)
+            duckdb_double(expr, Some(&a.input), budget)
         }
         LogicalPlan::Window(w) => {
             let inputs = w.input.schema().fields().len();
             if index < inputs {
-                column_from_avg(&w.input, index, budget)
+                column_double(&w.input, index, budget)
             } else {
-                derives_from_avg(&w.window_expr[index - inputs], Some(&w.input), budget)
+                duckdb_double(w.window_expr.get(index - inputs)?, Some(&w.input), budget)
             }
         }
         LogicalPlan::Filter(_)
@@ -512,18 +664,27 @@ fn column_from_avg(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool
         | LogicalPlan::Limit(_)
         | LogicalPlan::Repartition(_)
         | LogicalPlan::SubqueryAlias(_)
-        | LogicalPlan::Distinct(Distinct::All(_)) => column_from_avg(plan.inputs()[0], index, budget),
+        | LogicalPlan::Distinct(Distinct::All(_)) => {
+            column_double(plan.inputs().first()?, index, budget)
+        }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
-            if index < left {
-                column_from_avg(&j.left, index, budget)
+            if matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti) {
+                column_double(&j.right, index, budget)
+            } else if index < left {
+                column_double(&j.left, index, budget)
             } else if j.schema.fields().len() == left + j.right.schema().fields().len() {
-                column_from_avg(&j.right, index - left, budget)
+                column_double(&j.right, index - left, budget)
             } else {
-                false
+                None
             }
         }
-        _ => false,
+        LogicalPlan::TableScan(scan) => matches!(
+            scan.projected_schema.field(index).data_type(),
+            DataType::Float32 | DataType::Float64
+        )
+        .then_some(false),
+        _ => None,
     }
 }
 
