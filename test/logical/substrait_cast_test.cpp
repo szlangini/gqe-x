@@ -15,11 +15,13 @@
  * limitations under the License.
  */
 
-// Unit tests for the Substrait cast target types: `precision_timestamp` maps to the cuDF timestamp
-// of the same precision, and a precision without a cuDF type is rejected.
+// Unit tests for Substrait types in expressions: `precision_timestamp` cast targets map to the cuDF
+// timestamp of the same precision, a precision without a cuDF type is rejected, and a typed NULL
+// literal has the cuDF type of a column of its Substrait type.
 
 #include <gqe/catalog.hpp>
 #include <gqe/expression/cast.hpp>
+#include <gqe/expression/literal.hpp>
 #include <gqe/logical/from_substrait.hpp>
 #include <gqe/task_manager_context.hpp>
 
@@ -87,4 +89,82 @@ TEST_F(SubstraitCastTest, PrecisionWithoutCudfTypeIsRejected)
   EXPECT_THROW(
     static_cast<void>(parser->parse_expression(make_timestamp_cast(12), subquery_relations)),
     std::invalid_argument);
+}
+
+namespace {
+
+/** @brief A NULL literal of the Substrait type that `set` fills in. */
+template <typename Set>
+substrait::Expression make_null_literal(Set set)
+{
+  substrait::Expression expr;
+  set(*expr.mutable_literal()->mutable_null());
+  return expr;
+}
+
+}  // namespace
+
+TEST_F(SubstraitCastTest, TypedNullLiteralsHaveTheirColumnType)
+{
+  using substrait_type = substrait::Type;
+  struct expectation {
+    substrait::Expression literal;
+    cudf::data_type type;
+  };
+  std::vector<expectation> const expectations{
+    {make_null_literal([](substrait_type& t) { t.mutable_i8(); }),
+     cudf::data_type{cudf::type_id::INT8}},
+    {make_null_literal([](substrait_type& t) { t.mutable_i32(); }),
+     cudf::data_type{cudf::type_id::INT32}},
+    {make_null_literal([](substrait_type& t) { t.mutable_i64(); }),
+     cudf::data_type{cudf::type_id::INT64}},
+    {make_null_literal([](substrait_type& t) { t.mutable_fp32(); }),
+     cudf::data_type{cudf::type_id::FLOAT32}},
+    {make_null_literal([](substrait_type& t) { t.mutable_fp64(); }),
+     cudf::data_type{cudf::type_id::FLOAT64}},
+    {make_null_literal([](substrait_type& t) { t.mutable_string(); }),
+     cudf::data_type{cudf::type_id::STRING}},
+    {make_null_literal([](substrait_type& t) { t.mutable_varchar()->set_length(10); }),
+     cudf::data_type{cudf::type_id::STRING}},
+    {make_null_literal([](substrait_type& t) { t.mutable_fixed_char()->set_length(1); }),
+     cudf::data_type{cudf::type_id::STRING}},
+    {make_null_literal([](substrait_type& t) { t.mutable_date(); }),
+     cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}},
+  };
+  for (auto const& [literal, type] : expectations) {
+    auto const parsed = parser->parse_expression(literal, subquery_relations);
+    ASSERT_EQ(parsed->type(), gqe::expression::expression_type::literal) << parsed->to_string();
+    EXPECT_EQ(parsed->data_type({}), type) << literal.DebugString();
+  }
+}
+
+TEST_F(SubstraitCastTest, NullDecimalLiteralKeepsItsScale)
+{
+  auto const literal = make_null_literal([](substrait::Type& t) {
+    t.mutable_decimal()->set_precision(15);
+    t.mutable_decimal()->set_scale(2);
+  });
+  // `opms` uses the default FLOAT64 decimal representation.
+  auto const parsed = parser->parse_expression(literal, subquery_relations);
+  EXPECT_EQ(parsed->data_type({}), cudf::data_type{cudf::type_id::FLOAT64});
+
+  auto decimal_opms         = opms;
+  decimal_opms.decimal_type = gqe::decimal_type::decimal;
+  gqe::substrait_parser decimal_parser(catalog.get(), &decimal_opms);
+  auto const decimal = decimal_parser.parse_expression(literal, subquery_relations);
+  EXPECT_EQ(decimal->data_type({}), (cudf::data_type{cudf::type_id::DECIMAL64, -2}));
+}
+
+TEST_F(SubstraitCastTest, NullLiteralsWithoutGqeLiteralTypeAreRejected)
+{
+  for (auto const& literal :
+       {make_null_literal([](substrait::Type& t) { t.mutable_bool_(); }),
+        make_null_literal([](substrait::Type& t) { t.mutable_i16(); }),
+        make_null_literal([](substrait::Type& t) {
+          t.mutable_precision_timestamp()->set_precision(6);
+        })}) {
+    EXPECT_THROW(static_cast<void>(parser->parse_expression(literal, subquery_relations)),
+                 std::invalid_argument)
+      << literal.DebugString();
+  }
 }

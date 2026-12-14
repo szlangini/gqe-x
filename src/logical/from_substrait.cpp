@@ -471,6 +471,19 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_in_list_expression
   return construct_or_eq_list_expression(std::move(value), options);
 }
 
+namespace {
+
+/** @brief A NULL decimal literal of `type`, whose scale it keeps. */
+template <typename DecimalT>
+std::unique_ptr<gqe::expression> null_decimal(cudf::data_type type)
+{
+  using rep = typename DecimalT::rep;
+  return std::make_unique<gqe::literal_expression<DecimalT>>(
+    DecimalT{numeric::scaled_integer<rep>{rep{0}, numeric::scale_type{type.scale()}}}, true);
+}
+
+}  // namespace
+
 std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression(
   substrait::Expression_Literal const& literal_expression) const
 {
@@ -516,46 +529,47 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression
       }
     }
     case substrait::Expression_Literal::LiteralTypeCase::kNull: {
-      std::unique_ptr<gqe::expression> null_literal;
-      // TODO: Support more NULL types
-      // We currently treat all integers as int64_t
-      if (literal_expression.null().has_i16())
-        null_literal = std::make_unique<gqe::literal_expression<int64_t>>(0, true);
-      else if (literal_expression.null().has_i32())
-        null_literal = std::make_unique<gqe::literal_expression<int64_t>>(0, true);
-      else if (literal_expression.null().has_i32())
-        null_literal = std::make_unique<gqe::literal_expression<int64_t>>(0, true);
-      // We currently treat all floating point and decimals as double
-      else if (literal_expression.null().has_decimal()) {
-        // Use a switch instead of cudf::type_dispatcher because the dispatcher instantiates the
-        // functor for all type_ids, and literal_expression<T>(0, true) doesn't compile for
-        // non-numeric types like string_view.
-        auto const decimal_type = substrait_to_cudf_type_for_expression(literal_expression.null(),
-                                                                        *_optimization_parameters);
-        switch (decimal_type.id()) {
-          case cudf::type_id::DECIMAL32:
-            null_literal = std::make_unique<gqe::literal_expression<numeric::decimal32>>(0, true);
-            break;
-          case cudf::type_id::DECIMAL64:
-            null_literal = std::make_unique<gqe::literal_expression<numeric::decimal64>>(0, true);
-            break;
-          case cudf::type_id::DECIMAL128:
-            null_literal = std::make_unique<gqe::literal_expression<numeric::decimal128>>(0, true);
-            break;
-          default: null_literal = std::make_unique<gqe::literal_expression<double>>(0, true); break;
-        }
-      } else if (literal_expression.null().has_fp32())
-        null_literal = std::make_unique<gqe::literal_expression<double>>(0, true);
-      else if (literal_expression.null().has_fp64())
-        null_literal = std::make_unique<gqe::literal_expression<double>>(0, true);
-      else if (literal_expression.null().has_string())
-        null_literal = std::make_unique<gqe::literal_expression<std::string>>("", true);
-      else
+      // A typed NULL has the cuDF type of a column of its Substrait type, so that `CASE ... THEN
+      // NULL ELSE <column>` gives both branches the same type. A type without a GQE literal is
+      // rejected.
+      auto const& null_type = literal_expression.null();
+      auto const fail       = [&]() -> std::unique_ptr<gqe::expression> {
         throw std::invalid_argument(
           "SubstraitParser cannot parse null literal expression with type " +
-          std::to_string(literal_expression.null().kind_case()));
-
-      return null_literal;
+          std::to_string(null_type.kind_case()));
+      };
+      cudf::data_type type{cudf::type_id::EMPTY};
+      try {
+        type = null_type.has_fixed_char()
+                 ? cudf::data_type{cudf::type_id::STRING}
+                 : substrait_to_cudf_type_for_expression(null_type, *_optimization_parameters);
+      } catch (std::invalid_argument const&) {
+        return fail();
+      }
+      // Use a switch instead of cudf::type_dispatcher because the dispatcher instantiates the
+      // functor for all type_ids, and literal_expression<T>(T{}, true) doesn't compile for
+      // non-literal types like string_view.
+      switch (type.id()) {
+        case cudf::type_id::INT8:
+          return std::make_unique<gqe::literal_expression<int8_t>>(0, true);
+        case cudf::type_id::INT32:
+          return std::make_unique<gqe::literal_expression<int32_t>>(0, true);
+        case cudf::type_id::INT64:
+          return std::make_unique<gqe::literal_expression<int64_t>>(0, true);
+        case cudf::type_id::FLOAT32:
+          return std::make_unique<gqe::literal_expression<float>>(0, true);
+        case cudf::type_id::FLOAT64:
+          return std::make_unique<gqe::literal_expression<double>>(0, true);
+        case cudf::type_id::STRING:
+          return std::make_unique<gqe::literal_expression<std::string>>("", true);
+        case cudf::type_id::TIMESTAMP_DAYS:
+          return std::make_unique<gqe::literal_expression<cudf::timestamp_D>>(
+            cudf::timestamp_D{cudf::duration_D{0}}, true);
+        case cudf::type_id::DECIMAL32: return null_decimal<numeric::decimal32>(type);
+        case cudf::type_id::DECIMAL64: return null_decimal<numeric::decimal64>(type);
+        case cudf::type_id::DECIMAL128: return null_decimal<numeric::decimal128>(type);
+        default: return fail();
+      }
     }
     default:
       throw std::invalid_argument("SubstraitParser cannot parse literal expression with type " +
