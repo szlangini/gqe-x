@@ -489,6 +489,37 @@ TEST(EvidenceTest, ZeroInventoryNamesItsReason)
   EXPECT_EQ(after.lost, before.lost);
 }
 
+TEST(EvidenceTest, CountOnlyJoinMaterializationMarksItsInput)
+{
+  // The marks of `materialize_selective_join_output` for a count-only input, like those of the
+  // other count-only paths (fetch, gather, reduce).
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r7.join_materialization#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::qep::join_materialization_task"};
+    evidence_op_inventory(0, "count_only_input");
+    evidence_op_input("count_only", 42);
+  }
+  auto const after = evidence_counter_snapshot();
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open,
+       "gqe_task:r7.join_materialization#0:next:gqe::qep::join_materialization_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r7.join_materialization#0:0"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_outcome:r7.join_materialization#0:-:none:count_only_input"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_input:r7.join_materialization#0:count_only:rows=42"},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
 TEST(EvidenceTest, PartsMemsetAndDispatchMarks)
 {
   sink_guard const guard;

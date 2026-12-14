@@ -26,6 +26,7 @@
 #include <gqe/utility/evidence.hpp>
 
 #include <cmath>
+#include <cstdint>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -53,8 +54,9 @@ state_container materialize_selective_join_output(state_container_view inputs,
   validate_threshold(threshold);
   // Opt-in evidence: one gather site per gather source of the selected columns, or none with the
   // reason.
-  if (try_row_count(inputs).has_value()) {
+  if (auto const count_only = try_row_count(inputs); count_only.has_value()) {
     utility::evidence_op_inventory(0, "count_only_input");
+    utility::evidence_op_input("count_only", static_cast<std::uint64_t>(*count_only));
     return make_mutable_state_copy(inputs);
   }
   auto const logical = logical_table_view::try_from(inputs);
