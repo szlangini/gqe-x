@@ -307,6 +307,13 @@ state_container intermediate_state_read_task::initialize(state_container_view in
     make_precomputed_chunks(shape, row_count, rows_per_chunk, num_chunks, stream_handle, mr);
   auto iterator =
     std::make_unique<intermediate_state_read_state>(std::move(input), std::move(chunks));
+  // Opt-in evidence: a single chunk borrows the whole input (plain or masked views, the unsliced
+  // indirect states, or the host row count), so initialization does no device work. Several
+  // chunks slice with cuDF, which may count nulls on the device, or copy indirect positions.
+  if (num_chunks == 1) {
+    gqe::utility::evidence_mark(
+      "call_outcome", gqe::utility::evidence_current_task_label(), "initialize", "replay");
+  }
   return state_container_builder().add_state(state_kind::task_private{std::move(iterator)}).build();
 }
 
@@ -322,6 +329,10 @@ std::optional<state_container> intermediate_state_read_task::next(
   auto const chunk_index = state.next_chunk.fetch_add(1, std::memory_order_relaxed);
   if (chunk_index >= num_chunks) { return std::nullopt; }
 
+  // Opt-in evidence: every branch below hands over precomputed views, retained states, or a host
+  // row count, without device work.
+  gqe::utility::evidence_mark(
+    "call_outcome", gqe::utility::evidence_current_task_label(), "next", "replay");
   return std::visit(utility::overloaded{
                       [&](plain_chunks const& chunks) {
                         return make_plain_output(state, chunks.chunks[chunk_index]);

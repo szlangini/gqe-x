@@ -282,6 +282,35 @@ TEST(EvidenceTest, ExpressionInventoryCoversEveryRootOnce)
   EXPECT_EQ(after.lost, before.lost);
 }
 
+TEST(EvidenceTest, ReplayOutcomeUsesCallLabel)
+{
+  sink_guard const guard;
+  std::string const label{"x3@r2.aggregate_final#0"};
+  for (char const* phase : {"initialize", "next"}) {
+    // As in `intermediate_state_read_task`, the outcome reads the label of the enclosing call.
+    evidence_task_call const call{label, phase, "gqe::qep::intermediate_state_read_task"};
+    evidence_mark("call_outcome", evidence_current_task_label(), phase, "replay");
+  }
+
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open,
+       "gqe_task:x3@r2.aggregate_final#0:initialize:gqe::qep::intermediate_state_read_task"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:call_outcome:x3@r2.aggregate_final#0:initialize:replay"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open,
+       "gqe_task:x3@r2.aggregate_final#0:next:gqe::qep::intermediate_state_read_task"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:call_outcome:x3@r2.aggregate_final#0:next:replay"},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+}
+
 TEST(EvidenceTest, QueryScopeResetsExpressionOrdinal)
 {
   std::ignore = evidence_next_expression_ordinal();
