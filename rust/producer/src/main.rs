@@ -96,6 +96,9 @@ async fn create_context(table_confs: Vec<TableConfig>) -> Result<SessionContext>
     let config =
         SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true");
     let ctx = SessionContext::new_with_config(config);
+    // The GQE functions and rules: they rewrite DISTINCT aggregates and reject plans whose
+    // modifiers the Substrait producer would drop, before `serialize` writes the plan.
+    gqe_cli::functions::register_gqe_functions(&ctx);
     for table in table_confs {
         // register parquet file with the execution context
         ctx.register_parquet(
@@ -137,4 +140,55 @@ async fn main() -> Result<()> {
     serializer::serialize(&sql, &ctx, &path).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::datasource::MemTable;
+    use std::sync::Arc;
+
+    /// The producer applies the GQE rules: a window DISTINCT or FILTER, which datafusion-substrait
+    /// would drop, fails instead of being serialized as a plain window function.
+    #[tokio::test]
+    async fn modifiers_the_substrait_producer_drops_fail() {
+        let ctx = create_context(vec![]).await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("x", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(1), None])),
+                Arc::new(Int32Array::from(vec![Some(5), Some(5), Some(7)])),
+            ],
+        )
+        .unwrap();
+        let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        assert!(serializer::serialize_bytes("SELECT sum(x) OVER (PARTITION BY k) FROM t", &ctx)
+            .await
+            .is_ok());
+        for (sql, message) in [
+            (
+                "SELECT sum(DISTINCT x) OVER (PARTITION BY k) FROM t",
+                "GQE does not support DISTINCT in window function sum",
+            ),
+            (
+                "SELECT sum(x) FILTER (WHERE x > 5) OVER (PARTITION BY k) FROM t",
+                "GQE does not support FILTER in window function sum",
+            ),
+            (
+                "SELECT k, count(DISTINCT x), sum(x ORDER BY k) FROM t GROUP BY k",
+                "GQE does not support sum with ORDER BY",
+            ),
+        ] {
+            let error = serializer::serialize_bytes(sql, &ctx).await.unwrap_err().to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+    }
 }

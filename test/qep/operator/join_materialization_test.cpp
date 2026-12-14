@@ -24,6 +24,7 @@
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/query_context.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe_test/base_fixture.hpp>
 
 #include <cudf_test/column_wrapper.hpp>
@@ -34,6 +35,10 @@
 
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace qep      = gqe::qep;
 using int32_column = cudf::test::fixed_width_column_wrapper<int32_t>;
@@ -218,4 +223,55 @@ TEST_F(QepJoinMaterializationTest, ClonePreservesPolicy)
   auto table = qep::to_table_view(*result);
   ASSERT_TRUE(table.has_value());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int32_column{3});
+}
+
+namespace {
+
+std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>>& recorded_events()
+{
+  static std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>> events;
+  return events;
+}
+
+void record_event(gqe::utility::detail::evidence_event event, std::string_view message) noexcept
+{
+  try {
+    recorded_events().emplace_back(event, std::string{message});
+  } catch (...) {
+  }
+}
+
+}  // namespace
+
+// ctest runs this binary with and without `GQE_EVIDENCE`. A count-only input names its zero
+// inventory and marks its input shape, as fetch, gather and reduce do (frozen tools v7.11).
+TEST_F(QepJoinMaterializationTest, CountOnlyInputMarksItsShape)
+{
+  namespace evidence = gqe::utility;
+  using event        = std::pair<evidence::detail::evidence_event, std::string>;
+  recorded_events().clear();
+  evidence::detail::set_evidence_sink(&record_event);
+  {
+    evidence::evidence_task_call const call{
+      "r7.join_materialization#0", "next", "gqe::qep::join_materialization_task"};
+    auto count = run(qep::make_row_count_container(42), 0.1);
+    EXPECT_EQ(qep::try_row_count(count), 42);
+  }
+  evidence::detail::set_evidence_sink(nullptr);
+  if (evidence::evidence_enabled()) {
+    std::vector<event> const expected{
+      {evidence::detail::evidence_event::range_open,
+       "gqe_task:r7.join_materialization#0:next:gqe::qep::join_materialization_task"},
+      {evidence::detail::evidence_event::mark,
+       "gqe_evidence:op_inventory:r7.join_materialization#0:0"},
+      {evidence::detail::evidence_event::mark,
+       "gqe_evidence:op_outcome:r7.join_materialization#0:-:none:count_only_input"},
+      {evidence::detail::evidence_event::mark,
+       "gqe_evidence:op_input:r7.join_materialization#0:count_only:rows=42"},
+      {evidence::detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
 }

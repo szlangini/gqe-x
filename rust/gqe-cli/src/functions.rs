@@ -177,10 +177,14 @@ mod tests {
             .unwrap();
         assert_eq!(batch.num_rows(), 3);
         let values = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
-        // The planner computes the smallest non-NULL value, as GQE does (`MIN`). That is a legal
-        // `ANY_VALUE` result, though not DuckDB's (the first non-NULL value of the scan).
         let values: Vec<Option<&str>> = values.iter().collect();
-        assert_eq!(values, vec![Some("a"), None, Some("c")]);
+        // Group 1 has the non-NULL values 'b' and 'a'. Which of them `ANY_VALUE` returns is an open
+        // policy question: DuckDB returns the first in scan order ('b'), GQE's `MIN` returns 'a'.
+        // This test only requires one of the group's non-NULL values.
+        assert!(matches!(values[0], Some("a") | Some("b")), "{values:?}");
+        // A group without non-NULL values returns NULL, and a group with one value returns it.
+        assert_eq!(values[1..], [None, Some("c")]);
+        assert_eq!(values.len(), 3);
     }
 
     #[test]

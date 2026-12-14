@@ -15,8 +15,10 @@
  * limitations under the License.
  */
 
-// Unit tests for aggregate measures that GQE cannot execute as written: an ordered `any_value`
-// (DuckDB returns the first non-null value in that order, GQE's `MIN` does not) is rejected.
+// Unit tests for aggregate measures that GQE cannot execute as written. GQE ignores the ordering
+// of aggregate inputs, so an ordered aggregate other than `min`, `max` and `count` is rejected: an
+// ordered `any_value` returns the first non-null value in that order (GQE runs `MIN`), and a
+// floating-point `sum` depends on the order.
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
@@ -30,17 +32,18 @@
 
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
 /**
- * @brief `SELECT n_regionkey, any_value(n_name <sorts>) FROM nation GROUP BY n_regionkey`, as the
- * datafusion-substrait 52.5.0 producer emits it (without the extension URI fields and the
+ * @brief `SELECT n_regionkey, <function>(<column> <sorts>) FROM nation GROUP BY n_regionkey`, as
+ * the datafusion-substrait 52.5.0 producer emits it (without the extension URI fields and the
  * column `n_comment`, which GQE's TPC-H catalog omits).
  */
-std::string any_value_plan(std::string const& sorts)
+std::string aggregate_plan(std::string const& function, int column, std::string const& sorts)
 {
-  return R"({"extensions": [{"extensionFunction": {"name": "any_value"}}],
+  return R"({"extensions": [{"extensionFunction": {"name": ")" + function + R"("}}],
   "relations": [{"root": {"input": {"aggregate": {
     "groupingExpressions": [{"selection": {"directReference": {"structField": {"field": 2}},
                                            "rootReference": {}}}],
@@ -54,7 +57,8 @@ std::string any_value_plan(std::string const& sorts)
       "namedTable": {"names": ["nation"]},
       "projection": {"select": {"structItems": [{}, {"field": 1}, {"field": 2}]}}}},
     "measures": [{"measure": {
-      "arguments": [{"value": {"selection": {"directReference": {"structField": {"field": 1}},
+      "arguments": [{"value": {"selection": {"directReference": {"structField": {"field": )" +
+         std::to_string(column) + R"(}},
                                              "rootReference": {}}}}],
       "invocation": "AGGREGATION_INVOCATION_ALL",
       "sorts": [)" +
@@ -88,17 +92,30 @@ class SubstraitAggregateTest : public gqe::test::BaseFixture {
 TEST_F(SubstraitAggregateTest, UnorderedAnyValueIsParsed)
 {
   gqe::substrait_parser parser(&catalog, &opms);
-  EXPECT_EQ(parser.from_json(any_value_plan("")).size(), 1u);
+  EXPECT_EQ(parser.from_json(aggregate_plan("any_value", 1, "")).size(), 1u);
 }
 
-TEST_F(SubstraitAggregateTest, OrderedAnyValueIsRejected)
+TEST_F(SubstraitAggregateTest, OrderedOrderSensitiveAggregatesAreRejected)
 {
-  gqe::substrait_parser parser(&catalog, &opms);
-  try {
-    static_cast<void>(parser.from_json(any_value_plan(descending_nationkey)));
-    FAIL() << "an ordered any_value was parsed";
-  } catch (std::invalid_argument const& error) {
-    EXPECT_EQ(std::string(error.what()),
-              "SubstraitParser cannot parse aggregate function \"any_value\" with an ordering");
+  for (auto const& [function, column] :
+       {std::pair<std::string, int>{"any_value", 1}, std::pair<std::string, int>{"sum", 0}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    try {
+      static_cast<void>(parser.from_json(aggregate_plan(function, column, descending_nationkey)));
+      ADD_FAILURE() << "an ordered " << function << " was parsed";
+    } catch (std::invalid_argument const& error) {
+      EXPECT_EQ(std::string(error.what()),
+                "SubstraitParser cannot parse aggregate function \"" + function +
+                  "\" with an ordering");
+    }
+  }
+}
+
+TEST_F(SubstraitAggregateTest, OrderedOrderInsensitiveAggregatesAreParsed)
+{
+  for (auto const& function : {"min", "max", "count"}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_EQ(parser.from_json(aggregate_plan(function, 0, descending_nationkey)).size(), 1u)
+      << function;
   }
 }

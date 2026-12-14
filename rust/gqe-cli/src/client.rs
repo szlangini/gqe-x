@@ -152,13 +152,11 @@ pub async fn execute(
     let ctx = SessionContext::new_with_config(config);
     crate::functions::register_gqe_functions(&ctx);
     for table_info in &discovered_tables {
-        let provider = SchemaOnlyTable {
-            schema: table_info.schema.clone(),
-            row_count: table_info.row_count,
-        };
-        ctx.register_table(
+        register_planning_table(
+            &ctx,
             TableReference::bare(table_info.name.clone()),
-            Arc::new(provider),
+            &table_info.schema,
+            table_info.row_count,
         )?;
     }
 
@@ -273,6 +271,9 @@ pub async fn execute(
                 };
                 let rows = execute_substrait_update(&mut client, plan_bytes).await?;
                 last_result = ExecuteResult::Statement(rows);
+                // GQE does not enforce NOT NULL, so plan the new table with nullable columns.
+                ctx.deregister_table(table_ref.clone())?;
+                register_planning_table(&ctx, table_ref, &schema, None)?;
             }
 
             // DROP TABLE — encode as Substrait DDL
@@ -335,11 +336,7 @@ pub async fn execute(
                 info!("COPY loaded {rows_affected} row(s) into {table_name}");
 
                 ctx.deregister_table(table_ref.clone())?;
-                let provider = SchemaOnlyTable {
-                    schema,
-                    row_count: None,
-                };
-                ctx.register_table(table_ref, Arc::new(provider))?;
+                register_planning_table(&ctx, table_ref, &schema, None)?;
             }
 
             // SHOW <name> | SHOW ALL
@@ -513,7 +510,9 @@ async fn discover_tables(
             let name = table_names.value(i).to_string();
             let schema_bytes = table_schemas.value(i);
             // Older GQE servers declare columns NOT NULL whatever they hold. DataFusion would then
-            // remove `IS NOT NULL` filters, so every discovered column is planned as nullable.
+            // remove `IS NOT NULL` filters, so every discovered column is planned as nullable
+            // (here, for clients that register `discover`'s schemas themselves, and in
+            // `register_planning_table`).
             let schema = all_nullable(&try_schema_from_ipc_buffer(schema_bytes)?);
             let row_count = row_counts
                 .filter(|arr| !arr.is_null(i))
@@ -526,6 +525,23 @@ async fn discover_tables(
         }
     }
     Ok(discovered_tables)
+}
+
+/// Registers a server table for planning. Every column is planned as nullable: GQE does not
+/// enforce NOT NULL, and DataFusion removes `IS NOT NULL` filters and NULL-safe joins on columns
+/// declared NOT NULL.
+pub fn register_planning_table(
+    ctx: &SessionContext,
+    table: TableReference,
+    schema: &Schema,
+    row_count: Option<usize>,
+) -> datafusion::common::Result<()> {
+    let provider = SchemaOnlyTable {
+        schema: Arc::new(all_nullable(schema)),
+        row_count,
+    };
+    ctx.register_table(table, Arc::new(provider))?;
+    Ok(())
 }
 
 /// `schema` with every field nullable.
@@ -1048,6 +1064,27 @@ mod tests {
         assert!(planned.fields().iter().all(|f| f.is_nullable()));
         assert_eq!(planned.field(0).data_type(), &DataType::Int32);
         assert_eq!(planned.field(1).name(), "s");
+    }
+
+    /// A table created in the session with a NOT NULL column keeps `IS NOT NULL` filters, as the
+    /// GQE server does not enforce the constraint.
+    #[test]
+    fn created_tables_are_planned_as_nullable() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let sql = "SELECT k FROM t WHERE k IS NOT NULL";
+            let ctx = SessionContext::new();
+            ctx.sql("CREATE TABLE t (k INT NOT NULL)").await.unwrap();
+            let declared = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
+            // The declared constraint removes the filter, which is what GQE must not see.
+            assert!(!declared.display_indent().to_string().contains("IS NOT NULL"));
+            let schema = ctx.table("t").await.unwrap().schema().as_arrow().clone();
+            ctx.deregister_table("t").unwrap();
+            register_planning_table(&ctx, TableReference::bare("t"), &schema, None).unwrap();
+            let planned = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
+            let text = planned.display_indent().to_string();
+            assert!(text.contains("Filter: t.k IS NOT NULL"), "{text}");
+        });
     }
 
     #[test]

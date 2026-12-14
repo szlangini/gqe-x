@@ -61,12 +61,15 @@
 //!   and DISTINCT aggregates with a filter, an ordering or not exactly one
 //!   argument;
 //! - an argument whose outermost operation is a cast that can map distinct
-//!   values to one value (for example the `BIGINT` to `DOUBLE` coercion of
-//!   `AVG`). The DISTINCT domain would then depend on whether the cast was
+//!   values to one value in GQE's physical types (for example the `BIGINT` to
+//!   `DOUBLE` coercion of `AVG`, or `BIGINT` to `DECIMAL(19, 0)`, which GQE
+//!   executes as FLOAT64). The DISTINCT domain would then depend on whether the cast was
 //!   written or inserted by type coercion;
 //! - an input that is not repeatable: a `LIMIT` or a fetch anywhere below the
-//!   aggregate, or a volatile expression. The branches read the input
-//!   independently and could see different rows;
+//!   aggregate, a volatile expression, or a floating-point or decimal
+//!   aggregate whose value depends on GQE's concurrent accumulation order. The
+//!   branches read the input independently and could see different rows or
+//!   keys;
 //! - a rewrite with more than [`MAX_BRANCHES`] branches, or one nested in
 //!   more than [`MAX_NESTING`] levels of rewrites in total. Every level
 //!   multiplies the reads of the input below it by its number of branches.
@@ -128,14 +131,36 @@ fn is_rewritable(function: &AggregateFunction) -> bool {
         && function.params.order_by.is_empty()
 }
 
-/// Whether every value of `from` maps to a different value of `to`, so DISTINCT before and after
-/// the cast agree.
+/// The digits that GQE's native decimal mode holds (DECIMAL64), whatever precision a type
+/// declares.
+const DECIMAL64_DIGITS: i16 = 18;
+
+/// The significant digits that FLOAT64 holds exactly.
+const FLOAT64_DIGITS: u8 = 15;
+
+/// Whether every value of `from` maps to a different value of `to` in GQE's physical
+/// representation, so DISTINCT before and after the cast agree. GQE executes DECIMAL as FLOAT64 by
+/// default and as DECIMAL64 in the native mode, so a cast to a decimal must be exact in both: the
+/// source fits FLOAT64 exactly, the scaled source fits 18 digits, and no digit is cut off.
 fn is_injective_cast(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     if from == to {
         return true;
     }
     match (from, to) {
+        (Int8 | Int16 | Int32, Decimal128(p, s)) => {
+            let digits: i16 = match from {
+                Int8 => 3,
+                Int16 => 5,
+                _ => 10,
+            };
+            *s >= 0 && *p as i16 - *s as i16 >= digits && digits + *s as i16 <= DECIMAL64_DIGITS
+        }
+        (Decimal128(p1, s1), Decimal128(p2, s2)) => {
+            let (p1, s1, p2, s2) = (*p1 as i16, *s1 as i16, *p2 as i16, *s2 as i16);
+            s2 >= s1 && p2 - s2 >= p1 - s1 && p1 + (s2 - s1) <= DECIMAL64_DIGITS
+        }
+        (Decimal128(p, _), Float64) => *p <= FLOAT64_DIGITS,
         (Int8, Int16 | Int32 | Int64 | Float32 | Float64)
         | (Int16, Int32 | Int64 | Float32 | Float64)
         | (Int32, Int64 | Float64)
@@ -146,18 +171,6 @@ fn is_injective_cast(from: &DataType, to: &DataType) -> bool {
         | (Utf8, Utf8View | LargeUtf8)
         | (Utf8View, Utf8 | LargeUtf8)
         | (LargeUtf8, Utf8 | Utf8View) => true,
-        (Int8 | Int16 | Int32 | Int64, Decimal128(p, 0)) => {
-            let digits = match from {
-                Int8 => 3,
-                Int16 => 5,
-                Int32 => 10,
-                _ => 19,
-            };
-            *p >= digits
-        }
-        (Decimal128(p1, s1), Decimal128(p2, s2)) => {
-            s2 >= s1 && (*p2 as i16 - *s2 as i16) >= (*p1 as i16 - *s1 as i16)
-        }
         _ => false,
     }
 }
@@ -197,6 +210,7 @@ fn check_repeatable(aggregate: &Aggregate) -> Result<()> {
     let mut problem: Option<&'static str> = None;
     aggregate.input.apply_with_subqueries(|node| {
         let found = match node {
+            _ if has_floating_aggregate(node) => Some("a floating-point aggregate"),
             LogicalPlan::Limit(_) => Some("a LIMIT"),
             LogicalPlan::Sort(sort) if sort.fetch.is_some() => Some("a LIMIT"),
             LogicalPlan::TableScan(scan) if scan.fetch.is_some() => Some("a LIMIT"),
@@ -218,6 +232,42 @@ fn check_repeatable(aggregate: &Aggregate) -> Result<()> {
         ),
         None => Ok(()),
     }
+}
+
+/// Aggregates whose result does not depend on the order in which GQE accumulates the rows.
+const ORDER_INDEPENDENT: [&str; 4] = ["min", "max", "count", "any_value"];
+
+/// Whether `node` computes a floating-point or decimal (FLOAT64 in GQE) aggregate or window value
+/// that depends on the accumulation order. GQE accumulates chunks concurrently, so two reads of
+/// the same input can produce different values, and branches that group or join on them would
+/// disagree.
+fn has_floating_aggregate(node: &LogicalPlan) -> bool {
+    let floating = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal32(..)
+                | DataType::Decimal64(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+    };
+    let (exprs, schema) = match node {
+        LogicalPlan::Aggregate(a) => (&a.aggr_expr, &a.schema),
+        LogicalPlan::Window(w) => (&w.window_expr, &w.schema),
+        _ => return false,
+    };
+    let first = schema.fields().len() - exprs.len();
+    exprs.iter().enumerate().any(|(i, expr)| {
+        let name = match expr.clone().unalias() {
+            Expr::AggregateFunction(f) => f.func.name().to_string(),
+            Expr::WindowFunction(f) => f.fun.name().to_string(),
+            _ => String::new(),
+        };
+        floating(schema.field(first + i).data_type()) && !ORDER_INDEPENDENT.contains(&name.as_str())
+    })
 }
 
 /// Whether `plan` outputs a value column of a rewrite. Such columns exist from the aggregates of
@@ -318,6 +368,21 @@ fn rewrite_aggregate(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         }
     }
 
+    let branch_count = by_argument.len() + usize::from(!plain.is_empty());
+    if branch_count > MAX_BRANCHES {
+        return plan_err!(
+            "GQE does not support this DISTINCT aggregate: its rewrite would read the input \
+             {branch_count} times (limit {MAX_BRANCHES})"
+        );
+    }
+    let nesting = rewrite_nesting(&input)? + 1;
+    if nesting > MAX_NESTING {
+        return plan_err!(
+            "GQE does not support this DISTINCT aggregate: it would nest {nesting} DISTINCT \
+             rewrites (limit {MAX_NESTING})"
+        );
+    }
+
     let mut branches: Vec<LogicalPlan> = vec![];
     if !plain.is_empty() {
         let branch = branches.len();
@@ -377,20 +442,6 @@ fn rewrite_aggregate(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     // Null-safe even for keys declared NOT NULL: a NULL key must find its group in every branch.
     let null_equality = NullEquality::NullEqualsNull;
 
-    if branches.len() > MAX_BRANCHES {
-        return plan_err!(
-            "GQE does not support this DISTINCT aggregate: its rewrite would read the input {} \
-             times (limit {MAX_BRANCHES})",
-            branches.len()
-        );
-    }
-    let nesting = rewrite_nesting(&input)? + 1;
-    if nesting > MAX_NESTING {
-        return plan_err!(
-            "GQE does not support this DISTINCT aggregate: it would nest {nesting} DISTINCT \
-             rewrites (limit {MAX_NESTING})"
-        );
-    }
 
     let mut branches = branches.into_iter().enumerate();
     let (_, first) = branches.next().expect("at least one distinct branch");
@@ -686,7 +737,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 15] = [
+    const REJECTED: [(&str, &str); 19] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -722,7 +773,28 @@ mod tests {
             "SELECT count(DISTINCT CAST(big AS DOUBLE)) FROM t",
             "GQE does not support DISTINCT over a cast from Int64 to Float64",
         ),
+        (
+            "SELECT count(DISTINCT CAST(big AS DECIMAL(19, 0))) FROM t",
+            "GQE does not support DISTINCT over a cast from Int64 to Decimal128(19, 0)",
+        ),
+        // B2: a filtered window, which the producer drops like DISTINCT.
+        (
+            "SELECT sum(x) FILTER (WHERE v > 3) OVER (PARTITION BY k1) FROM t",
+            "GQE does not support FILTER in window function sum",
+        ),
+        // An ordering that GQE ignores. DuckDB 1.5.6 sums 1e16, -1e16 and 1.0 to 1.0 in one order
+        // and to 0.0 in another.
+        (
+            "SELECT k1, sum(CAST(v AS DOUBLE) ORDER BY big) FROM t GROUP BY k1",
+            "GQE does not support sum with ORDER BY",
+        ),
         // M2: the branches could read different rows.
+        (
+            "SELECT count(*), count(DISTINCT k) FROM (SELECT k1 AS k, sum(CAST(v AS DOUBLE)) AS s \
+             FROM t GROUP BY k1) GROUP BY s",
+            "GQE does not support DISTINCT aggregates over an input with a floating-point \
+             aggregate",
+        ),
         (
             "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT * FROM t LIMIT 5)",
             "GQE does not support DISTINCT aggregates over an input with a LIMIT",

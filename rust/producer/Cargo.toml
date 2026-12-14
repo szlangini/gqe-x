@@ -34,3 +34,5 @@ datafusion = { version = "52.3.0" }
 datafusion-substrait = { version = "52.3.0" }
 tokio = { version = "~1.48", features = ["rt", "rt-multi-thread", "macros"] }
 yaml-rust = "0.4"
+# The GQE planning rules (`register_gqe_functions`), which every SQL producer for GQE must apply.
+gqe-cli = { path = "../gqe-cli" }

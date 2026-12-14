@@ -2733,6 +2733,7 @@ dependencies = [
  "colored",
  "datafusion",
  "datafusion-substrait",
+ "gqe-cli",
  "tokio",
  "yaml-rust",
 ]

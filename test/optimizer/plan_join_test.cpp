@@ -21,6 +21,7 @@
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/read.hpp>
+#include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/optimizer/statistics.hpp>
 #include <gqe/physical/join.hpp>
@@ -227,4 +228,42 @@ TEST_F(PlanJoinHashMapCacheTest, MarkJoinOverridesEqualityGate)
   ASSERT_NE(join, nullptr);
   EXPECT_TRUE(join->use_mark_join());
   EXPECT_TRUE(join->use_hash_map_cache());
+}
+
+/**
+ * `SUM(b) OVER (PARTITION BY a)` lowers to an aggregate and an inner join on the partition key.
+ * The join must be null-safe, or the rows with a NULL key lose their partition (Prod-DS query_32).
+ */
+TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyWindowJoinsNullSafely)
+{
+  register_tables();
+  auto const params = gqe::make_optimization_parameters(true);
+  auto read         = std::make_shared<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::vector<std::string>{"a", "b"},
+    std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64),
+                                 cudf::data_type(cudf::type_id::INT32)},
+    "left_table",
+    nullptr);
+  std::vector<std::unique_ptr<gqe::expression>> arguments;
+  arguments.push_back(std::make_unique<gqe::column_reference_expression>(1));
+  std::vector<std::unique_ptr<gqe::expression>> partition_by;
+  partition_by.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  auto window = std::make_shared<gqe::logical::window_relation>(
+    std::move(read),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    cudf::aggregation::Kind::SUM,
+    std::move(arguments),
+    std::vector<std::unique_ptr<gqe::expression>>{},
+    std::move(partition_by),
+    std::vector<cudf::order>{},
+    gqe::window_frame_bound::unbounded(),
+    gqe::window_frame_bound::unbounded());
+
+  gqe::physical_plan_builder builder(catalog.get(), &params);
+  auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(
+    builder.build(window.get()));
+  ASSERT_NE(join, nullptr);
+  auto const* condition = dynamic_cast<gqe::nulls_equal_expression const*>(join->condition());
+  ASSERT_NE(condition, nullptr) << join->condition()->to_string();
 }

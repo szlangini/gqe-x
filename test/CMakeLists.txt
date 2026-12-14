@@ -427,6 +427,10 @@ target_link_libraries(
   PUBLIC gqe GTest::gtest_main GTest::gmock cudf::cudftestutil
          cudf::cudftestutil_impl)
 add_test(NAME qep_join_materialization COMMAND qep_join_materialization_test)
+add_test(NAME qep_join_materialization_evidence COMMAND qep_join_materialization_test
+         --gtest_filter=*CountOnlyInputMarksItsShape)
+set_tests_properties(qep_join_materialization_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                                GQE_EVIDENCE=set:1)
 
 add_executable(qep_perfect_hash_join_task_test
                qep/operator/perfect_hash_join_task_test.cpp)

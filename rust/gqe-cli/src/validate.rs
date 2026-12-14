@@ -22,6 +22,9 @@
 //! - `ANY_VALUE` with an aggregate ordering. DuckDB returns the first non-NULL
 //!   value in that order, which `MIN` does not compute.
 //! - `ANY_VALUE` as a window function.
+//! - Other aggregates with an ordering, except `MIN`, `MAX` and `COUNT`. GQE's
+//!   consumer ignores the ordering, which changes for example a floating-point
+//!   `SUM`.
 //! - Window functions with DISTINCT or FILTER. The producer serializes them as
 //!   plain window functions (`window_function.rs`, `invocation: 0`).
 //! - Aggregate and window functions with `IGNORE NULLS`, which the producer
@@ -42,6 +45,9 @@ use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::distinct::{check_distinct_domain, needs_distinct};
+
+/// Aggregates whose result does not depend on the order of their input, even in floating point.
+const ORDER_INSENSITIVE: [&str; 3] = ["min", "max", "count"];
 
 /// Returns an error for the first expression of `plan` (including subqueries) that GQE would
 /// execute with different semantics.
@@ -76,6 +82,12 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             if name == "any_value" && !function.params.order_by.is_empty() {
                 return plan_err!(
                     "GQE does not support ANY_VALUE with ORDER BY: it executes ANY_VALUE as MIN"
+                );
+            }
+            if !function.params.order_by.is_empty() && !ORDER_INSENSITIVE.contains(&name) {
+                return plan_err!(
+                    "GQE does not support {name} with ORDER BY: GQE ignores the ordering of \
+                     aggregate inputs"
                 );
             }
             if function.params.null_treatment == Some(NullTreatment::IgnoreNulls) {

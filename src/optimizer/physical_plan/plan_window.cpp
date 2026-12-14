@@ -71,15 +71,16 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
 
     auto const num_input_cols = children_logical[0]->num_columns();
 
-    // Initialize join condition
-    std::unique_ptr<expression> join_condition = std::make_unique<equal_expression>(
+    // Initialize join condition. The partition keys join null-safely: rows whose key is NULL form
+    // one partition, and the aggregate has a NULL-key group for them.
+    std::unique_ptr<expression> join_condition = std::make_unique<nulls_equal_expression>(
       partition_by[0]->clone(), std::make_shared<column_reference_expression>(num_input_cols));
 
     // If there's more than one join condition
     for (std::size_t partition_idx = 1; partition_idx < partition_by.size(); ++partition_idx) {
       join_condition = std::make_unique<logical_and_expression>(
         std::shared_ptr<expression>(std::move(join_condition)),
-        std::make_shared<equal_expression>(
+        std::make_shared<nulls_equal_expression>(
           partition_by[partition_idx]->clone(),
           std::make_shared<column_reference_expression>(num_input_cols + partition_idx)));
     }
