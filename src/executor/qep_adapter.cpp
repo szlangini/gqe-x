@@ -30,6 +30,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <format>
@@ -72,6 +73,13 @@ namespace {
  * @return A single result container. A single input chunk is returned verbatim; concatenated
  *         column-bearing chunks produce owned columns.
  */
+/** @brief Opt-in evidence: whether every table view is empty, so no row is concatenated. */
+[[nodiscard]] bool evidence_all_empty(std::span<cudf::table_view const> views) noexcept
+{
+  return std::ranges::all_of(views,
+                             [](cudf::table_view const& view) { return view.num_rows() == 0; });
+}
+
 qep::state_container concatenate_chunks(std::vector<qep::state_container> chunks,
                                         query_stream const& stream_handle,
                                         rmm::device_async_resource_ref mr)
@@ -89,6 +97,8 @@ qep::state_container concatenate_chunks(std::vector<qep::state_container> chunks
   // A single chunk needs no concatenation: return it verbatim (zero copy), preserving its shape.
   if (chunks.size() == 1) {
     // Opt-in evidence: the single chunk is forwarded without device work.
+    utility::evidence_op_inventory(1);
+    utility::evidence_op_outcome("concatenate", "single_chunk");
     utility::evidence_mark("call_outcome",
                            utility::evidence_current_task_label(),
                            "adapter_concatenate",
@@ -112,6 +122,8 @@ qep::state_container concatenate_chunks(std::vector<qep::state_container> chunks
     GQE_EXPECTS(total <= std::numeric_limits<cudf::size_type>::max(),
                 "iterate_adapter_task: summed row count exceeds cudf::size_type");
     // Opt-in evidence: count-only chunks are summed on the host.
+    utility::evidence_op_inventory(1);
+    utility::evidence_op_outcome("concatenate", "count_only");
     utility::evidence_mark("host_count", "iterate_adapter_count_recombination");
     return qep::make_row_count_container(static_cast<cudf::size_type>(total));
   } else if (qep::to_table_view(qep::state_container_view(chunks.front())).has_value()) {
@@ -127,7 +139,14 @@ qep::state_container concatenate_chunks(std::vector<qep::state_container> chunks
                   "iterate_adapter_task: iterate task emitted chunks with inconsistent shapes");
       views.push_back(*view);
     }
+    // Opt-in evidence: one `concatenate` site.
+    utility::evidence_op_inventory(1);
+    utility::evidence_op_range evidence_concatenate;
+    if (utility::evidence_op_plan_active()) {
+      evidence_concatenate.open("concatenate", evidence_all_empty(views));
+    }
     auto concatenated = cudf::concatenate(views, stream, mr);
+    evidence_concatenate.close();
     return qep::state_container_builder()
       .add_state(std::move(*concatenated), stream_handle)
       .build();
@@ -145,8 +164,17 @@ qep::state_container concatenate_chunks(std::vector<qep::state_container> chunks
       mask_views.push_back(masked->mask);
       data_views.push_back(masked->columns);
     }
+    // Opt-in evidence: one `concatenate` site for the masks and one for the data columns.
+    utility::evidence_op_inventory(2);
+    bool const evidence_empty = evidence_all_empty(data_views);
+    utility::evidence_op_range evidence_mask;
+    if (utility::evidence_op_plan_active()) { evidence_mask.open("concatenate", evidence_empty); }
     auto mask = cudf::concatenate(mask_views, stream, mr);
+    evidence_mask.close();
+    utility::evidence_op_range evidence_data;
+    if (utility::evidence_op_plan_active()) { evidence_data.open("concatenate", evidence_empty); }
     auto data = cudf::concatenate(data_views, stream, mr);
+    evidence_data.close();
     return qep::state_container_builder()
       .add_state(qep::state_kind::valid_mask{std::move(mask)}, stream_handle)
       .add_state(std::move(*data), stream_handle)
