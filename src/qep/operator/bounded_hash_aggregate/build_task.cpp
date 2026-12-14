@@ -30,6 +30,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cuda/stream>
@@ -41,6 +42,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <limits>
@@ -353,9 +355,17 @@ void flag_not_null_violation(insert_columns const& columns,
 {
   auto* const control = static_cast<bha::control_block*>(map.control());
   for (auto const& column : {columns.value, columns.payload}) {
-    if (column.has_value() && column->has_nulls()) {
+    if (!column.has_value()) { continue; }
+    // Opt-in evidence: one `other:null_check` per present column; without NULLs there is
+    // nothing to flag.
+    utility::evidence_op_range evidence_check;
+    if (utility::evidence_op_plan_active()) {
+      evidence_check.open("other:null_check", !column->has_nulls());
+    }
+    if (column->has_nulls()) {
       bha::launch_flag_selected_nulls(*column, columns.row_valid, control, stream);
     }
+    evidence_check.close();
   }
 }
 
@@ -656,6 +666,8 @@ state_container bounded_hash_aggregate_build_task::initialize(
 {
   auto const stream = stream_handle.ref();
   utility::nvtx_scoped_range range{"bounded_hash_aggregate_build_task::initialize"};
+  // Opt-in evidence: sentinel-filling the map is the call's one `other:initialize_map` site.
+  utility::evidence_op_inventory(1);
 
   auto const kind = _aggregation.kind;
 
@@ -722,7 +734,10 @@ state_container bounded_hash_aggregate_build_task::initialize(
     stream_handle,
     mr);
 
+  utility::evidence_op_range evidence_initialize;
+  if (utility::evidence_op_plan_active()) { evidence_initialize.open("other:initialize_map"); }
   bha::dispatch_map_types(_output_data_types[0], ordering_type, initialize_map_fn{}, *map, stream);
+  evidence_initialize.close();
 
   GQE_LOG_TRACE("Initialize QEP bounded hash aggregate: bound={}, capacity={}, kind={}",
                 _group_count_bound,
@@ -746,6 +761,20 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
   GQE_EXPECTS(logical.has_value(),
               "bounded_hash_aggregate_build_task: input is not a logical relation",
               std::logic_error);
+  // Opt-in evidence: the gather sites; for rows, a mask normalization for masked input, one
+  // `other:null_check` per present NOT NULL value or payload column, then the `groupby` insert.
+  if (utility::evidence_enabled()) {
+    std::size_t evidence_count =
+      evidence_materialization_op_count(*logical, _materialized_indices, /*compacted=*/false);
+    if (logical->row_count() > 0) {
+      evidence_count += (logical->valid_mask().has_value() ? 1 : 0) + 1;
+      if (_aggregation.value_nullability == nullability::not_null) {
+        evidence_count += (_materialized_aggregation.value_index.has_value() ? 1 : 0) +
+                          (_materialized_aggregation.argument_index.has_value() ? 1 : 0);
+      }
+    }
+    utility::evidence_op_inventory(evidence_count);
+  }
   auto materialized     = materialize_columns(*logical, _materialized_indices, stream_handle, mr);
   auto const table      = materialized.table_view();
   auto const valid_mask = logical->valid_mask();
@@ -757,8 +786,10 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
   // Normalize a nullable QEP valid mask into plain BOOL8 bytes, because the kernel reads
   // values only.
   // The temporary is stream-ordered on `stream`, so its release cannot race the kernel.
-  auto normalized =
-    detail::normalize_active_mask(valid_mask.value_or(cudf::column_view{}), stream_handle, mr);
+  auto normalized = detail::normalize_active_mask(valid_mask.value_or(cudf::column_view{}),
+                                                  stream_handle,
+                                                  mr,
+                                                  /*evidence_site=*/valid_mask.has_value());
   auto const* row_valid =
     valid_mask.has_value()
       ? static_cast<uint8_t const*>(normalized.view.head()) + normalized.view.offset()
@@ -776,6 +807,8 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
   }
 
   auto const kind = _aggregation.kind;
+  utility::evidence_op_range evidence_insert;
+  if (utility::evidence_op_plan_active()) { evidence_insert.open("groupby"); }
   bha::dispatch_map_types(_output_data_types[0],
                           carries_payload(kind) ? _output_data_types[2] : _output_data_types[1],
                           insert_fn{},
@@ -783,6 +816,7 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
                           map,
                           columns,
                           stream);
+  evidence_insert.close();
 
   order_deallocation_after_stream_use(inputs, stream_handle);
 
@@ -798,6 +832,8 @@ state_container bounded_hash_aggregate_build_task::finalize(
 {
   auto const stream = stream_handle.ref();
   utility::nvtx_scoped_range range{"bounded_hash_aggregate_build_task::finalize"};
+  // Opt-in evidence: reading the control region is a metadata copy, not an operator.
+  utility::evidence_op_inventory(0);
 
   auto const& map   = bha::get_accumulator(accumulator);
   auto const region = bha::read_control_region(map, stream);

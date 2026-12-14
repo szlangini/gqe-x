@@ -23,6 +23,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cuda/stream>
 #include <cudf/aggregation.hpp>
@@ -196,16 +197,30 @@ struct normalized_active_mask {
  * @param[in] mask Active mask to normalize.
  * @param[in] stream CUDA stream used for device work.
  * @param[in] mr Memory resource used for the normalized mask allocation.
+ * @param[in] evidence_site Opt-in evidence: whether the caller's operator plan declares one
+ * `other:normalize_mask` site here. Without an operator plan the site is inert.
  * @return Active-mask view and any owner required to keep it alive.
  */
 [[nodiscard]] inline normalized_active_mask normalize_active_mask(cudf::column_view mask,
                                                                   query_stream const& stream_handle,
-                                                                  rmm::device_async_resource_ref mr)
+                                                                  rmm::device_async_resource_ref mr,
+                                                                  bool evidence_site = false)
 {
-  if (mask.is_empty() || mask.null_count() == 0) { return normalized_active_mask{nullptr, mask}; }
+  if (mask.is_empty() || mask.null_count() == 0) {
+    if (evidence_site && utility::evidence_op_plan_active()) {
+      utility::evidence_op_outcome("other:normalize_mask",
+                                   mask.is_empty() ? "skipped_empty" : "view_only");
+    }
+    return normalized_active_mask{nullptr, mask};
+  }
 
+  utility::evidence_op_range evidence_normalize;
+  if (evidence_site && utility::evidence_op_plan_active()) {
+    evidence_normalize.open("other:normalize_mask");
+  }
   auto owner = make_non_nullable_valid_mask(mask, stream_handle, mr);
-  auto view  = owner->view();
+  evidence_normalize.close();
+  auto view = owner->view();
   return normalized_active_mask{std::move(owner), view};
 }
 

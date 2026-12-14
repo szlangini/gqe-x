@@ -26,6 +26,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -185,17 +186,28 @@ void validate_input(
     key_columns.push_back(table.column(index));
   }
 
+  // Opt-in evidence: one `groupby` for the group indices, one key `gather`, then one `scatter`
+  // per aggregate value. Without groups, no value is aggregated.
+  utility::evidence_op_range evidence_groupby;
+  if (utility::evidence_op_plan_active()) { evidence_groupby.open("groupby"); }
   auto [unique_key_indices, group_indices] =
     perfect_hash::unique_indices(key_columns, active_mask, stream);
+  evidence_groupby.close();
   auto const group_count = static_cast<cudf::size_type>(unique_key_indices.size());
   auto const gather_map  = cudf::column_view{
     cudf::data_type{cudf::type_id::INT32}, group_count, unique_key_indices.data(), nullptr, 0};
+  utility::evidence_op_range evidence_gather;
+  if (utility::evidence_op_plan_active()) { evidence_gather.open("gather", group_count == 0); }
   auto gathered_keys = cudf::gather(
     cudf::table_view{key_columns}, gather_map, cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  evidence_gather.close();
   auto result_columns = gathered_keys->release();
 
   if (group_count == 0) {
     for (std::size_t i = 0; i < value_indices.size(); ++i) {
+      if (utility::evidence_op_plan_active()) {
+        utility::evidence_op_outcome("scatter", "skipped_empty");
+      }
       result_columns.push_back(cudf::make_empty_column(output_data_types[key_indices.size() + i]));
     }
     return std::make_unique<cudf::table>(std::move(result_columns));
@@ -203,6 +215,8 @@ void validate_input(
 
   for (std::size_t i = 0; i < value_indices.size(); ++i) {
     auto const [kind, value_index] = value_indices[i];
+    utility::evidence_op_range evidence_scatter;
+    if (utility::evidence_op_plan_active()) { evidence_scatter.open("scatter"); }
     auto aggregate_result =
       perfect_hash::scatter_aggregate(table.column(value_index),
                                       group_indices,
@@ -212,6 +226,7 @@ void validate_input(
                                       group_count,
                                       output_data_types[key_indices.size() + i].id(),
                                       stream);
+    evidence_scatter.close();
     result_columns.push_back(std::make_unique<cudf::column>(std::move(aggregate_result)));
   }
 
@@ -262,11 +277,23 @@ std::optional<state_container> perfect_hash_partial_aggregate_task::next(
 {
   utility::nvtx_scoped_range range{"perfect_hash_partial_aggregate_task::next"};
 
+  // Opt-in evidence: the gather sites, a mask normalization for masked input, then the aggregate.
+  if (utility::evidence_enabled()) {
+    auto const logical = logical_table_view::try_from(inputs);
+    if (logical.has_value()) {
+      utility::evidence_op_inventory(
+        evidence_materialization_op_count(*logical, _materialized_indices, /*compacted=*/false) +
+        (logical->valid_mask().has_value() ? 1 : 0) + 2 + _value_indices.size());
+    } else {
+      utility::evidence_record_loss();
+    }
+  }
   auto materialized =
     detail::materialize_aggregate_input(inputs, _materialized_indices, stream_handle, mr);
   auto const input = materialized.view();
   validate_input(input, _materialized_key_indices, _materialized_value_indices, _output_data_types);
-  auto normalized = detail::normalize_active_mask(input.mask, stream_handle, mr);
+  auto normalized =
+    detail::normalize_active_mask(input.mask, stream_handle, mr, /*evidence_site=*/input.has_mask);
   auto partial    = aggregate(input.table,
                            _materialized_key_indices,
                            _materialized_value_indices,
@@ -311,6 +338,7 @@ state_container perfect_hash_aggregate_task::initialize(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"perfect_hash_aggregate_task::initialize"};
+  utility::evidence_op_inventory(0);
 
   GQE_LOG_TRACE("Initialize QEP perfect-hash aggregate: key_count={}, aggregate_count={}",
                 _key_indices.size(),
@@ -327,6 +355,7 @@ void perfect_hash_aggregate_task::next(state_container_view inputs,
                                        rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"perfect_hash_aggregate_task::next"};
+  utility::evidence_op_inventory(0);
 
   auto const input = detail::resolve_aggregate_input(inputs, /*is_mask_allowed=*/true);
   validate_input(input, _key_indices, _value_indices, _output_data_types);
@@ -375,6 +404,15 @@ state_container perfect_hash_aggregate_task::finalize(state_container&& accumula
   auto* accumulator_data =
     static_cast<perfect_hash_aggregate_accumulator*>(private_state->data.get());
 
+  // Opt-in evidence: the concatenation sites, a mask normalization for masked chunks, then the
+  // aggregate.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      accumulator_data->chunks.empty()
+        ? 0
+        : detail::evidence_materialized_chunks_op_count(accumulator_data->chunks) +
+            (accumulator_data->has_mask ? 1 : 0) + 2 + _value_indices.size());
+  }
   if (accumulator_data->chunks.empty()) {
     GQE_LOG_TRACE(
       "Finalize QEP perfect-hash aggregate: chunk_count=0, input_rows=0, "
@@ -387,7 +425,8 @@ state_container perfect_hash_aggregate_task::finalize(state_container&& accumula
     detail::concatenate_materialized_chunks(accumulator_data->chunks, stream_handle, mr);
   auto const active_mask =
     concatenated.mask.has_value() ? concatenated.mask->view() : cudf::column_view{};
-  auto normalized = detail::normalize_active_mask(active_mask, stream_handle, mr);
+  auto normalized = detail::normalize_active_mask(
+    active_mask, stream_handle, mr, /*evidence_site=*/concatenated.mask.has_value());
   auto result     = aggregate(concatenated.table->view(),
                           _key_indices,
                           _value_indices,

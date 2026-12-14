@@ -153,6 +153,11 @@ template <typename Key, typename Value>
   auto const* elements =
     static_cast<typename bha::slot_layout<Key, Value>::storage_element const*>(map.slots());
   // A window known to be empty skips the kernel launch entirely.
+  // Opt-in evidence: the window scan, skipped when the window holds no row.
+  utility::evidence_op_range evidence_scan;
+  if (utility::evidence_op_plan_active()) {
+    evidence_scan.open("other:hash_scan", !(window_slots > 0 && known_rows.value_or(1) != 0));
+  }
   if (window_slots > 0 && known_rows.value_or(1) != 0) {
     bha::launch_scan<Key, Value>(elements,
                                  begin_slot,
@@ -165,6 +170,7 @@ template <typename Key, typename Value>
                                  counter.data(),
                                  stream);
   }
+  evidence_scan.close();
   // The chunk's columns need an exact host row count. The occupancy histogram provides it for
   // segment-aligned windows without touching the device. The sub-segment fallback must wait
   // for the window scan and read the device count back. That synchronizes only the calling
@@ -179,6 +185,8 @@ template <typename Key, typename Value>
 
   auto total_rows = compacted_rows;
   if (out_of_band_rows > 0) {
+    utility::evidence_op_range evidence_append;
+    if (utility::evidence_op_plan_active()) { evidence_append.open("other:append_out_of_band"); }
     bha::launch_append_out_of_band<Key, Value>(
       static_cast<bha::control_block const*>(map.control()),
       append_null_key,
@@ -188,6 +196,7 @@ template <typename Key, typename Value>
       values.data(),
       track_validity ? value_valid.data() : nullptr,
       stream);
+    evidence_append.close();
     total_rows += out_of_band_rows;
   }
 
@@ -196,12 +205,15 @@ template <typename Key, typename Value>
   rmm::device_buffer key_null_mask{};
   cudf::size_type key_null_count = 0;
   if (append_null_key) {
+    utility::evidence_op_range evidence_null_mask;
+    if (utility::evidence_op_plan_active()) { evidence_null_mask.open("other:null_mask"); }
     key_null_mask = cudf::create_null_mask(total_rows, cudf::mask_state::ALL_VALID, stream, mr);
     cudf::set_null_mask(static_cast<cudf::bitmask_type*>(key_null_mask.data()),
                         compacted_rows,
                         compacted_rows + 1,
                         false,
                         stream);
+    evidence_null_mask.close();
     key_null_count = 1;
   }
   auto key_column = std::make_unique<cudf::column>(
@@ -210,10 +222,17 @@ template <typename Key, typename Value>
   // Value column: nullable when validity tracking recorded a group without a non-null value.
   rmm::device_buffer value_null_mask{};
   cudf::size_type value_null_count = 0;
+  // Opt-in evidence: one `other:bools_to_mask` site whenever validity is tracked.
+  if (track_validity && total_rows == 0 && utility::evidence_op_plan_active()) {
+    utility::evidence_op_outcome("other:bools_to_mask", "skipped_empty");
+  }
   if (track_validity && total_rows > 0) {
     cudf::column_view const valid_view{
       cudf::data_type{cudf::type_id::BOOL8}, total_rows, value_valid.data(), nullptr, 0};
+    utility::evidence_op_range evidence_mask;
+    if (utility::evidence_op_plan_active()) { evidence_mask.open("other:bools_to_mask"); }
     auto [mask, null_count] = cudf::bools_to_mask(valid_view, stream, mr);
+    evidence_mask.close();
     if (null_count > 0) {
       value_null_mask  = std::move(*mask);
       value_null_count = null_count;
@@ -332,6 +351,8 @@ state_container bounded_hash_aggregate_scan_task::initialize(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"bounded_hash_aggregate_scan_task::initialize"};
+  // Opt-in evidence: reading the control region is a metadata copy, not an operator.
+  utility::evidence_op_inventory(0);
   auto const stream = stream_handle.ref();
 
   GQE_EXPECTS(inputs.size() == 1,
@@ -420,7 +441,10 @@ std::optional<state_container> bounded_hash_aggregate_scan_task::next(
   // exactly on `slice_begin == slice_end` once, and every later acquisition is past it.
   bool const emits_empty_slice_chunk =
     begin_slot == cursor.slice_begin && cursor.slice_begin == cursor.slice_end;
-  if (begin_slot >= cursor.slice_end && !emits_empty_slice_chunk) { return std::nullopt; }
+  if (begin_slot >= cursor.slice_end && !emits_empty_slice_chunk) {
+    utility::evidence_op_inventory(0);
+    return std::nullopt;
+  }
   auto const end_slot = std::min(begin_slot + cursor.window_slots, cursor.slice_end);
 
   // The slice's final window carries the out-of-band group rows. Only the last split does
@@ -430,6 +454,14 @@ std::optional<state_container> bounded_hash_aggregate_scan_task::next(
   bool const append_sentinel_key = is_final_window && cursor.sentinel_key_seen;
 
   auto const known_rows = cursor.exact_window_rows(begin_slot, end_slot, handle->capacity());
+
+  // Opt-in evidence: the window scan, the out-of-band append, the null-key mask and the value
+  // validity mask. Zeroing the row counter and reading it back are metadata.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(1 + ((append_null_key || append_sentinel_key) ? 1 : 0) +
+                                   (append_null_key ? 1 : 0) +
+                                   (handle->tracks_value_validity() ? 1 : 0));
+  }
 
   // The ordering type selects the accumulator layout (it equals the value type except for
   // ARGMIN/ARGMAX).

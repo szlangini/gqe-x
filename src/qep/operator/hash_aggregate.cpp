@@ -222,17 +222,34 @@ std::optional<state_container> hash_partial_aggregate_task::next(
 {
   utility::nvtx_scoped_range range{"hash_partial_aggregate_task::next"};
 
+  // Opt-in evidence: the gather sites, a mask normalization for masked input, then `groupby`.
+  if (utility::evidence_enabled()) {
+    auto const logical = logical_table_view::try_from(inputs);
+    if (logical.has_value()) {
+      utility::evidence_op_inventory(
+        evidence_materialization_op_count(*logical, _materialized_indices, /*compacted=*/false) +
+        (logical->valid_mask().has_value() ? 1 : 0) + 1);
+    } else {
+      utility::evidence_record_loss();
+    }
+  }
   auto materialized =
     detail::materialize_aggregate_input(inputs, _materialized_indices, stream_handle, mr);
   auto const input = materialized.view();
   validate_indices(input.table, _materialized_key_indices, _materialized_value_indices);
-  auto normalized = detail::normalize_active_mask(input.mask, stream_handle, mr);
-  auto result     = aggregate(input.table,
+  auto normalized =
+    detail::normalize_active_mask(input.mask, stream_handle, mr, /*evidence_site=*/input.has_mask);
+  utility::evidence_op_range evidence_groupby;
+  if (utility::evidence_op_plan_active()) {
+    evidence_groupby.open("groupby", input.table.num_rows() == 0);
+  }
+  auto result = aggregate(input.table,
                           _materialized_key_indices,
                           _materialized_value_indices,
                           normalized.view,
                           stream_handle,
                           mr);
+  evidence_groupby.close();
 
   GQE_LOG_TRACE(
     "Apply QEP hash partial aggregate: input_rows={}, input_columns={}, "
