@@ -63,11 +63,19 @@ struct hive_file_filter_functor {
 
       rmm::device_uvector<T> haystack(
         acceptable_value_col.size(), stream, cudf::get_pinned_memory_resource());
+      // Opt-in evidence: downloading the haystack values is one d2h copy site.
+      utility::evidence_op_range evidence_copy;
+      if (utility::evidence_op_plan_active()) {
+        evidence_copy.open_copy(
+          utility::evidence_copy_direction::d2h,
+          static_cast<std::uint64_t>(acceptable_value_col.size()) * sizeof(T));
+      }
       GQE_CUDA_TRY(cudaMemcpyAsync(haystack.data(),
                                    acceptable_value_col.data<T>(),
                                    acceptable_value_col.size() * sizeof(T),
                                    cudaMemcpyDefault,
                                    stream.get()));
+      evidence_copy.close();
       // The host hash set below consumes the copied keys.
       stream.sync();
 
@@ -84,6 +92,10 @@ struct hive_file_filter_functor {
       // select Hive partition files.
       gqe::utility::evidence_mark("host_partition_filter", "hive");
     } else {
+      // Opt-in evidence: an unsupported haystack type downloads nothing.
+      if (utility::evidence_op_plan_active()) {
+        utility::evidence_op_outcome("copy", "skipped_empty");
+      }
       GQE_LOG_WARN("Hive partition pruning does not support non-integral haystack of type {}",
                    cudf::type_to_name(acceptable_value_col.type()));
     }
@@ -140,7 +152,12 @@ hive_file_filter_info filter_hive_files_by_haystack(std::vector<std::string> con
     }
   }
 
-  auto acceptable_value_table     = cudf::drop_nulls(haystack, {0}, 1, stream, mr);
+  // Opt-in evidence: dropping null haystack values is one `other:drop_nulls` site, followed by
+  // the haystack download.
+  utility::evidence_op_range evidence_drop;
+  if (utility::evidence_op_plan_active()) { evidence_drop.open("other:drop_nulls"); }
+  auto acceptable_value_table = cudf::drop_nulls(haystack, {0}, 1, stream, mr);
+  evidence_drop.close();
   auto const acceptable_value_col = acceptable_value_table->view().column(0);
 
   info.partitioned_files = cudf::type_dispatcher(

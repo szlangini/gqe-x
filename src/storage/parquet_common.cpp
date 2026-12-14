@@ -20,6 +20,7 @@
 #include <gqe/query_context.hpp>
 #include <gqe/storage/parquet.hpp>
 #include <gqe/storage/parquet_reader.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cuda/stream>
@@ -29,6 +30,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cassert>
+#include <cstddef>
 #include <utility>
 
 namespace gqe {
@@ -108,13 +110,32 @@ std::unique_ptr<cudf::table> enforce_data_types(std::unique_ptr<cudf::table> inp
     auto const column_view   = input_columns[i]->view();
     auto const expected_type = data_type[i];
     if (column_view.type() == expected_type) {
+      // Opt-in evidence: a column of the expected type passes through without a cast.
+      if (utility::evidence_op_plan_active()) { utility::evidence_op_outcome("cast", "view_only"); }
       converted_columns.push_back(std::move(input_columns[i]));
     } else {
+      utility::evidence_op_range evidence_cast;
+      if (utility::evidence_op_plan_active()) { evidence_cast.open("cast"); }
       converted_columns.push_back(cast(column_view, expected_type, stream, mr));
+      evidence_cast.close();
     }
   }
 
   return std::make_unique<cudf::table>(std::move(converted_columns));
+}
+
+std::size_t evidence_read_pruned_parquet_op_count(hive_file_filter_info const& info,
+                                                  std::size_t column_count) noexcept
+{
+  auto const has_non_partitioned_files = !info.non_partitioned_files.empty();
+  auto const has_partitioned_files     = !info.partitioned_files.empty();
+  std::size_t count                    = 0;
+  if (has_non_partitioned_files) {
+    count += 1 + evidence_enforce_data_types_op_count(column_count);
+  }
+  if (has_partitioned_files) { count += 2 + evidence_enforce_data_types_op_count(column_count); }
+  if (has_non_partitioned_files && has_partitioned_files) { ++count; }
+  return count;
 }
 
 std::unique_ptr<cudf::table> read_pruned_parquet(context_reference ctx_ref,
@@ -139,8 +160,12 @@ std::unique_ptr<cudf::table> read_pruned_parquet(context_reference ctx_ref,
       file_paths_to_load.push_back(file_paths[file_idx]);
     }
 
+    // Opt-in evidence: the whole reader call, including its uploads, is one site.
+    utility::evidence_op_range evidence_read;
+    if (utility::evidence_op_plan_active()) { evidence_read.open("other:parquet_read"); }
     non_partitioned_table =
       table_from_parquet(ctx_ref, file_paths_to_load, column_names, stream, mr).table;
+    evidence_read.close();
     non_partitioned_table =
       enforce_data_types(std::move(non_partitioned_table), data_types, stream, mr);
   }
@@ -164,16 +189,23 @@ std::unique_ptr<cudf::table> read_pruned_parquet(context_reference ctx_ref,
                 std::invalid_argument);
     columns_to_load.erase(columns_to_load.begin() + partition_column_idx);
 
+    utility::evidence_op_range evidence_read;
+    if (utility::evidence_op_plan_active()) { evidence_read.open("other:parquet_read"); }
     auto loaded_table =
       table_from_parquet(ctx_ref, file_paths_to_load, std::move(columns_to_load), stream, mr);
+    evidence_read.close();
 
     auto loaded_columns = loaded_table.table->release();
+    // Opt-in evidence: filling the partition-key column is one `other:fill` site.
+    utility::evidence_op_range evidence_fill;
+    if (utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
     loaded_columns.insert(loaded_columns.begin() + partition_column_idx,
                           construct_partition_key_column(data_types[partition_column_idx],
                                                          std::move(partition_keys),
                                                          loaded_table.rows_per_file,
                                                          stream,
                                                          mr));
+    evidence_fill.close();
 
     partitioned_table = std::make_unique<cudf::table>(std::move(loaded_columns));
     partitioned_table = enforce_data_types(std::move(partitioned_table), data_types, stream, mr);
@@ -197,7 +229,11 @@ std::unique_ptr<cudf::table> read_pruned_parquet(context_reference ctx_ref,
     "is not partitioned properly.");
   std::vector<cudf::table_view> tables_to_concat{non_partitioned_table->view(),
                                                  partitioned_table->view()};
-  return cudf::concatenate(tables_to_concat, stream, mr);
+  utility::evidence_op_range evidence_concatenate;
+  if (utility::evidence_op_plan_active()) { evidence_concatenate.open("concatenate"); }
+  auto concatenated = cudf::concatenate(tables_to_concat, stream, mr);
+  evidence_concatenate.close();
+  return concatenated;
 }
 
 }  // namespace detail

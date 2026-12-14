@@ -91,6 +91,9 @@ qep::state_container oneshot_parquet_read_task::initialize(qep::state_container_
 
   auto private_state = std::make_unique<oneshot_iterator_private>();
 
+  // Opt-in evidence: only Hive pruning dispatches here; metadata reads are host-only.
+  utility::evidence_op_inventory(
+    (!_column_names.empty() && _pruner) ? detail::evidence_hive_filter_op_count : 0);
   if (_column_names.empty()) {
     // Count-only mode, read parquet metadata to determine the total row count.
     if (_file_paths.empty()) {
@@ -141,10 +144,21 @@ std::optional<qep::state_container> oneshot_parquet_read_task::next(
 
   {
     std::lock_guard<std::mutex> const guard{iter_data->mutex};
-    if (iter_data->emitted) { return std::nullopt; }
+    if (iter_data->emitted) {
+      utility::evidence_op_inventory(0);
+      return std::nullopt;
+    }
     iter_data->emitted = true;
   }
 
+  // Opt-in evidence: the reads, partition-key fill, casts and concatenation of the pruned read.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      (_column_names.empty() || !iter_data->file_filter.has_value())
+        ? 0
+        : detail::evidence_read_pruned_parquet_op_count(*iter_data->file_filter,
+                                                        _output_data_types.size()));
+  }
   if (_column_names.empty()) {
     gqe::utility::evidence_mark("host_row_count", "oneshot_parquet_read");
     return qep::make_row_count_container(iter_data->count_only_rows);

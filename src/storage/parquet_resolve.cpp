@@ -27,6 +27,7 @@
 #include <gqe/storage/source_references.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/concatenate.hpp>
@@ -124,6 +125,10 @@ class parquet_deferred_source final : public qep::deferred_table_source_state {
   {
     auto const stream = stream_handle.ref();
     utility::nvtx_scoped_range range{"parquet_deferred_source::materialize"};
+    // Opt-in evidence: the decode runs inside its consumer's task call, so its helper sites stay
+    // inert instead of taking the consumer's indices.
+    std::optional<utility::evidence_op_plan_suspension> evidence_suspension;
+    if (utility::evidence_op_plan_active()) { evidence_suspension.emplace(); }
 
     // A requested Hive partition column is synthesized; every other requested column is decoded
     // from the file in one pass over its column chunks.
@@ -267,6 +272,8 @@ std::optional<qep::state_container> parquet_resolve_task::next(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"parquet_resolve_task::next"};
+  // Opt-in evidence: resolution is host-only; the deferred source decodes on its consumer.
+  utility::evidence_op_inventory(0);
 
   GQE_EXPECTS(ctx_ref._query_context != nullptr,
               "parquet_resolve_task: query context must not be null",

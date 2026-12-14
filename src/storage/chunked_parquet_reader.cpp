@@ -108,6 +108,12 @@ qep::state_container chunked_parquet_read_task::initialize(qep::state_container_
 
   auto private_state               = std::make_unique<parquet_iterator_private>();
   private_state->output_data_types = _output_data_types;
+  // Opt-in evidence: only Hive pruning dispatches here. Metadata reads are host-only, and the
+  // chunked reader defers device work to `read_chunk`.
+  utility::evidence_op_inventory(
+    (!_file_paths.empty() && !_column_names.empty() && _pruner)
+      ? detail::evidence_hive_filter_op_count
+      : 0);
   if (_file_paths.empty()) {
     return qep::state_container_builder()
       .add_state(qep::state_kind::task_private{std::move(private_state)})
@@ -238,8 +244,10 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
     std::lock_guard<std::mutex> const guard{iter_data->mutex};
 
     if (iter_data->reader == nullptr && iter_data->single_output_emitted) {
+      utility::evidence_op_inventory(0);
       return std::nullopt;
     } else if (iter_data->reader == nullptr) {
+      utility::evidence_op_inventory(0);
       iter_data->single_output_emitted = true;
       if (!iter_data->output_data_types.empty()) {
         // Opt-in evidence: an empty relation is built from type metadata, without device work.
@@ -250,10 +258,19 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
       gqe::utility::evidence_mark("host_row_count", "chunked_parquet_read");
       return qep::make_row_count_container(iter_data->count_only_rows);
     } else if (!iter_data->reader->has_next()) {
+      utility::evidence_op_inventory(0);
       return std::nullopt;
     }
 
+    // Opt-in evidence: the chunk read, a partition-key fill for Hive reads, then one `cast` site
+    // per output column.
+    utility::evidence_op_inventory(
+      1 + (iter_data->hive ? 1 : 0) +
+      detail::evidence_enforce_data_types_op_count(iter_data->output_data_types.size()));
+    utility::evidence_op_range evidence_read;
+    if (utility::evidence_op_plan_active()) { evidence_read.open("other:parquet_read"); }
     chunk = iter_data->reader->read_chunk();
+    evidence_read.close();
 
     if (iter_data->hive) {
       hive_segments = detail::compute_hive_chunk_segments(*iter_data->hive, chunk->tbl->num_rows());
@@ -268,12 +285,15 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
     // index, so the result table layout matches `_output_data_types` (and `_column_names`).
     assert(partition_column_idx.has_value());
     auto loaded_columns = chunk->tbl->release();
+    utility::evidence_op_range evidence_fill;
+    if (utility::evidence_op_plan_active()) { evidence_fill.open("other:fill"); }
     loaded_columns.insert(loaded_columns.begin() + *partition_column_idx,
                           construct_partition_key_column(_output_data_types[*partition_column_idx],
                                                          std::move(hive_segments->keys),
                                                          std::move(hive_segments->rows),
                                                          stream,
                                                          mr));
+    evidence_fill.close();
     chunk->tbl = std::make_unique<cudf::table>(std::move(loaded_columns));
   }
 
@@ -288,6 +308,7 @@ void chunked_parquet_read_task::finalize(qep::state_container&& iterator,
                                          gqe::query_stream const& /* stream_handle */,
                                          rmm::device_async_resource_ref /* mr */) const
 {
+  utility::evidence_op_inventory(0);
   auto* private_state = std::get_if<qep::state_kind::task_private>(iterator[0].get());
   assert(private_state != nullptr);
   auto* iter_data = static_cast<parquet_iterator_private*>(private_state->data.get());

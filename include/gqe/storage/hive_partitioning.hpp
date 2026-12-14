@@ -117,6 +117,13 @@ struct hive_file_filter_info {
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief Opt-in evidence: sites of `filter_hive_files_by_haystack` once the haystack is valid.
+ *
+ * One `other:drop_nulls` site, then the haystack's d2h copy site.
+ */
+inline constexpr std::size_t evidence_hive_filter_op_count = 2;
+
+/**
  * @brief Per-iterator state for chunked Hive-partition column synthesis.
  *
  * Tracks the surviving file list, per-file row counts, and a cursor that maps streamed chunks

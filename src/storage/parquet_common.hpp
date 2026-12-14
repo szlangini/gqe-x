@@ -27,6 +27,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -60,6 +61,33 @@ namespace detail {
   std::vector<cudf::data_type> const& data_types,
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Opt-in evidence: count the sites of `read_pruned_parquet`.
+ *
+ * Per file group, one `other:parquet_read` site, one `other:fill` partition-key site for the
+ * partitioned group, and one `cast` site per output column. Both groups add a `concatenate` site.
+ *
+ * @param[in] info File selection passed to `read_pruned_parquet`.
+ * @param[in] column_count Number of output columns.
+ *
+ * @return The site count.
+ */
+[[nodiscard]] std::size_t evidence_read_pruned_parquet_op_count(hive_file_filter_info const& info,
+                                                                std::size_t column_count) noexcept;
+
+/**
+ * @brief Opt-in evidence: count the sites of `enforce_data_types`, one `cast` per column.
+ *
+ * @param[in] column_count Number of columns to enforce.
+ *
+ * @return The site count.
+ */
+[[nodiscard]] constexpr std::size_t evidence_enforce_data_types_op_count(
+  std::size_t column_count) noexcept
+{
+  return column_count;
+}
 
 /**
  * @brief Cast each column of `input` to its expected type if necessary.
