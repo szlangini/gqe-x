@@ -41,6 +41,13 @@ namespace gqe {
 namespace qep {
 namespace {
 
+/** @brief Opt-in evidence: whether any column of `table` carries a null mask. */
+[[nodiscard]] bool evidence_has_nullable_columns(cudf::table_view const& table) noexcept
+{
+  return std::any_of(
+    table.begin(), table.end(), [](cudf::column_view const& column) { return column.nullable(); });
+}
+
 /** @brief Plain-table input recognized during initialization. */
 struct plain_table {
   cudf::table_view columns;
@@ -194,7 +201,7 @@ struct row_range {
         utility::evidence_op_range evidence_slice;
         if (utility::evidence_op_plan_active()) {
           evidence_slice.open(
-            "other:slice", !cudf::has_nullable_columns(table.columns), "view_only");
+            "other:slice", !evidence_has_nullable_columns(table.columns), "view_only");
         }
         auto columns = cudf::slice(table.columns, indices, stream);
         evidence_slice.close();
@@ -211,7 +218,7 @@ struct row_range {
         utility::evidence_op_range evidence_slice;
         if (utility::evidence_op_plan_active()) {
           evidence_slice.open(
-            "other:slice", !cudf::has_nullable_columns(table.columns), "view_only");
+            "other:slice", !evidence_has_nullable_columns(table.columns), "view_only");
         }
         auto columns = cudf::slice(table.columns, indices, stream);
         evidence_slice.close();

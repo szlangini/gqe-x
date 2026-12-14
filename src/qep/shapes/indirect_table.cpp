@@ -269,7 +269,7 @@ state_container slice_indirect_table(indirect_table_view const& input,
       if (utility::evidence_op_plan_active()) {
         evidence_copy.open_copy(utility::evidence_copy_direction::d2d,
                                 static_cast<std::uint64_t>(positions.size()) *
-                                  static_cast<std::uint64_t>(cudf::size_of(positions.type())));
+                                  sizeof(cudf::size_type));
       }
       auto owned_positions = std::make_unique<cudf::column>(positions, stream, mr);
       evidence_copy.close();
