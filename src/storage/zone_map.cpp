@@ -161,7 +161,9 @@ void gqe::zone_map_expression_transformer::visitComparisonExpression(
 // If any of the children of an AND expression are not supported, the other child can still be used
 // to filter out partitions. The unsupported child would further restrict the qualifying partitions.
 // If it is ignored, the transformed filter produces more false negatives (qualifying partitions),
-// but no false positives (incorrectly pruned partitions).
+// but no false positives (incorrectly pruned partitions). Under an odd number of negations the AND
+// is an OR of the negated children (NOT (a AND b) = NOT a OR NOT b), so the unsupported child could
+// qualify partitions that the other child prunes, and the entire expression is ignored.
 void gqe::zone_map_expression_transformer::visitAndExpression(
   const binary_op_expression* expression, const gqe::expression* lhs, const gqe::expression* rhs)
 {
@@ -169,7 +171,12 @@ void gqe::zone_map_expression_transformer::visitAndExpression(
   rhs->accept(*this);
   auto& transformed_lhs = _transformation_map[lhs];
   auto& transformed_rhs = _transformation_map[rhs];
-  if (transformed_lhs && transformed_rhs) {
+  if (_inside_negation && !(transformed_lhs && transformed_rhs)) {
+    GQE_LOG_DEBUG(
+      "Ignoring negated AND expression during zone map filter transformation as it has an "
+      "ignored child");
+    _transformation_map.emplace(expression, std::nullopt);
+  } else if (transformed_lhs && transformed_rhs) {
     _transformation_map.emplace(expression,
                                 arrow::compute::call("and", {*transformed_lhs, *transformed_rhs}));
   } else if (transformed_lhs) {

@@ -1002,7 +1002,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 50] = [
+    const REJECTED: [(&str, &str); 59] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1257,6 +1257,54 @@ mod tests {
             "SELECT k1 FROM t GROUP BY k1 HAVING sum(d) * 2 > avg(v) * 1.2",
             "GQE does not support a cast from Float64",
         ),
+        // r7: a BETWEEN with AVG is accepted only if both bounds are accepted shapes. DuckDB 1.5.6
+        // keeps the group of big = 9007199254740992, 9007199254740993 (the upper bound is 1).
+        (
+            "SELECT k1 FROM t GROUP BY k1 HAVING avg(x) BETWEEN sum(d) AND \
+             CAST(max(big) AS DECIMAL(19, 0)) - CAST(min(big) AS DECIMAL(19, 0))",
+            "GQE does not support a cast from Float64",
+        ),
+        // r7: AVG(CAST(v AS DOUBLE)) of BIGINTs rounds each value first; DuckDB's AVG(v) of
+        // 9007199254740993 and -9007199254740992 is 0.5, the FLOAT64 one 0.
+        (
+            "SELECT k1 FROM t GROUP BY k1 HAVING sum(d) > avg(v)",
+            "GQE does not support a cast from Float64",
+        ),
+        // r7: DataFusion maps FLOAT(53), a DOUBLE in DuckDB, to FLOAT32 (DuckDB 1.5.6 returns 1).
+        (
+            "SELECT count(*) FROM t WHERE CAST(v AS DOUBLE) = \
+             CAST(16777217 AS FLOAT(53)) - CAST(16777216 AS FLOAT(53))",
+            "GQE does not support a comparison with the constant",
+        ),
+        // r7: IN list items are comparison operands (DuckDB 1.5.6 counts v = 1).
+        (
+            "SELECT count(*) FROM t WHERE CAST(v AS DOUBLE) / 2 IN (CAST(0.7 - 0.2 AS DOUBLE))",
+            "GQE does not support a comparison with the constant",
+        ),
+        // r7: a constant grouping key and a constant UNION input are constants.
+        (
+            "SELECT count(*) FROM (SELECT v, CAST(0.7 - 0.2 AS DOUBLE) AS a FROM t \
+             GROUP BY v, CAST(0.7 - 0.2 AS DOUBLE)) AS u WHERE CAST(v AS DOUBLE) / 2 > a",
+            "GQE does not support a comparison with the constant",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT CAST(0.7 - 0.2 AS DOUBLE) AS a FROM t \
+             UNION ALL SELECT CAST(x AS DOUBLE) FROM t) AS u WHERE a > CAST(0.4 AS DOUBLE)",
+            "GQE does not support a comparison with the constant",
+        ),
+        // r7: DuckDB 1.5.6 rounds 1.5 to 2; DataFusion and GQE truncate to 1.
+        (
+            "SELECT k1, any_value(CAST(CAST(1.5 AS DECIMAL(15, 2)) AS BIGINT)) FROM t GROUP BY k1",
+            "GQE does not support a cast from Decimal128(15, 2) to Int64",
+        ),
+        (
+            "SELECT CAST(d AS INT) FROM t",
+            "GQE does not support a cast from Decimal128(7, 2) to Int32",
+        ),
+        (
+            "SELECT CAST(1.5 AS BIGINT)",
+            "GQE does not support a cast from Float64 to Int64",
+        ),
     ];
 
     /// r6: DOUBLE constants that DuckDB computes in DOUBLE too, the shape of Prod-DS query_14,
@@ -1343,15 +1391,19 @@ mod tests {
             "SELECT 99999999999999900.0",
             "SELECT 1e16",
             "SELECT 1.5e300",
+            "SELECT 1.10 FROM t WHERE d < 0.250000000000000000",
+            // r7: DuckDB 1.5.6 reads this as a DECIMAL of scale 24, whose DOUBLE is
+            // 0.09999999999999999.
+            "SELECT CAST(0.100000000000000000000000 AS DOUBLE) * CAST(10 AS DOUBLE)",
             "SELECT -1234567890.1234567",
         ] {
             let error = check_sql_literals(sql).unwrap_err().to_string();
             assert!(error.contains("GQE does not support the numeric literal"), "{sql}: {error}");
         }
         for sql in [
-            "SELECT 0.1 + 0.2, 1e-16, 1.5e15, -0.5, 123456789012345.0",
+            "SELECT 0.1 + 0.2, 1e-16, 1.5e15, -0.5, 12345678901234.5",
             "SELECT 9007199254740993, 18446744073709551615",
-            "SELECT 1.10 FROM t WHERE d < 0.250000000000000000",
+            "SELECT 1.10 FROM t WHERE d < 0.25000000000000",
         ] {
             assert!(check_sql_literals(sql).is_ok(), "{sql}");
         }

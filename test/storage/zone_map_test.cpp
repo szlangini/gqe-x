@@ -316,6 +316,19 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_shared<gqe::substr_expression>(
                         std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
                       std::make_shared<gqe::literal_expression<std::string>>("y"))},
+    // NOT (unsupported AND supported) → ignored. For a partition with only 'ba',
+    // NOT (SUBSTR(s, 2, 1) > 'y' AND s > 'a') is true; keeping only the supported child would
+    // give NOT (MIN > 'a'), which is false and would prune the partition.
+    test_parameters{.name  = "notAndChildUnsupported",
+                    .input = std::make_shared<gqe::not_expression>(
+                      std::make_shared<gqe::logical_and_expression>(
+                        std::make_shared<gqe::greater_expression>(
+                          std::make_shared<gqe::substr_expression>(
+                            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
+                          std::make_shared<gqe::literal_expression<std::string>>("y")),
+                        std::make_shared<gqe::greater_expression>(
+                          std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+                          std::make_shared<gqe::literal_expression<std::string>>("a"))))},
     // column LIKE pattern
     test_parameters{.name  = "like",
                     .input = std::make_shared<gqe::like_expression>(

@@ -61,7 +61,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 
 use crate::distinct::{
-    check_distinct_domain, check_physical_domain, is_decimal, needs_distinct,
+    check_distinct_domain, check_physical_domain, is_decimal, is_exact_in_float64, needs_distinct,
 };
 
 /// The significant digits that FLOAT64 holds for every decimal: two different decimals of at most
@@ -121,8 +121,22 @@ fn is_exact_sql_number(text: &str) -> bool {
         return false;
     };
     is_exact_value_text(text)
+        && written_digits(text).is_some_and(|n| n <= FLOAT64_EXACT_DIGITS)
         && normalized_decimal(text).is_some()
         && normalized_decimal(text) == normalized_decimal(&format!("{value:e}"))
+}
+
+/// The digits of a numeric text from its first non-zero digit to its last written digit,
+/// trailing zeros included: DuckDB 1.5.6 reads `0.100000000000000000000000` as a DECIMAL of
+/// scale 24, which converts to the DOUBLE 0.09999999999999999, not 0.1.
+fn written_digits(text: &str) -> Option<i16> {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let mantissa = unsigned.split(['e', 'E']).next()?;
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.trim_start_matches('0').len() as i16)
 }
 
 /// The significant digits and the exponent of the last one of a numeric text (an optional sign,
@@ -276,8 +290,14 @@ fn check_expr(expr: &Expr, context: &Context) -> Result<()> {
             Ok(())
         }
         Expr::WindowFunction(window) => check_window(window),
-        Expr::Cast(cast) => check_decimal_cast(expr, &cast.expr, &cast.data_type, false, context),
-        Expr::TryCast(cast) => check_decimal_cast(expr, &cast.expr, &cast.data_type, true, context),
+        Expr::Cast(cast) => {
+            check_integer_cast(&cast.expr, &cast.data_type, context)?;
+            check_decimal_cast(expr, &cast.expr, &cast.data_type, false, context)
+        }
+        Expr::TryCast(cast) => {
+            check_integer_cast(&cast.expr, &cast.data_type, context)?;
+            check_decimal_cast(expr, &cast.expr, &cast.data_type, true, context)
+        }
         _ => Ok(()),
     }
 }
@@ -362,6 +382,41 @@ fn check_decimal_cast(
              the DECIMAL nor checks its precision"
         )
     }
+}
+
+/// Rejects a cast to an integer type of a DECIMAL with a fractional part, or of a literal with a
+/// fractional digit. SQL rounds it (DuckDB 1.5.6: `CAST(CAST(1.5 AS DECIMAL(15, 2)) AS BIGINT)` is
+/// 2, and `CAST(1.5 AS BIGINT)` too, because 1.5 is a DECIMAL); DataFusion and GQE truncate (1).
+fn check_integer_cast(inner: &Expr, to: &DataType, context: &Context) -> Result<()> {
+    if integer_type_digits(to).is_none() {
+        return Ok(());
+    }
+    let rounds = match literal_text(inner) {
+        Some(Some(text)) if numeric_literal(inner) => {
+            decimal_digits(&text).is_none_or(|(_, frac)| frac > 0)
+        }
+        Some(_) => false,
+        None => match inner.get_type(context.schema) {
+            Ok(
+                DataType::Decimal32(_, s)
+                | DataType::Decimal64(_, s)
+                | DataType::Decimal128(_, s)
+                | DataType::Decimal256(_, s),
+            ) => s > 0,
+            _ => false,
+        },
+    };
+    if rounds {
+        let from = inner
+            .get_type(context.schema)
+            .map(|t| t.to_string())
+            .unwrap_or_else(|_| inner.to_string());
+        return plan_err!(
+            "GQE does not support a cast from {from} to {to} of a value with a fractional part: \
+             SQL rounds it, GQE truncates"
+        );
+    }
+    Ok(())
 }
 
 /// The decimal digits of the largest value of an integer type.
@@ -453,13 +508,15 @@ fn is_comparison_coercion(to: &DataType) -> bool {
         if *s == FLOAT_COMPARISON_SCALE && FLOAT_COMPARISON_PRECISIONS.contains(p))
 }
 
-/// Calls `visit(operand, other, schema, traced)` for both operand orders of every comparison and
-/// `BETWEEN` bound in `plan` (including subqueries). `schema` is the schema that the expressions of
-/// the comparison's node reference and `traced` the plan whose output they reference, to trace
-/// their columns (a join's expressions reference its own output).
+/// Calls `visit(operand, others, schema, traced)` for every operand of every comparison, `BETWEEN`
+/// and `IN` list in `plan` (including subqueries), with the operands that it is compared with: a
+/// `BETWEEN` expression with both bounds, a bound with the expression, an `IN` expression with
+/// every list item, and a list item with the expression. `schema` is the schema that the
+/// expressions of the comparison's node reference and `traced` the plan whose output they
+/// reference, to trace their columns (a join's expressions reference its own output).
 fn for_each_comparison(
     plan: &LogicalPlan,
-    mut visit: impl FnMut(&Expr, &Expr, &DFSchema, Option<&LogicalPlan>) -> Result<()>,
+    mut visit: impl FnMut(&Expr, &[&Expr], &DFSchema, Option<&LogicalPlan>) -> Result<()>,
 ) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let inputs = node.inputs();
@@ -487,13 +544,20 @@ fn for_each_comparison(
                                 | Operator::IsNotDistinctFrom
                         ) =>
                     {
-                        visit(&b.left, &b.right, schema, traced)?;
-                        visit(&b.right, &b.left, schema, traced)?;
+                        visit(&b.left, &[&b.right], schema, traced)?;
+                        visit(&b.right, &[&b.left], schema, traced)?;
                     }
                     Expr::Between(b) => {
-                        visit(&b.expr, &b.low, schema, traced)?;
-                        visit(&b.low, &b.expr, schema, traced)?;
-                        visit(&b.high, &b.expr, schema, traced)?;
+                        visit(&b.expr, &[&b.low, &b.high], schema, traced)?;
+                        visit(&b.low, &[&b.expr], schema, traced)?;
+                        visit(&b.high, &[&b.expr], schema, traced)?;
+                    }
+                    Expr::InList(list) => {
+                        let items: Vec<&Expr> = list.list.iter().collect();
+                        visit(&list.expr, &items, schema, traced)?;
+                        for item in &list.list {
+                            visit(item, &[&list.expr], schema, traced)?;
+                        }
                     }
                     _ => {}
                 }
@@ -512,8 +576,8 @@ fn for_each_comparison(
 /// other comparison of a DECIMAL with a computed DOUBLE is rejected.
 fn comparison_casts(plan: &LogicalPlan) -> HashSet<*const Expr> {
     let mut allowed = HashSet::new();
-    let _ = for_each_comparison(plan, |operand, other, schema, traced| {
-        if let Some(cast) = accepted_cast(operand, other, schema, traced) {
+    let _ = for_each_comparison(plan, |operand, others, schema, traced| {
+        if let Some(cast) = accepted_cast(operand, others, schema, traced) {
             allowed.insert(cast as *const Expr);
         }
         Ok(())
@@ -521,8 +585,9 @@ fn comparison_casts(plan: &LogicalPlan) -> HashSet<*const Expr> {
     allowed
 }
 
-/// The comparison coercion of `operand` that [`comparison_casts`] accepts against `other`: the
-/// operand itself, or the output of a scalar subquery operand.
+/// The comparison coercion of `operand` that [`comparison_casts`] accepts against every one of
+/// `others` (both bounds of a `BETWEEN`): the operand itself, or the output of a scalar subquery
+/// operand.
 ///
 /// The DOUBLE side must be `AVG(c)`, `AVG(c) * l` or `l * AVG(c)`, with `c` a column and `l` an
 /// exact numeric literal ([`is_exact_literal`]). The `AVG` may be a column of a subquery or join
@@ -534,7 +599,7 @@ fn comparison_casts(plan: &LogicalPlan) -> HashSet<*const Expr> {
 /// DOUBLE. No `CASE`, function, other arithmetic or constant is accepted.
 fn accepted_cast<'a>(
     operand: &'a Expr,
-    other: &Expr,
+    others: &[&Expr],
     schema: &DFSchema,
     traced: Option<&LogicalPlan>,
 ) -> Option<&'a Expr> {
@@ -555,7 +620,8 @@ fn accepted_cast<'a>(
         return None;
     }
     let mut budget = MAX_AVG_TRACE;
-    (is_avg_side(&c.expr, plan, &mut budget) && is_sum_side(other, schema)).then_some(cast)
+    let sum_sides = !others.is_empty() && others.iter().all(|other| is_sum_side(other, schema));
+    (sum_sides && is_avg_side(&c.expr, plan, &mut budget)).then_some(cast)
 }
 
 /// Whether `expr` is `AVG(c)`, `AVG(c) * l` or `l * AVG(c)` ([`accepted_cast`]).
@@ -572,13 +638,11 @@ fn is_avg_side(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> b
 /// Whether `expr` is an `AVG` of a column, possibly cast to a floating-point type.
 fn is_avg_term(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> bool {
     let expr = match strip_alias(expr) {
-        Expr::Cast(c) if matches!(c.data_type, DataType::Float32 | DataType::Float64) => {
-            strip_alias(&c.expr)
-        }
+        Expr::Cast(c) if c.data_type == DataType::Float64 => strip_alias(&c.expr),
         e => e,
     };
     match expr {
-        Expr::AggregateFunction(f) => is_plain_avg(f),
+        Expr::AggregateFunction(f) => plan.is_some_and(|plan| is_plain_avg(f, plan.schema())),
         Expr::Column(column) => plan.is_some_and(|plan| {
             plan.schema()
                 .index_of_column(column)
@@ -588,14 +652,18 @@ fn is_avg_term(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> b
     }
 }
 
-/// Whether `f` is `AVG(c)` of a column `c` (possibly cast to a floating-point type), without
-/// DISTINCT, FILTER or ORDER BY.
-fn is_plain_avg(f: &datafusion::logical_expr::expr::AggregateFunction) -> bool {
+/// Whether `f` (over `schema`) is `AVG(c)` of a column `c`, without DISTINCT, FILTER or ORDER BY.
+/// A cast of `c` to DOUBLE (DataFusion's coercion of an integer argument) is accepted only if
+/// FLOAT64 holds every value of `c`: `AVG(CAST(v AS DOUBLE))` of the BIGINTs 9007199254740993 and
+/// -9007199254740992 is 0, where DuckDB's `AVG(v)` is 0.5.
+fn is_plain_avg(f: &datafusion::logical_expr::expr::AggregateFunction, schema: &DFSchema) -> bool {
     let column_argument = match f.params.args.as_slice() {
         [argument] => match strip_alias(argument) {
             Expr::Column(_) => true,
-            Expr::Cast(c) if matches!(c.data_type, DataType::Float32 | DataType::Float64) => {
-                matches!(strip_alias(&c.expr), Expr::Column(_))
+            Expr::Cast(c) if c.data_type == DataType::Float64 => {
+                let inner = strip_alias(&c.expr);
+                matches!(inner, Expr::Column(_))
+                    && inner.get_type(schema).is_ok_and(|t| is_exact_in_float64(&t))
             }
             _ => false,
         },
@@ -634,7 +702,7 @@ fn is_avg_column(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
             index >= groups
                 && matches!(
                     a.aggr_expr.get(index - groups).map(strip_alias),
-                    Some(Expr::AggregateFunction(f)) if is_plain_avg(f)
+                    Some(Expr::AggregateFunction(f)) if is_plain_avg(f, a.input.schema())
                 )
         }
         LogicalPlan::Filter(_)
@@ -694,7 +762,7 @@ fn is_sum_side(expr: &Expr, schema: &DFSchema) -> bool {
 /// type) that [`is_exact_value_text`] accepts.
 fn is_exact_literal(expr: &Expr) -> bool {
     let expr = match strip_alias(expr) {
-        Expr::Cast(c) if matches!(c.data_type, DataType::Float32 | DataType::Float64) => &c.expr,
+        Expr::Cast(c) if c.data_type == DataType::Float64 => &c.expr,
         e => e,
     };
     match literal_text(expr) {
@@ -782,7 +850,8 @@ fn is_double_constant(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usiz
     match expr {
         Expr::Alias(alias) => is_double_constant(&alias.expr, plan, budget),
         Expr::Negative(inner) => is_double_constant(inner, plan, budget),
-        Expr::Cast(c) if matches!(c.data_type, DataType::Float32 | DataType::Float64) => {
+        // Only DOUBLE: DataFusion maps `FLOAT(53)`, a DOUBLE in DuckDB, to FLOAT32.
+        Expr::Cast(c) if c.data_type == DataType::Float64 => {
             match strip_alias(&c.expr) {
                 literal @ Expr::Literal(..) => is_exact_literal(literal),
                 inner => is_double_constant(inner, plan, budget),
@@ -867,6 +936,18 @@ fn is_constant_column(plan: &LogicalPlan, index: usize, budget: &mut usize) -> b
             .expr
             .get(index)
             .is_some_and(|e| is_constant(e, Some(&p.input), budget)),
+        // A constant grouping key is a constant output that the optimizer can push down.
+        LogicalPlan::Aggregate(a) => {
+            !a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_)))
+                && a.group_expr
+                    .get(index)
+                    .is_some_and(|key| is_constant(key, Some(&a.input), budget))
+        }
+        // A predicate over a union is pushed into each input, where it can be folded.
+        LogicalPlan::Union(u) => u
+            .inputs
+            .iter()
+            .any(|input| is_constant_column(input, index, budget)),
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
