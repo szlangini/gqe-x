@@ -37,6 +37,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -96,6 +97,7 @@ state_container conditional_inner_join_build_task::initialize(context_reference,
                                                               query_stream const&,
                                                               rmm::device_async_resource_ref) const
 {
+  utility::evidence_op_inventory(0);
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -116,6 +118,11 @@ void conditional_inner_join_build_task::next(state_container_view inputs,
   auto const& layout = _build_layout;
   detail::validate_semi_anti_columns(*logical, layout.logical_indices());
 
+  // Opt-in evidence: the compaction and gather sites of the build chunk.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true));
+  }
   auto materialized =
     materialize_compacted_columns(*logical, layout.logical_indices(), stream_handle, mr);
   auto chunk = std::move(materialized).release_column_states();
@@ -134,6 +141,10 @@ state_container conditional_inner_join_build_task::finalize(state_container&& ac
 {
   GQE_EXPECTS(accumulator.size() == 1, "conditional inner build expects one accumulator");
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
+  // Opt-in evidence: only the concatenation sites. The join builds nothing ahead of probing.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks));
+  }
 
   state_container columns;
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
@@ -221,6 +232,7 @@ state_container conditional_inner_join_probe_task::initialize(state_container_vi
                                                               query_stream const&,
                                                               rmm::device_async_resource_ref) const
 {
+  utility::evidence_op_inventory(0);
   GQE_EXPECTS(inputs.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(inputs, 0);
   GQE_EXPECTS(build.layout.logical_column_count() ==
@@ -244,6 +256,7 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   GQE_EXPECTS(accumulator.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (build.columns.empty()) {
+    utility::evidence_op_inventory(0);
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -268,6 +281,7 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   // A schema-bearing empty build cannot produce pairs. Validate metadata above without
   // gathering probe operands or constructing a predicate that will never be evaluated.
   if (build_columns->num_rows() == 0) {
+    utility::evidence_op_inventory(0);
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -284,6 +298,19 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   auto const has_probe_projection = std::ranges::any_of(
     _projection_indices, [&](auto index) { return index >= build.layout.logical_column_count(); });
 
+  // Opt-in evidence: the probe compaction and gather sites, then the row-position composition and
+  // the output compositions. The join itself stays in its `gqe_join_pred` range.
+  if (utility::evidence_enabled()) {
+    bool const restores_rows = has_probe_projection && logical->valid_mask().has_value();
+    auto const evidence_output_sites =
+      _projection_indices.empty()
+        ? std::size_t{0}
+        : detail::evidence_join_output_op_count(_projection_indices, build.layout, *logical);
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(
+        *logical, probe_layout.logical_indices(), /*compacted=*/true, has_probe_projection) +
+      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites));
+  }
   auto probe = materialize_compacted_columns(
     *logical, probe_layout.logical_indices(), has_probe_projection, stream_handle, mr);
 

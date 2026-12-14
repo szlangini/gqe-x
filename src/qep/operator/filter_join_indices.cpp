@@ -48,6 +48,7 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -218,6 +219,7 @@ std::optional<state_container> filter_join_indices_task::next(
                   "filter_join_indices_task: empty candidate schema has the wrong type");
     }
 
+    utility::evidence_op_inventory(0);
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -286,7 +288,26 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
   GQE_EXPECTS(_join_type == join_type_type::inner,
               "filter_join_indices_task: multiple source groups require inner join semantics");
 
-  auto const logical     = logical_table_view::try_from(inputs);
+  auto const logical = logical_table_view::try_from(inputs);
+  // Opt-in evidence: the operand gather sites, the candidate sequence, its compaction, then one
+  // composition per distinct output source. The predicate stays in its `gqe_join_pred` range.
+  if (utility::evidence_enabled()) {
+    std::size_t evidence_count = 0;
+    try {
+      std::unordered_set<indirect_gather_source_state const*> evidence_sources;
+      for (auto const candidate_index : _layout.output_indices) {
+        auto const& candidate =
+          *std::get<state_kind::indirect_column>(*candidates.columns[candidate_index]).state();
+        evidence_sources.insert(candidate.gather_source().get());
+      }
+      evidence_count =
+        evidence_materialization_op_count(*logical, _conditional_indices, /*compacted=*/false) +
+        2 + evidence_sources.size();
+    } catch (...) {
+      utility::evidence_record_loss();
+    }
+    utility::evidence_op_inventory(evidence_count);
+  }
   auto predicate_columns = materialize_columns(*logical, _conditional_indices, stream_handle, mr);
   auto const predicate_table = predicate_columns.table_view();
 
@@ -305,8 +326,11 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
   evidence_predicate.close();
 
   cudf::numeric_scalar<cudf::size_type> zero{0, true, stream, mr};
+  utility::evidence_op_range evidence_sequence;
+  if (utility::evidence_op_plan_active()) { evidence_sequence.open("other:sequence"); }
   auto positions =
     make_position_list(cudf::sequence(logical->row_count(), zero, stream, mr), stream_handle);
+  evidence_sequence.close();
   auto selection = compact_position_list(positions, mask->view(), stream_handle, mr);
 
   if (_layout.output_indices.empty()) {
@@ -348,7 +372,9 @@ state_container filter_join_indices_task::filter_with_source_positions(
   query_stream const& stream_handle,
   rmm::device_async_resource_ref mr) const
 {
-  auto const stream         = stream_handle.ref();
+  auto const stream = stream_handle.ref();
+  // Opt-in evidence: every dispatch stays in the `gqe_join_pred` range; positions are reused.
+  utility::evidence_op_inventory(0);
   auto const left_relation  = left_source->relation_source()->contiguous_table_view();
   auto const right_relation = right_source->relation_source()->contiguous_table_view();
   for (std::size_t candidate_index = 0; candidate_index < _layout.logical_candidate_indices.size();

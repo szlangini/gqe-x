@@ -38,6 +38,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -92,6 +93,7 @@ std::unique_ptr<task> conditional_semi_anti_join_build_task::clone() const
 state_container conditional_semi_anti_join_build_task::initialize(
   context_reference, query_stream const&, rmm::device_async_resource_ref) const
 {
+  utility::evidence_op_inventory(0);
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -112,6 +114,11 @@ void conditional_semi_anti_join_build_task::next(state_container_view inputs,
   auto const& layout = _right_layout;
   detail::validate_semi_anti_columns(*logical, layout.logical_indices());
 
+  // Opt-in evidence: the compaction and gather sites of the build chunk.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true));
+  }
   auto materialized =
     materialize_compacted_columns(*logical, layout.logical_indices(), stream_handle, mr);
   auto chunk = std::move(materialized).release_column_states();
@@ -131,6 +138,10 @@ state_container conditional_semi_anti_join_build_task::finalize(
 {
   GQE_EXPECTS(accumulator.size() == 1, "conditional semi/anti build expects one accumulator");
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
+  // Opt-in evidence: only the concatenation sites.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks));
+  }
 
   state_container columns;
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
@@ -215,6 +226,7 @@ state_container conditional_semi_anti_join_probe_task::initialize(
   query_stream const&,
   rmm::device_async_resource_ref) const
 {
+  utility::evidence_op_inventory(0);
   GQE_EXPECTS(inputs.size() == 1, "conditional semi/anti probe expects one build state");
   auto const& build = get_task_private_state<build_state>(inputs, 0);
   GQE_EXPECTS(build.layout.logical_column_count() == _right_column_count,
@@ -261,6 +273,30 @@ std::optional<state_container> conditional_semi_anti_join_probe_task::next(
   GQE_EXPECTS(build.columns.empty() || right.has_value(),
               "conditional semi/anti build state must hold a plain table");
 
+  // Opt-in evidence: the probe compaction and gather sites, then the row positions (composed after
+  // a join, or a sequence for an unmasked anti join without build rows) and the output
+  // compositions. The join itself stays in its `gqe_join_pred` range.
+  if (utility::evidence_enabled()) {
+    bool const has_projection = !_projection_indices.empty();
+    bool const masked         = logical->valid_mask().has_value();
+    bool const empty_build    = !right.has_value() || right->num_rows() == 0;
+    auto const evidence_output_sites =
+      has_projection
+        ? detail::evidence_join_output_op_count(_projection_indices, empty_layout, *logical)
+        : std::size_t{0};
+    std::size_t evidence_count = 0;
+    if (!empty_build) {
+      evidence_count =
+        evidence_materialization_op_count(
+          *logical, left_layout.logical_indices(), /*compacted=*/true, has_projection) +
+        (has_projection ? (masked ? 1 : 0) + evidence_output_sites : 0);
+    } else if (_join_type != join_type_type::left_semi) {
+      evidence_count =
+        evidence_materialization_op_count(*logical, {}, /*compacted=*/true, has_projection) +
+        (has_projection ? (masked ? 0 : 1) + evidence_output_sites : 0);
+    }
+    utility::evidence_op_inventory(evidence_count);
+  }
   position_list_handle positions;
   if (!right.has_value() || right->num_rows() == 0) {
     // Opt-in evidence: an empty input skips the join predicate.
@@ -294,12 +330,15 @@ std::optional<state_container> conditional_semi_anti_join_probe_task::next(
     }
     positions = selection.row_positions();
     if (positions == nullptr) {
+      utility::evidence_op_range evidence_sequence;
+      if (utility::evidence_op_plan_active()) { evidence_sequence.open("other:sequence"); }
       positions = make_position_list(
         cudf::sequence(selection.row_count(),
                        cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr),
                        stream,
                        mr),
         stream_handle);
+      evidence_sequence.close();
     }
   } else {
     auto left = materialize_compacted_columns(
