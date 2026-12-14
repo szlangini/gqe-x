@@ -980,7 +980,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                         std::move(intermediate_results.back()));
 }
 
-void expression_evaluator::emit_evidence_plan(cudf::table_view table,
+void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
                                               bool use_like_shift_and) const noexcept
 {
   if (!_evidence_ordinal.has_value()) { return; }

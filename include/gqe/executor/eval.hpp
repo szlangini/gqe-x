@@ -276,7 +276,8 @@ class expression_evaluator : public expression_visitor {
    * Computes, before dispatching, the dispatch kinds `evaluate` will run for `table`, as
    * `gqe_evidence:expr_plan:<task label>:<ordinal>:<n>:<kinds...>`. Inert without an ordinal.
    */
-  void emit_evidence_plan(cudf::table_view table, bool use_like_shift_and) const noexcept;
+  void emit_evidence_plan(cudf::table_view const& table,
+                          bool use_like_shift_and) const noexcept;
 
  public:
   /**

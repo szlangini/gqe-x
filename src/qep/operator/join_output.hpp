@@ -69,7 +69,7 @@ void validate_join_projection_types(std::span<cudf::size_type const> projection_
                                     std::span<cudf::data_type const> output_data_types,
                                     cudf::table_view build_columns,
                                     join_materialized_column_layout const& build_layout,
-                                    logical_table_view probe);
+                                    logical_table_view const& probe);
 
 /**
  * @brief Publish join projections while preserving original probe payload sources.
@@ -113,6 +113,6 @@ void validate_join_projection_types(std::span<cudf::size_type const> projection_
 [[nodiscard]] std::size_t evidence_join_output_op_count(
   std::span<cudf::size_type const> projection_indices,
   join_materialized_column_layout const& build_layout,
-  logical_table_view probe) noexcept;
+  logical_table_view const& probe) noexcept;
 
 }  // namespace gqe::qep::detail

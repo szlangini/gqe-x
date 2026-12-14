@@ -67,7 +67,7 @@ void evidence_open_concatenation(utility::evidence_op_range& range,
       std::uint64_t rows = 0;
       auto const type    = tables.front().column(i).type();
       for (auto const& table : tables) {
-        auto const column = table.column(i);
+        auto const& column = table.column(i);
         has_nulls         = has_nulls || column.has_nulls();
         rows += static_cast<std::uint64_t>(column.size());
         auto const part = evidence_column_payload(column, stream);

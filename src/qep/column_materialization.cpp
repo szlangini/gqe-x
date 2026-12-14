@@ -410,7 +410,7 @@ column_materialization materialize_all_compacted_columns(logical_table_view inpu
 }
 
 std::size_t evidence_materialization_op_count(
-  logical_table_view input,
+  logical_table_view const& input,
   std::span<cudf::size_type const> logical_column_indices,
   bool compacted,
   bool retain_row_positions) noexcept
@@ -428,7 +428,7 @@ std::size_t evidence_materialization_op_count(
   }
 }
 
-void evidence_logical_input(logical_table_view input) noexcept
+void evidence_logical_input(logical_table_view const& input) noexcept
 {
   if (!utility::evidence_enabled()) { return; }
   char const* shape = "plain";
@@ -438,14 +438,13 @@ void evidence_logical_input(logical_table_view input) noexcept
     bool const indirect = !make_gather_groups(input, requests).empty();
     bool const masked   = input.valid_mask().has_value();
     shape = masked ? (indirect ? "masked_indirect" : "masked") : (indirect ? "indirect" : "plain");
+    utility::evidence_op_input(shape, static_cast<std::uint64_t>(input.row_count()));
   } catch (...) {
     utility::evidence_record_loss();
-    return;
   }
-  utility::evidence_op_input(shape, static_cast<std::uint64_t>(input.row_count()));
 }
 
-std::vector<cudf::size_type> evidence_all_logical_indices(logical_table_view input) noexcept
+std::vector<cudf::size_type> evidence_all_logical_indices(logical_table_view const& input) noexcept
 {
   try {
     return all_logical_indices(input);
@@ -455,7 +454,7 @@ std::vector<cudf::size_type> evidence_all_logical_indices(logical_table_view inp
   }
 }
 
-utility::evidence_payload evidence_column_payload(cudf::column_view column,
+utility::evidence_payload evidence_column_payload(cudf::column_view const& column,
                                                   cuda::stream_ref stream) noexcept
 {
   utility::evidence_payload payload;
@@ -483,7 +482,7 @@ utility::evidence_payload evidence_column_payload(cudf::column_view column,
   return payload;
 }
 
-std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(cudf::table_view table,
+std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(cudf::table_view const& table,
                                                                   cuda::stream_ref stream) noexcept
 {
   try {
@@ -508,7 +507,7 @@ std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(cudf::table_vi
   }
 }
 
-utility::evidence_payload evidence_table_payload(cudf::table_view table,
+utility::evidence_payload evidence_table_payload(cudf::table_view const& table,
                                                  cuda::stream_ref stream) noexcept
 {
   utility::evidence_payload payload;

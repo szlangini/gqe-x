@@ -81,7 +81,7 @@ void validate_join_projection_types(std::span<cudf::size_type const> projection_
                                     std::span<cudf::data_type const> output_data_types,
                                     cudf::table_view build_columns,
                                     join_materialized_column_layout const& build_layout,
-                                    logical_table_view probe)
+                                    logical_table_view const& probe)
 {
   GQE_EXPECTS(projection_indices.size() == output_data_types.size(),
               "validate_join_projection_types: projection and output type counts differ",
@@ -205,7 +205,7 @@ state_container make_join_indirect_output(std::span<cudf::size_type const> proje
 
 std::size_t evidence_join_output_op_count(std::span<cudf::size_type const> projection_indices,
                                           join_materialized_column_layout const& build_layout,
-                                          logical_table_view probe) noexcept
+                                          logical_table_view const& probe) noexcept
 {
   try {
     std::unordered_set<indirect_gather_source_state const*> sources;

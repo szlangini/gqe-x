@@ -290,7 +290,7 @@ class column_materialization {
  * @return The site count, or zero after a counted loss if the arguments are invalid.
  */
 [[nodiscard]] std::size_t evidence_materialization_op_count(
-  logical_table_view input,
+  logical_table_view const& input,
   std::span<cudf::size_type const> logical_column_indices,
   bool compacted,
   bool retain_row_positions = false) noexcept;
@@ -301,11 +301,11 @@ class column_materialization {
  * The shape is `plain`, `masked`, `indirect`, or `masked_indirect`, by its valid mask and whether
  * any requested column is gathered through a position list. Inert when evidence is disabled.
  */
-void evidence_logical_input(logical_table_view input) noexcept;
+void evidence_logical_input(logical_table_view const& input) noexcept;
 
 /** @brief Opt-in evidence: all logical column indices of `input`, or empty on failure. */
 [[nodiscard]] std::vector<cudf::size_type> evidence_all_logical_indices(
-  logical_table_view input) noexcept;
+  logical_table_view const& input) noexcept;
 
 /**
  * @brief Opt-in evidence: the payload bytes per part of a cuDF copy of `column`.
@@ -318,7 +318,7 @@ void evidence_logical_input(logical_table_view input) noexcept;
  * @param[in] column Column to be copied.
  * @param[in] stream CUDA stream for the metadata read.
  */
-[[nodiscard]] utility::evidence_payload evidence_column_payload(cudf::column_view column,
+[[nodiscard]] utility::evidence_payload evidence_column_payload(cudf::column_view const& column,
                                                                 cuda::stream_ref stream) noexcept;
 
 /** @brief Opt-in evidence: whether copying a column runs cuDF's string offset adjustment. */
@@ -340,14 +340,14 @@ enum class evidence_offsets_adjust : std::uint8_t {
  * @param[in] stream CUDA stream for the metadata reads.
  */
 [[nodiscard]] std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(
-  cudf::table_view table, cuda::stream_ref stream) noexcept;
+  cudf::table_view const& table, cuda::stream_ref stream) noexcept;
 
 /**
  * @brief Opt-in evidence: the payload bytes per part of a cuDF copy of `table`.
  *
  * Sums `evidence_column_payload` over the columns.
  */
-[[nodiscard]] utility::evidence_payload evidence_table_payload(cudf::table_view table,
+[[nodiscard]] utility::evidence_payload evidence_table_payload(cudf::table_view const& table,
                                                                cuda::stream_ref stream) noexcept;
 
 }  // namespace qep
