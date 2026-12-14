@@ -17,10 +17,14 @@
 
 #pragma once
 
+#include <gqe/utility/evidence_cudf.hpp>
+
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/types.hpp>
 #include <rmm/device_uvector.hpp>
+
+#include <cstdint>
 
 namespace gqe::groupby::detail {
 
@@ -36,6 +40,8 @@ inline std::unique_ptr<cudf::table> gather(cudf::table_view const& source_table,
                                     gather_map.data(),
                                     nullptr,
                                     0);
+  // Opt-in evidence: one dispatch mark per gathered column. Inert outside an operator range.
+  gqe::utility::evidence_gather_dispatches(source_table, gather_map.size());
   return cudf::gather(source_table, gather_map_view, bounds_policy, negative_policy, stream, mr);
 }
 
@@ -51,6 +57,8 @@ inline std::unique_ptr<cudf::table> gather(cudf::table_view const& source_table,
                                     gather_map.data(),
                                     nullptr,
                                     0);
+  // Opt-in evidence: one dispatch mark per gathered column. Inert outside an operator range.
+  gqe::utility::evidence_gather_dispatches(source_table, gather_map.size());
   return cudf::gather(source_table, gather_map_view, bounds_policy, negative_policy, stream, mr);
 }
 
@@ -61,6 +69,8 @@ inline std::unique_ptr<cudf::table> gather(cudf::table_view const& source_table,
                                            cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr)
 {
+  gqe::utility::evidence_gather_dispatches(source_table,
+                                           static_cast<std::uint64_t>(gather_map.size()));
   return cudf::gather(source_table, gather_map, bounds_policy, negative_policy, stream, mr);
 }
 

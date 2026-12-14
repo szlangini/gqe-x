@@ -428,6 +428,23 @@ std::size_t evidence_materialization_op_count(
   }
 }
 
+void evidence_logical_input(logical_table_view input) noexcept
+{
+  if (!utility::evidence_enabled()) { return; }
+  char const* shape = "plain";
+  try {
+    auto const indices  = all_logical_indices(input);
+    auto const requests = make_request_plan(input, indices);
+    bool const indirect = !make_gather_groups(input, requests).empty();
+    bool const masked   = input.valid_mask().has_value();
+    shape = masked ? (indirect ? "masked_indirect" : "masked") : (indirect ? "indirect" : "plain");
+  } catch (...) {
+    utility::evidence_record_loss();
+    return;
+  }
+  utility::evidence_op_input(shape, static_cast<std::uint64_t>(input.row_count()));
+}
+
 std::vector<cudf::size_type> evidence_all_logical_indices(logical_table_view input) noexcept
 {
   try {
@@ -464,6 +481,31 @@ utility::evidence_payload evidence_column_payload(cudf::column_view column,
     utility::evidence_record_loss();
   }
   return payload;
+}
+
+std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(cudf::table_view table,
+                                                                  cuda::stream_ref stream) noexcept
+{
+  try {
+    std::vector<evidence_offsets_adjust> plan;
+    plan.reserve(static_cast<std::size_t>(table.num_columns()));
+    for (auto const& column : table) {
+      if (column.type().id() != cudf::type_id::STRING) {
+        plan.push_back(evidence_offsets_adjust::none);
+      } else if (column.size() == 0) {
+        plan.push_back(evidence_offsets_adjust::empty);
+      } else {
+        cudf::strings_column_view const strings{column};
+        auto const first = cudf::strings::detail::get_first_and_last_offset(strings, stream).first;
+        plan.push_back(first > 0 ? evidence_offsets_adjust::adjust
+                                 : evidence_offsets_adjust::zero_offset);
+      }
+    }
+    return plan;
+  } catch (...) {
+    utility::evidence_record_loss();
+    return {};
+  }
 }
 
 utility::evidence_payload evidence_table_payload(cudf::table_view table,

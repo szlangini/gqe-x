@@ -137,6 +137,24 @@ std::unique_ptr<cudf::reduce_aggregation> make_reduce_aggregation(cudf::aggregat
   }
 }
 
+/** @brief Opt-in evidence: the name of a reduction kind in `op_inventory_detail` marks. */
+[[nodiscard]] char const* evidence_aggregation_kind_name(cudf::aggregation::Kind kind) noexcept
+{
+  switch (kind) {
+    case cudf::aggregation::SUM: return "SUM";
+    case cudf::aggregation::PRODUCT: return "PRODUCT";
+    case cudf::aggregation::MIN: return "MIN";
+    case cudf::aggregation::MAX: return "MAX";
+    case cudf::aggregation::COUNT_VALID: return "COUNT_VALID";
+    case cudf::aggregation::COUNT_ALL: return "COUNT_ALL";
+    case cudf::aggregation::ANY: return "ANY";
+    case cudf::aggregation::ALL: return "ALL";
+    case cudf::aggregation::SUM_OF_SQUARES: return "SUM_OF_SQUARES";
+    case cudf::aggregation::MEAN: return "MEAN";
+    default: return "OTHER";
+  }
+}
+
 }  // namespace
 
 reduce_aggregate_task::reduce_aggregate_task(
@@ -247,6 +265,11 @@ void reduce_aggregate_task::next(state_container_view inputs,
       (materializes && chunk_is_masked ? 1 : 0) + (chunk_is_masked && count_all > 0 ? 1 : 0) +
       2 * (_value_indices.size() - count_all),
       count_only.has_value() ? "count_only_input" : "host_row_count");
+    if (count_only.has_value()) {
+      gqe::utility::evidence_op_input("count_only", static_cast<std::uint64_t>(*count_only));
+    } else {
+      evidence_logical_input(*logical);
+    }
   }
 
   std::optional<column_materialization> materialized_values;
@@ -311,6 +334,8 @@ void reduce_aggregate_task::next(state_container_view inputs,
     // other aggregation kind takes this outcome.
     gqe::utility::evidence_op_range evidence_reduce;
     if (gqe::utility::evidence_op_plan_active()) {
+      // Declares the configured reduction kind and output position of the next (reduce) site.
+      gqe::utility::evidence_op_detail(evidence_aggregation_kind_name(kind), i);
       auto const column = values_table.column(materialized_index);
       if (kind == cudf::aggregation::COUNT_VALID) {
         evidence_reduce.open("reduce", /*skipped=*/true, "count_only:COUNT_VALID");
@@ -477,6 +502,9 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     auto const reduce_op = make_reduce_aggregation(get_second_aggregation_kind(kind));
     gqe::utility::evidence_op_range evidence_reduce;
     if (gqe::utility::evidence_op_plan_active()) {
+      // Declares the second-pass reduction kind and output position of the next (reduce) site.
+      gqe::utility::evidence_op_detail(
+        evidence_aggregation_kind_name(get_second_aggregation_kind(kind)), i);
       evidence_reduce.open("reduce", concatenated->size() == concatenated->null_count());
     }
     auto scalar = cudf::reduce(concatenated->view(), *reduce_op, _output_data_types[i], stream, mr);

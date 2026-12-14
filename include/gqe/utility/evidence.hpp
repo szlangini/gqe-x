@@ -354,10 +354,11 @@ class evidence_task_call {
 // ----- Operators -----
 
 /**
- * @brief Suspend the thread's operator plan for a scope.
+ * @brief Suspend the thread's operator plan and operator dispatch context for a scope.
  *
  * Shared code that runs nested inside another call's operator site, such as deferred source
- * materialization, uses it so that its own sites stay inert. Restores the plan on destruction.
+ * materialization, uses it so that its own sites and dispatch marks stay inert. Restores both on
+ * destruction.
  */
 class evidence_op_plan_suspension {
  public:
@@ -370,7 +371,8 @@ class evidence_op_plan_suspension {
   evidence_op_plan_suspension& operator=(evidence_op_plan_suspension&&)      = delete;
 
  private:
-  detail::evidence_op_plan _suspended;  ///< Plan restored on destruction.
+  detail::evidence_op_plan _suspended;                     ///< Plan restored on destruction.
+  detail::evidence_dispatch_context _suspended_dispatch;  ///< Dispatch context restored.
 };
 
 /**
@@ -461,6 +463,43 @@ void evidence_op_outcome(char const* kind, char const* reason) noexcept;
  * @param[in] kind Stage kind, such as `map_init`.
  */
 void evidence_op_dispatch(char const* kind) noexcept;
+
+/**
+ * @brief Emit `gqe_evidence:op_dispatch_outcome:<task label>:<index>:<k>:<kind>:<reason>`.
+ *
+ * Takes the next stage index `k` of the open operator range for a stage that a code-proven branch
+ * skips without device work, such as `skipped_empty` for zero rows. Counted in `op_dispatches`.
+ * Inert outside an open `gqe_op` range.
+ *
+ * @param[in] kind Stage kind.
+ * @param[in] reason Why the stage dispatches nothing.
+ */
+void evidence_op_dispatch_skipped(char const* kind, char const* reason) noexcept;
+
+/**
+ * @brief Emit `gqe_evidence:op_inventory_detail:<task label>:<index>:<kind>:<output position>`
+ * for the next site of the plan, without taking it.
+ *
+ * Declares, from the operator's configuration, the aggregation kind and output position of the
+ * site that follows, so that a verifier can bind that site's outcome to them. Inert without an
+ * operator plan or when the plan has no further site.
+ *
+ * @param[in] kind Aggregation kind, such as `COUNT_VALID`.
+ * @param[in] output_position Output position of the aggregate.
+ */
+void evidence_op_detail(char const* kind, std::uint64_t output_position) noexcept;
+
+/**
+ * @brief Emit `gqe_evidence:op_input:<task label>:<shape>:rows=<n>`.
+ *
+ * Records the input shape (`plain`, `masked`, `indirect`, or `count_only`) and row count of the
+ * current call, so that a zero inventory explained as `view_only_input` or `count_only_input` is
+ * bound to the input it describes. Inert when evidence is disabled.
+ *
+ * @param[in] shape Input shape.
+ * @param[in] rows Input row count.
+ */
+void evidence_op_input(char const* shape, std::uint64_t rows) noexcept;
 
 /**
  * @brief Range `gqe_op:<task label>:<index>:<kind>` around one device dispatch site.
@@ -634,5 +673,18 @@ class evidence_expr_dispatch_scope {
  * @param[in] kind Dispatch kind, such as `compute_column` or `cast`.
  */
 void evidence_expr_dispatch(char const* kind) noexcept;
+
+/**
+ * @brief Emit `gqe_evidence:expr_plan:<task label>:<ordinal>:<n>[:<kind>...]` at range start.
+ *
+ * Declares the dispatch sequence an expression evaluation will run, computed from the expression
+ * tree and types before dispatching. `n` counts the mandatory kinds. A kind ending in `?` is
+ * conditional and not counted, such as the trailing `cast?` whose need depends on the result type
+ * cuDF produces. Inert when evidence is disabled.
+ *
+ * @param[in] ordinal Ordinal of the expression range.
+ * @param[in] kinds Planned dispatch kinds in order.
+ */
+void evidence_expr_plan(std::uint64_t ordinal, std::span<char const* const> kinds) noexcept;
 
 }  // namespace gqe::utility

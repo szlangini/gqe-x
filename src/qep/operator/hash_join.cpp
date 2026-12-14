@@ -226,6 +226,7 @@ void hash_join_build_task::next(state_container_view inputs,
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(evidence_materialization_op_count(
       *logical, _column_layout.logical_indices(), /*compacted=*/true), "view_only_input");
+    evidence_logical_input(*logical);
   }
   column_materialization materialized =
     materialize_compacted_columns(*logical, _column_layout.logical_indices(), stream_handle, mr);

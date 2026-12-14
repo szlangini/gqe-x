@@ -191,6 +191,8 @@ std::optional<qep::state_container> chunked_in_memory_read_task::next(
   if (iter_data->count_only_rows) {
     // Opt-in evidence: a host row count has no operator site.
     gqe::utility::evidence_op_inventory(0, "count_only_input");
+    gqe::utility::evidence_op_input("count_only",
+                                    static_cast<std::uint64_t>(*iter_data->count_only_rows));
     if (iter_data->single_output_emitted.exchange(true, std::memory_order_relaxed)) {
       return std::nullopt;
     }

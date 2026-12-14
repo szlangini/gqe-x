@@ -38,9 +38,12 @@
 #include <cudf/utilities/type_checks.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
+#include <vector>
 #include <stdexcept>
 #include <type_traits>
 
@@ -655,7 +658,10 @@ expression_evaluator::evaluate(bool use_like_shift_and,
       open_expression_evidence(evidence, _evidence_ordinal, type, "empty", "empty");
     } else {
       open_expression_evidence(evidence, _evidence_ordinal, type, "compute", nullptr);
-      if (_evidence_ordinal.has_value()) { evidence_dispatches.emplace(*_evidence_ordinal); }
+      if (_evidence_ordinal.has_value()) {
+        emit_evidence_plan(table, use_like_shift_and);
+        evidence_dispatches.emplace(*_evidence_ordinal);
+      }
     }
   }
   if (_root_expression->type() == expression::expression_type::column_reference) {
@@ -974,6 +980,76 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                         std::move(intermediate_results.back()));
 }
 
+void expression_evaluator::emit_evidence_plan(cudf::table_view table,
+                                              bool use_like_shift_and) const noexcept
+{
+  if (!_evidence_ordinal.has_value()) { return; }
+  try {
+    // Replays the dispatch decisions of `evaluate` from the expression tree and input types,
+    // without dispatching. The input column types are known; intermediate result types are not
+    // (cuDF's AST output type is only known after `compute_column`), so a cast of an intermediate
+    // result is `cast_any` (`cast` or `cast_copy`), and the trailing type cast is `cast?`.
+    std::vector<char const*> plan;
+    plan.reserve(_tasks.size() + 1);
+    bool has_columns = table.num_columns() > 0;
+    for (auto const* context : _tasks) {
+      bool const has_input_geometry = has_columns || table.num_rows() == _input.row_count();
+      bool const can_use_cudf_ast   = context->cudf_ast_expression.has_value() &&
+                                    cudf::is_fixed_width(context->data_type()) &&
+                                    has_input_geometry;
+      has_columns = true;
+      if (can_use_cudf_ast) {
+        plan.push_back(_use_ast_jit ? "compute_column_jit" : "compute_column");
+        continue;
+      }
+      auto const expression = context->gqe_expression.get();
+      auto const children   = expression->children();
+      switch (expression->type()) {
+        case gqe::expression::expression_type::literal: plan.push_back("fill"); break;
+        case gqe::expression::expression_type::binary_op: plan.push_back("binary_operation"); break;
+        case gqe::expression::expression_type::unary_op: plan.push_back("unary_operation"); break;
+        case gqe::expression::expression_type::if_then_else: plan.push_back("copy_if_else"); break;
+        case gqe::expression::expression_type::cast: {
+          auto const* child_ref =
+            dynamic_cast<gqe::column_reference_expression const*>(children[0]);
+          auto const out_type = dynamic_cast<gqe::cast_expression*>(expression)->out_type();
+          if (child_ref == nullptr || child_ref->column_idx() < 0 ||
+              static_cast<std::size_t>(child_ref->column_idx()) >= _column_types.size()) {
+            plan.push_back("cast_any");
+          } else {
+            plan.push_back(_column_types[static_cast<std::size_t>(child_ref->column_idx())] ==
+                               out_type
+                             ? "cast_copy"
+                             : "cast");
+          }
+          break;
+        }
+        case gqe::expression::expression_type::scalar_function: {
+          auto const scalar_func = dynamic_cast<gqe::scalar_function_expression*>(expression);
+          switch (scalar_func->fn_kind()) {
+            case gqe::scalar_function_expression::function_kind::like:
+              plan.push_back(use_like_shift_and ? "like_shift_and" : "like");
+              break;
+            case gqe::scalar_function_expression::function_kind::substr:
+              plan.push_back("slice_strings");
+              break;
+            case gqe::scalar_function_expression::function_kind::datepart:
+              plan.push_back("extract_datetime_component");
+              break;
+            default: plan.push_back("unsupported"); break;
+          }
+          break;
+        }
+        default: plan.push_back("unsupported"); break;
+      }
+    }
+    plan.push_back("cast?");
+    utility::evidence_expr_plan(*_evidence_ordinal, plan);
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
 std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked_filter(
   cudf::column_view selection) const
 {
@@ -1014,7 +1090,15 @@ std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked(
     evidence_mode = mode == masked_evaluation_mode::filter ? "masked_filter" : "masked_projection";
     open_expression_evidence(
       evidence, _evidence_ordinal, _root_expression->type(), evidence_mode, nullptr);
-    if (_evidence_ordinal.has_value()) { evidence_dispatches.emplace(*_evidence_ordinal); }
+    if (_evidence_ordinal.has_value()) {
+      // The masked kernel, then for projections its null count (`masked_ast.cu`). A decline or an
+      // empty table is explained by an `expr_outcome` instead.
+      std::array<char const*, 2> const plan{"masked_ast", "null_count"};
+      std::size_t const plan_size = mode == masked_evaluation_mode::filter ? 1 : 2;
+      utility::evidence_expr_plan(*_evidence_ordinal,
+                                  std::span<char const* const>{plan.data(), plan_size});
+      evidence_dispatches.emplace(*_evidence_ordinal);
+    }
   }
   std::unique_ptr<cudf::column> result;
   if (mode == masked_evaluation_mode::filter) {

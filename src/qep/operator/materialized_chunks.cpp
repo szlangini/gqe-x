@@ -92,6 +92,29 @@ void evidence_open_concatenation(utility::evidence_op_range& range,
   }
 }
 
+/**
+ * @brief Opt-in evidence: `evidence_open_concatenation` for the concatenation of `masks`.
+ *
+ * The single-column tables are evidence-only temporaries, built inside this function's exception
+ * boundary: an allocation failure is a lost record and never reaches the engine.
+ */
+void evidence_open_mask_concatenation(utility::evidence_op_range& range,
+                                      std::vector<cudf::column_view> const& masks,
+                                      cuda::stream_ref stream) noexcept
+{
+  if (!utility::evidence_op_plan_active()) { return; }
+  try {
+    std::vector<cudf::table_view> mask_tables;
+    mask_tables.reserve(masks.size());
+    for (auto const& mask : masks) {
+      mask_tables.push_back(cudf::table_view{{mask}});
+    }
+    evidence_open_concatenation(range, mask_tables, stream);
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
 }  // namespace
 
 materialized_chunks_result concatenate_materialized_chunks(std::vector<state_container>& chunks,
@@ -141,14 +164,7 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
     }
     if (!masks.empty()) {
       utility::evidence_op_range evidence_masks;
-      std::vector<cudf::table_view> mask_tables;
-      if (utility::evidence_op_plan_active()) {
-        mask_tables.reserve(masks.size());
-        for (auto const& mask : masks) {
-          mask_tables.push_back(cudf::table_view{{mask}});
-        }
-      }
-      evidence_open_concatenation(evidence_masks, mask_tables, stream);
+      evidence_open_mask_concatenation(evidence_masks, masks, stream);
       result.mask.emplace(std::move(*cudf::concatenate(masks, stream, mr)));
     }
   } catch (...) {

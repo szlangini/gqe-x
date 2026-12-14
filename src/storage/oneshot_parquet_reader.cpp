@@ -160,6 +160,10 @@ std::optional<qep::state_container> oneshot_parquet_read_task::next(
         : detail::evidence_read_pruned_parquet_op_count(*iter_data->file_filter,
                                                         _output_data_types.size()),
       _column_names.empty() ? "count_only_input" : "empty_input");
+    if (_column_names.empty()) {
+      utility::evidence_op_input("count_only",
+                                 static_cast<std::uint64_t>(iter_data->count_only_rows));
+    }
   }
   if (_column_names.empty()) {
     gqe::utility::evidence_mark("host_row_count", "oneshot_parquet_read");

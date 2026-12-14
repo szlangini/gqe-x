@@ -269,6 +269,16 @@ class expression_evaluator : public expression_visitor {
    */
   void set_evidence_ordinal(std::uint64_t ordinal) noexcept { _evidence_ordinal = ordinal; }
 
+ private:
+  /**
+   * @brief Opt-in evidence: emit the `expr_plan` of a computing `evaluate` call.
+   *
+   * Computes, before dispatching, the dispatch kinds `evaluate` will run for `table`, as
+   * `gqe_evidence:expr_plan:<task label>:<ordinal>:<n>:<kinds...>`. Inert without an ordinal.
+   */
+  void emit_evidence_plan(cudf::table_view table, bool use_like_shift_and) const noexcept;
+
+ public:
   /**
    * @copydoc gqe::expression_visitor::visit(column_reference_expression const*)
    */

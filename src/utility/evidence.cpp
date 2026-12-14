@@ -339,9 +339,11 @@ void emit_dispatch_mark(char const* category,
 
 }  // namespace
 
-evidence_op_plan_suspension::evidence_op_plan_suspension() noexcept : _suspended{current_op_plan}
+evidence_op_plan_suspension::evidence_op_plan_suspension() noexcept
+  : _suspended{current_op_plan}, _suspended_dispatch{current_op_dispatch}
 {
-  current_op_plan = {};
+  current_op_plan     = {};
+  current_op_dispatch = {};
 }
 
 evidence_op_plan_suspension::~evidence_op_plan_suspension()
@@ -350,7 +352,8 @@ evidence_op_plan_suspension::~evidence_op_plan_suspension()
   if (current_op_plan.active && current_op_plan.next != current_op_plan.count) {
     evidence_record_loss();
   }
-  current_op_plan = _suspended;
+  current_op_plan     = _suspended;
+  current_op_dispatch = _suspended_dispatch;
 }
 
 void evidence_op_inventory(std::size_t count, char const* none_reason) noexcept
@@ -396,6 +399,50 @@ std::uint64_t evidence_offset_span(std::int64_t first, std::int64_t last) noexce
 void evidence_op_dispatch(char const* kind) noexcept
 {
   emit_dispatch_mark("op_dispatch", current_op_dispatch, kind);
+}
+
+void evidence_op_dispatch_skipped(char const* kind, char const* reason) noexcept
+{
+  if (!evidence_enabled() || !current_op_dispatch.active) { return; }
+  if (kind == nullptr || reason == nullptr) {
+    evidence_record_loss();
+    return;
+  }
+  evidence_mark("op_dispatch_outcome",
+                current_op_dispatch.label,
+                evidence_number(current_op_dispatch.id),
+                evidence_number(current_op_dispatch.count),
+                kind,
+                reason);
+  ++current_op_dispatch.count;
+}
+
+void evidence_op_detail(char const* kind, std::uint64_t output_position) noexcept
+{
+  if (!evidence_enabled() || !current_op_plan.active ||
+      current_op_plan.next >= current_op_plan.count) {
+    return;
+  }
+  if (kind == nullptr) {
+    evidence_record_loss();
+    return;
+  }
+  evidence_mark("op_inventory_detail",
+                evidence_current_task_label(),
+                evidence_number(current_op_plan.next),
+                kind,
+                evidence_number(output_position));
+}
+
+void evidence_op_input(char const* shape, std::uint64_t rows) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  evidence_prefixed_number const rows_field{"rows=", rows};
+  if (shape == nullptr || !rows_field.valid()) {
+    evidence_record_loss();
+    return;
+  }
+  evidence_mark("op_input", evidence_current_task_label(), shape, rows_field.view());
 }
 
 void evidence_op_range::open_site(std::size_t index,
@@ -589,6 +636,35 @@ evidence_expr_dispatch_scope::~evidence_expr_dispatch_scope()
 void evidence_expr_dispatch(char const* kind) noexcept
 {
   emit_dispatch_mark("expr_dispatch", current_expr_dispatch, kind);
+}
+
+void evidence_expr_plan(std::uint64_t ordinal, std::span<char const* const> kinds) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  try {
+    std::uint64_t mandatory = 0;
+    std::string sequence;
+    for (auto const* kind : kinds) {
+      if (kind == nullptr) {
+        evidence_record_loss();
+        return;
+      }
+      std::string_view const name{kind};
+      if (name.empty() || name.back() != '?') { ++mandatory; }
+      if (!sequence.empty()) { sequence += ':'; }
+      sequence += name;
+    }
+    auto const label = evidence_current_task_label();
+    if (sequence.empty()) {
+      evidence_mark(
+        "expr_plan", label, evidence_number(ordinal), evidence_number(mandatory));
+    } else {
+      evidence_mark(
+        "expr_plan", label, evidence_number(ordinal), evidence_number(mandatory), sequence);
+    }
+  } catch (...) {
+    evidence_record_loss();
+  }
 }
 
 }  // namespace gqe::utility

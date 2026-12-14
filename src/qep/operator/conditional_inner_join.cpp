@@ -123,6 +123,7 @@ void conditional_inner_join_build_task::next(state_container_view inputs,
     utility::evidence_op_inventory(
       evidence_materialization_op_count(*logical, layout.logical_indices(), /*compacted=*/true),
       "view_only_input");
+    evidence_logical_input(*logical);
   }
   auto materialized =
     materialize_compacted_columns(*logical, layout.logical_indices(), stream_handle, mr);

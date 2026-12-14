@@ -631,7 +631,14 @@ auto create_sparse_results_table(cudf::table_view const& flattened_values,
   // Initialize only the slots inserted into the global hash set for low-cardinality input.
   if (!direct_aggregations) {
     auto d_sparse_table = cudf::mutable_table_device_view::create(sparse_table, stream);
+    // Opt-in evidence: selecting the occupied slots, then initializing their sparse results.
+    gqe::utility::evidence_op_dispatch("select_slots");
     extract_populated_keys(global_set, populated_keys, stream);
+    if (populated_keys.size() == 0) {
+      gqe::utility::evidence_op_dispatch_skipped("init_results", "skipped_empty");
+    } else {
+      gqe::utility::evidence_op_dispatch("init_results");
+    }
     thrust::for_each_n(rmm::exec_policy_nosync(stream),
                        thrust::make_counting_iterator(0),
                        populated_keys.size(),
@@ -641,6 +648,12 @@ auto create_sparse_results_table(cudf::table_view const& flattened_values,
   // Otherwise, initialize the whole table.
   else {
     auto d_sparse_table = cudf::mutable_table_device_view::create(sparse_table, stream);
+    // Opt-in evidence: initializing every sparse result row.
+    if (sparse_table.num_rows() == 0) {
+      gqe::utility::evidence_op_dispatch_skipped("init_results", "skipped_empty");
+    } else {
+      gqe::utility::evidence_op_dispatch("init_results");
+    }
     thrust::for_each_n(rmm::exec_policy_nosync(stream),
                        thrust::make_counting_iterator(0),
                        sparse_table.num_rows(),
@@ -790,8 +803,7 @@ rmm::device_uvector<cudf::size_type> compute_single_pass_set_aggs(
                            : cuda::std::optional<cudf::column_device_view>(
                                *cudf::column_device_view::create(active_mask, stream));
 
-  // Opt-in evidence: the key insertion stage. Its window also covers the sparse result
-  // initialization below. Inert outside an operator range.
+  // Opt-in evidence: the key insertion stage. Inert outside an operator range.
   gqe::utility::evidence_op_dispatch("insert");
   compute_mapping_indices<shared_set_ref_type, shared_set_num_elements, cardinality_threshold>
     <<<grid_size, block_size, 0, stream.get()>>>(global_set_ref,
@@ -852,6 +864,8 @@ rmm::device_uvector<cudf::size_type> compute_single_pass_set_aggs(
                                                  block_size,
                                                  cardinality_threshold,
                                                  active_mask_device_view});
+    // Opt-in evidence: selecting the occupied slots after direct aggregation.
+    gqe::utility::evidence_op_dispatch("select_slots");
     extract_populated_keys(global_set, populated_keys, stream);
   }
 
@@ -892,6 +906,13 @@ rmm::device_uvector<cudf::size_type> groupby(
   auto empty_key_sentinel                = cuco::empty_key{key_sentinel};
   double load_factor                     = 0.5;
 
+  // Opt-in evidence: a nonempty active mask is reduced to the active-key count on the device;
+  // without a mask the row count is used on the host (kernel_fusion_helpers.cpp).
+  if (active_mask.is_empty()) {
+    gqe::utility::evidence_op_dispatch_skipped("active_keys", "no_mask");
+  } else {
+    gqe::utility::evidence_op_dispatch("active_keys");
+  }
   auto const num_active_keys = static_cast<std::size_t>(
     gqe::utility::get_num_active_keys(keys.num_rows(), active_mask, stream, mr));
 
@@ -920,9 +941,8 @@ rmm::device_uvector<cudf::size_type> groupby(
                                                  active_mask,
                                                  mr);
 
-  // Opt-in evidence: the extraction stage of the dense results and, in the caller, the unique keys.
-  // Without groups it gathers nothing, so the stage is only marked for at least one group.
-  if (gather_map.size() != 0) { gqe::utility::evidence_op_dispatch("extract"); }
+  // Opt-in evidence: extraction gathers each dense result and, in the caller, the unique keys; the
+  // gathers mark each gathered column (`gather.hpp`).
   gqe::sparse_to_dense_results(keys,
                                requests,
                                &sparse_results,

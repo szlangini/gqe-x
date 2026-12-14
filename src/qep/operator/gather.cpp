@@ -69,9 +69,10 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
   GQE_EXPECTS(std::ranges::none_of(inputs, [](auto const& slot) { return slot == nullptr; }),
               "qep::gather_task::next: input contains a null state slot");
 
-  if (try_row_count(inputs).has_value()) {
+  if (auto const evidence_rows = try_row_count(inputs); evidence_rows.has_value()) {
     // Opt-in evidence: count-only input is forwarded without device work.
     utility::evidence_op_inventory(0, "count_only_input");
+    utility::evidence_op_input("count_only", static_cast<std::uint64_t>(*evidence_rows));
     utility::evidence_mark(
       "call_outcome", utility::evidence_current_task_label(), "next", "forward");
     return make_mutable_state_copy(inputs);
@@ -84,6 +85,7 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
     // Opt-in evidence: the materialization's gather and compaction sites.
     utility::evidence_op_inventory(evidence_materialization_op_count(
       *logical, evidence_all_logical_indices(*logical), /*compacted=*/true), "view_only_input");
+    evidence_logical_input(*logical);
     if (evidence_forwards_columns(*logical)) {
       utility::evidence_mark(
         "call_outcome", utility::evidence_current_task_label(), "next", "forward");

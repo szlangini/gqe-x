@@ -217,6 +217,8 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
 
   if (iter_data->column_indexes.empty()) {
     gqe::utility::evidence_op_inventory(0, "count_only_input");
+    gqe::utility::evidence_op_input("count_only",
+                                    static_cast<std::uint64_t>(iter_data->count_only_rows));
     gqe::utility::evidence_mark("host_row_count", "oneshot_in_memory_read");
     return qep::make_row_count_container(iter_data->count_only_rows);
   }

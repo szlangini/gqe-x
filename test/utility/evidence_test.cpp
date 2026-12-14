@@ -587,6 +587,71 @@ TEST(EvidenceTest, ExpressionDispatchScopeCountsDispatches)
   }
 }
 
+TEST(EvidenceTest, DetailsInputsSkippedStagesAndPlans)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r6.aggregate#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::qep::reduce_aggregate_task"};
+    // Outside a plan, a detail is inert.
+    evidence_op_detail("MIN", 0);
+    evidence_op_inventory(2);
+    evidence_op_input("masked", 7);
+    // The detail names the next site without taking it.
+    evidence_op_detail("COUNT_VALID", 1);
+    {
+      evidence_op_range reduce;
+      reduce.open("reduce", /*skipped=*/true, "count_only:COUNT_VALID");
+    }
+    {
+      evidence_op_range groupby;
+      groupby.open("groupby");
+      evidence_op_dispatch_skipped("active_keys", "no_mask");
+      evidence_op_dispatch("map_init");
+      {
+        // A suspended scope hides the operator's dispatch context.
+        evidence_op_plan_suspension const suspension;
+        evidence_op_dispatch("insert");
+      }
+      evidence_op_dispatch("insert");
+    }
+    // After the last site, a detail is inert.
+    evidence_op_detail("MAX", 2);
+    std::array<char const*, 3> const plan{"compute_column", "like", "cast?"};
+    evidence_expr_plan(3, plan);
+    evidence_expr_plan(4, std::span<char const* const>{});
+  }
+  auto const after = evidence_counter_snapshot();
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open,
+       "gqe_task:r6.aggregate#0:next:gqe::qep::reduce_aggregate_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r6.aggregate#0:2"},
+      {detail::evidence_event::mark, "gqe_evidence:op_input:r6.aggregate#0:masked:rows=7"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_inventory_detail:r6.aggregate#0:0:COUNT_VALID:1"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_outcome:r6.aggregate#0:0:reduce:count_only:COUNT_VALID"},
+      {detail::evidence_event::range_open, "gqe_op:r6.aggregate#0:1:groupby"},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_dispatch_outcome:r6.aggregate#0:1:0:active_keys:no_mask"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatch:r6.aggregate#0:1:1:map_init"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatch:r6.aggregate#0:1:2:insert"},
+      {detail::evidence_event::mark, "gqe_evidence:op_dispatches:r6.aggregate#0:1:3"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::mark,
+       "gqe_evidence:expr_plan:r6.aggregate#0:3:2:compute_column:like:cast?"},
+      {detail::evidence_event::mark, "gqe_evidence:expr_plan:r6.aggregate#0:4:0"},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
 TEST(EvidenceTest, OffsetSpanCountsSlicedCharacters)
 {
   static_assert(noexcept(evidence_offset_span(0, 0)));

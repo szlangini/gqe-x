@@ -239,6 +239,7 @@ void equality_semi_anti_join_build_task::next(state_container_view inputs,
     utility::evidence_op_inventory(
       evidence_materialization_op_count(*logical, _build_key_indices, /*compacted=*/true),
       "view_only_input");
+    evidence_logical_input(*logical);
   }
   auto materialized =
     materialize_compacted_columns(*logical, _build_key_indices, stream_handle, mr);

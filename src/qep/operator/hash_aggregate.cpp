@@ -240,7 +240,9 @@ std::optional<state_container> hash_partial_aggregate_task::next(
   auto normalized =
     detail::normalize_active_mask(input.mask, stream_handle, mr, /*evidence_site=*/input.has_mask);
   // Opt-in evidence: the GQE hash group-by marks its stages inside this range with `op_dispatch`
-  // marks (`map_init`, `insert`, `compute_aggregates`, optional `direct_aggregates`, `extract`).
+  // marks: `active_keys`, `map_init`, `insert`, `select_slots`/`init_results`,
+  // `compute_aggregates`, optional `direct_aggregates`/`select_slots`, then one
+  // `gather_fixed`/`gather_strings` per extracted column.
   utility::evidence_op_range evidence_groupby;
   if (utility::evidence_op_plan_active()) {
     evidence_groupby.open("groupby", input.table.num_rows() == 0);

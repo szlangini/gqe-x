@@ -295,6 +295,14 @@ class column_materialization {
   bool compacted,
   bool retain_row_positions = false) noexcept;
 
+/**
+ * @brief Opt-in evidence: emit `gqe_evidence:op_input:<task label>:<shape>:rows=<n>` for `input`.
+ *
+ * The shape is `plain`, `masked`, `indirect`, or `masked_indirect`, by its valid mask and whether
+ * any requested column is gathered through a position list. Inert when evidence is disabled.
+ */
+void evidence_logical_input(logical_table_view input) noexcept;
+
 /** @brief Opt-in evidence: all logical column indices of `input`, or empty on failure. */
 [[nodiscard]] std::vector<cudf::size_type> evidence_all_logical_indices(
   logical_table_view input) noexcept;
@@ -312,6 +320,27 @@ class column_materialization {
  */
 [[nodiscard]] utility::evidence_payload evidence_column_payload(cudf::column_view column,
                                                                 cuda::stream_ref stream) noexcept;
+
+/** @brief Opt-in evidence: whether copying a column runs cuDF's string offset adjustment. */
+enum class evidence_offsets_adjust : std::uint8_t {
+  none,         ///< Not a string column.
+  adjust,       ///< A string slice starting past character zero: offsets are rebased by a kernel.
+  zero_offset,  ///< A string slice starting at character zero: the offsets are copied as is.
+  empty,        ///< An empty string column: nothing is copied.
+};
+
+/**
+ * @brief Opt-in evidence: the offset adjustment of each column of a cuDF copy of `table`.
+ *
+ * cuDF's `strings::detail::copy_slice` (strings/copying/copying.cu:44-58) rebases the offsets with
+ * a `thrust::transform` exactly when the slice's first character offset is positive. Reading that
+ * offset is a metadata copy. Returns an empty vector after a counted loss on failure.
+ *
+ * @param[in] table Table to be copied.
+ * @param[in] stream CUDA stream for the metadata reads.
+ */
+[[nodiscard]] std::vector<evidence_offsets_adjust> evidence_offsets_adjust_plan(
+  cudf::table_view table, cuda::stream_ref stream) noexcept;
 
 /**
  * @brief Opt-in evidence: the payload bytes per part of a cuDF copy of `table`.

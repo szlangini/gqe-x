@@ -19,6 +19,7 @@
 
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
+#include <gqe/utility/evidence_cudf.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/stream_compaction.hpp>
@@ -121,8 +122,12 @@ cudf::table materialize_indirect_columns(indirect_gather_source const& source,
   auto const relation = source->relation_source()->contiguous_table_view();
   auto const indices =
     std::vector<cudf::size_type>(source_column_indices.begin(), source_column_indices.end());
+  auto const gathered_columns = relation.select(indices);
+  // Opt-in evidence: one dispatch mark per gathered column. Inert outside an operator range.
+  utility::evidence_gather_dispatches(gathered_columns,
+                                      static_cast<std::uint64_t>(positions->column().size()));
   return std::move(*cudf::gather(
-    relation.select(indices), positions->column().view(), source->bounds_policy(), stream, mr));
+    gathered_columns, positions->column().view(), source->bounds_policy(), stream, mr));
 }
 
 }  // namespace qep

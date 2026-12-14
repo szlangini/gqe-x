@@ -249,6 +249,10 @@ std::optional<qep::state_container> chunked_parquet_read_task::next(
     } else if (iter_data->reader == nullptr) {
       utility::evidence_op_inventory(
         0, iter_data->output_data_types.empty() ? "count_only_input" : "empty_input");
+      if (iter_data->output_data_types.empty()) {
+        utility::evidence_op_input("count_only",
+                                   static_cast<std::uint64_t>(iter_data->count_only_rows));
+      }
       iter_data->single_output_emitted = true;
       if (!iter_data->output_data_types.empty()) {
         // Opt-in evidence: an empty relation is built from type metadata, without device work.

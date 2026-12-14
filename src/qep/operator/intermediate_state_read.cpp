@@ -358,6 +358,9 @@ state_container intermediate_state_read_task::initialize(state_container_view in
         ? "count_only_input"
         : (num_chunks == 0 ? "empty_input" : "single_chunk");
     gqe::utility::evidence_op_inventory(evidence_count, evidence_none_reason);
+    if (std::holds_alternative<count_only>(shape)) {
+      gqe::utility::evidence_op_input("count_only", static_cast<std::uint64_t>(row_count));
+    }
   }
   auto chunks =
     make_precomputed_chunks(shape, row_count, rows_per_chunk, num_chunks, stream_handle, mr);

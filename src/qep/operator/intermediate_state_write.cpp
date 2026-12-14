@@ -188,6 +188,9 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
     gqe::utility::evidence_op_inventory(
       state.mode == input_mode::regular ? 1 : 0,
       state.mode == input_mode::count_only ? "count_only_input" : "empty_input");
+    if (state.mode == input_mode::count_only) {
+      gqe::utility::evidence_op_input("count_only", static_cast<std::uint64_t>(state.row_count));
+    }
   }
 
   if (state.mode == input_mode::unset) {

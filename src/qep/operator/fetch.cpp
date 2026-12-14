@@ -29,6 +29,7 @@
 #include <cudf/types.hpp>
 
 #include <algorithm>
+#include <vector>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -120,6 +121,7 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
     auto const window = intersect_fetch_window(*count_only);
     // Opt-in evidence: LIMIT/OFFSET applied to a host row count, without row data.
     gqe::utility::evidence_op_inventory(0, "count_only_input");
+    gqe::utility::evidence_op_input("count_only", static_cast<std::uint64_t>(*count_only));
     gqe::utility::evidence_mark("host_count", "fetch_count_only");
     if (!window.has_value()) { return std::nullopt; }
     return make_row_count_container(static_cast<cudf::size_type>(window->end - window->begin));
@@ -160,15 +162,46 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
                                     stream)
                           .front();
     gqe::utility::evidence_op_range evidence_copy;
+    // Opt-in evidence: copying a sliced string column runs cuDF's `strings::detail::copy_slice`,
+    // which rebases the offsets with a transform kernel when the slice's first character offset is
+    // nonzero. Each such column gets an `offsets_adjust` dispatch mark; a string column starting at
+    // character zero gets `op_dispatch_outcome` `zero_offset`. To place each mark before its
+    // column's copy, the evidence path copies the columns one by one, as `cudf::table(table_view)`
+    // does, and assembles the same table.
+    std::vector<evidence_offsets_adjust> evidence_adjust;
     if (gqe::utility::evidence_op_plan_active()) {
       // Values, string offsets and characters, and null masks are separate payload parts, so a
       // nonempty strings-only window is never `skipped_empty`.
       auto const payload = evidence_table_payload(sliced, stream);
+      evidence_adjust    = evidence_offsets_adjust_plan(sliced, stream);
       evidence_copy.open_copy(
         gqe::utility::evidence_copy_direction::d2d, payload, payload.total() == 0);
     }
-    auto output =
-      state_container_builder().add_state(cudf::table{sliced, stream, mr}, stream_handle).build();
+    auto copied = [&] {
+      if (evidence_adjust.size() != static_cast<std::size_t>(sliced.num_columns()) ||
+          sliced.num_columns() == 0) {
+        return cudf::table{sliced, stream, mr};
+      }
+      std::vector<std::unique_ptr<cudf::column>> columns;
+      columns.reserve(evidence_adjust.size());
+      for (cudf::size_type i = 0; i < sliced.num_columns(); ++i) {
+        switch (evidence_adjust[static_cast<std::size_t>(i)]) {
+          case evidence_offsets_adjust::adjust:
+            gqe::utility::evidence_op_dispatch("offsets_adjust");
+            break;
+          case evidence_offsets_adjust::zero_offset:
+            gqe::utility::evidence_op_dispatch_skipped("offsets_adjust", "zero_offset");
+            break;
+          case evidence_offsets_adjust::empty:
+            gqe::utility::evidence_op_dispatch_skipped("offsets_adjust", "skipped_empty");
+            break;
+          case evidence_offsets_adjust::none: break;
+        }
+        columns.push_back(std::make_unique<cudf::column>(sliced.column(i), stream, mr));
+      }
+      return cudf::table{std::move(columns), sliced.num_rows()};
+    }();
+    auto output = state_container_builder().add_state(std::move(copied), stream_handle).build();
     evidence_copy.close();
     order_deallocation_after_stream_use(inputs, stream_handle);
     return output;
