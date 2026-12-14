@@ -52,7 +52,6 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
   }
 
   bool const use_like_shift_and       = _params && _params->filter_use_like_shift_and;
-  bool const use_agg_perfect_hashing  = _params && _params->aggregation_use_perfect_hash;
   bool const use_join_perfect_hashing = _params && _params->join_use_perfect_hash;
 
   // Convert to aggregate + join
@@ -93,13 +92,18 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
     // to the end of the key columns in the broadcast join
     join_indices.push_back(num_input_cols + partition_by.size());
 
+    // Perfect hashing is off for both relations. The perfect-hash aggregate rejects NULL keys,
+    // nullable values and string keys, which partition keys can have, and no optimizer rule has
+    // checked its eligibility here. The perfect-hash join is never selected for this join, because
+    // QEP generation requires a unique-key policy other than `none` and, for null-safe keys, plain
+    // equality (physical_qep_transformation.cpp); it is passed as off to say so.
     auto aggregate_relation =
       std::make_shared<physical::concatenate_aggregate_relation>(children_physical[0],
                                                                  std::move(subqueries_physical),
                                                                  std::move(aggregate_key_cols),
                                                                  std::move(values),
                                                                  nullptr,
-                                                                 use_agg_perfect_hashing,
+                                                                 /*perfect_hashing=*/false,
                                                                  use_like_shift_and);
 
     // both hash map cache and mark join are disabled for this inner join case
@@ -112,7 +116,7 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
       std::move(join_indices),
       physical::broadcast_policy::right,
       gqe::unique_keys_policy::none,
-      use_join_perfect_hashing,
+      /*perfect_hashing=*/false,
       nullptr,
       nullptr,
       /*use_hash_map_cache=*/false,

@@ -1491,6 +1491,22 @@ target_link_libraries(flight_sql_tpch_test PRIVATE ${ARROW_FLIGHT_SQL_LIBS}
 target_compile_definitions(flight_sql_tpch_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
 add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test)
+# The GQE-X semantics tests (ANY_VALUE, DISTINCT, NULL window partitions, timestamp casts) run
+# on the committed SF0.01 fixture, so they never depend on an external dataset. A skipped test
+# fails the entry.
+set(GQEX_TPCH_FIXTURE ${CMAKE_CURRENT_SOURCE_DIR}/resource/gqex_tpch_sf0.01)
+add_test(
+  NAME flight_sql_gqex_semantics_test
+  COMMAND
+    flight_sql_tpch_test
+    --gtest_filter=QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts
+)
+set_tests_properties(
+  flight_sql_gqex_semantics_test
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql"
+             FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 5 tests")
 
 add_executable(
   flight_sql_physical_plan_tpch_test

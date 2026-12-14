@@ -253,6 +253,24 @@ TEST(QepReduceAggregateTaskTest, EmptyFinalizeEmitsSqlAggregateDefaults)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(table.column(2), int64_column_wrapper{0});
 }
 
+TEST(QepReduceAggregateTaskTest, EmptyFinalizeEmitsTypedNullsOfEveryType)
+{
+  // A scalar `MIN`/`ANY_VALUE` over no delivered chunks returns one NULL of its output type, also
+  // for variable-width types.
+  auto const string_type = cudf::data_type{cudf::type_id::STRING};
+  qep::reduce_aggregate_task task{{{cudf::aggregation::MIN, 0}, {cudf::aggregation::MAX, 1}},
+                                  {string_type, int64_type()}};
+
+  auto result = run_finalize(task, {});
+  auto table  = result_table(result);
+
+  ASSERT_EQ(table.num_rows(), 1);
+  EXPECT_EQ(table.column(0).type(), string_type);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table.column(0),
+                                 cudf::test::strings_column_wrapper({""}, {false}));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table.column(1), int64_column_wrapper{{0}, {false}});
+}
+
 TEST(QepReduceAggregateTaskTest, UsesExplicitStreamAndResultResource)
 {
   qep::reduce_aggregate_task task{{{cudf::aggregation::COUNT_ALL, std::nullopt}}, {int64_type()}};

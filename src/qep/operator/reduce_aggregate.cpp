@@ -505,7 +505,7 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
           },
           make_count_zero(_output_data_types[i]));
         result_columns.push_back(std::move(column));
-      } else {
+      } else if (cudf::is_fixed_width(_output_data_types[i])) {
         // An all-null column sets its null mask with one memset and launches no kernel.
         gqe::utility::evidence_op_range evidence_fill;
         if (gqe::utility::evidence_op_plan_active()) {
@@ -513,6 +513,16 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
         }
         result_columns.push_back(cudf::make_fixed_width_column(
           _output_data_types[i], 1, cudf::mask_state::ALL_NULL, stream, mr));
+        evidence_fill.close();
+      } else {
+        // A variable-width NULL (for example a STRING `MIN` or `ANY_VALUE`) is filled from a null
+        // scalar of the output type.
+        auto const scalar = cudf::make_default_constructed_scalar(_output_data_types[i], stream, mr);
+        gqe::utility::evidence_op_range evidence_fill;
+        if (gqe::utility::evidence_op_plan_active()) {
+          evidence_open_fill(evidence_fill, *scalar, stream);
+        }
+        result_columns.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
         evidence_fill.close();
       }
       continue;

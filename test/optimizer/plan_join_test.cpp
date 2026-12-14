@@ -24,6 +24,7 @@
 #include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/optimizer/statistics.hpp>
+#include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/join.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/types.hpp>
@@ -237,7 +238,11 @@ TEST_F(PlanJoinHashMapCacheTest, MarkJoinOverridesEqualityGate)
 TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyWindowJoinsNullSafely)
 {
   register_tables();
-  auto const params = gqe::make_optimization_parameters(true);
+  // With both perfect-hash flags on, neither relation may use perfect hashing: the perfect-hash
+  // aggregate rejects NULL and string keys, and the join has no unique-key policy.
+  auto params                         = gqe::make_optimization_parameters(true);
+  params.aggregation_use_perfect_hash = true;
+  params.join_use_perfect_hash        = true;
   auto read         = std::make_shared<gqe::logical::read_relation>(
     std::vector<std::shared_ptr<gqe::logical::relation>>{},
     std::vector<std::string>{"a", "b"},
@@ -266,4 +271,12 @@ TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyWindowJoinsNullSafely)
   ASSERT_NE(join, nullptr);
   auto const* condition = dynamic_cast<gqe::nulls_equal_expression const*>(join->condition());
   ASSERT_NE(condition, nullptr) << join->condition()->to_string();
+  EXPECT_EQ(join->unique_keys_policy(), gqe::unique_keys_policy::none);
+  EXPECT_FALSE(join->perfect_hashing());
+  auto const children = join->children_unsafe();
+  ASSERT_EQ(children.size(), 2u);
+  auto const* aggregate =
+    dynamic_cast<gqe::physical::concatenate_aggregate_relation const*>(children[1]);
+  ASSERT_NE(aggregate, nullptr);
+  EXPECT_FALSE(aggregate->perfect_hashing());
 }
