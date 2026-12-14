@@ -912,6 +912,13 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_window_func
     aggr_func = cudf::aggregation::Kind::RANK;
   } else if (function_name == "sum") {
     assert(nargs == 1);
+    // The window relation has no distinct mode. Reject `SUM(DISTINCT x) OVER (...)` instead of
+    // summing duplicates.
+    if (window_function_expression.invocation() ==
+        substrait::AggregateFunction::AGGREGATION_INVOCATION_DISTINCT) {
+      throw std::invalid_argument(
+        "SubstraitParser cannot parse window function \"sum\" with DISTINCT");
+    }
     aggr_func = cudf::aggregation::Kind::SUM;
     arguments.push_back(
       parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
@@ -962,6 +969,17 @@ gqe::substrait_parser::parse_aggregate_function(
 {
   auto function_name = get_function_name(aggregate_function.function_reference());
   int nargs          = aggregate_function.arguments_size();
+  // GQE aggregations have no distinct mode. `MIN`, `MAX` and `ANY_VALUE` give the same result with
+  // and without DISTINCT. Every other DISTINCT aggregate is rejected, because ignoring the
+  // invocation would silently aggregate duplicates (for example `COUNT(DISTINCT x)` as
+  // `COUNT(x)`). The gqe-cli planner rewrites DISTINCT aggregates into plain ones before it
+  // produces Substrait (`rust/gqe-cli/src/distinct.rs`).
+  if (aggregate_function.invocation() ==
+        substrait::AggregateFunction::AGGREGATION_INVOCATION_DISTINCT &&
+      function_name != "min" && function_name != "max" && function_name != "any_value") {
+    throw std::invalid_argument("SubstraitParser cannot parse aggregate function \"" +
+                                function_name + "\" with DISTINCT");
+  }
   // We use DataFusion aggregate function naming standard for producer/consumer compatibility.
   // The producer uses the lowercase version of `Expr::AggregateFunction::to_string` in the file
   // https://github.com/apache/arrow-datafusion/blob/main/datafusion/expr/src/aggregate_function.rs

@@ -299,6 +299,54 @@ TEST_F(QepFlightSqlTpchTest, ExecutesAnyValueAggregates)
   }
 }
 
+/**
+ * @brief End-to-end DISTINCT aggregates (rewritten by gqe-cli) through the QEP backend.
+ *
+ * Each query has DISTINCT aggregates over at least two arguments, which DataFusion's own rewrite
+ * leaves alone, so the gqe-cli rewrite into plain aggregates and joins must handle them. The
+ * expected counts follow from TPC-H's nation table at any scale factor (25 nations, 5 per region),
+ * and every query returns no rows if a DISTINCT is ignored. A query that GQE cannot plan fails
+ * instead of returning a wrong count.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDistinctAggregates)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  struct distinct_case {
+    std::string_view sql;
+    std::string_view expected;
+  };
+  constexpr std::array<distinct_case, 4> cases{{
+    // Grouped COUNT and SUM over two distinct arguments.
+    {"SELECT n_regionkey FROM nation GROUP BY n_regionkey HAVING count(DISTINCT n_name) = 5 AND "
+     "count(DISTINCT n_regionkey) = 1 AND sum(DISTINCT n_regionkey) < 5",
+     "(5 rows)"},
+    // Without grouping keys, including AVG.
+    {"SELECT * FROM (SELECT count(DISTINCT n_regionkey) AS r, count(DISTINCT n_name) AS n, "
+     "avg(DISTINCT n_regionkey) AS a FROM nation) x WHERE r = 5 AND n = 25 AND a = 2",
+     "(1 rows)"},
+    // Null values are not counted.
+    {"SELECT n_regionkey FROM nation GROUP BY n_regionkey HAVING count(DISTINCT CASE WHEN "
+     "n_nationkey IN (0, 5, 10, 15, 20) THEN NULL ELSE n_regionkey END) = 1 AND "
+     "count(DISTINCT n_name) = 5",
+     "(5 rows)"},
+    // A null grouping key forms a group, which the null-safe join of the rewrite keeps.
+    {"SELECT k FROM (SELECT CASE WHEN n_regionkey = 0 THEN NULL ELSE n_regionkey END AS k, "
+     "n_name, n_nationkey FROM nation) s GROUP BY k HAVING count(DISTINCT n_name) = 5 AND "
+     "count(DISTINCT n_nationkey) = 5",
+     "(5 rows)"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    ASSERT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.expected), std::string::npos)
+      << "Expected " << query.expected << " for: " << query.sql << "\nOutput:\n"
+      << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,

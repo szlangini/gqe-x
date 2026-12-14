@@ -17,7 +17,8 @@
 //! The GQE clients plan SQL with DataFusion and send the optimized plan as
 //! Substrait. A function that DataFusion does not know fails at planning
 //! time, before GQE sees the query. [`register_gqe_functions`] adds these
-//! functions to a planning context.
+//! functions, and the DISTINCT aggregate rewrite of [`crate::distinct`], to a
+//! planning context.
 //!
 //! # `ANY_VALUE`
 //!
@@ -35,6 +36,7 @@
 //! cannot treat it as an ordered aggregate.
 
 use std::any::Any;
+use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::Result;
@@ -45,6 +47,8 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ReversedUDAF, Signature,
 };
 use datafusion::prelude::SessionContext;
+
+use crate::distinct::RewriteDistinctAggregates;
 
 /// The `any_value` aggregate. See the module documentation.
 #[derive(Debug, PartialEq, Eq, Hash, Default)]
@@ -116,12 +120,15 @@ pub fn any_value_udaf() -> AggregateUDF {
     AggregateUDF::new_from_impl(AnyValue::new())
 }
 
-/// Registers the GQE functions that DataFusion lacks with a planning context.
+/// Registers the GQE planning extensions with a planning context.
 ///
-/// Every client that plans SQL for GQE must call this on its
-/// `SessionContext` before planning.
+/// These are the functions that DataFusion lacks and the optimizer rule
+/// [`RewriteDistinctAggregates`], which removes the DISTINCT aggregates that
+/// GQE cannot execute. Every client that plans SQL for GQE must call this on
+/// its `SessionContext` before planning.
 pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udaf(any_value_udaf());
+    ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));
 }
 
 #[cfg(test)]
