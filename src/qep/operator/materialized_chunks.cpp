@@ -20,10 +20,13 @@
 #include <gqe/qep/shapes/masked_table.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
+#include <gqe/qep/column_materialization.hpp>
 
 #include <cudf/concatenate.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <numeric>
 #include <utility>
@@ -66,10 +69,32 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
   }
   chunks.clear();
 
+  // Opt-in evidence: a lone input is copied by cuDF, so it takes a `single_chunk` outcome and a
+  // device-to-device copy site. The copy bytes count fixed-width data only.
+  bool const evidence_single = tables.size() == 1;
+  auto const evidence_open   = [evidence_single](utility::evidence_op_range& range,
+                                                std::uint64_t single_bytes) noexcept {
+    if (!utility::evidence_op_plan_active()) { return; }
+    if (evidence_single) {
+      utility::evidence_op_outcome("concatenate", "single_chunk");
+      range.open_copy(utility::evidence_copy_direction::d2d, single_bytes, single_bytes == 0);
+    } else {
+      range.open("concatenate");
+    }
+  };
   materialized_chunks_result result;
   try {
-    result.table.emplace(std::move(*cudf::concatenate(tables, stream, mr)));
-    if (!masks.empty()) { result.mask.emplace(std::move(*cudf::concatenate(masks, stream, mr))); }
+    {
+      utility::evidence_op_range evidence_columns;
+      evidence_open(evidence_columns,
+                    utility::evidence_enabled() ? evidence_fixed_width_bytes(tables.front()) : 0);
+      result.table.emplace(std::move(*cudf::concatenate(tables, stream, mr)));
+    }
+    if (!masks.empty()) {
+      utility::evidence_op_range evidence_masks;
+      evidence_open(evidence_masks, static_cast<std::uint64_t>(masks.front().size()));
+      result.mask.emplace(std::move(*cudf::concatenate(masks, stream, mr)));
+    }
   } catch (...) {
     // Queued reads must finish before the retained source owners unwind.
     auto const synchronization_error = cudaStreamSynchronize(stream.get());
@@ -78,6 +103,20 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
   }
   order_deallocation_after_stream_use(release_batch, stream_handle);
   return result;
+}
+
+std::size_t evidence_materialized_chunks_op_count(
+  std::vector<state_container> const& chunks) noexcept
+{
+  try {
+    if (chunks.empty()) { return 0; }
+    std::size_t const per_concatenation = chunks.size() == 1 ? 2 : 1;
+    bool const masked = masked_table_view::try_from(chunks.front()).has_value();
+    return per_concatenation * (masked ? 2 : 1);
+  } catch (...) {
+    utility::evidence_record_loss();
+    return 0;
+  }
 }
 
 }  // namespace gqe::qep::detail

@@ -28,6 +28,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -275,6 +277,33 @@ class column_materialization {
   logical_table_view input,
   query_stream const& stream_handle = query_stream::default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Opt-in evidence: count the operator sites of one materialization call.
+ *
+ * Matches the `gqe_op` sites that `materialize_columns` (`compacted == false`) or
+ * `materialize_compacted_columns` (`compacted == true`) take for the same arguments: one `gather`
+ * per gather source and, for masked compaction, an optional `other:sequence`, one `apply_mask` or
+ * a `mask_count`. Computed on the host without device work.
+ *
+ * @return The site count, or zero after a counted loss if the arguments are invalid.
+ */
+[[nodiscard]] std::size_t evidence_materialization_op_count(
+  logical_table_view input,
+  std::span<cudf::size_type const> logical_column_indices,
+  bool compacted,
+  bool retain_row_positions = false) noexcept;
+
+/** @brief Opt-in evidence: all logical column indices of `input`, or empty on failure. */
+[[nodiscard]] std::vector<cudf::size_type> evidence_all_logical_indices(
+  logical_table_view input) noexcept;
+
+/**
+ * @brief Opt-in evidence: a lower bound of the payload bytes of a table copy.
+ *
+ * Sums the data bytes of fixed-width columns. Null masks and variable-width data are excluded.
+ */
+[[nodiscard]] std::uint64_t evidence_fixed_width_bytes(cudf::table_view table) noexcept;
 
 }  // namespace qep
 }  // namespace gqe

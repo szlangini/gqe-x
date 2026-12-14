@@ -83,6 +83,8 @@ state_container fetch_task::initialize(state_container_view inputs,
                                        rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::fetch_task::initialize"};
+  // Opt-in evidence: initialization only builds host state.
+  gqe::utility::evidence_op_inventory(0);
   GQE_EXPECTS(inputs.empty(), "fetch_task::initialize: fetch has no materialized inputs");
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<fetch_accumulator>()})
@@ -117,6 +119,7 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
   if (auto const count_only = try_row_count(inputs); count_only.has_value()) {
     auto const window = intersect_fetch_window(*count_only);
     // Opt-in evidence: LIMIT/OFFSET applied to a host row count, without row data.
+    gqe::utility::evidence_op_inventory(0);
     gqe::utility::evidence_mark("host_count", "fetch_count_only");
     if (!window.has_value()) { return std::nullopt; }
     return make_row_count_container(static_cast<cudf::size_type>(window->end - window->begin));
@@ -125,16 +128,28 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
   auto const logical = logical_table_view::try_from(inputs);
   GQE_EXPECTS(logical.has_value(),
               "fetch_task::next: input is not a logical relation or count-only container");
+  // Opt-in evidence: the compaction and gather sites, then one device-to-device `copy` site for a
+  // partial window. A full window is handed over as-is. An empty window or the early exit copies
+  // nothing.
+  if (gqe::utility::evidence_enabled()) {
+    gqe::utility::evidence_op_inventory(
+      evidence_materialization_op_count(
+        *logical, evidence_all_logical_indices(*logical), /*compacted=*/true) +
+      1);
+  }
   column_materialization materialized =
     materialize_all_compacted_columns(*logical, stream_handle, mr);
   auto const table  = materialized.table_view();
   auto const rows   = static_cast<int64_t>(materialized.row_count());
   auto const window = intersect_fetch_window(rows);
   if (!window.has_value()) {
+    gqe::utility::evidence_op_outcome("copy", "skipped_empty");
     return std::nullopt;
   } else if (window->covers(rows)) {
+    gqe::utility::evidence_op_outcome("copy", "view_only");
     return std::move(materialized).release_column_states();
   } else if (window->begin == window->end) {
+    gqe::utility::evidence_op_outcome("copy", "skipped_empty");
     return state_container_builder()
       .add_state(std::move(*cudf::empty_like(table)), stream_handle)
       .build();
@@ -144,8 +159,14 @@ std::optional<state_container> fetch_task::next(state_container_view inputs,
                                      static_cast<cudf::size_type>(window->end)},
                                     stream)
                           .front();
+    gqe::utility::evidence_op_range evidence_copy;
+    if (gqe::utility::evidence_op_plan_active()) {
+      auto const bytes = evidence_fixed_width_bytes(sliced);
+      evidence_copy.open_copy(gqe::utility::evidence_copy_direction::d2d, bytes, bytes == 0);
+    }
     auto output =
       state_container_builder().add_state(cudf::table{sliced, stream, mr}, stream_handle).build();
+    evidence_copy.close();
     order_deallocation_after_stream_use(inputs, stream_handle);
     return output;
   }

@@ -24,6 +24,7 @@
 #include <nvtx3/nvtx3.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -142,6 +143,23 @@ class copy_batch {
    * Must be >= 1.0. Values greater than 1.0 add dummy memcpy work against the same buffers.
    */
   void execute(cuda::stream_ref stream, double total_copy_multiplier = 1.0) const;
+
+  /** @brief Memory-location class of the queued copies, for opt-in evidence. */
+  enum class location_class : std::uint8_t {
+    host_to_device,    ///< Every source is host memory.
+    device_to_device,  ///< Every source is device memory.
+    unknown,           ///< Mixed, managed, or unqueryable sources.
+  };
+
+  /** @brief Opt-in evidence: the total payload bytes of the queued requests. */
+  [[nodiscard]] size_t total_bytes() const noexcept;
+
+  /**
+   * @brief Opt-in evidence: classify the queued sources with `cudaPointerGetAttributes`.
+   *
+   * Destinations are device buffers allocated by the caller. Performs no device work.
+   */
+  [[nodiscard]] location_class classify_locations() const noexcept;
 
  private:
   /**

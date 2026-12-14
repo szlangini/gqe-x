@@ -96,6 +96,8 @@ state_container intermediate_state_write_task::initialize(context_reference,
                                                           query_stream const&,
                                                           rmm::device_async_resource_ref) const
 {
+  // Opt-in evidence: initialization only builds host state.
+  gqe::utility::evidence_op_inventory(0);
   auto accumulator = std::make_unique<intermediate_state_write_accumulator>();
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(accumulator)})
@@ -108,6 +110,8 @@ void intermediate_state_write_task::next(state_container_view inputs,
                                          query_stream const&,
                                          rmm::device_async_resource_ref) const
 {
+  // Opt-in evidence: `next` only retains chunks or sums host counts.
+  gqe::utility::evidence_op_inventory(0);
   if (inputs.empty()) { return; }
 
   auto& state = get_accumulator(accumulator);
@@ -179,6 +183,10 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
 {
   auto const stream = stream_handle.ref();
   auto& state       = get_accumulator(accumulator);
+  // Opt-in evidence: one `concatenate` site for regular chunks. A single chunk is handed over.
+  if (gqe::utility::evidence_enabled()) {
+    gqe::utility::evidence_op_inventory(state.mode == input_mode::regular ? 1 : 0);
+  }
 
   if (state.mode == input_mode::unset) {
     if (_output_data_types.empty()) {
@@ -199,6 +207,7 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
               "intermediate_state_write_task::finalize: regular mode has no retained chunks");
   if (chunks.size() == 1) {
     // Opt-in evidence: the single retained chunk is returned without device work.
+    gqe::utility::evidence_op_outcome("concatenate", "single_chunk");
     gqe::utility::evidence_mark(
       "call_outcome", gqe::utility::evidence_current_task_label(), "finalize", "retained_finalize");
     return std::move(chunks.front());
@@ -212,7 +221,10 @@ state_container intermediate_state_write_task::finalize(state_container&& accumu
                 "intermediate_state_write_task::finalize: retained chunk is not a regular table");
     tables.push_back(*table);
   }
+  gqe::utility::evidence_op_range evidence_concatenate;
+  if (gqe::utility::evidence_op_plan_active()) { evidence_concatenate.open("concatenate"); }
   auto result = cudf::concatenate(tables, stream, mr);
+  evidence_concatenate.close();
   // Keep `chunks` in the caller-owned accumulator. The executor holds the accumulator until its
   // result handoff has synchronized `stream`, so the asynchronous concatenate cannot outlive its
   // input columns.

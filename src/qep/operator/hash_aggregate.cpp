@@ -270,6 +270,8 @@ state_container hash_aggregate_task::initialize(context_reference /* ctx_ref */,
                                                 rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"hash_aggregate_task::initialize"};
+  // Opt-in evidence: initialization only builds host state.
+  utility::evidence_op_inventory(0);
   GQE_LOG_TRACE("Initialize QEP hash aggregate: key_count={}, aggregate_count={}",
                 _key_indices.size(),
                 _value_indices.size());
@@ -285,6 +287,8 @@ void hash_aggregate_task::next(state_container_view inputs,
                                rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"hash_aggregate_task::next"};
+  // Opt-in evidence: `next` only retains the chunk.
+  utility::evidence_op_inventory(0);
   auto const input = detail::resolve_aggregate_input(inputs, /*is_mask_allowed=*/false);
   validate_fold_schema(input.table, _key_indices, _value_indices, _final_output_types);
   auto& accumulator_data = get_task_private_state<hash_aggregate_accumulator>(accumulator, 0);
@@ -317,6 +321,13 @@ state_container hash_aggregate_task::finalize(state_container&& accumulator,
 {
   utility::nvtx_scoped_range range{"hash_aggregate_task::finalize"};
   auto& accumulator_data = get_task_private_state<hash_aggregate_accumulator>(accumulator, 0);
+  // Opt-in evidence: the concatenation sites, then one `groupby` site.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      accumulator_data.chunks.empty()
+        ? 0
+        : detail::evidence_materialized_chunks_op_count(accumulator_data.chunks) + 1);
+  }
   if (accumulator_data.chunks.empty()) {
     GQE_LOG_TRACE("Finalize QEP hash aggregate: chunk_count=0, input_rows=0, output_groups=0");
     return make_empty_state_container(_final_output_types);
@@ -326,12 +337,17 @@ state_container hash_aggregate_task::finalize(state_container&& accumulator,
   auto concatenated =
     detail::concatenate_materialized_chunks(accumulator_data.chunks, stream_handle, mr);
 
+  utility::evidence_op_range evidence_groupby;
+  if (utility::evidence_op_plan_active()) {
+    evidence_groupby.open("groupby", concatenated.table->num_rows() == 0);
+  }
   auto result = aggregate(concatenated.table->view(),
                           _key_indices,
                           _value_indices,
                           cudf::column_view{},
                           stream_handle,
                           mr);
+  evidence_groupby.close();
 
   GQE_LOG_TRACE("Finalize QEP hash aggregate: chunk_count={}, input_rows={}, output_groups={}",
                 chunk_count,

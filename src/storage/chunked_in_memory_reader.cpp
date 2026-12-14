@@ -103,6 +103,8 @@ qep::state_container chunked_in_memory_read_task::initialize(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"chunked_in_memory_read_task::initialize"};
+  // Opt-in evidence: zone-map pruning runs on the host.
+  gqe::utility::evidence_op_inventory(0);
 
   GQE_EXPECTS(inputs.empty(),
               "chunked_in_memory_read_task: source task expects no initialize inputs",
@@ -187,6 +189,8 @@ std::optional<qep::state_container> chunked_in_memory_read_task::next(
               std::invalid_argument);
 
   if (iter_data->count_only_rows) {
+    // Opt-in evidence: a host row count has no operator site.
+    gqe::utility::evidence_op_inventory(0);
     if (iter_data->single_output_emitted.exchange(true, std::memory_order_relaxed)) {
       return std::nullopt;
     }
@@ -205,10 +209,14 @@ std::optional<qep::state_container> chunked_in_memory_read_task::next(
     single_row_group->emplace_back(row_group, std::move(pruning_result));
     output_table_builder builder{
       ctx_ref, _column_indexes, _output_data_types, std::move(single_row_group)};
+    // Opt-in evidence: the build is this call's only device work, so it declares the inventory.
+    builder.set_evidence_inventory_owner();
     auto result = builder.build(stream, mr);
     return qep::state_container_builder().add_state(std::move(*result), stream_handle).build();
   }
   // if we reach here, we're done emitting work, and since we're at end of stream, emit nullopt
+  // Opt-in evidence: end of stream and the empty relation have no operator site.
+  gqe::utility::evidence_op_inventory(0);
   if (!iter_data->pruning_results->empty()) { return std::nullopt; }
   // if we reach here, we never had any work, so emit a schema-correct empty container once
   if (!iter_data->single_output_emitted.exchange(true, std::memory_order_relaxed)) {

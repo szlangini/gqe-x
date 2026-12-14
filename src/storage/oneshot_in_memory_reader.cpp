@@ -114,6 +114,8 @@ qep::state_container oneshot_in_memory_read_task::initialize(
   rmm::device_async_resource_ref /* mr */) const
 {
   utility::nvtx_scoped_range range{"oneshot_in_memory_read_task::initialize"};
+  // Opt-in evidence: zone-map pruning runs on the host.
+  gqe::utility::evidence_op_inventory(0);
 
   GQE_EXPECTS(inputs.empty(),
               "oneshot_in_memory_read_task: source task expects no initialize inputs",
@@ -205,22 +207,31 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
 
   {
     std::lock_guard const guard{iter_data->mutex};
-    if (iter_data->emitted) { return std::nullopt; }
+    if (iter_data->emitted) {
+      // Opt-in evidence: end of stream has no operator site.
+      gqe::utility::evidence_op_inventory(0);
+      return std::nullopt;
+    }
     iter_data->emitted = true;
   }
 
   if (iter_data->column_indexes.empty()) {
+    gqe::utility::evidence_op_inventory(0);
     gqe::utility::evidence_mark("host_row_count", "oneshot_in_memory_read");
     return qep::make_row_count_container(iter_data->count_only_rows);
   }
 
   assert(iter_data->pruning_results != nullptr);
   if (iter_data->pruning_results->empty()) {
+    // Opt-in evidence: an empty relation is built from type metadata.
+    gqe::utility::evidence_op_inventory(0);
     return qep::make_empty_state_container(_output_data_types);
   }
 
   output_table_builder builder{
     ctx_ref, iter_data->column_indexes, _output_data_types, std::move(iter_data->pruning_results)};
+  // Opt-in evidence: the build is this call's only device work, so it declares the inventory.
+  builder.set_evidence_inventory_owner();
   auto result = builder.build(stream, mr);
   return qep::state_container_builder().add_state(std::move(*result), stream_handle).build();
 }

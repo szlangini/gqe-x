@@ -22,6 +22,7 @@
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -33,6 +34,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -144,6 +146,8 @@ state_container top_k_task::initialize(context_reference,
                                        rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::top_k_task::initialize"};
+  // Opt-in evidence: initialization only builds host state.
+  utility::evidence_op_inventory(0);
   auto accumulator = std::make_unique<top_k_accumulator>();
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(accumulator)})
@@ -160,6 +164,13 @@ void top_k_task::next(state_container_view inputs,
   utility::nvtx_scoped_range range{"qep::top_k_task::next"};
   auto const logical = logical_table_view::try_from(inputs);
   GQE_EXPECTS(logical.has_value(), "top_k_task::next: input is not a logical relation");
+  // Opt-in evidence: the compaction and gather sites, one `topk` selection, one candidate `gather`.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(
+        *logical, evidence_all_logical_indices(*logical), /*compacted=*/true) +
+      2);
+  }
   column_materialization materialized =
     materialize_all_compacted_columns(*logical, stream_handle, mr);
   auto const input = materialized.table_view();
@@ -175,15 +186,21 @@ void top_k_task::next(state_container_view inputs,
               "top_k_task::next: key_index is outside the input columns",
               std::out_of_range);
 
-  auto const k   = std::min(_offset + _count, input.num_rows());
+  auto const k = std::min(_offset + _count, input.num_rows());
+  utility::evidence_op_range evidence_select;
+  if (utility::evidence_op_plan_active()) { evidence_select.open("topk", k == 0); }
   auto positions = select_positions(
     input.column(_key_index), k, _column_order, _null_precedence, stream_handle, mr);
+  evidence_select.close();
+  utility::evidence_op_range evidence_gather;
+  if (utility::evidence_op_plan_active()) { evidence_gather.open("gather", k == 0); }
   auto candidates = cudf::gather(input,
                                  positions->view(),
                                  cudf::out_of_bounds_policy::DONT_CHECK,
                                  cudf::negative_index_policy::NOT_ALLOWED,
                                  stream,
                                  mr);
+  evidence_gather.close();
   auto candidate_states =
     state_container_builder().add_state(std::move(*candidates), stream_handle).build();
   order_deallocation_after_stream_use(inputs, stream_handle);
@@ -204,6 +221,11 @@ state_container top_k_task::finalize(state_container&& accumulator,
   utility::nvtx_scoped_range range{"qep::top_k_task::finalize"};
   auto* accumulator_data = get_accumulator(accumulator);
   auto const num_chunks  = accumulator_data->chunk_candidates.size();
+  // Opt-in evidence: an optional candidate `concatenate`, then one `sort` for a single chunk or
+  // `topk`, `gather`, `sort`, `gather` otherwise, then the device-to-device copy of the window.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(num_chunks == 1 ? 2 : (num_chunks == 0 ? 5 : 6));
+  }
 
   state_container candidate_states;
   if (num_chunks == 0) {
@@ -218,7 +240,10 @@ state_container top_k_task::finalize(state_container&& accumulator,
       GQE_EXPECTS(view.has_value(), "top_k_task::finalize: candidate is not a plain table");
       views.push_back(*view);
     }
+    utility::evidence_op_range evidence_concatenate;
+    if (utility::evidence_op_plan_active()) { evidence_concatenate.open("concatenate"); }
     auto candidates = cudf::concatenate(views, stream, mr);
+    evidence_concatenate.close();
     candidate_states =
       state_container_builder().add_state(std::move(*candidates), stream_handle).build();
   }
@@ -229,44 +254,73 @@ state_container top_k_task::finalize(state_container&& accumulator,
   std::unique_ptr<cudf::column> ordered;
   if (num_chunks == 1) {
     // next() already reduced the only chunk to at most offset + count candidates.
+    utility::evidence_op_range evidence_sort;
+    if (utility::evidence_op_plan_active()) {
+      evidence_sort.open("sort", candidates->num_rows() == 0);
+    }
     ordered = cudf::sorted_order(cudf::table_view{{candidates->column(_key_index)}},
                                  {_column_order},
                                  {_null_precedence},
                                  stream,
                                  mr);
+    evidence_sort.close();
   } else {
     selected_count = std::min(_offset + _count, candidates->num_rows());
-    auto selected  = select_positions(candidates->column(_key_index),
+    utility::evidence_op_range evidence_select;
+    if (utility::evidence_op_plan_active()) { evidence_select.open("topk", selected_count == 0); }
+    auto selected = select_positions(candidates->column(_key_index),
                                      selected_count,
                                      _column_order,
                                      _null_precedence,
                                      stream_handle,
                                      mr);
+    evidence_select.close();
 
     // `top_k_order` returns the correct set but does not promise order. Sort only those K keys,
     // then compose that order with the positions into `candidates`.
+    bool const evidence_none_selected = selected->size() == 0;
+    utility::evidence_op_range evidence_key_gather;
+    if (utility::evidence_op_plan_active()) {
+      evidence_key_gather.open("gather", evidence_none_selected);
+    }
     auto selected_keys = cudf::gather(cudf::table_view{{candidates->column(_key_index)}},
                                       selected->view(),
                                       cudf::out_of_bounds_policy::DONT_CHECK,
                                       cudf::negative_index_policy::NOT_ALLOWED,
                                       stream,
                                       mr);
+    evidence_key_gather.close();
+    utility::evidence_op_range evidence_sort;
+    if (utility::evidence_op_plan_active()) { evidence_sort.open("sort", evidence_none_selected); }
     auto within_selected =
       cudf::sorted_order(selected_keys->view(), {_column_order}, {_null_precedence}, stream, mr);
-    auto ordered_table   = cudf::gather(cudf::table_view{{selected->view()}},
+    evidence_sort.close();
+    utility::evidence_op_range evidence_order_gather;
+    if (utility::evidence_op_plan_active()) {
+      evidence_order_gather.open("gather", evidence_none_selected);
+    }
+    auto ordered_table = cudf::gather(cudf::table_view{{selected->view()}},
                                       within_selected->view(),
                                       cudf::out_of_bounds_policy::DONT_CHECK,
                                       cudf::negative_index_policy::NOT_ALLOWED,
                                       stream,
                                       mr);
+    evidence_order_gather.close();
     auto ordered_columns = ordered_table->release();
     ordered              = std::move(ordered_columns.front());
   }
 
   auto const begin = std::min(_offset, ordered->size());
   auto const end   = std::min(begin + _count, ordered->size());
+  // Opt-in evidence: the window of INT32 positions is copied on the device.
+  utility::evidence_op_range evidence_copy;
+  if (utility::evidence_op_plan_active()) {
+    auto const bytes = static_cast<std::uint64_t>(end - begin) * sizeof(cudf::size_type);
+    evidence_copy.open_copy(utility::evidence_copy_direction::d2d, bytes, bytes == 0);
+  }
   auto positions =
     std::make_unique<cudf::column>(cudf::slice(ordered->view(), {begin, end}).front(), stream, mr);
+  evidence_copy.close();
 
   GQE_LOG_TRACE("Finalize QEP top-k task: candidates={}, selected={}, offset={}, output={}",
                 candidates->num_rows(),

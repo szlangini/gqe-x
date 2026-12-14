@@ -71,6 +71,7 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
 
   if (try_row_count(inputs).has_value()) {
     // Opt-in evidence: count-only input is forwarded without device work.
+    utility::evidence_op_inventory(0);
     utility::evidence_mark(
       "call_outcome", utility::evidence_current_task_label(), "next", "forward");
     return make_mutable_state_copy(inputs);
@@ -79,9 +80,14 @@ std::optional<state_container> gather_task::next(state_container_view inputs,
   auto const logical = logical_table_view::try_from(inputs);
   GQE_EXPECTS(logical.has_value(),
               "qep::gather_task::next: input is not a supported relational shape");
-  if (utility::evidence_enabled() && evidence_forwards_columns(*logical)) {
-    utility::evidence_mark(
-      "call_outcome", utility::evidence_current_task_label(), "next", "forward");
+  if (utility::evidence_enabled()) {
+    // Opt-in evidence: the materialization's gather and compaction sites.
+    utility::evidence_op_inventory(evidence_materialization_op_count(
+      *logical, evidence_all_logical_indices(*logical), /*compacted=*/true));
+    if (evidence_forwards_columns(*logical)) {
+      utility::evidence_mark(
+        "call_outcome", utility::evidence_current_task_label(), "next", "forward");
+    }
   }
   column_materialization result = materialize_all_compacted_columns(*logical, stream_handle, mr);
   return std::move(result).release_column_states();

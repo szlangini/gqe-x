@@ -32,6 +32,7 @@
 #include <cudf/column/column.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -71,6 +72,16 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
   GQE_EXPECTS(logical.has_value(),
               "qep::filter_task::next: input is not a column-bearing logical relation");
 
+  // Opt-in evidence: the materialization sites, then one mask site. A masked input composes masks
+  // (`apply_mask`). An unmasked column-reference condition copies the predicate (`copy`).
+  bool const evidence_has_mask_site =
+    logical->valid_mask().has_value() ||
+    _condition->type() == expression::expression_type::column_reference;
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical, _condition_column_indices, /*compacted=*/false) +
+      (evidence_has_mask_site ? 1 : 0));
+  }
   column_materialization predicate_columns =
     materialize_columns(*logical, _condition_column_indices, stream_handle, mr);
   auto const input_table = predicate_columns.table_view();
@@ -88,7 +99,10 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
     evaluator.set_evidence_ordinal(0);
   }
   if (input_mask.has_value()) { output_mask = evaluator.try_evaluate_masked_filter(*input_mask); }
-  if (!output_mask) {
+  if (output_mask) {
+    // Opt-in evidence: the masked evaluation already produced the composed mask.
+    utility::evidence_op_outcome("apply_mask", "view_only");
+  } else {
     auto [predicate, predicate_owner] =
       evaluator.evaluate(ctx_ref._query_context->parameters.filter_use_like_shift_and);
     GQE_EXPECTS(predicate.type().id() == cudf::type_id::BOOL8,
@@ -97,11 +111,23 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
                 "qep::filter_task::next: condition row count must match input table");
 
     if (input_mask.has_value()) {
+      utility::evidence_op_range evidence_compose;
+      if (utility::evidence_op_plan_active()) {
+        evidence_compose.open("apply_mask", predicate.size() == 0);
+      }
       output_mask = detail::compose_filter_masks(*input_mask, predicate, stream_handle, mr);
+      evidence_compose.close();
     } else if (_condition->type() == expression::expression_type::column_reference) {
       // The evaluator returns a borrowed view for a column reference.
       // Copy it because the filter output must own the valid-mask column.
+      utility::evidence_op_range evidence_copy;
+      if (utility::evidence_op_plan_active()) {
+        evidence_copy.open_copy(utility::evidence_copy_direction::d2d,
+                                static_cast<std::uint64_t>(predicate.size()),
+                                predicate.size() == 0);
+      }
       output_mask = std::make_unique<cudf::column>(predicate, stream, mr);
+      evidence_copy.close();
     } else {
       output_mask = std::move(predicate_owner);
     }

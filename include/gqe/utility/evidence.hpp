@@ -173,6 +173,13 @@ void set_evidence_sink(evidence_sink sink) noexcept;
 /** @brief Emit one mark whose message joins `fields`. Counts the mark or its loss. */
 void emit_evidence_mark(std::span<std::string_view const> fields) noexcept;
 
+/** @brief Thread-local operator plan of the innermost task call. */
+struct evidence_op_plan {
+  bool active       = false;  ///< Whether an `op_inventory` was emitted in this call.
+  std::size_t count = 0;      ///< Declared number of operator sites.
+  std::size_t next  = 0;      ///< Index of the next operator site.
+};
+
 }  // namespace detail
 
 // ----- Marks -----
@@ -315,9 +322,113 @@ class evidence_task_call {
   void close() noexcept;
 
  private:
-  evidence_range _range;             ///< The `gqe_task` range.
-  std::string_view _previous_label;  ///< Label restored by `close`.
-  bool _is_active = false;           ///< Whether the label must be restored.
+  evidence_range _range;                  ///< The `gqe_task` range.
+  std::string_view _previous_label;       ///< Label restored by `close`.
+  detail::evidence_op_plan _previous_plan;  ///< Operator plan restored by `close`.
+  bool _is_active = false;                ///< Whether the label must be restored.
+};
+
+// ----- Operators -----
+
+/**
+ * @brief Suspend the thread's operator plan for a scope.
+ *
+ * Shared code that runs nested inside another call's operator site, such as deferred source
+ * materialization, uses it so that its own sites stay inert. Restores the plan on destruction.
+ */
+class evidence_op_plan_suspension {
+ public:
+  evidence_op_plan_suspension() noexcept;
+  ~evidence_op_plan_suspension();
+
+  evidence_op_plan_suspension(evidence_op_plan_suspension const&)            = delete;
+  evidence_op_plan_suspension& operator=(evidence_op_plan_suspension const&) = delete;
+  evidence_op_plan_suspension(evidence_op_plan_suspension&&)                 = delete;
+  evidence_op_plan_suspension& operator=(evidence_op_plan_suspension&&)      = delete;
+
+ private:
+  detail::evidence_op_plan _suspended;  ///< Plan restored on destruction.
+};
+
+/**
+ * @brief Declare the device dispatch sites of the current task call.
+ *
+ * Emits `gqe_evidence:op_inventory:<task label>:<count>` and starts the thread's operator plan.
+ * The sites then take the indices `0` to `count - 1` in execution order, each through exactly one
+ * `evidence_op_range` or `evidence_op_outcome`. Sites outside a plan are inert, so shared helpers
+ * can be instrumented unconditionally. When the call closes with a different number of sites, or a
+ * site exceeds `count`, the mismatch is counted as a lost record. Inert when evidence is disabled.
+ *
+ * @param[in] count Number of dispatch sites the call executes or explicitly skips.
+ */
+void evidence_op_inventory(std::size_t count) noexcept;
+
+/** @brief Whether the current task call has an active operator plan. */
+[[nodiscard]] bool evidence_op_plan_active() noexcept;
+
+/** @brief Direction of a payload copy operator. */
+enum class evidence_copy_direction : std::uint8_t {
+  h2d,  ///< Host to device.
+  d2h,  ///< Device to host.
+  d2d,  ///< Device to device.
+};
+
+/**
+ * @brief Emit `gqe_evidence:op_outcome:<task label>:<index>:<kind>:<reason>` for the next site.
+ *
+ * Only for a branch that provably dispatches no device work. Inert without an operator plan.
+ *
+ * @param[in] kind Operator kind, such as `gather` or `copy`.
+ * @param[in] reason `skipped_empty`, `single_chunk`, `count_only`, or `view_only`.
+ */
+void evidence_op_outcome(char const* kind, char const* reason) noexcept;
+
+/**
+ * @brief Range `gqe_op:<task label>:<index>:<kind>` around one device dispatch site.
+ *
+ * Copy sites use `gqe_op:<task label>:<index>:copy:dir=<direction>:bytes=<payload bytes>`. The
+ * index is the next site of the thread's operator plan. Inert without an operator plan.
+ */
+class evidence_op_range {
+ public:
+  /** @brief Construct an inert range. */
+  evidence_op_range() noexcept = default;
+
+  evidence_op_range(evidence_op_range const&)            = delete;
+  evidence_op_range& operator=(evidence_op_range const&) = delete;
+  evidence_op_range(evidence_op_range&&)                 = delete;
+  evidence_op_range& operator=(evidence_op_range&&)      = delete;
+
+  /** @brief Close the range if it is open. */
+  ~evidence_op_range() { close(); }
+
+  /**
+   * @brief Take the next site and open a compute range, or emit `op_outcome` with `reason`.
+   *
+   * @param[in] kind Compute operator kind.
+   * @param[in] skipped Whether the branch provably dispatches no device work.
+   * @param[in] reason Outcome reason used when `skipped`.
+   */
+  void open(char const* kind, bool skipped = false, char const* reason = "skipped_empty") noexcept;
+
+  /**
+   * @brief Take the next site and open a copy range, or emit `op_outcome` with `reason`.
+   *
+   * @param[in] direction Copy direction.
+   * @param[in] bytes Payload bytes, a lower bound of the bytes copied.
+   * @param[in] skipped Whether the branch provably copies nothing.
+   * @param[in] reason Outcome reason used when `skipped`.
+   */
+  void open_copy(evidence_copy_direction direction,
+                 std::uint64_t bytes,
+                 bool skipped           = false,
+                 char const* reason     = "skipped_empty") noexcept;
+
+  /** @brief Pop the range if it is open. Idempotent. */
+  void close() noexcept { _range.close(); }
+
+ private:
+  evidence_range _range;  ///< The `gqe_op` range.
 };
 
 // ----- Expressions -----

@@ -311,6 +311,8 @@ state_container intermediate_state_read_task::initialize(state_container_view in
   // indirect states, or the host row count), so initialization does no device work. Several
   // chunks slice with cuDF, which may count nulls on the device, or copy indirect positions.
   if (num_chunks == 1) {
+    // No operator sites. Several chunks emit no inventory, because their slicing is not declared.
+    gqe::utility::evidence_op_inventory(0);
     gqe::utility::evidence_mark(
       "call_outcome", gqe::utility::evidence_current_task_label(), "initialize", "replay");
   }
@@ -324,6 +326,8 @@ std::optional<state_container> intermediate_state_read_task::next(
   rmm::device_async_resource_ref) const
 {
   auto& state = get_iterator_state(iterator);
+  // Opt-in evidence: `next` hands over precomputed chunks without operator sites.
+  gqe::utility::evidence_op_inventory(0);
 
   auto const num_chunks  = get_chunk_count(state.chunks);
   auto const chunk_index = state.next_chunk.fetch_add(1, std::memory_order_relaxed);

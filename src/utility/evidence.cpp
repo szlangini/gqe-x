@@ -49,6 +49,8 @@ std::atomic<detail::evidence_sink> evidence_test_sink{nullptr};  ///< Null in pr
 
 /** @brief Label of the innermost active `evidence_task_call` on this thread. Empty if none. */
 thread_local std::string_view current_task_label{};
+/// Operator plan of the innermost task call on this thread.
+thread_local detail::evidence_op_plan current_op_plan{};
 
 /** @brief Count one emitted record and forward it to the test sink, if any. */
 void notify_emitted(detail::evidence_event event, std::string_view message) noexcept
@@ -205,6 +207,8 @@ evidence_task_call::evidence_task_call(std::string_view label,
   if (!evidence_enabled()) { return; }
   _previous_label    = current_task_label;
   current_task_label = label;
+  _previous_plan     = current_op_plan;
+  current_op_plan    = {};
   _is_active         = true;
   _range.open("gqe_task", label, phase == nullptr ? "unknown" : phase, type);
 }
@@ -212,9 +216,120 @@ evidence_task_call::evidence_task_call(std::string_view label,
 void evidence_task_call::close() noexcept
 {
   if (!_is_active) { return; }
+  // A plan whose sites do not match its inventory invalidates the call's operator evidence.
+  if (current_op_plan.active && current_op_plan.next != current_op_plan.count) {
+    evidence_record_loss();
+  }
   _range.close();
   current_task_label = _previous_label;
+  current_op_plan    = _previous_plan;
   _is_active         = false;
+}
+
+namespace {
+
+/** @brief Take the next site index of the active plan, or count a loss on overflow. */
+[[nodiscard]] std::optional<std::size_t> take_op_index() noexcept
+{
+  if (!evidence_enabled() || !current_op_plan.active) { return std::nullopt; }
+  if (current_op_plan.next >= current_op_plan.count) {
+    evidence_record_loss();
+    return std::nullopt;
+  }
+  return current_op_plan.next++;
+}
+
+[[nodiscard]] char const* copy_direction_field(evidence_copy_direction direction) noexcept
+{
+  switch (direction) {
+    case evidence_copy_direction::h2d: return "dir=h2d";
+    case evidence_copy_direction::d2h: return "dir=d2h";
+    case evidence_copy_direction::d2d: return "dir=d2d";
+  }
+  return "dir=unknown";
+}
+
+}  // namespace
+
+evidence_op_plan_suspension::evidence_op_plan_suspension() noexcept : _suspended{current_op_plan}
+{
+  current_op_plan = {};
+}
+
+evidence_op_plan_suspension::~evidence_op_plan_suspension()
+{
+  // A plan started inside the suspended scope ends with it.
+  if (current_op_plan.active && current_op_plan.next != current_op_plan.count) {
+    evidence_record_loss();
+  }
+  current_op_plan = _suspended;
+}
+
+void evidence_op_inventory(std::size_t count) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  if (current_op_plan.active && current_op_plan.next != current_op_plan.count) {
+    evidence_record_loss();
+  }
+  current_op_plan = detail::evidence_op_plan{true, count, 0};
+  evidence_mark("op_inventory", evidence_current_task_label(), evidence_number(count));
+}
+
+bool evidence_op_plan_active() noexcept { return evidence_enabled() && current_op_plan.active; }
+
+void evidence_op_outcome(char const* kind, char const* reason) noexcept
+{
+  auto const index = take_op_index();
+  if (!index.has_value()) { return; }
+  if (kind == nullptr || reason == nullptr) {
+    evidence_record_loss();
+    return;
+  }
+  evidence_mark(
+    "op_outcome", evidence_current_task_label(), evidence_number(*index), kind, reason);
+}
+
+void evidence_op_range::open(char const* kind, bool skipped, char const* reason) noexcept
+{
+  if (skipped) {
+    evidence_op_outcome(kind, reason);
+    return;
+  }
+  auto const index = take_op_index();
+  if (!index.has_value()) { return; }
+  if (kind == nullptr) {
+    evidence_record_loss();
+    return;
+  }
+  _range.open("gqe_op", evidence_current_task_label(), evidence_number(*index), kind);
+}
+
+void evidence_op_range::open_copy(evidence_copy_direction direction,
+                                  std::uint64_t bytes,
+                                  bool skipped,
+                                  char const* reason) noexcept
+{
+  if (skipped) {
+    evidence_op_outcome("copy", reason);
+    return;
+  }
+  auto const index = take_op_index();
+  if (!index.has_value()) { return; }
+  // `bytes=` plus at most 20 digits.
+  std::array<char, 32> bytes_field{'b', 'y', 't', 'e', 's', '='};
+  auto const [end, error] =
+    std::to_chars(bytes_field.data() + 6, bytes_field.data() + bytes_field.size(), bytes);
+  if (error != std::errc{}) {
+    evidence_record_loss();
+    return;
+  }
+  auto const bytes_size = static_cast<std::size_t>(end - bytes_field.data());
+  _range.open("gqe_op",
+              evidence_current_task_label(),
+              evidence_number(*index),
+              "copy",
+              copy_direction_field(direction),
+              std::string_view{bytes_field.data(), bytes_size});
 }
 
 void evidence_expression_inventory(std::size_t root_count) noexcept

@@ -207,6 +207,39 @@ bool copy_batch::empty() const { return _requests.empty(); }
 
 size_t copy_batch::size() const { return _requests.size(); }
 
+size_t copy_batch::total_bytes() const noexcept
+{
+  size_t bytes = 0;
+  for (auto const& request : _requests) {
+    bytes += request.size_in_bytes;
+  }
+  return bytes;
+}
+
+copy_batch::location_class copy_batch::classify_locations() const noexcept
+{
+  // Do not query while an engine error is pending, so that the queries cannot mask it.
+  if (cudaPeekAtLastError() != cudaSuccess) { return location_class::unknown; }
+  bool has_host   = false;
+  bool has_device = false;
+  for (auto const& request : _requests) {
+    cudaPointerAttributes attributes{};
+    if (cudaPointerGetAttributes(&attributes, request.src_ptr) != cudaSuccess) {
+      // Clear the error this query raised. No engine error was pending before the query.
+      static_cast<void>(cudaGetLastError());
+      return location_class::unknown;
+    }
+    switch (attributes.type) {
+      case cudaMemoryTypeUnregistered:
+      case cudaMemoryTypeHost: has_host = true; break;
+      case cudaMemoryTypeDevice: has_device = true; break;
+      default: return location_class::unknown;
+    }
+  }
+  if (has_host == has_device) { return location_class::unknown; }
+  return has_host ? location_class::host_to_device : location_class::device_to_device;
+}
+
 void copy_batch::execute(cuda::stream_ref stream, double total_copy_multiplier) const
 {
   if (empty()) { return; }

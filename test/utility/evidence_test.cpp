@@ -311,6 +311,123 @@ TEST(EvidenceTest, ReplayOutcomeUsesCallLabel)
   }
 }
 
+TEST(EvidenceTest, OperatorPlanAssignsSequentialSites)
+{
+  static_assert(noexcept(evidence_op_inventory(0)));
+  static_assert(noexcept(evidence_op_outcome("gather", "skipped_empty")));
+  static_assert(std::is_nothrow_default_constructible_v<evidence_op_range>);
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  {
+    // Outside a plan, operator sites are inert.
+    evidence_op_range outside;
+    outside.open("gather");
+    evidence_op_outcome("gather", "skipped_empty");
+  }
+  std::string const label{"r1.aggregate#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::qep::reduce_aggregate_task"};
+    evidence_op_inventory(4);
+    EXPECT_EQ(evidence_op_plan_active(), evidence_enabled());
+    {
+      evidence_op_range gather;
+      gather.open("gather");
+    }
+    {
+      evidence_op_range mask_count;
+      mask_count.open("mask_count", /*skipped=*/true);
+    }
+    {
+      evidence_op_range copy;
+      copy.open_copy(evidence_copy_direction::h2d, 4096);
+    }
+    {
+      evidence_op_range reduce;
+      reduce.open("reduce");
+    }
+  }
+  EXPECT_FALSE(evidence_op_plan_active());
+  auto const after = evidence_counter_snapshot();
+
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open,
+       "gqe_task:r1.aggregate#0:next:gqe::qep::reduce_aggregate_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r1.aggregate#0:4"},
+      {detail::evidence_event::range_open, "gqe_op:r1.aggregate#0:0:gather"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::mark,
+       "gqe_evidence:op_outcome:r1.aggregate#0:1:mask_count:skipped_empty"},
+      {detail::evidence_event::range_open, "gqe_op:r1.aggregate#0:2:copy:dir=h2d:bytes=4096"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_open, "gqe_op:r1.aggregate#0:3:reduce"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
+TEST(EvidenceTest, OperatorPlanMismatchIsLost)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r1.gather#0"};
+  {
+    // One declared site is never taken.
+    evidence_task_call const call{label, "next", "gqe::qep::gather_task"};
+    evidence_op_inventory(1);
+  }
+  {
+    // A site beyond the inventory is dropped.
+    evidence_task_call const call{label, "next", "gqe::qep::gather_task"};
+    evidence_op_inventory(0);
+    evidence_op_range extra;
+    extra.open("gather");
+  }
+  auto const after = evidence_counter_snapshot();
+  EXPECT_EQ(after.lost - before.lost, evidence_enabled() ? 2U : 0U);
+}
+
+TEST(EvidenceTest, SuspendedPlanKeepsNestedSitesInert)
+{
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r2.gather#1"};
+  {
+    evidence_task_call const call{label, "next", "gqe::qep::gather_task"};
+    evidence_op_inventory(1);
+    evidence_op_range gather;
+    gather.open("gather");
+    {
+      // A deferred source materializes inside the gather site.
+      evidence_op_plan_suspension const suspension;
+      EXPECT_FALSE(evidence_op_plan_active());
+      evidence_op_range nested;
+      nested.open_copy(evidence_copy_direction::h2d, 64);
+    }
+    EXPECT_EQ(evidence_op_plan_active(), evidence_enabled());
+  }
+  auto const after = evidence_counter_snapshot();
+
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open, "gqe_task:r2.gather#1:next:gqe::qep::gather_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r2.gather#1:1"},
+      {detail::evidence_event::range_open, "gqe_op:r2.gather#1:0:gather"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+}
+
 TEST(EvidenceTest, QueryScopeResetsExpressionOrdinal)
 {
   std::ignore = evidence_next_expression_ordinal();

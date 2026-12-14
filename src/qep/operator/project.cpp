@@ -96,6 +96,15 @@ std::optional<state_container> project_task::next(state_container_view inputs,
               "qep::project_task::next: input is not a column-bearing logical relation");
   validate_column_references(_all_column_indices, logical->num_columns());
 
+  // Opt-in evidence: the materialization sites, then one null-injection site when a masked input
+  // may fall back to the general evaluator. Expression dispatches stay in their `gqe_expr` ranges.
+  bool const evidence_has_injection_site =
+    logical->valid_mask().has_value() && !_computed_column_indices.empty();
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical, _computed_column_indices, /*compacted=*/false) +
+      (evidence_has_injection_site ? 1 : 0));
+  }
   column_materialization computed_operands =
     materialize_columns(*logical, _computed_column_indices, stream_handle, mr);
 
@@ -127,7 +136,12 @@ std::optional<state_container> project_task::next(state_container_view inputs,
     if (input_mask) { output = evaluator.try_evaluate_masked_projection(*input_mask); }
     if (!output) {
       if (!injection && input_mask && !_computed_column_indices.empty()) {
+        utility::evidence_op_range evidence_injection;
+        if (utility::evidence_op_plan_active()) {
+          evidence_injection.open("apply_mask", input_mask->size() == 0);
+        }
         injection = inject_valid_mask_as_nulls(*input_mask, evaluation_table, stream_handle, mr);
+        evidence_injection.close();
       }
       auto const table = injection ? std::make_optional(injection->as_table_view()) : std::nullopt;
       auto [view, owner] =
@@ -137,6 +151,10 @@ std::optional<state_container> project_task::next(state_container_view inputs,
       output = std::move(owner);
     }
     computed_results.push_back(std::move(output));
+  }
+  if (evidence_has_injection_site && !injection) {
+    // Opt-in evidence: every masked evaluation succeeded, so the input columns were used as-is.
+    utility::evidence_op_outcome("apply_mask", "view_only");
   }
   state_container_builder builder;
   if (auto const* mask_state = logical->valid_mask_state(); mask_state != nullptr) {

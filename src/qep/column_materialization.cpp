@@ -19,6 +19,7 @@
 
 #include <gqe/qep/indirect_gather.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/aggregation.hpp>
 #include <cudf/filling.hpp>
@@ -27,6 +28,7 @@
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cstddef>
 #include <numeric>
@@ -187,10 +189,16 @@ column_materialization materialize_columns(logical_table_view input,
       asynchronous_dependencies.push_back(
         input.column_state(requests[request_index].logical_index));
     }
+    // Opt-in evidence: one gather site per gather source. An empty position list gathers nothing.
+    utility::evidence_op_range evidence_gather;
+    if (utility::evidence_op_plan_active()) {
+      evidence_gather.open("gather", group.source->position_list()->column().size() == 0);
+    }
     auto gathered =
       materialize_indirect_columns(
         group.source, group.source_column_indices, group.source->position_list(), stream_handle, mr)
         .release();
+    evidence_gather.close();
     GQE_EXPECTS(gathered.size() == group.request_indices.size(),
                 "materialize_columns: gathered group has unexpected column count");
     for (std::size_t i = 0; i < gathered.size(); ++i) {
@@ -290,8 +298,14 @@ column_materialization materialize_compacted_columns(
   std::unique_ptr<cudf::column> row_ids;
   position_list_handle row_positions;
   if (retain_row_positions) {
+    // Opt-in evidence: the row-ID sequence site.
+    utility::evidence_op_range evidence_sequence;
+    if (utility::evidence_op_plan_active()) {
+      evidence_sequence.open("other:sequence", input.row_count() == 0);
+    }
     cudf::numeric_scalar<cudf::size_type> zero{0, true, stream, mr};
     row_ids = cudf::sequence(input.row_count(), zero, stream, mr);
+    evidence_sequence.close();
     compaction_columns.push_back(row_ids->view());
   }
 
@@ -302,9 +316,15 @@ column_materialization materialize_compacted_columns(
     compacted_row_count = row_count;
   };
   if (!compaction_columns.empty()) {
+    // Opt-in evidence: one compaction site for all direct columns and position lists.
+    utility::evidence_op_range evidence_compaction;
+    if (utility::evidence_op_plan_active()) {
+      evidence_compaction.open("apply_mask", input.row_count() == 0);
+    }
     auto compacted =
       cudf::apply_retention_mask(cudf::table_view{compaction_columns}, *mask, stream, mr)
         ->release();
+    evidence_compaction.close();
     GQE_EXPECTS(compacted.size() == compaction_columns.size(),
                 "materialize_compacted_columns: compacted table has unexpected column "
                 "count");
@@ -328,9 +348,15 @@ column_materialization materialize_compacted_columns(
     GQE_EXPECTS(compacted != compacted_position_lists.end() && compacted->second != nullptr,
                 "materialize_compacted_columns: missing compacted position list");
     auto const& positions = compacted->second;
-    auto gathered         = materialize_indirect_columns(
+    // Opt-in evidence: one gather site per gather source over the compacted positions.
+    utility::evidence_op_range evidence_gather;
+    if (utility::evidence_op_plan_active()) {
+      evidence_gather.open("gather", positions->column().size() == 0);
+    }
+    auto gathered = materialize_indirect_columns(
                       group.source, group.source_column_indices, positions, stream_handle, mr)
                       .release();
+    evidence_gather.close();
     GQE_EXPECTS(gathered.size() == group.request_indices.size(),
                 "materialize_compacted_columns: gathered group has unexpected column count");
     record_row_count(positions->column().size());
@@ -342,11 +368,18 @@ column_materialization materialize_compacted_columns(
   }
 
   if (!compacted_row_count.has_value()) {
+    // Opt-in evidence: counting the surviving rows of an otherwise column-less compaction. An
+    // empty or all-null mask has no valid row to sum.
+    utility::evidence_op_range evidence_mask_count;
+    if (utility::evidence_op_plan_active()) {
+      evidence_mask_count.open("mask_count", mask->size() == mask->null_count());
+    }
     auto total = cudf::reduce(*mask,
                               *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
                               cudf::data_type{cudf::type_id::INT32},
                               stream,
                               mr);
+    evidence_mask_count.close();
     // SUM returns a null scalar for empty or all-null masks; the surviving row count is zero.
     record_row_count(
       total->is_valid(stream)
@@ -372,6 +405,46 @@ column_materialization materialize_all_compacted_columns(logical_table_view inpu
 {
   auto const indices = all_logical_indices(input);
   return materialize_compacted_columns(input, indices, stream_handle, mr);
+}
+
+std::size_t evidence_materialization_op_count(
+  logical_table_view input,
+  std::span<cudf::size_type const> logical_column_indices,
+  bool compacted,
+  bool retain_row_positions) noexcept
+{
+  try {
+    auto const requests = make_request_plan(input, logical_column_indices);
+    auto const groups   = make_gather_groups(input, requests);
+    if (!compacted || !input.valid_mask().has_value()) { return groups.size(); }
+    // The optional row-ID sequence, then exactly one of the compaction and the column-less mask
+    // count, then one gather per source.
+    return (retain_row_positions ? 1 : 0) + 1 + groups.size();
+  } catch (...) {
+    utility::evidence_record_loss();
+    return 0;
+  }
+}
+
+std::vector<cudf::size_type> evidence_all_logical_indices(logical_table_view input) noexcept
+{
+  try {
+    return all_logical_indices(input);
+  } catch (...) {
+    utility::evidence_record_loss();
+    return {};
+  }
+}
+
+std::uint64_t evidence_fixed_width_bytes(cudf::table_view table) noexcept
+{
+  std::uint64_t bytes = 0;
+  for (auto const& column : table) {
+    if (cudf::is_fixed_width(column.type())) {
+      bytes += static_cast<std::uint64_t>(column.size()) * cudf::size_of(column.type());
+    }
+  }
+  return bytes;
 }
 
 }  // namespace qep

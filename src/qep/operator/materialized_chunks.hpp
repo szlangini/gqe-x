@@ -23,6 +23,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -55,5 +56,15 @@ struct materialized_chunks_result {
   std::vector<state_container>& chunks,
   query_stream const& stream_handle,
   rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Opt-in evidence: count the operator sites of `concatenate_materialized_chunks`.
+ *
+ * Several chunks take one `concatenate` site for the columns and one for masked input's masks. A
+ * single chunk takes `concatenate:single_chunk` followed by a `copy` site for each, because cuDF
+ * copies a lone input. No chunks take no site.
+ */
+[[nodiscard]] std::size_t evidence_materialized_chunks_op_count(
+  std::vector<state_container> const& chunks) noexcept;
 
 }  // namespace gqe::qep::detail

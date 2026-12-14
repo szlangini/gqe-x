@@ -2360,12 +2360,21 @@ class output_table_builder {
   [[nodiscard]] std::unique_ptr<cudf::table> build(cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr);
 
+  /**
+   * @brief Opt-in evidence: let `build` emit the calling task call's operator inventory.
+   *
+   * Reader tasks whose only device work is `build` call this. Otherwise `build` suspends any
+   * active operator plan, for example when a deferred source materializes inside another site.
+   */
+  void set_evidence_inventory_owner() noexcept { _evidence_inventory_owner = true; }
+
  private:
   context_reference _ctx_ref;
   std::vector<cudf::size_type> _column_indexes;
   std::vector<cudf::data_type> _data_types;
   std::shared_ptr<pruning_results_t> _pruning_results;
   std::vector<std::unique_ptr<output_column_builder>> _output_columns;
+  bool _evidence_inventory_owner = false;  ///< Whether `build` emits the operator inventory.
 };
 
 /**

@@ -20,6 +20,7 @@
 #include <gqe/device_properties.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/utility/cuda.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/utilities/pinned_memory.hpp>
@@ -446,6 +447,11 @@ void decompression_batch::execute(cuda::stream_ref stream) const
       staged_ptr += rmm::align_up(partition.size(), size_t{8});
     }
 
+    // Opt-in evidence: one `decompress` site per compressed buffer.
+    utility::evidence_op_range evidence_decompress;
+    if (utility::evidence_op_plan_active()) {
+      evidence_decompress.open("decompress", request.partition_indexes.empty());
+    }
     gqe::compression::decompress_batch(request.config,
                                        data_type,
                                        reinterpret_cast<uint8_t*>(request.output_ptr),
@@ -455,6 +461,7 @@ void decompression_batch::execute(cuda::stream_ref stream) const
                                        request.host_source_buffer.compression_format(),
                                        stream,
                                        rmm::mr::get_current_device_resource_ref());
+    evidence_decompress.close();
   }
 }
 

@@ -38,6 +38,7 @@
 #include <gqe/types.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/multi_process_helpers.hpp>
@@ -2005,8 +2006,14 @@ std::unique_ptr<cudf::column> concatenating_output_column_builder::make_cudf_col
 
   // Construct the output column from the (partitioned) row group column views using
   // cudf::concatenate
+  // Opt-in evidence: one `concatenate` site per concatenated output column.
+  utility::evidence_op_range evidence_concatenate;
+  if (utility::evidence_op_plan_active()) {
+    evidence_concatenate.open("concatenate", _num_rows == 0);
+  }
   std::unique_ptr<cudf::column> cudf_column =
     cudf::concatenate(pruned_columns, concatenation_stream, mr);
+  evidence_concatenate.close();
 
   GQE_LOG_DEBUG(
     "Processed column with concatenate: _column_idx = {}, "
@@ -2248,9 +2255,16 @@ std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_col
   // A single partition needs no merge, so its mask is copied directly. This avoids the stream
   // synchronization that cudf::concatenate_masks performs to compute a null count that this caller
   // already has from the zone map.
+  // Opt-in evidence: merging several partition masks is one `concatenate` site. Copying a single
+  // partition's mask is not declared.
+  utility::evidence_op_range evidence_masks;
+  if (sliced_views.size() > 1 && utility::evidence_op_plan_active()) {
+    evidence_masks.open("concatenate", _num_rows == 0);
+  }
   rmm::device_buffer null_mask =
     sliced_views.size() == 1 ? cudf::copy_bitmask(sliced_views.front(), concatenation_stream, mr)
                              : cudf::concatenate_masks(sliced_views, concatenation_stream, mr);
+  evidence_masks.close();
 
   return std::make_unique<cudf::column>(
     _cudf_type, _num_rows, std::move(_output_buffer), std::move(null_mask), total_null_count);
@@ -2535,6 +2549,44 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
 template class string_compressed_sliced_output_column_builder<false>;
 template class string_compressed_sliced_output_column_builder<true>;
 
+namespace {
+
+/**
+ * @brief Opt-in evidence: count the `concatenate` sites of the selected column builders.
+ *
+ * A concatenating builder takes one site. A contiguous builder takes one site when it merges the
+ * null masks of several partitions. Other builders declare no site.
+ */
+[[nodiscard]] std::size_t evidence_column_builder_op_count(
+  std::vector<std::unique_ptr<output_column_builder>> const& output_columns,
+  pruning_results_t const& pruning_results,
+  std::span<cudf::size_type const> column_indexes) noexcept
+{
+  try {
+    std::size_t partitions = 0;
+    for (auto const& [/* row_group */ _, pruning_result] : pruning_results) {
+      partitions += pruning_result.consolidated_partitions().size();
+    }
+    std::size_t sites = 0;
+    for (std::size_t i = 0; i < output_columns.size() && i < column_indexes.size(); ++i) {
+      auto const* builder = output_columns[i].get();
+      if (dynamic_cast<concatenating_output_column_builder const*>(builder) != nullptr) {
+        ++sites;
+      } else if (dynamic_cast<contiguous_output_column_builder<contiguous_column_interface> const*>(
+                   builder) != nullptr &&
+                 partitions > 1 && count_nulls(pruning_results, column_indexes[i]) > 0) {
+        ++sites;
+      }
+    }
+    return sites;
+  } catch (...) {
+    utility::evidence_record_loss();
+    return 0;
+  }
+}
+
+}  // namespace
+
 output_table_builder::output_table_builder(context_reference ctx_ref,
                                            std::vector<cudf::size_type> column_indexes,
                                            std::vector<cudf::data_type> data_types,
@@ -2549,6 +2601,11 @@ output_table_builder::output_table_builder(context_reference ctx_ref,
 std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream,
                                                          rmm::device_async_resource_ref mr)
 {
+  // Opt-in evidence: unless this build owns the caller's inventory, its sites stay inert.
+  std::optional<utility::evidence_op_plan_suspension> evidence_suspension;
+  if (!_evidence_inventory_owner && utility::evidence_op_plan_active()) {
+    evidence_suspension.emplace();
+  }
   // Select one builder per projected column. Compressed string row groups may use different offset
   // widths, so their output layout accounts for all selected row groups.
   _output_columns.clear();
@@ -2582,6 +2639,14 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   }
 
   const bool has_compressed_buffers = !d_batch.empty();
+
+  // Opt-in evidence: one payload `copy` site for the batched copy, one `decompress` site per
+  // compressed buffer, and the `concatenate` sites of the column builders.
+  if (_evidence_inventory_owner && utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      (c_batch.empty() ? 0 : 1) + d_batch.size() +
+      evidence_column_builder_op_count(_output_columns, *_pruning_results, _column_indexes));
+  }
   if (_ctx_ref._query_context->parameters.use_overlap_mtx && !has_compressed_buffers) {
     // For contiguous columns, run cudf::concatenate on the shared stream since we do not have
     // batched memcpy for this case.
@@ -2593,9 +2658,21 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   if (!c_batch.empty()) {
     utility::semaphore_acquire_guard guard(
       _ctx_ref._task_manager_context->batched_memcpy_semaphore);
+    utility::evidence_op_range evidence_copy;
+    if (utility::evidence_op_plan_active()) {
+      auto const locations = c_batch.classify_locations();
+      if (locations == utility::copy_batch::location_class::unknown) {
+        utility::evidence_record_loss();
+      }
+      evidence_copy.open_copy(locations == utility::copy_batch::location_class::device_to_device
+                                ? utility::evidence_copy_direction::d2d
+                                : utility::evidence_copy_direction::h2d,
+                              c_batch.total_bytes());
+    }
     c_batch.execute(copy_stream,
                     _ctx_ref._query_context->parameters.in_memory_dummy_copy_multiplier);
     copy_stream.sync();
+    evidence_copy.close();
   }
 
   if (has_compressed_buffers) {

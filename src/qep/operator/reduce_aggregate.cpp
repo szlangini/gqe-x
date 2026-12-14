@@ -175,6 +175,8 @@ state_container reduce_aggregate_task::initialize(context_reference /* ctx_ref *
                                                   rmm::device_async_resource_ref /* mr */) const
 {
   gqe::utility::nvtx_scoped_range range{"reduce_aggregate_task::initialize"};
+  // Opt-in evidence: initialization only builds host state.
+  gqe::utility::evidence_op_inventory(0);
 
   auto accumulator_data = std::make_unique<reduce_aggregate_accumulator>();
   accumulator_data->count_running_totals.reserve(_value_indices.size());
@@ -229,6 +231,23 @@ void reduce_aggregate_task::next(state_container_view inputs,
   bool const chunk_is_masked = logical.has_value() && logical->valid_mask().has_value();
   auto const chunk_rows      = count_only.has_value() ? *count_only : logical->row_count();
 
+  // Opt-in evidence: the value materialization sites, one null-injection site for masked values,
+  // one `mask_count` site for masked COUNT_ALL, and one `reduce` site per non-COUNT_ALL value.
+  // Building the 1-row partial columns from the reduced scalars is not declared.
+  if (gqe::utility::evidence_enabled()) {
+    bool const materializes = logical.has_value() && !_materialized_indices.empty();
+    auto const count_all    = static_cast<std::size_t>(
+      std::ranges::count_if(_value_indices, [](auto const& value_index) {
+        return value_index.first == cudf::aggregation::COUNT_ALL;
+      }));
+    gqe::utility::evidence_op_inventory(
+      (materializes ? evidence_materialization_op_count(
+                        *logical, _materialized_indices, /*compacted=*/false)
+                    : 0) +
+      (materializes && chunk_is_masked ? 1 : 0) + (chunk_is_masked && count_all > 0 ? 1 : 0) +
+      (_value_indices.size() - count_all));
+  }
+
   std::optional<column_materialization> materialized_values;
   if (logical.has_value() && !_materialized_indices.empty()) {
     materialized_values.emplace(
@@ -251,8 +270,13 @@ void reduce_aggregate_task::next(state_container_view inputs,
   if (materialized_values.has_value()) {
     values_table = materialized_values->table_view();
     if (chunk_is_masked) {
+      gqe::utility::evidence_op_range evidence_injection;
+      if (gqe::utility::evidence_op_plan_active()) {
+        evidence_injection.open("apply_mask", chunk_rows == 0);
+      }
       injection.emplace(
         inject_valid_mask_as_nulls(*logical->valid_mask(), values_table, stream_handle, mr));
+      evidence_injection.close();
       values_table = injection->as_table_view();
     }
   }
@@ -262,7 +286,12 @@ void reduce_aggregate_task::next(state_container_view inputs,
         return value_index.first == cudf::aggregation::COUNT_ALL;
       })) {
     // False and null mask entries both reject a row.
+    gqe::utility::evidence_op_range evidence_mask_count;
+    if (gqe::utility::evidence_op_plan_active()) {
+      evidence_mask_count.open("mask_count", chunk_rows == 0);
+    }
     auto [mask, rejected_rows] = cudf::bools_to_mask(*logical->valid_mask(), stream, mr);
+    evidence_mask_count.close();
     surviving_rows             = chunk_rows - rejected_rows;
   }
 
@@ -275,8 +304,15 @@ void reduce_aggregate_task::next(state_container_view inputs,
 
     auto const materialized_index = *_materialized_positions[i];
     auto const reduce_op          = make_reduce_aggregation(kind);
-    auto scalar                   = cudf::reduce(
+    // Opt-in evidence: a column without valid rows has nothing to reduce.
+    gqe::utility::evidence_op_range evidence_reduce;
+    if (gqe::utility::evidence_op_plan_active()) {
+      auto const column = values_table.column(materialized_index);
+      evidence_reduce.open("reduce", column.size() == column.null_count());
+    }
+    auto scalar = cudf::reduce(
       values_table.column(materialized_index), *reduce_op, _output_data_types[i], stream, mr);
+    evidence_reduce.close();
     chunk_partials[i] = cudf::make_column_from_scalar(*scalar, 1, stream, mr);
   }
 
@@ -346,6 +382,19 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
   std::vector<std::unique_ptr<cudf::column>> result_columns;
   result_columns.reserve(_value_indices.size());
 
+  // Opt-in evidence: one `reduce` site per non-COUNT_ALL value with partials. Scalar-to-column
+  // materialization and the concatenation of the 1-row partials are not declared.
+  if (gqe::utility::evidence_enabled()) {
+    std::size_t reduce_sites = 0;
+    for (std::size_t i = 0; i < _value_indices.size(); ++i) {
+      if (_value_indices[i].first != cudf::aggregation::COUNT_ALL &&
+          !accumulator_data->partials[i].empty()) {
+        ++reduce_sites;
+      }
+    }
+    gqe::utility::evidence_op_inventory(reduce_sites);
+  }
+
   for (std::size_t i = 0; i < _value_indices.size(); ++i) {
     auto const kind = _value_indices[i].first;
 
@@ -400,7 +449,12 @@ state_container reduce_aggregate_task::finalize(state_container&& accumulator,
     }
     auto concatenated    = cudf::concatenate(views, stream, mr);
     auto const reduce_op = make_reduce_aggregation(get_second_aggregation_kind(kind));
+    gqe::utility::evidence_op_range evidence_reduce;
+    if (gqe::utility::evidence_op_plan_active()) {
+      evidence_reduce.open("reduce", concatenated->size() == concatenated->null_count());
+    }
     auto scalar = cudf::reduce(concatenated->view(), *reduce_op, _output_data_types[i], stream, mr);
+    evidence_reduce.close();
     result_columns.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
   }
 
