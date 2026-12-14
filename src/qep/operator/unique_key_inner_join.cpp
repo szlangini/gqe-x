@@ -100,8 +100,12 @@ class build_state : public task_private_state {
 
     if (!is_hash_map_cache_enabled) { return; }
 
+    // Opt-in evidence: building the cached hash table is one `hash_build` site.
+    utility::evidence_op_range evidence_build;
+    if (utility::evidence_op_plan_active()) { evidence_build.open("hash_build"); }
     _cached_join = std::make_unique<gqe::unique_key_join>(
       _build_keys, cudf::column_view{}, _null_equality, stream, mr);
+    evidence_build.close();
   }
 
   [[nodiscard]] bool has_build_relation() const noexcept { return !_build_column_states.empty(); }
@@ -183,6 +187,7 @@ state_container unique_key_inner_join_build_task::initialize(context_reference,
                                                              rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::unique_key_inner_join_build_task::initialize"};
+  utility::evidence_op_inventory(0);
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -210,6 +215,11 @@ void unique_key_inner_join_build_task::next(state_container_view inputs,
                                  [&](auto index) { return logical->column_type(index); }),
               "unique_key_inner_join_build_task: input key types differ from configuration");
 
+  // Opt-in evidence: the compaction and gather sites of the build chunk.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(evidence_materialization_op_count(
+      *logical, _column_layout.logical_indices(), /*compacted=*/true));
+  }
   column_materialization materialized =
     materialize_compacted_columns(*logical, _column_layout.logical_indices(), stream_handle, mr);
   auto chunk  = std::move(materialized).release_column_states();
@@ -230,6 +240,13 @@ state_container unique_key_inner_join_build_task::finalize(state_container&& acc
               "unique_key_inner_join_build_task::finalize: expected exactly one accumulator state");
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
 
+  // Opt-in evidence: the concatenation sites, then the cached `hash_build` site.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      state.chunks.empty() ? 0
+                           : detail::evidence_materialized_chunks_op_count(state.chunks) +
+                               (_is_hash_map_cache_enabled ? 1 : 0));
+  }
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
   state_container build_column_states;
   if (concatenated.table.has_value()) {
@@ -290,6 +307,7 @@ state_container unique_key_inner_join_probe_task::initialize(state_container_vie
                                                              rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::unique_key_inner_join_probe_task::initialize"};
+  utility::evidence_op_inventory(0);
   GQE_EXPECTS(inputs.size() == 1,
               "unique_key_inner_join_probe_task::initialize: expected exactly one build state");
   std::ignore = get_task_private_state<build_state>(inputs, 0);
@@ -312,6 +330,7 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
               "unique_key_inner_join_probe_task::next: expected exactly one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (!build.has_build_relation()) {
+    utility::evidence_op_inventory(0);
     if (_output_data_types.empty()) {
       // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
       gqe::utility::evidence_mark("host_count", "unique_key_inner_join_empty_build");
@@ -328,6 +347,23 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
   auto const has_probe_projection = std::ranges::any_of(_projection_indices, [&](auto index) {
     return index >= build.column_layout().logical_column_count();
   });
+  // Opt-in evidence: the probe compaction and gather sites, an uncached `hash_build`, the
+  // `hash_probe`, then the row-position composition and the output compositions.
+  if (utility::evidence_enabled()) {
+    bool const restores_rows = has_probe_projection && logical_probe->valid_mask().has_value();
+    auto const evidence_output_sites =
+      _projection_indices.empty()
+        ? std::size_t{0}
+        : detail::evidence_join_output_op_count(
+            _projection_indices, build.column_layout(), *logical_probe);
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical_probe,
+                                        probe_column_layout.logical_indices(),
+                                        /*compacted=*/true,
+                                        has_probe_projection) +
+      (build.cached_join() == nullptr ? 1 : 0) + 1 +
+      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites));
+  }
   column_materialization materialized_probe = materialize_compacted_columns(
     *logical_probe, probe_column_layout.logical_indices(), has_probe_projection, stream_handle, mr);
   auto const probe_columns = materialized_probe.table_view();
@@ -340,15 +376,21 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
   std::unique_ptr<gqe::unique_key_join> local_join;
   auto const* join = build.cached_join();
   if (join == nullptr) {
+    utility::evidence_op_range evidence_build;
+    if (utility::evidence_op_plan_active()) { evidence_build.open("hash_build"); }
     local_join = std::make_unique<gqe::unique_key_join>(
       build.build_keys(), cudf::column_view{}, build.null_equality(), stream, mr);
+    evidence_build.close();
 
     join = local_join.get();
   }
 
   // The join returns [probe, build] positions in compacted key coordinates.
+  utility::evidence_op_range evidence_probe;
+  if (utility::evidence_op_plan_active()) { evidence_probe.open("hash_probe"); }
   auto [probe_matches, build_matches] =
     join->inner_join(probe_keys, cudf::column_view{}, stream, mr);
+  evidence_probe.close();
   GQE_EXPECTS(probe_matches != nullptr && build_matches != nullptr,
               "unique_key_inner_join_probe_task::next: hash join returned null match vectors");
   GQE_EXPECTS(probe_matches->size() == build_matches->size(),

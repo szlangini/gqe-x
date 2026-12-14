@@ -26,6 +26,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
+#include <cstddef>
 #include <span>
 #include <vector>
 
@@ -100,5 +101,18 @@ void validate_join_projection_types(std::span<cudf::size_type const> projection_
   cudf::out_of_bounds_policy build_policy,
   query_stream const& stream_handle,
   rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Opt-in evidence: count the `gather` sites of `make_join_indirect_output`.
+ *
+ * One position-list composition per distinct gather source of a projected indirect probe column.
+ * Computed on the host.
+ *
+ * @return The site count, or zero after a counted loss if the arguments are invalid.
+ */
+[[nodiscard]] std::size_t evidence_join_output_op_count(
+  std::span<cudf::size_type const> projection_indices,
+  join_materialized_column_layout const& build_layout,
+  logical_table_view probe) noexcept;
 
 }  // namespace gqe::qep::detail

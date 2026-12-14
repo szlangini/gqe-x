@@ -18,6 +18,7 @@
 #include <gqe/qep/indirect_gather.hpp>
 
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/stream_compaction.hpp>
@@ -46,12 +47,18 @@ position_list_handle compose_position_lists(position_list_handle const& position
   state_container dependencies{make_shared_state(state_kind::position_list{positions}),
                                make_shared_state(state_kind::position_list{selecting_positions})};
 
+  // Opt-in evidence: composing position lists is one `gather` site.
+  utility::evidence_op_range evidence_gather;
+  if (utility::evidence_op_plan_active()) {
+    evidence_gather.open("gather", selecting_positions->column().size() == 0);
+  }
   auto gathered = cudf::gather(cudf::table_view{{positions->column().view()}},
                                selecting_positions->column().view(),
                                cudf::out_of_bounds_policy::DONT_CHECK,
                                stream,
                                mr)
                     ->release();
+  evidence_gather.close();
   GQE_EXPECTS(gathered.size() == 1,
               "compose_position_lists: gathered table has unexpected column count");
   auto result = make_position_list(std::move(gathered.front()), stream_handle);
@@ -73,9 +80,15 @@ position_list_handle compact_position_list(position_list_handle const& positions
   GQE_EXPECTS(valid_mask.size() == positions->column().size(),
               "compact_position_list: valid_mask row count must match positions");
 
+  // Opt-in evidence: compacting a position list is one `apply_mask` site.
+  utility::evidence_op_range evidence_compaction;
+  if (utility::evidence_op_plan_active()) {
+    evidence_compaction.open("apply_mask", valid_mask.size() == 0);
+  }
   auto compacted = cudf::apply_retention_mask(
                      cudf::table_view{{positions->column().view()}}, valid_mask, stream, mr)
                      ->release();
+  evidence_compaction.close();
   GQE_EXPECTS(compacted.size() == 1,
               "compact_position_list: compacted table has unexpected column count");
   return make_position_list(std::move(compacted.front()), stream_handle);

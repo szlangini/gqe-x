@@ -172,6 +172,7 @@ state_container perfect_hash_join_build_task::initialize(context_reference,
                                                          rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::perfect_hash_join_build_task::initialize"};
+  utility::evidence_op_inventory(0);
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -193,6 +194,11 @@ void perfect_hash_join_build_task::next(state_container_view inputs,
               "perfect_hash_join_build_task::next: input logical width differs from configuration");
 
   // Compacting here keeps masked-out rows out of the broadcast input that every probe reads.
+  // Opt-in evidence: the compaction and gather sites of the build chunk.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(evidence_materialization_op_count(
+      *logical, _column_layout.logical_indices(), /*compacted=*/true));
+  }
   column_materialization materialized =
     materialize_compacted_columns(*logical, _column_layout.logical_indices(), stream_handle, mr);
   auto chunk  = std::move(materialized).release_column_states();
@@ -209,7 +215,11 @@ state_container perfect_hash_join_build_task::finalize(state_container&& accumul
   utility::nvtx_scoped_range range{"qep::perfect_hash_join_build_task::finalize"};
   GQE_EXPECTS(accumulator.size() == 1,
               "perfect_hash_join_build_task::finalize: expected exactly one accumulator state");
-  auto& state       = get_task_private_state<build_accumulator>(accumulator, 0);
+  auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
+  // Opt-in evidence: only the concatenation sites. The perfect hash is built while probing.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(detail::evidence_materialized_chunks_op_count(state.chunks));
+  }
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
   state_container build_column_states;
   if (concatenated.table.has_value()) {
@@ -267,6 +277,7 @@ state_container perfect_hash_join_probe_task::initialize(state_container_view in
                                                          rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::perfect_hash_join_probe_task::initialize"};
+  utility::evidence_op_inventory(0);
   GQE_EXPECTS(inputs.size() == 1,
               "perfect_hash_join_probe_task::initialize: expected exactly one build state");
   std::ignore = get_task_private_state<build_state>(inputs, 0);
@@ -289,6 +300,7 @@ std::optional<state_container> perfect_hash_join_probe_task::next(
               "perfect_hash_join_probe_task::next: input must be a logical relation");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   if (!build.has_build_relation()) {
+    utility::evidence_op_inventory(0);
     if (_output_data_types.empty()) {
       // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
       gqe::utility::evidence_mark("host_count", "perfect_hash_join_empty_build");
@@ -305,6 +317,20 @@ std::optional<state_container> perfect_hash_join_probe_task::next(
   detail::validate_join_projection_types(
     _projection_indices, _output_data_types, build_view, build.column_layout(), *logical_probe);
 
+  // Opt-in evidence: the probe gather sites, a mask normalization for a nullable mask, the fused
+  // perfect-hash `hash_probe`, then the output compositions.
+  bool const evidence_normalizes_mask =
+    logical_probe->valid_mask().has_value() && logical_probe->valid_mask()->nullable();
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(
+        *logical_probe, probe_column_layout.logical_indices(), /*compacted=*/false) +
+      (evidence_normalizes_mask ? 1 : 0) + 1 +
+      (_projection_indices.empty()
+         ? 0
+         : detail::evidence_join_output_op_count(
+             _projection_indices, build.column_layout(), *logical_probe)));
+  }
   column_materialization materialized_probe_keys =
     materialize_columns(*logical_probe, probe_column_layout.logical_indices(), stream_handle, mr);
   auto const build_keys = build_view.select(build.column_layout().remap(build.build_key_indices()));
@@ -324,16 +350,25 @@ std::optional<state_container> perfect_hash_join_probe_task::next(
   shared_state normalized_probe_mask_state;
   auto probe_mask = logical_probe->valid_mask().value_or(cudf::column_view{});
   if (logical_probe->valid_mask().has_value() && probe_mask.nullable()) {
+    utility::evidence_op_range evidence_normalize;
+    if (utility::evidence_op_plan_active()) {
+      evidence_normalize.open("other:replace_nulls", probe_mask.size() == 0);
+    }
     cudf::numeric_scalar<bool> const false_value{false, true, stream, mr};
     normalized_probe_mask_state = make_shared_state(
       state_kind::valid_mask{cudf::replace_nulls(probe_mask, false_value, stream, mr)},
       stream_handle);
+    evidence_normalize.close();
     probe_mask = *to_valid_mask_view(normalized_probe_mask_state);
   }
   // The build relation is compacted, so only the probe side can carry a mask.
   cudf::column_view const build_mask{};
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_matches;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> probe_matches;
+  utility::evidence_op_range evidence_probe;
+  if (utility::evidence_op_plan_active()) {
+    evidence_probe.open("hash_probe", build_keys.num_rows() == 0 || probe_keys.num_rows() == 0);
+  }
   if (_build_input == perfect_hash_join_build_input::materialized) {
     std::tie(build_matches, probe_matches) =
       perfect_hash::perfect_join(build_keys, probe_keys, build_mask, probe_mask, stream, mr);
@@ -341,6 +376,7 @@ std::optional<state_container> perfect_hash_join_probe_task::next(
     std::tie(probe_matches, build_matches) =
       perfect_hash::perfect_join(probe_keys, build_keys, probe_mask, build_mask, stream, mr);
   }
+  evidence_probe.close();
   GQE_EXPECTS(build_matches != nullptr,
               "perfect_hash_join_probe_task::next: the perfect hash returned null build "
               "matches");

@@ -26,6 +26,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/concatenate.hpp>
@@ -42,6 +43,7 @@
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -100,7 +102,11 @@ class build_state : public task_private_state {
     for (auto const& column : *keys) {
       _build_key_types.push_back(column.type());
     }
+    // Opt-in evidence: building the filtered-join hash table is one `hash_build` site.
+    utility::evidence_op_range evidence_build;
+    if (utility::evidence_op_plan_active()) { evidence_build.open("hash_build"); }
     _join = std::make_unique<cudf::filtered_join>(*keys, null_equality, stream, mr);
+    evidence_build.close();
   }
 
   void order_deallocation_after_stream_use(query_stream const& stream_handle) const
@@ -158,11 +164,20 @@ class build_state : public task_private_state {
   auto const stream = stream_handle.ref();
   switch (join_type) {
     case join_type_type::left_semi:
+      // Opt-in evidence: no build key can match, so there is no probe dispatch.
+      if (utility::evidence_op_plan_active()) {
+        utility::evidence_op_outcome("hash_probe", "skipped_empty");
+      }
       return std::make_unique<cudf::column>(
         rmm::device_uvector<cudf::size_type>(0, stream, mr), rmm::device_buffer(), 0);
     case join_type_type::left_anti: {
+      // Opt-in evidence: every probe row survives, so its positions are one `other:sequence`.
+      utility::evidence_op_range evidence_sequence;
+      if (utility::evidence_op_plan_active()) { evidence_sequence.open("other:sequence"); }
       cudf::numeric_scalar<cudf::size_type> const zero(0, true, stream, mr);
-      return cudf::sequence(compacted_probe_row_count, zero, stream, mr);
+      auto positions = cudf::sequence(compacted_probe_row_count, zero, stream, mr);
+      evidence_sequence.close();
+      return positions;
     }
     default: throw std::logic_error("equality_semi_anti_join_probe_task: unsupported join type");
   }
@@ -192,6 +207,7 @@ state_container equality_semi_anti_join_build_task::initialize(context_reference
                                                                rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::equality_semi_anti_join_build_task::initialize"};
+  utility::evidence_op_inventory(0);
   return state_container_builder()
     .add_state(state_kind::task_private{std::make_unique<build_accumulator>()})
     .build();
@@ -218,6 +234,11 @@ void equality_semi_anti_join_build_task::next(state_container_view inputs,
                         [&](auto index) { return !cudf::is_nested(logical->column_type(index)); }),
     "equality_semi_anti_join_build_task::next: nested key types are not supported",
     std::invalid_argument);
+  // Opt-in evidence: the compaction and gather sites of the key chunk.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(*logical, _build_key_indices, /*compacted=*/true));
+  }
   auto materialized =
     materialize_compacted_columns(*logical, _build_key_indices, stream_handle, mr);
   auto key_chunk = std::move(materialized).release_column_states();
@@ -239,6 +260,8 @@ state_container equality_semi_anti_join_build_task::finalize(
     "equality_semi_anti_join_build_task::finalize: expected exactly one accumulator state");
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
 
+  // Opt-in evidence: one key concatenation and one `hash_build` when any chunk arrived.
+  utility::evidence_op_inventory(state.chunks.empty() ? 0 : 2);
   state_container build_key_states;
   if (!state.chunks.empty()) {
     std::vector<cudf::table_view> key_views;
@@ -249,7 +272,10 @@ state_container equality_semi_anti_join_build_task::finalize(
                   "equality_semi_anti_join_build_task::finalize: retained chunk is not a table");
       key_views.push_back(*plain);
     }
+    utility::evidence_op_range evidence_concatenate;
+    if (utility::evidence_op_plan_active()) { evidence_concatenate.open("concatenate"); }
     auto concatenated = cudf::concatenate(key_views, stream, mr);
+    evidence_concatenate.close();
     build_key_states =
       state_container_builder().add_state(std::move(*concatenated), stream_handle).build();
   }
@@ -317,6 +343,7 @@ state_container equality_semi_anti_join_probe_task::initialize(state_container_v
                                                                rmm::device_async_resource_ref) const
 {
   utility::nvtx_scoped_range range{"qep::equality_semi_anti_join_probe_task::initialize"};
+  utility::evidence_op_inventory(0);
   GQE_EXPECTS(inputs.size() == 1,
               "equality_semi_anti_join_probe_task::initialize: expected exactly one build state");
   std::ignore = get_task_private_state<build_state>(inputs, 0);
@@ -349,6 +376,20 @@ std::optional<state_container> equality_semi_anti_join_probe_task::next(
   detail::join_materialized_column_layout const empty_build_layout(0, {}, {});
   detail::validate_join_projection_types(
     _projection_indices, _output_data_types, cudf::table_view{}, empty_build_layout, *logical);
+  // Opt-in evidence: the probe compaction and gather sites, the probe (or its no-build
+  // substitute), then the row-position composition and the output compositions.
+  if (utility::evidence_enabled()) {
+    bool const has_projection = !_projection_indices.empty();
+    bool const restores_rows  = has_projection && logical->valid_mask().has_value();
+    utility::evidence_op_inventory(
+      evidence_materialization_op_count(
+        *logical, _probe_key_indices, /*compacted=*/true, has_projection) +
+      1 +
+      (has_projection ? (restores_rows ? 1 : 0) +
+                          detail::evidence_join_output_op_count(
+                            _projection_indices, empty_build_layout, *logical)
+                      : 0));
+  }
   auto materialized = materialize_compacted_columns(
     *logical, _probe_key_indices, !_projection_indices.empty(), stream_handle, mr);
   auto const input_keys = materialized.table_view();
@@ -367,7 +408,10 @@ std::optional<state_container> equality_semi_anti_join_probe_task::next(
 
   std::unique_ptr<cudf::column> compacted_probe_positions;
   if (build.has_filtered_join()) {
+    utility::evidence_op_range evidence_probe;
+    if (utility::evidence_op_plan_active()) { evidence_probe.open("hash_probe"); }
     auto positions = probe_filtered_join(build.join(), input_keys, _join_type, stream_handle, mr);
+    evidence_probe.close();
     GQE_EXPECTS(positions != nullptr,
                 "equality_semi_anti_join_probe_task::next: cuDF returned null positions");
     compacted_probe_positions = std::make_unique<cudf::column>(

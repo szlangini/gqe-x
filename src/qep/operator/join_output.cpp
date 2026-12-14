@@ -20,6 +20,7 @@
 #include <gqe/qep/indirect_gather.hpp>
 #include <gqe/qep/shapes/indirect_table.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -28,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -199,6 +201,27 @@ state_container make_join_indirect_output(std::span<cudf::size_type const> proje
     result.push_back(indirect_column_state::make(entry->second, indirect->source_column_index()));
   }
   return result;
+}
+
+std::size_t evidence_join_output_op_count(std::span<cudf::size_type const> projection_indices,
+                                          join_materialized_column_layout const& build_layout,
+                                          logical_table_view probe) noexcept
+{
+  try {
+    std::unordered_set<indirect_gather_source_state const*> sources;
+    for (auto const projection_index : projection_indices) {
+      auto const source = resolve_join_projection(
+        projection_index, build_layout.logical_column_count(), probe.num_columns());
+      if (source.is_build) { continue; }
+      auto const* indirect =
+        try_get_indirect_column(probe.column_state(source.logical_column_index));
+      if (indirect != nullptr) { sources.insert(indirect->gather_source().get()); }
+    }
+    return sources.size();
+  } catch (...) {
+    utility::evidence_record_loss();
+    return 0;
+  }
 }
 
 }  // namespace gqe::qep::detail
