@@ -492,6 +492,7 @@ impl ProstMessageExt for FetchResults {
 pub async fn serve(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     let session_config = SessionConfig::from_env()?.with_information_schema(true);
     let ctx = Arc::new(SessionContext::new_with_config(session_config));
+    crate::functions::register_gqe_functions(&ctx);
     let service = SubstraitFlightSqlService {
         ctx,
         results: Default::default(),

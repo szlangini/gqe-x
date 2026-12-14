@@ -150,6 +150,7 @@ pub async fn execute(
     let config =
         SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true");
     let ctx = SessionContext::new_with_config(config);
+    crate::functions::register_gqe_functions(&ctx);
     for table_info in &discovered_tables {
         let provider = SchemaOnlyTable {
             schema: table_info.schema.clone(),

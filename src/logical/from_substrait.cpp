@@ -1008,7 +1008,14 @@ gqe::substrait_parser::parse_aggregate_function(
     }
   } else if (nargs == 1) {  // Aggregate functions with strictly 1 argument
     cudf::aggregation::Kind agg_kind;
-    if (function_name == "avg") {
+    if (function_name == "any_value") {
+      // `ANY_VALUE(x)` returns one non-null value of `x` per group, or null if the group has none
+      // (DuckDB and the Substrait `any_value` default). `MIN` returns such a value, ignores nulls
+      // like every cuDF aggregation here, and runs on all group-by and reduce paths for strings,
+      // decimals, dates and numbers. cuDF's `NTH_ELEMENT` with excluded nulls would need the
+      // sort-based group-by and is not supported by the GQE aggregate operators.
+      agg_kind = cudf::aggregation::MIN;
+    } else if (function_name == "avg") {
       agg_kind = cudf::aggregation::MEAN;
     } else if (function_name == "max") {
       agg_kind = cudf::aggregation::MAX;

@@ -1,0 +1,219 @@
+// Copyright 2026 NVIDIA Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! SQL functions that GQE executes but DataFusion does not provide.
+//!
+//! The GQE clients plan SQL with DataFusion and send the optimized plan as
+//! Substrait. A function that DataFusion does not know fails at planning
+//! time, before GQE sees the query. [`register_gqe_functions`] adds these
+//! functions to a planning context.
+//!
+//! # `ANY_VALUE`
+//!
+//! `ANY_VALUE(x)` returns one non-NULL value of `x` from the group, or NULL if
+//! the group has no non-NULL value. This is the semantics of DuckDB and of the
+//! Substrait `any_value` function with the default `ignore_nulls` behavior.
+//! The planner emits the Substrait function name `any_value`. GQE's Substrait
+//! consumer lowers it to a `MIN` aggregation, which is one legal answer and
+//! which every GQE group-by and reduce path already supports for strings,
+//! decimals, dates and numbers.
+//!
+//! DataFusion evaluation (for example in the `gqe-server` test server) reuses
+//! the `MIN` accumulators for the same reason. The function does not forward
+//! the `MIN` statistics, ordering and monotonicity hooks, so the optimizer
+//! cannot treat it as an ordered aggregate.
+
+use std::any::Any;
+
+use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::Result;
+use datafusion::functions_aggregate::min_max::Min;
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::utils::AggregateOrderSensitivity;
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ReversedUDAF, Signature,
+};
+use datafusion::prelude::SessionContext;
+
+/// The `any_value` aggregate. See the module documentation.
+#[derive(Debug, PartialEq, Eq, Hash, Default)]
+pub struct AnyValue {
+    min: Min,
+}
+
+impl AnyValue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl AggregateUDFImpl for AnyValue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        "any_value"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.min.signature()
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.min.coerce_types(arg_types)
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.min.return_type(arg_types)
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        self.min.state_fields(args)
+    }
+
+    fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.min.accumulator(acc_args)
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        self.min.groups_accumulator_supported(args)
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        self.min.create_groups_accumulator(args)
+    }
+
+    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.min.create_sliding_accumulator(args)
+    }
+
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity {
+        AggregateOrderSensitivity::Insensitive
+    }
+
+    fn reverse_expr(&self) -> ReversedUDAF {
+        ReversedUDAF::Identical
+    }
+}
+
+/// Returns the `any_value` aggregate as a DataFusion UDAF.
+pub fn any_value_udaf() -> AggregateUDF {
+    AggregateUDF::new_from_impl(AnyValue::new())
+}
+
+/// Registers the GQE functions that DataFusion lacks with a planning context.
+///
+/// Every client that plans SQL for GQE must call this on its
+/// `SessionContext` before planning.
+pub fn register_gqe_functions(ctx: &SessionContext) {
+    ctx.register_udaf(any_value_udaf());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{Array, Int32Array, StringArray};
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::datasource::MemTable;
+    use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
+    use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+    use substrait::proto::extensions::simple_extension_declaration::MappingType;
+
+    /// Groups 1 = (NULL, 'b', 'a'), 2 = (NULL), 3 = ('c').
+    fn context() -> SessionContext {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 1, 2, 3])),
+                Arc::new(StringArray::from(vec![None, Some("b"), Some("a"), None, Some("c")])),
+            ],
+        )
+        .unwrap();
+        let ctx = SessionContext::new();
+        register_gqe_functions(&ctx);
+        ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()))
+            .unwrap();
+        ctx
+    }
+
+    const QUERY: &str = "SELECT g, any_value(s) AS any_s FROM t GROUP BY g ORDER BY g";
+
+    /// Checks one `any_value` result per group 1, 2 and 3.
+    fn check(batches: &[RecordBatch]) {
+        let batch = datafusion::arrow::compute::concat_batches(&batches[0].schema(), batches)
+            .unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        let values = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+        // A group with non-NULL values returns one of them, never NULL.
+        assert!(values.is_valid(0));
+        assert!(["a", "b"].contains(&values.value(0)));
+        // A group without non-NULL values returns NULL.
+        assert!(values.is_null(1));
+        assert_eq!(values.value(2), "c");
+    }
+
+    #[test]
+    fn any_value_ignores_nulls() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let batches = runtime.block_on(async {
+            context().sql(QUERY).await.unwrap().collect().await.unwrap()
+        });
+        check(&batches);
+    }
+
+    #[test]
+    fn any_value_without_registration_is_a_planning_error() {
+        let ctx = SessionContext::new();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let err = runtime
+            .block_on(async { ctx.sql("SELECT any_value(1)").await })
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid function 'any_value'"), "{err}");
+    }
+
+    #[test]
+    fn any_value_reaches_substrait_by_name_and_round_trips() {
+        let ctx = context();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let batches = runtime.block_on(async {
+            let logical = ctx.sql(QUERY).await.unwrap().into_optimized_plan().unwrap();
+            let plan = to_substrait_plan(&logical, &ctx.state()).unwrap();
+            let names: Vec<String> = plan
+                .extensions
+                .iter()
+                .filter_map(|e| match e.mapping_type.as_ref() {
+                    Some(MappingType::ExtensionFunction(f)) => Some(f.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            // GQE's Substrait consumer matches this exact name (from_substrait.cpp).
+            assert!(names.iter().any(|n| n == "any_value"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "min"), "{names:?}");
+            let consumed = from_substrait_plan(&ctx.state(), &plan).await.unwrap();
+            ctx.execute_logical_plan(consumed).await.unwrap().collect().await.unwrap()
+        });
+        check(&batches);
+    }
+}

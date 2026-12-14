@@ -244,6 +244,61 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSqlFetchQueries)
   }
 }
 
+/**
+ * @brief End-to-end `ANY_VALUE` (planned by gqe-cli, lowered to `MIN`) through the QEP backend.
+ *
+ * `ANY_VALUE` may return any non-null value of a group, so each query joins the result back to
+ * its source table and checks the row count. A count matches only if every group returns a value
+ * of that group. The `CASE` inputs add nulls: a group with a non-null value must not return null,
+ * which would not join, and a group without one returns null. The decimal and date cases check
+ * that the value lies within the group and is not null.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesAnyValueAggregates)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  struct any_value_case {
+    std::string_view sql;
+    std::string_view expected;
+  };
+  constexpr std::array<any_value_case, 6> cases{{
+    // Group-by on strings: one nation name per region.
+    {"SELECT a.k FROM (SELECT n_regionkey AS k, any_value(n_name) AS v FROM nation "
+     "GROUP BY n_regionkey) a JOIN nation n ON n.n_regionkey = a.k AND n.n_name = a.v",
+     "(5 rows)"},
+    // Nulls in regions 0 and 4: the value must be a non-null name of the region.
+    {"SELECT a.k FROM (SELECT n_regionkey AS k, any_value(CASE WHEN n_nationkey IN (0, 5, 10, "
+     "15, 20) THEN NULL ELSE n_name END) AS v FROM nation GROUP BY n_regionkey) a JOIN nation n "
+     "ON n.n_regionkey = a.k AND n.n_name = a.v",
+     "(5 rows)"},
+    // A group with only nulls returns null.
+    {"SELECT n_regionkey FROM nation GROUP BY n_regionkey HAVING any_value(CASE WHEN "
+     "n_regionkey = 0 THEN NULL ELSE n_name END) IS NULL",
+     "(1 rows)"},
+    // Reduce without group-by.
+    {"SELECT r.r_regionkey FROM (SELECT any_value(r_name) AS v FROM region) a JOIN region r "
+     "ON r.r_name = a.v",
+     "(1 rows)"},
+    // Decimal values.
+    {"SELECT s_nationkey FROM supplier GROUP BY s_nationkey HAVING any_value(s_acctbal) >= "
+     "min(s_acctbal) AND any_value(s_acctbal) <= max(s_acctbal)",
+     "(25 rows)"},
+    // Date values.
+    {"SELECT o_orderpriority FROM orders GROUP BY o_orderpriority HAVING any_value(o_orderdate) "
+     ">= min(o_orderdate) AND any_value(o_orderdate) <= max(o_orderdate)",
+     "(5 rows)"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    ASSERT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.expected), std::string::npos)
+      << "Expected " << query.expected << " for: " << query.sql << "\nOutput:\n"
+      << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
