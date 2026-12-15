@@ -84,33 +84,72 @@ pub fn check_sql_literals(sql: &str) -> Result<()> {
     }
 }
 
-/// [`check_sql_literals`] of parsed statements.
+/// [`check_sql_literals`] of parsed statements. It also rejects a zoned time type (`TIMESTAMP WITH
+/// TIME ZONE`, `TIMESTAMPTZ`, `TIMETZ`) and `AT TIME ZONE`: DataFusion's default session has no
+/// time zone, so it plans `CAST(d AS TIMESTAMP WITH TIME ZONE)` exactly as the naive
+/// `CAST(d AS TIMESTAMP)`, while DuckDB 1.5.6 returns a zoned value that differs in a session zone
+/// other than UTC. The plan cannot show the difference either.
 pub fn check_statement_literals(
     statements: &[datafusion::sql::sqlparser::ast::Statement],
 ) -> Result<()> {
-    use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Value, visit_expressions};
+    use datafusion::sql::sqlparser::ast::{
+        CastFormat, Expr as SqlExpr, Value, visit_expressions,
+    };
     use std::ops::ControlFlow;
+    enum Rejected {
+        Literal(String),
+        Zoned(String),
+    }
     let found = statements.iter().try_for_each(|statement| {
         visit_expressions(statement, |expr| {
-            if let SqlExpr::Value(value) = expr {
-                if let Value::Number(text, _) = &value.value {
-                    let integer = text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok();
-                    if !integer && !is_exact_sql_number(text) {
-                        return ControlFlow::Break(text.clone());
+            match expr {
+                SqlExpr::Value(value) => {
+                    if let Value::Number(text, _) = &value.value {
+                        let integer = text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok();
+                        if !integer && !is_exact_sql_number(text) {
+                            return ControlFlow::Break(Rejected::Literal(text.clone()));
+                        }
                     }
                 }
+                SqlExpr::Cast { data_type, format, .. } => {
+                    if is_zoned_sql_type(data_type) {
+                        return ControlFlow::Break(Rejected::Zoned(data_type.to_string()));
+                    }
+                    if let Some(CastFormat::ValueAtTimeZone(..)) = format {
+                        return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
+                    }
+                }
+                SqlExpr::TypedString(typed) if is_zoned_sql_type(&typed.data_type) => {
+                    return ControlFlow::Break(Rejected::Zoned(typed.data_type.to_string()));
+                }
+                SqlExpr::AtTimeZone { .. } => {
+                    return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
+                }
+                _ => {}
             }
             ControlFlow::Continue(())
         })
     });
     match found {
-        ControlFlow::Break(text) => plan_err!(
+        ControlFlow::Break(Rejected::Literal(text)) => plan_err!(
             "GQE does not support the numeric literal {text}: DataFusion reads it as a DOUBLE, \
              which holds it exactly only below 2^53 and with at most {FLOAT64_EXACT_DIGITS} \
              significant digits"
         ),
+        ControlFlow::Break(Rejected::Zoned(what)) => plan_err!(
+            "GQE does not support {what}: time zones are not supported, and DataFusion would plan \
+             a zoned timestamp as a timestamp without time zone"
+        ),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+
+/// Whether a SQL type is, or contains, a time or timestamp with time zone.
+fn is_zoned_sql_type(data_type: &datafusion::sql::sqlparser::ast::DataType) -> bool {
+    // The display covers the element types of arrays and structs as well:
+    // `TIMESTAMP WITH TIME ZONE`, `TIMESTAMPTZ`, `TIME WITH TIME ZONE` and `TIMETZ`.
+    let text = data_type.to_string().to_ascii_uppercase();
+    text.contains("WITH TIME ZONE") || text.contains("TIMESTAMPTZ") || text.contains("TIMETZ")
 }
 
 /// Whether a non-integer SQL number `text` reads as a FLOAT64 that is exactly that decimal in
@@ -121,10 +160,27 @@ fn is_exact_sql_number(text: &str) -> bool {
         return false;
     };
     is_exact_value_text(text)
-        && has_bounded_exponent(text)
+        && has_bounded_written_scale(text)
         && written_digits(text).is_some_and(|n| n <= FLOAT64_EXACT_DIGITS)
         && normalized_decimal(text).is_some()
         && normalized_decimal(text) == normalized_decimal(&format!("{value:e}"))
+}
+
+/// Whether the last written digit of a numeric text, trailing zeros included, is at least 10^-15
+/// (see [`has_bounded_exponent`]): DuckDB 1.5.6 reads `0.00000000000000300000000` as a DECIMAL of
+/// scale 23, whose DOUBLE is not 3e-15 (`CAST(0.00000000000000300000000 AS DOUBLE) / 3e-15` is
+/// 1.0000000000000002), while DataFusion reads the DOUBLE 3e-15.
+fn has_bounded_written_scale(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => match e.parse::<i64>() {
+            Ok(e) => (m, e),
+            Err(_) => return false,
+        },
+        None => (unsigned, 0),
+    };
+    let frac = mantissa.split_once('.').map_or("", |(_, f)| f);
+    exponent - frac.len() as i64 >= -(FLOAT64_EXACT_DIGITS as i64)
 }
 
 /// The digits of a numeric text from its first non-zero digit to its last written digit,

@@ -244,6 +244,63 @@ TEST_F(SubstraitDdlTest, DropTableNoExtensionParsed)
   EXPECT_TRUE(cmd.unique_keys.empty());
 }
 
+// ---------------------------------------------------------------------------
+// Timestamp table columns are rejected
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** @brief Replaces the type of column 0 of `schema` by `precision_timestamp(precision)`. */
+void make_timestamp_column(substrait::NamedStruct& schema, int precision)
+{
+  auto* type = schema.mutable_struct_()->mutable_types(0)->mutable_precision_timestamp();
+  type->set_precision(precision);
+  type->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+}
+
+/** @brief A COPY of a Parquet file into table `t` with `num_cols` INT64 columns. */
+substrait::WriteRel make_write_rel(int num_cols)
+{
+  substrait::WriteRel write;
+  write.mutable_named_table()->add_names("t");
+  auto* item = write.mutable_input()->mutable_read()->mutable_local_files()->add_items();
+  item->set_uri_path("/tmp/t.parquet");
+  item->mutable_parquet();
+  auto* schema = write.mutable_table_schema();
+  for (int i = 0; i < num_cols; ++i) {
+    schema->add_names("col" + std::to_string(i));
+    schema->mutable_struct_()->add_types()->mutable_i64()->set_nullability(
+      substrait::Type::NULLABILITY_REQUIRED);
+  }
+  return write;
+}
+
+}  // namespace
+
+// A Parquet DATE loaded into a timestamp column would be converted by an unchecked `cudf::cast`
+// (DATE '2500-01-01' as nanoseconds wraps to 1915-06-14). Timestamps are expression results only.
+TEST_F(SubstraitDdlTest, TimestampColumnsAreRejected)
+{
+  for (int const precision : {0, 3, 6, 9}) {
+    auto ddl = make_ddl_rel("t", 2);
+    make_timestamp_column(*ddl.mutable_table_schema(), precision);
+    EXPECT_THROW(parser.parse_ddl_command(ddl), std::invalid_argument) << precision;
+
+    auto write = make_write_rel(2);
+    make_timestamp_column(*write.mutable_table_schema(), precision);
+    EXPECT_THROW(parser.parse_write_command(write), std::invalid_argument) << precision;
+  }
+  // Control: the same commands with a DATE column parse.
+  auto ddl = make_ddl_rel("t", 2);
+  ddl.mutable_table_schema()->mutable_struct_()->mutable_types(0)->mutable_date();
+  EXPECT_EQ(parser.parse_ddl_command(ddl).column_types.at(0).id(),
+            cudf::type_id::TIMESTAMP_DAYS);
+  auto write = make_write_rel(2);
+  write.mutable_table_schema()->mutable_struct_()->mutable_types(0)->mutable_date();
+  EXPECT_EQ(parser.parse_write_command(write).column_types.at(0).id(),
+            cudf::type_id::TIMESTAMP_DAYS);
+}
+
 // ===========================================================================
 // storage_kind tests
 // ===========================================================================

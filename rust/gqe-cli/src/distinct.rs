@@ -1415,6 +1415,9 @@ mod tests {
             // 0.09999999999999999.
             "SELECT CAST(0.100000000000000000000000 AS DOUBLE) * CAST(10 AS DOUBLE)",
             "SELECT -1234567890.1234567",
+            // r9: the written scale (trailing zeros included) is 23 and 16.
+            "SELECT CAST(0.00000000000000300000000 AS DOUBLE) / CAST(3e-15 AS DOUBLE)",
+            "SELECT 0.0000000000000030",
         ] {
             let error = check_sql_literals(sql).unwrap_err().to_string();
             assert!(error.contains("GQE does not support the numeric literal"), "{sql}: {error}");
@@ -1423,9 +1426,53 @@ mod tests {
             "SELECT 0.1 + 0.2, 1e-15, 1.5e15, -0.5, 12345678901234.5",
             "SELECT 9007199254740993, 18446744073709551615",
             "SELECT 1.10 FROM t WHERE d < 0.25000000000000",
+            "SELECT 0.000000000000003, 3e-15, 1.5e-14",
         ] {
             assert!(check_sql_literals(sql).is_ok(), "{sql}");
         }
+    }
+
+    /// r9 A2: DataFusion's default session has no time zone, so it plans a zoned cast as the naive
+    /// one. DuckDB 1.5.6 returns `TIMESTAMP WITH TIME ZONE`, an hour apart from the naive value
+    /// for July 2020 in Europe/London.
+    #[test]
+    fn zoned_time_types_are_rejected_in_sql_text() {
+        use crate::validate::check_sql_literals;
+        for sql in [
+            "SELECT max(CAST(d AS TIMESTAMP WITH TIME ZONE)) FROM t",
+            "SELECT max(CAST(d AS TIMESTAMPTZ)) FROM t",
+            "SELECT max(d::timestamptz) FROM t",
+            "SELECT max(TRY_CAST(d AS TIMESTAMP(6) WITH TIME ZONE)) FROM t",
+            "SELECT count(*) FROM t WHERE d < TIMESTAMP WITH TIME ZONE '2020-07-01 12:00:00'",
+            "SELECT CAST('12:00' AS TIME WITH TIME ZONE)",
+            "SELECT CAST(d AS TIMESTAMP) AT TIME ZONE 'Europe/London' FROM t",
+            "SELECT x FROM t WHERE x IN (SELECT 1 FROM t WHERE CAST(d AS TIMESTAMPTZ) IS NULL)",
+        ] {
+            let error = check_sql_literals(sql).unwrap_err().to_string();
+            assert!(error.contains("time zones are not supported"), "{sql}: {error}");
+        }
+        for sql in [
+            "SELECT max(CAST(d AS TIMESTAMP)) FROM t",
+            "SELECT max(CAST(d AS TIMESTAMP WITHOUT TIME ZONE)) FROM t",
+            "SELECT count(*) FROM t WHERE d < TIMESTAMP '2020-07-01 12:00:00'",
+            "SELECT 'TIMESTAMP WITH TIME ZONE' AS s, 'timestamptz' AS u",
+        ] {
+            assert!(check_sql_literals(sql).is_ok(), "{sql}");
+        }
+        // The loss itself: the zoned and the naive cast plan to the same type.
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let zoned = gqe
+                .sql("SELECT CAST(y AS TIMESTAMP WITH TIME ZONE) AS v FROM t")
+                .await
+                .unwrap();
+            let naive = gqe.sql("SELECT CAST(y AS TIMESTAMP) AS v FROM t").await.unwrap();
+            assert_eq!(
+                zoned.schema().field(0).data_type(),
+                naive.schema().field(0).data_type()
+            );
+        });
     }
 
     /// r4 M4: every column doubles the references to the one before it. Without memoization the

@@ -1777,6 +1777,25 @@ decoded_extension decode_create_table_extension(google::protobuf::Any const& any
   return result;
 }
 
+/**
+ * @brief The cuDF type of a table column (CREATE TABLE or COPY schema) of `substrait_type`.
+ *
+ * Timestamps are expression and cast result types only. Loading a Parquet column into a timestamp
+ * column converts it with an unchecked `cudf::cast`, so DATE '2500-01-01' would wrap to 1915-06-14
+ * as nanoseconds. A timestamp column is rejected, as before timestamps were supported at all.
+ */
+cudf::data_type substrait_to_cudf_column_type(substrait::Type const& substrait_type,
+                                              gqe::optimization_parameters const& opt_params)
+{
+  if (substrait_type.kind_case() == substrait::Type::kPrecisionTimestamp) {
+    throw std::invalid_argument(
+      "SubstraitParser cannot create a table column of type precision_timestamp(" +
+      std::to_string(substrait_type.precision_timestamp().precision()) +
+      "): timestamps are supported only as expression results");
+  }
+  return substrait_to_cudf_type(substrait_type, opt_params);
+}
+
 }  // namespace
 
 gqe::ddl_command gqe::substrait_parser::parse_ddl_command(substrait::DdlRel const& ddl) const
@@ -1814,7 +1833,7 @@ gqe::ddl_command gqe::substrait_parser::parse_ddl_command(substrait::DdlRel cons
     for (int i = 0; i < named_struct.names_size(); ++i) {
       cmd.column_names.push_back(named_struct.names(i));
       cmd.column_types.push_back(
-        substrait_to_cudf_type(struct_type.types(i), *_optimization_parameters));
+        substrait_to_cudf_column_type(struct_type.types(i), *_optimization_parameters));
     }
 
     // Decode GQE DDL extension carrying UNIQUE / PRIMARY KEY and storage_options (if present).
@@ -1863,7 +1882,7 @@ gqe::write_command gqe::substrait_parser::parse_write_command(
     for (int i = 0; i < named_struct.names_size(); ++i) {
       cmd.column_names.push_back(named_struct.names(i));
       cmd.column_types.push_back(
-        substrait_to_cudf_type(struct_type.types(i), *_optimization_parameters));
+        substrait_to_cudf_column_type(struct_type.types(i), *_optimization_parameters));
     }
   }
 
