@@ -22,18 +22,23 @@
 #include <gqe/utility/evidence.hpp>
 #include <gqe_test/base_fixture.hpp>
 
+#include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/dictionary_factories.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -507,11 +512,12 @@ std::pair<gqe::qep::state_container, evidence_events> finalize_with_events(
 
 // ctest runs this binary with and without `GQE_EVIDENCE`. cuDF merges by copying when exactly one
 // input has rows (merge.cu: "If there is only one non-empty table_view, return its copy"), so a
-// finalize with one non-empty and several empty chunks is marked `merge:single_chunk` with a d2d
-// `copy` site, not a `merge` range (Trading O_T: 1 non-empty + 6 empty chunks, only DtoD copies).
-// Two non-empty chunks still open a `merge` range. The whole event sequence is checked: one task
-// range, a two-site inventory, the outcome, and a copy of exactly the lone chunk's 2 x 2 INT64
-// values (32 bytes, no validity, offsets or chars), each site once, with no lost record.
+// finalize with exactly one chunk, or with one non-empty and several empty chunks, is marked
+// `merge:single_chunk` with a d2d `copy` site, not a `merge` range (the historical Trading O_T
+// traces: 1 non-empty + 7 empty chunks, only DtoD copies). Two non-empty chunks still open a
+// `merge` range. The whole event sequence is checked: one task range, a two-site inventory, the
+// outcome, and a copy of exactly the lone chunk's 2 x 2 INT64 values (32 bytes, no validity,
+// offsets or chars), each site once, with no lost record.
 TEST_F(QepMergeSortTaskTest, OneNonEmptyChunkIsMarkedACopy)
 {
   namespace evidence = gqe::utility;
@@ -520,14 +526,20 @@ TEST_F(QepMergeSortTaskTest, OneNonEmptyChunkIsMarkedACopy)
   gqe::qep::merge_sort_task task{
     {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, {i64, i64}};
   std::string const task_range = "gqe_task:r5.sort#f:finalize:gqe::qep::merge_sort_task";
-  // The lone non-empty chunk in each position, alone, and next to a second non-empty chunk.
-  for (std::size_t const lone_at : {0u, 1u, 3u, 4u}) {
-    bool const lone = lone_at < 4;
-    SCOPED_TRACE(lone_at);
+  // {chunk count, position of the lone non-empty chunk}: the only chunk, the lone non-empty chunk
+  // among four in each position, and (position 4) a second non-empty chunk.
+  for (auto const& [count, lone_at] : {std::pair<std::size_t, std::size_t>{1, 0},
+                                       std::pair<std::size_t, std::size_t>{4, 0},
+                                       std::pair<std::size_t, std::size_t>{4, 1},
+                                       std::pair<std::size_t, std::size_t>{4, 3},
+                                       std::pair<std::size_t, std::size_t>{4, 4}}) {
+    bool const lone = lone_at < count;
+    SCOPED_TRACE(::testing::Message() << count << " chunks, lone at " << lone_at);
     std::vector<gqe::qep::state_container> chunks;
-    for (std::size_t index = 0; index < 4; ++index) {
-      chunks.push_back(index == (lone ? lone_at : std::size_t{1}) ? make_two_column_table({3, 1}, {30, 10})
-                                                     : make_two_column_table({}, {}));
+    for (std::size_t index = 0; index < count; ++index) {
+      chunks.push_back(index == (lone ? lone_at : std::size_t{1})
+                         ? make_two_column_table({3, 1}, {30, 10})
+                         : make_two_column_table({}, {}));
     }
     if (!lone) { chunks[3] = make_two_column_table({2}, {20}); }
     auto const before     = evidence::evidence_counter_snapshot();
@@ -569,7 +581,9 @@ TEST_F(QepMergeSortTaskTest, OneNonEmptyChunkIsMarkedACopy)
 // Codex mark-merge r1: the evidence copy path must not skip cuDF's merge validation. Repeated key
 // columns {0, 0} over a one-column table pass construction, but `cudf::merge` rejects them ("Too
 // many values in key_cols") even when only one input has rows, so finalize fails with and without
-// `GQE_EVIDENCE` (ctest runs both), and an empty or two-chunk input fails the same way.
+// `GQE_EVIDENCE` (ctest runs both). Shapes: one non-empty chunk, one non-empty and one empty chunk,
+// two non-empty and one empty chunk, and (Codex mark-merge r3) one empty chunk and three empty
+// chunks, which take the all-empty copy.
 TEST_F(QepMergeSortTaskTest, CopyShortcutKeepsMergeValidation)
 {
   auto const i64 = cudf::data_type{cudf::type_id::INT64};
@@ -582,12 +596,18 @@ TEST_F(QepMergeSortTaskTest, CopyShortcutKeepsMergeValidation)
     columns.push_back(int64_column_wrapper(values).release());
     return make_owned_table(std::move(columns));
   };
-  for (int const shape : {0, 1, 2}) {
+  for (int const shape : {0, 1, 2, 3, 4}) {
     SCOPED_TRACE(shape);
     std::vector<gqe::qep::state_container> chunks;
-    chunks.push_back(one_column({2, 1}));
-    if (shape >= 1) { chunks.push_back(one_column({})); }
-    if (shape == 2) { chunks.push_back(one_column({0})); }
+    if (shape <= 2) {
+      chunks.push_back(one_column({2, 1}));
+      if (shape >= 1) { chunks.push_back(one_column({})); }
+      if (shape == 2) { chunks.push_back(one_column({0})); }
+    } else {
+      for (int index = 0; index < (shape == 3 ? 1 : 3); ++index) {
+        chunks.push_back(one_column({}));
+      }
+    }
     EXPECT_THROW(finalize_with_events(task, chunks, ctx_ref, "r6.sort#f"), cudf::logic_error);
   }
 }
@@ -622,3 +642,78 @@ TEST_F(QepMergeSortTaskTest, AllEmptyChunksSkipTheMerge)
   }
 }
 
+// Codex mark-merge r3: a lone non-empty chunk with a DICTIONARY32 column is copied after cuDF's
+// input checks, with and without `GQE_EVIDENCE` (ctest runs both), as the base copied a single
+// chunk with evidence on. `cudf::merge` matches dictionary keys first (cuDF 26.10.02
+// match_keys.cu:112,140, set_keys.cu:50,188): a NaN key becomes a NULL row, and an all-NULL
+// dictionary without keys is rejected. Payloads: FLOAT64 keys [NaN] with index [0], and zero keys
+// with two NULL indices; the chunk alone and between two empty chunks. With evidence the copy is
+// marked like any lone chunk, and its payload is recorded as a loss (nested dictionary payloads
+// are not described), so a verifier keeps it pending.
+TEST_F(QepMergeSortTaskTest, LoneDictionaryChunkIsCopied)
+{
+  namespace evidence    = gqe::utility;
+  auto const i64        = cudf::data_type{cudf::type_id::INT64};
+  auto const dictionary = cudf::data_type{cudf::type_id::DICTIONARY32};
+  gqe::qep::merge_sort_task task{
+    {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, {i64, dictionary}};
+  auto const make_chunk = [](bool nan_payload, bool empty) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    if (empty) {
+      columns.push_back(int64_column_wrapper({}).release());
+      columns.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::DICTIONARY32}));
+    } else if (nan_payload) {
+      columns.push_back(int64_column_wrapper({5}).release());
+      cudf::test::fixed_width_column_wrapper<double> keys{std::nan("")};
+      int32_column_wrapper indices{0};
+      columns.push_back(cudf::make_dictionary_column(keys, indices));
+    } else {
+      columns.push_back(int64_column_wrapper({5, 6}).release());
+      cudf::test::fixed_width_column_wrapper<double> keys{};
+      int32_column_wrapper indices{{0, 0}, {false, false}};
+      columns.push_back(cudf::make_dictionary_column(keys, indices));
+    }
+    return make_owned_table(std::move(columns));
+  };
+  for (bool const nan_payload : {true, false}) {
+    for (bool const between_empty : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "nan_payload=" << nan_payload << " between_empty=" << between_empty);
+      std::vector<gqe::qep::state_container> chunks;
+      if (between_empty) { chunks.push_back(make_chunk(nan_payload, true)); }
+      chunks.push_back(make_chunk(nan_payload, false));
+      if (between_empty) { chunks.push_back(make_chunk(nan_payload, true)); }
+      auto const before     = evidence::evidence_counter_snapshot();
+      auto [result, events] = finalize_with_events(task, chunks, ctx_ref, "r8.sort#f");
+      auto const after      = evidence::evidence_counter_snapshot();
+      auto const table      = gqe::qep::to_table_view(result);
+      ASSERT_TRUE(table.has_value());
+      ASSERT_EQ(table->num_columns(), 2);
+      ASSERT_EQ(table->column(1).type(), dictionary);
+      auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view{table->column(1)});
+      if (nan_payload) {
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int64_column_wrapper({5}));
+        ASSERT_EQ(decoded->size(), 1);
+        EXPECT_EQ(decoded->null_count(), 0);
+        auto const [values, mask] = cudf::test::to_host<double>(decoded->view());
+        ASSERT_EQ(values.size(), 1u);
+        EXPECT_TRUE(std::isnan(values[0]));
+      } else {
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int64_column_wrapper({5, 6}));
+        EXPECT_EQ(table->column(1).size(), 2);
+        EXPECT_EQ(table->column(1).null_count(), 2);
+      }
+      if (!evidence::evidence_enabled()) {
+        EXPECT_TRUE(events.empty());
+        continue;
+      }
+      // Pending: the copy's dictionary payload is a counted loss.
+      EXPECT_GT(after.lost, before.lost);
+      ASSERT_GE(events.size(), 3u);
+      EXPECT_EQ(events[1].second, "gqe_evidence:op_inventory:r8.sort#f:2");
+      EXPECT_EQ(events[2].second, "gqe_evidence:op_outcome:r8.sort#f:0:merge:single_chunk");
+      EXPECT_TRUE(std::ranges::none_of(
+        events, [](auto const& event) { return event.second == "gqe_op:r8.sort#f:0:merge"; }));
+    }
+  }
+}
