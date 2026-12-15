@@ -37,7 +37,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -218,20 +217,20 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   // cuDF merges by copying when exactly one input has rows (merge.cu: "If there is only one
   // non-empty table_view, return its copy"); a single chunk is that case too.
   auto const& chunks = accumulator_data.sorted_chunks;
-  std::optional<std::size_t> lone_chunk;
+  // `lone_index` is meaningful only when `is_lone` (a plain index, not an optional, so that no
+  // compiler sees a read of an unset value).
+  std::size_t lone_index = 0;
+  std::size_t candidates = 0;
   for (std::size_t index = 0; index < chunks.size(); ++index) {
     if (chunks.size() > 1 && chunks[index].num_rows() == 0) { continue; }
-    if (lone_chunk.has_value()) {
-      lone_chunk.reset();
-      break;
-    }
-    lone_chunk = index;
+    if (candidates == 0) { lone_index = index; }
+    ++candidates;
   }
+  bool const is_lone = candidates == 1;
   // Opt-in evidence: several chunks take one `merge` site. A lone (non-empty) chunk takes
   // `merge:single_chunk` and a device-to-device `copy` site, because cuDF copies it.
   if (utility::evidence_enabled()) {
-    utility::evidence_op_inventory(chunks.empty() ? 0 : (lone_chunk.has_value() ? 2 : 1),
-                                   "empty_input");
+    utility::evidence_op_inventory(chunks.empty() ? 0 : (is_lone ? 2 : 1), "empty_input");
   }
   if (accumulator_data.sorted_chunks.empty()) {
     return make_empty_state_container(_output_data_types);
@@ -253,10 +252,8 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   // key into a NULL row and rejects an all-NULL dictionary without keys (Codex mark-merge r3).
   // Its copy evidence stays incomplete (`evidence_column_payload` records a loss for the nested
   // dictionary payload), so a verifier keeps it pending.
-  bool const dictionary =
-    lone_chunk.has_value() && has_dictionary_column(sorted_chunk_views[*lone_chunk]);
-  bool const copy_lone =
-    lone_chunk.has_value() && (utility::evidence_op_plan_active() || dictionary);
+  bool const dictionary = is_lone && has_dictionary_column(sorted_chunk_views[lone_index]);
+  bool const copy_lone  = is_lone && (utility::evidence_op_plan_active() || dictionary);
   // All chunks empty: a copy of the first (empty) chunk, with evidence on or off. cudf::merge
   // matches dictionary keys before it checks for empty inputs, and an empty gathered dictionary
   // column has no keys child (Codex mark-merge r2).
@@ -268,9 +265,9 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   utility::evidence_op_range evidence_merge;
   std::vector<evidence_offsets_adjust> evidence_adjust;
   if (utility::evidence_op_plan_active()) {
-    if (lone_chunk.has_value()) {
+    if (is_lone) {
       utility::evidence_op_outcome("merge", "single_chunk");
-      auto const& lone   = sorted_chunk_views[*lone_chunk];
+      auto const& lone   = sorted_chunk_views[lone_index];
       auto const payload = evidence_table_payload(lone, stream);
       evidence_adjust    = evidence_offsets_adjust_plan(lone, stream);
       evidence_merge.open_copy(
@@ -285,7 +282,7 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
     all_empty ? std::make_unique<cudf::table>(sorted_chunk_views.front(), stream, mr)
     : copy_lone
       ? std::make_unique<cudf::table>(
-          copy_table_with_evidence(sorted_chunk_views[*lone_chunk], evidence_adjust, stream, mr))
+          copy_table_with_evidence(sorted_chunk_views[lone_index], evidence_adjust, stream, mr))
       : cudf::merge(
           sorted_chunk_views, _key_column_indices, _column_orders, _null_precedences, stream, mr);
   evidence_merge.close();
