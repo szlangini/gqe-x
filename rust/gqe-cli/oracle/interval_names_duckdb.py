@@ -57,7 +57,9 @@ def diverge(sql, gqe_equivalent):
 
 NAME = "outside an interval literal, GQE reads interval only as a whole GROUP BY or ORDER BY item of the outermost SELECT"
 SHAPE = "GQE reads a bare interval only as a whole GROUP BY or ORDER BY item of the outermost SELECT, which defines exactly one alias interval"
-SPELL = "the statement must write every name interval unquoted and in lower case"
+SPELL = "the statement must write every name interval unquoted, in lower case and in ASCII"
+ASCII = "only its ASCII spelling is the keyword"
+CONST = "GQE does not read a constant as the alias interval"
 SCOPE = "is named interval or has a column named interval (in any case)"
 
 # --- The Trading shape (DuckDB and DataFusion: the alias).
@@ -102,6 +104,25 @@ reject('SELECT k AS interval, "interval" FROM c ORDER BY interval', SPELL)
 reject("SELECT k AS interval FROM d AS INTERVAL ORDER BY interval", SPELL)
 reject('WITH "Interval" AS (SELECT k FROM d) SELECT k AS interval FROM "Interval" ORDER BY interval', SPELL)
 reject("WITH w(INTERVAL) AS (SELECT k FROM d) SELECT 1 AS interval FROM w ORDER BY interval", SPELL)
+# Unicode: sqlparser finds keywords by Unicode upper case (U+0131 dotless i), DuckDB by ASCII
+# (Codex r3 blocker).
+reject('SELECT \u0131nterval FROM d AS q("\u0131NTERVAL", \u0131nterval) WHERE "\u0131NTERVAL" = 4', ASCII)
+reject('SELECT k AS \u0131nterval, 5 - k AS "\u0131NTERVAL" FROM d ORDER BY \u0131nterval LIMIT 1', ASCII)
+reject("SELECT k AS interval FROM d ORDER BY \u0131nterval", ASCII)
+reject("SELECT k FROM d WHERE DATE '2016-01-01' + \u0131nterval '1 day' > DATE '2016-01-01'", ASCII)
+reject('SELECT k AS interval FROM d AS "\u0131NTERVAL" ORDER BY interval', SPELL)
+reject('SELECT k AS interval, 5 - k AS "\u0131nterval" FROM d ORDER BY interval', SPELL)
+reject("SELECT k AS \u0131nterval, k AS interval FROM d ORDER BY interval", SPELL)
+# Single-quoted aliases (no Word token; Codex r3 major).
+reject("SELECT (5 - k) 'interval' FROM d ORDER BY interval LIMIT 1", SPELL)
+reject("SELECT 5 - k AS 'interval' FROM d ORDER BY interval", SPELL)
+reject("SELECT k AS interval, 5 - k AS 'INTERVAL' FROM d ORDER BY interval", SPELL)
+reject("SELECT k AS interval FROM d AS 'interval' ORDER BY interval", SPELL)
+# A constant alias: DataFusion reads GROUP BY interval as the ordinal (B-14; Codex r3).
+reject("SELECT 2 AS interval, k, count(*) FROM d GROUP BY interval", CONST)
+reject("SELECT -2 AS interval, k, count(*) FROM d GROUP BY interval, k ORDER BY interval", CONST)
+reject("SELECT (1) AS interval, count(*) FROM d GROUP BY interval", CONST)
+reject("SELECT 'a' AS interval, count(*) FROM d GROUP BY interval", CONST)
 # --- 2. Exactly one alias interval, in the outermost SELECT, of no column interval.
 reject("SELECT k AS interval, k + 1 AS interval FROM d ORDER BY interval", SHAPE)
 reject("SELECT k, (SELECT min(k) AS interval FROM d) FROM c ORDER BY interval, k LIMIT 1", SHAPE)  # Codex r2 (B-12)
@@ -208,6 +229,14 @@ reject("SELECT interval (k) DAY FROM c", "GQE does not support the interval INTE
 # --- Class B, pre-existing (KNOWN-GQE-LIMITS): GQE's result is DuckDB's for the second query.
 # B-11: DuckDB sorts NULLs last for DESC too, DataFusion first.
 diverge("SELECT k FROM c ORDER BY n DESC, k", "SELECT k FROM c ORDER BY n DESC NULLS FIRST, k")
+# B-13: `s ISNULL` / `s NOTNULL` are aliases in the Generic dialect, postfix predicates in DuckDB
+# (Codex r3; also with the alias interval).
+diverge("SELECT k AS n, s ISNULL FROM d ORDER BY n LIMIT 1",
+        'SELECT k AS n, s AS "isnull" FROM d ORDER BY n LIMIT 1')
+diverge("SELECT k AS n, s NOTNULL FROM d ORDER BY n DESC NULLS LAST LIMIT 1",
+        'SELECT k AS n, s AS "notnull" FROM d ORDER BY n DESC NULLS LAST LIMIT 1')
+diverge("SELECT k AS interval, s ISNULL FROM d ORDER BY interval LIMIT 1",
+        'SELECT k AS interval, s AS "isnull" FROM d ORDER BY interval LIMIT 1')
 # B-12: DataFusion resolves an ORDER BY name to an alias of a scalar subquery (DuckDB: the column).
 diverge("SELECT k, (SELECT 1 AS n) FROM c ORDER BY n, k LIMIT 1",
         "SELECT k, 1 FROM c ORDER BY 1 + 0, k LIMIT 1")

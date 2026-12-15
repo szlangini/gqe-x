@@ -112,8 +112,36 @@ fn rejected(what: &str) -> String {
     )
 }
 
+/// Whether `text` is interval in any case, also under Unicode case mapping: sqlparser finds
+/// keywords by Unicode upper case, so `ınterval` (U+0131) is the keyword INTERVAL to it, while
+/// DuckDB reads it as another name.
+fn folds(text: &str) -> bool {
+    text.eq_ignore_ascii_case("interval")
+        || text.to_uppercase() == "INTERVAL"
+        || text.to_lowercase() == "interval"
+}
+
 fn folds_to_interval(ident: &Ident) -> bool {
-    ident.value.eq_ignore_ascii_case("interval")
+    folds(&ident.value)
+}
+
+/// The one spelling of a name interval that GQE reads: unquoted ASCII `interval`.
+fn is_exact(ident: &Ident) -> bool {
+    ident.quote_style.is_none() && ident.value == "interval"
+}
+
+/// The tokens of each statement (split at top-level semicolons), if they match the statements.
+fn statement_tokens(tokens: &[Token], statements: usize) -> Option<Vec<Vec<&Token>>> {
+    let mut parts: Vec<Vec<&Token>> = vec![vec![]];
+    for token in tokens {
+        match token {
+            Token::SemiColon => parts.push(vec![]),
+            Token::Whitespace(_) | Token::EOF => {}
+            token => parts.last_mut().unwrap().push(token),
+        }
+    }
+    parts.retain(|part| !part.is_empty());
+    (parts.len() == statements).then_some(parts)
 }
 
 /// An unquoted `interval` (or `t.interval`) in an expression: only [`GqeDialect`] produces one.
@@ -153,31 +181,105 @@ pub fn check_interval_names(statements: &[Statement], tokens: &[Token]) -> Resul
     if !statements.iter().any(uses_interval_name) {
         return Ok(());
     }
-    // 1. Spelling.
-    let significant: Vec<&Token> =
-        tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
-    for (i, token) in significant.iter().enumerate() {
-        let Token::Word(word) = token else { continue };
-        if !word.value.eq_ignore_ascii_case("interval") {
-            continue;
-        }
-        let literal = word.quote_style.is_none()
-            && significant.get(i + 1).is_some_and(|next| interval_word(next) == IntervalWord::Literal);
-        if !literal && (word.quote_style.is_some() || word.value != "interval") {
-            return Err(format!(
-                "GQE does not read {token} where interval is a name: the statement must write \
-                 every name interval unquoted and in lower case"
-            ));
-        }
-    }
+    let spelling = |what: &dyn std::fmt::Display| {
+        format!(
+            "GQE does not read {what} where interval is a name: the statement must write every \
+             name interval unquoted, in lower case and in ASCII"
+        )
+    };
+    // The statement's tokens (all tokens if they cannot be split by statement).
+    let all: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+    let per_statement = statement_tokens(tokens, statements.len());
     let shape = || {
         "GQE reads a bare interval only as a whole GROUP BY or ORDER BY item of the outermost \
          SELECT, which defines exactly one alias interval (not of a column named interval)"
             .to_string()
     };
-    for statement in statements {
+    for (index, statement) in statements.iter().enumerate() {
         if !uses_interval_name(statement) {
             continue;
+        }
+        // 1. Spelling: every word that folds to interval (Unicode too).
+        let significant = per_statement.as_ref().map_or(&all, |parts| &parts[index]);
+        for (i, token) in significant.iter().enumerate() {
+            let Token::Word(word) = token else { continue };
+            if !folds(&word.value) {
+                continue;
+            }
+            let ascii = word.quote_style.is_none() && word.value.eq_ignore_ascii_case("interval");
+            let literal = ascii
+                && significant.get(i + 1).is_some_and(|next| interval_word(next) == IntervalWord::Literal);
+            if !literal && !(word.quote_style.is_none() && word.value == "interval") {
+                return Err(spelling(token));
+            }
+        }
+        // 1. Spelling of aliases, also single-quoted ones (no Word token): SELECT items, table
+        // aliases with their column lists, CTE names with their column lists.
+        struct Spellings(Option<Ident>);
+        impl Spellings {
+            fn check(&mut self, ident: &Ident) {
+                if self.0.is_none() && folds_to_interval(ident) && !is_exact(ident) {
+                    self.0 = Some(ident.clone());
+                }
+            }
+            fn table_alias(&mut self, alias: &datafusion::sql::sqlparser::ast::TableAlias) {
+                self.check(&alias.name);
+                for column in &alias.columns {
+                    self.check(&column.name);
+                }
+            }
+            fn set_expr(&mut self, body: &SetExpr) {
+                match body {
+                    SetExpr::Select(select) => {
+                        for item in &select.projection {
+                            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                                self.check(alias);
+                            }
+                        }
+                    }
+                    SetExpr::SetOperation { left, right, .. } => {
+                        self.set_expr(left);
+                        self.set_expr(right);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl Visitor for Spellings {
+            type Break = ();
+            fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+                self.set_expr(&query.body);
+                if let Some(with) = &query.with {
+                    for cte in &with.cte_tables {
+                        self.table_alias(&cte.alias);
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            fn pre_visit_table_factor(
+                &mut self,
+                factor: &datafusion::sql::sqlparser::ast::TableFactor,
+            ) -> ControlFlow<()> {
+                use datafusion::sql::sqlparser::ast::TableFactor;
+                let alias = match factor {
+                    TableFactor::Table { alias, .. }
+                    | TableFactor::Derived { alias, .. }
+                    | TableFactor::TableFunction { alias, .. }
+                    | TableFactor::Function { alias, .. }
+                    | TableFactor::UNNEST { alias, .. }
+                    | TableFactor::NestedJoin { alias, .. } => alias.as_ref(),
+                    _ => None,
+                };
+                if let Some(alias) = alias {
+                    self.table_alias(alias);
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut aliases = Spellings(None);
+        let _ = statement.visit(&mut aliases);
+        if let Some(ident) = aliases.0 {
+            return Err(spelling(&ident));
         }
         let Statement::Query(query) = statement else { return Err(shape()) };
         let SetExpr::Select(select) = query.body.as_ref() else { return Err(shape()) };
@@ -226,6 +328,19 @@ pub fn check_interval_names(statements: &[Statement], tokens: &[Token]) -> Resul
         if all.0 != 1 || top.len() != 1 || column(top[0]) {
             return Err(shape());
         }
+        // A constant alias: DataFusion reads `GROUP BY interval` for `2 AS interval` as the
+        // ordinal 2 (B-14); DuckDB groups by the constant or fails.
+        let mut value = top[0];
+        while let Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } = value {
+            value = inner;
+        }
+        if matches!(value, Expr::Value(_)) {
+            return Err(
+                "GQE does not read a constant as the alias interval: DataFusion may read it as an \
+                 ordinal in GROUP BY"
+                    .to_string(),
+            );
+        }
         // 3. Positions.
         let mut allowed: Vec<*const Expr> = vec![];
         let bare = |expr: &Expr| matches!(expr, Expr::Identifier(_)) && is_name(expr);
@@ -265,8 +380,22 @@ impl Dialect for GqeDialect {
         }
         let (word, span) = (word.clone(), token.span);
         let next = parser.peek_nth_token_ref(1).token.clone();
+        // sqlparser finds keywords by Unicode upper case (`ınterval`); DuckDB only by ASCII.
+        if !word.value.is_ascii() {
+            return Some(Err(ParserError::ParserError(format!(
+                "GQE does not read {} as INTERVAL ({}): only its ASCII spelling is the keyword",
+                word.value, span.start
+            ))));
+        }
         match interval_word(&next) {
             IntervalWord::Literal => None,
+            IntervalWord::Name if word.value != "interval" => {
+                Some(Err(ParserError::ParserError(format!(
+                    "GQE does not read {} ({}) where interval is a name: the statement must write \
+                     every name interval unquoted, in lower case and in ASCII",
+                    word.value, span.start
+                ))))
+            }
             IntervalWord::Name => {
                 parser.advance_token();
                 Some(Ok(Expr::Identifier(Ident { value: word.value, quote_style: None, span })))
@@ -708,6 +837,22 @@ mod tests {
         ] {
             assert_eq!(parse(sql), generic(sql).unwrap(), "{sql}");
         }
+    }
+
+    /// The spelling rule applies to each statement on its own (Codex r3).
+    #[test]
+    fn spelling_is_checked_per_statement() {
+        let options = datafusion::common::config::ConfigOptions::default();
+        for sql in [
+            "SELECT \"interval\" FROM c; SELECT k AS interval FROM d ORDER BY interval",
+            "SELECT k AS interval FROM d ORDER BY interval; SELECT \"INTERVAL\" FROM c;",
+            "SELECT ';' AS \"Interval\"; SELECT k AS interval FROM d ORDER BY interval",
+        ] {
+            assert_eq!(crate::validate::parse_sql(&options, sql).unwrap_or_else(|e| panic!("{sql}: {e}")).len(), 2, "{sql}");
+        }
+        let sql = "SELECT 1; SELECT k AS \"INTERVAL\", k AS interval FROM d ORDER BY interval";
+        let error = crate::validate::parse_sql(&options, sql).unwrap_err().to_string();
+        assert!(error.contains("must write every name interval unquoted, in lower case and in ASCII"), "{error}");
     }
 
     /// The wrapper is the Generic dialect apart from `parse_prefix`: identical ASTs on statements

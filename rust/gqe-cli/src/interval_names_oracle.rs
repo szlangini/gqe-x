@@ -70,31 +70,61 @@ pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
     // DuckDB: ['1', '2', '3', '4', '5']
     ("SELECT k x FROM c ORDER BY k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
     // DuckDB: ['1']
-    ("SELECT t.\"INTERVAL\" AS \"INTERVAL\" FROM c JOIN d AS t(\"INTERVAL\", s) ON c.k = t.\"INTERVAL\" ORDER BY interval, c.k LIMIT 1", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT t.\"INTERVAL\" AS \"INTERVAL\" FROM c JOIN d AS t(\"INTERVAL\", s) ON c.k = t.\"INTERVAL\" ORDER BY interval, c.k LIMIT 1", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['4|1']
-    ("SELECT k AS interval, 5 - k AS \"INTERVAL\" FROM d ORDER BY interval LIMIT 1", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS interval, 5 - k AS \"INTERVAL\" FROM d ORDER BY interval LIMIT 1", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['4']
-    ("SELECT interval FROM d AS q(\"INTERVAL\", interval) WHERE \"INTERVAL\" = 4", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT interval FROM d AS q(\"INTERVAL\", interval) WHERE \"INTERVAL\" = 4", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '1', '1', '1']
-    ("SELECT count(*) FROM d AS q(\"INTERVAL\", interval) GROUP BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT count(*) FROM d AS q(\"INTERVAL\", interval) GROUP BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS \"interval\" FROM d ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS \"interval\" FROM d ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS INTERVAL FROM d ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS INTERVAL FROM d ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS Interval FROM d GROUP BY interval ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS Interval FROM d GROUP BY interval ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS interval FROM d ORDER BY INTERVAL", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS interval FROM d ORDER BY INTERVAL", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['4', '3', '2', '1']
-    ("SELECT k AS interval FROM d ORDER BY Interval DESC", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS interval FROM d ORDER BY Interval DESC", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1|30', '2|20', '3|10', '4|10', '5|NULL']
-    ("SELECT k AS interval, \"interval\" FROM c ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS interval, \"interval\" FROM c ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS interval FROM d AS INTERVAL ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT k AS interval FROM d AS INTERVAL ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '2', '3', '4']
-    ("WITH \"Interval\" AS (SELECT k FROM d) SELECT k AS interval FROM \"Interval\" ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("WITH \"Interval\" AS (SELECT k FROM d) SELECT k AS interval FROM \"Interval\" ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['1', '1', '1', '1']
-    ("WITH w(INTERVAL) AS (SELECT k FROM d) SELECT 1 AS interval FROM w ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("WITH w(INTERVAL) AS (SELECT k FROM d) SELECT 1 AS interval FROM w ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: ['4']
+    ("SELECT ınterval FROM d AS q(\"ıNTERVAL\", ınterval) WHERE \"ıNTERVAL\" = 4", Err("only its ASCII spelling is the keyword")),
+    // DuckDB: ['4|1']
+    ("SELECT k AS ınterval, 5 - k AS \"ıNTERVAL\" FROM d ORDER BY ınterval LIMIT 1", Err("only its ASCII spelling is the keyword")),
+    // DuckDB: Binder Error: Referenced column "ınterval" not found in FROM clause!
+    ("SELECT k AS interval FROM d ORDER BY ınterval", Err("only its ASCII spelling is the keyword")),
+    // DuckDB: Catalog Error: Type with name ınterval does not exist!
+    ("SELECT k FROM d WHERE DATE '2016-01-01' + ınterval '1 day' > DATE '2016-01-01'", Err("only its ASCII spelling is the keyword")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS interval FROM d AS \"ıNTERVAL\" ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: ['1|4', '2|3', '3|2', '4|1']
+    ("SELECT k AS interval, 5 - k AS \"ınterval\" FROM d ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: ['1|1', '2|2', '3|3', '4|4']
+    ("SELECT k AS ınterval, k AS interval FROM d ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: Parser Error: syntax error at or near "'interval'"
+    ("SELECT (5 - k) 'interval' FROM d ORDER BY interval LIMIT 1", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT 5 - k AS 'interval' FROM d ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: ['4|1', '3|2', '2|3', '1|4']
+    ("SELECT k AS interval, 5 - k AS 'INTERVAL' FROM d ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS interval FROM d AS 'interval' ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
+    // DuckDB: Binder Error: column "k" must appear in the GROUP BY clause or must be part of an aggregate function.
+    ("SELECT 2 AS interval, k, count(*) FROM d GROUP BY interval", Err("GQE does not read a constant as the alias interval")),
+    // DuckDB: ['-2|1|1', '-2|2|1', '-2|3|1', '-2|4|1']
+    ("SELECT -2 AS interval, k, count(*) FROM d GROUP BY interval, k ORDER BY interval", Err("GQE does not read a constant as the alias interval")),
+    // DuckDB: ['1|4']
+    ("SELECT (1) AS interval, count(*) FROM d GROUP BY interval", Err("GQE does not read a constant as the alias interval")),
+    // DuckDB: ['a|4']
+    ("SELECT 'a' AS interval, count(*) FROM d GROUP BY interval", Err("GQE does not read a constant as the alias interval")),
     // DuckDB: ['1|2', '2|3', '3|4', '4|5']
     ("SELECT k AS interval, k + 1 AS interval FROM d ORDER BY interval", Err("GQE reads a bare interval only as a whole GROUP BY or ORDER BY item of the outermost SELECT, which defines exactly one alias interval")),
     // DuckDB: ['3|1']
@@ -110,9 +140,9 @@ pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
     // DuckDB: ['10', '10', '20', '30', 'NULL']
     ("SELECT c.interval AS interval FROM c ORDER BY interval", Err("outside an interval literal, GQE reads interval only as a whole GROUP BY or ORDER BY item of the outermost SELECT")),
     // DuckDB: ['10', '10', '20', '30', 'NULL']
-    ("SELECT \"interval\" AS interval FROM c ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT \"interval\" AS interval FROM c ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['10', '10', '20', '30', 'NULL']
-    ("SELECT c.\"interval\" + 0 AS interval FROM c ORDER BY interval", Err("the statement must write every name interval unquoted and in lower case")),
+    ("SELECT c.\"interval\" + 0 AS interval FROM c ORDER BY interval", Err("the statement must write every name interval unquoted, in lower case and in ASCII")),
     // DuckDB: ['30', '20', '10', '10', 'NULL']
     ("SELECT interval FROM c ORDER BY k", Err("GQE reads a bare interval only as a whole GROUP BY or ORDER BY item of the outermost SELECT, which defines exactly one alias interval")),
     // DuckDB: ['30', '20', '10', '10', 'NULL']
@@ -286,6 +316,12 @@ pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
 pub(crate) const DIVERGENCES: &[(&str, &[&str], &[&str])] = &[
     // GQE answers SELECT k FROM c ORDER BY n DESC NULLS FIRST, k
     ("SELECT k FROM c ORDER BY n DESC, k", &["1", "2", "3", "4", "5"], &["5", "1", "2", "3", "4"]),
+    // GQE answers SELECT k AS n, s AS "isnull" FROM d ORDER BY n LIMIT 1
+    ("SELECT k AS n, s ISNULL FROM d ORDER BY n LIMIT 1", &["1|false"], &["1|a"]),
+    // GQE answers SELECT k AS n, s AS "notnull" FROM d ORDER BY n DESC NULLS LAST LIMIT 1
+    ("SELECT k AS n, s NOTNULL FROM d ORDER BY n DESC NULLS LAST LIMIT 1", &["4|false"], &["4|NULL"]),
+    // GQE answers SELECT k AS interval, s AS "isnull" FROM d ORDER BY interval LIMIT 1
+    ("SELECT k AS interval, s ISNULL FROM d ORDER BY interval LIMIT 1", &["1|false"], &["1|a"]),
     // GQE answers SELECT k, 1 FROM c ORDER BY 1 + 0, k LIMIT 1
     ("SELECT k, (SELECT 1 AS n) FROM c ORDER BY n, k LIMIT 1", &["3|1"], &["1|1"]),
 ];
