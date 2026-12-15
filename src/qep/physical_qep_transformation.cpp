@@ -1303,8 +1303,11 @@ class qep_lowering_visitor : public physical::relation_visitor {
    * The union task is an iterate task, so normalization places a gather and an intermediate
    * writer after every pipelined input, which yields plain or count-only results. A Top-K
    * terminal is a pipeline breaker whose output may stay indirect, so it is gathered here, as
-   * `lower_root` does for a terminal Top-K. Every input must have exactly the union's column
-   * types; the producer (DataFusion) casts the branches to the common type.
+   * `lower_root` does for a terminal Top-K, once per Top-K task for all unions. A nested UNION ALL
+   * is flattened only when it has a single UNION ALL parent in this union tree; a nested union
+   * shared within the tree is lowered as its own union task, so shared chains stay linear in size.
+   * Every input must have exactly the union's column types; the producer (DataFusion) casts the
+   * branches to the common type.
    *
    * The union task carries the `read` role: it reads its materialized inputs, and the role names
    * the only task this relation produces.
@@ -1334,8 +1337,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
       auto const index = predecessors.size();
       predecessor_index.emplace(lowered.terminal, index);
       if (dynamic_cast<top_k_task*>(lowered.terminal) != nullptr) {
-        lowered = gather_for_ordinary_boundary(
-          std::move(lowered), input, lowering_role::materialize_output);
+        lowered = gather_top_k_for_union(std::move(lowered), input);
       }
       predecessors.push_back(lowered.terminal);
       emission_order.push_back(index);
@@ -1356,23 +1358,73 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
  private:
   /**
-   * @brief Append the inputs of `rel`, a UNION ALL, in order, expanding directly nested UNION ALL
-   * inputs.
+   * @brief Append the inputs of `rel`, a UNION ALL, in order, expanding nested UNION ALL inputs
+   * that are not shared.
+   *
+   * A nested union is expanded only if exactly one UNION ALL edge of the tree rooted at `rel`
+   * reaches it. A union reached by several edges (a shared subplan) stays an input and is lowered
+   * once as its own union task, so `Ui = UNION ALL(Ui-1, Ui-1)` yields one task per level instead
+   * of `2^i` inputs. Sharing outside the tree does not prevent expansion: the expanded union's
+   * inputs are lowered once through the relation cache either way.
    */
   static void collect_union_all_inputs(physical::relation* rel,
                                        std::vector<physical::relation*>& inputs)
   {
-    auto const children = rel->children_unsafe();
-    GQE_EXPECTS(children.size() == 2,
-                "physical_qep_transformation: union_all_relation must have exactly two children");
-    for (auto* child : children) {
-      GQE_EXPECTS(child != nullptr, "physical_qep_transformation: null UNION ALL input");
-      if (child->type() == physical::relation::relation_type::union_all) {
-        collect_union_all_inputs(child, inputs);
-      } else {
-        inputs.push_back(child);
+    auto const union_children = [](physical::relation* node) {
+      auto const children = node->children_unsafe();
+      GQE_EXPECTS(children.size() == 2,
+                  "physical_qep_transformation: union_all_relation must have exactly two children");
+      for (auto* child : children) {
+        GQE_EXPECTS(child != nullptr, "physical_qep_transformation: null UNION ALL input");
+      }
+      return children;
+    };
+    auto const is_union = [](physical::relation const* node) {
+      return node->type() == physical::relation::relation_type::union_all;
+    };
+
+    // Count the UNION ALL edges into every union of the tree, visiting each union once.
+    std::unordered_map<physical::relation*, std::size_t> union_parents;
+    std::vector<physical::relation*> pending{rel};
+    while (!pending.empty()) {
+      auto* node = pending.back();
+      pending.pop_back();
+      for (auto* child : union_children(node)) {
+        if (is_union(child) && union_parents[child]++ == 0) { pending.push_back(child); }
       }
     }
+
+    // Expand unshared unions in input order, with an explicit stack (U200 nests 199 deep).
+    std::vector<physical::relation*> stack{rel};
+    while (!stack.empty()) {
+      auto* node = stack.back();
+      stack.pop_back();
+      if (node != rel && !(is_union(node) && union_parents.at(node) == 1)) {
+        inputs.push_back(node);
+        continue;
+      }
+      auto const children = union_children(node);
+      stack.push_back(children[1]);
+      stack.push_back(children[0]);
+    }
+  }
+
+  /**
+   * @brief Gather a Top-K union input into an ordinary table, once per Top-K task.
+   *
+   * Every union consuming the same Top-K result reuses the gather, which carries the Top-K
+   * relation's unique `materialize_output` stable key.
+   */
+  lowering_result gather_top_k_for_union(lowering_result top_k, physical::relation const* input)
+  {
+    auto* const top_k_terminal = top_k.terminal;
+    if (auto it = _union_top_k_gathers.find(top_k_terminal); it != _union_top_k_gathers.end()) {
+      return it->second;
+    }
+    auto gathered =
+      gather_for_ordinary_boundary(std::move(top_k), input, lowering_role::materialize_output);
+    _union_top_k_gathers.emplace(top_k_terminal, gathered);
+    return gathered;
   }
 
   /**
@@ -1568,6 +1620,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
   std::unordered_map<physical::relation*, lowering_result>
     _cache;  ///< Subplan deduplication: each `physical::relation*` is lowered at most once;
              ///< repeated occurrences reuse the cached result. Written only by `lower`.
+  std::unordered_map<task*, lowering_result>
+    _union_top_k_gathers;   ///< Gather of each Top-K task consumed by a UNION ALL, shared by all
+                            ///< unions. Written only by `gather_top_k_for_union`.
   lowering_result _result;  ///< Result published by the most recent `visit(...)`; consumed by
                             ///< `lower` immediately after `accept` returns.
   task_stable_keys* _stable_keys;  ///< Non-owning. Task to stable task key map.

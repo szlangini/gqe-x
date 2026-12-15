@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <filesystem>
@@ -29,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <vector>
 
 namespace gqe_test {
 
@@ -550,11 +552,11 @@ TEST_F(QepFlightSqlTpchTest, RejectsTimestampCastOverflow)
  * The cases cover strings, duplicate rows, empty branches, INT32/INT64 unification with NULLs,
  * column naming from the first branch, Top-K branches, a union under COUNT(*) over column-less
  * scans, as a join input, under grouped and DISTINCT aggregates, and as the query root. The root
- * union has no ORDER BY, so only its banner and header are compared.
+ * union has no ORDER BY, so its rows are compared as a multiset.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
 {
-  constexpr std::array<exact_case, 13> cases{{
+  constexpr std::array<exact_case, 12> cases{{
     // union_strings
     {"SELECT r_name AS name, r_regionkey AS k FROM region UNION ALL SELECT n_name, n_nationkey "
      "FROM nation WHERE n_nationkey < 3 ORDER BY name, k",
@@ -720,15 +722,45 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
      "| 3 |\n"
      "| 4 |\n"
      "+---+\n"},
-    // union_root
-    {"SELECT r_name AS name, 1 AS branch FROM region UNION ALL SELECT n_name, 2 FROM nation "
-     "WHERE n_nationkey < 3",
-     "Results (8 rows):\n"
-     "+-------------+--------+\n"
-     "| name        | branch |\n"
-     "+-------------+--------+\n"},
   }};
   expect_exact_results(cases);
+
+  // union_root: a root UNION ALL without ORDER BY. Its row order is unspecified, so the rows are
+  // compared as a multiset; the column widths do not depend on the order.
+  constexpr std::string_view root_sql =
+    "SELECT r_name AS name, 1 AS branch FROM region UNION ALL SELECT n_name, 2 FROM nation WHERE "
+    "n_nationkey < 3";
+  constexpr std::string_view root_head =
+    "Results (8 rows):\n"
+    "+-------------+--------+\n"
+    "| name        | branch |\n"
+    "+-------------+--------+\n";
+  constexpr std::string_view root_separator = "+-------------+--------+";
+  std::vector<std::string> expected_rows{"| AFRICA      | 1      |",
+                                         "| AMERICA     | 1      |",
+                                         "| ASIA        | 1      |",
+                                         "| EUROPE      | 1      |",
+                                         "| MIDDLE EAST | 1      |",
+                                         "| ALGERIA     | 2      |",
+                                         "| ARGENTINA   | 2      |",
+                                         "| BRAZIL      | 2      |"};
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), root_sql);
+  ASSERT_EQ(exit_code, 0) << "Query failed: " << root_sql << "\nOutput:\n" << output;
+  auto const head = output.find(root_head);
+  ASSERT_NE(head, std::string::npos) << "Expected:\n" << root_head << "Output:\n" << output;
+  std::vector<std::string> rows;
+  std::size_t line_begin = head + root_head.size();
+  for (std::size_t i = 0; i <= expected_rows.size(); ++i) {
+    auto const line_end = output.find('\n', line_begin);
+    ASSERT_NE(line_end, std::string::npos) << "Truncated table:\n" << output;
+    rows.push_back(output.substr(line_begin, line_end - line_begin));
+    line_begin = line_end + 1;
+  }
+  EXPECT_EQ(rows.back(), root_separator) << output;
+  rows.pop_back();
+  std::ranges::sort(rows);
+  std::ranges::sort(expected_rows);
+  EXPECT_EQ(rows, expected_rows) << output;
 }
 
 INSTANTIATE_TEST_SUITE_P(

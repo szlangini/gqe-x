@@ -42,9 +42,9 @@ namespace {
 /**
  * @brief Iterator of one `union_all_task` invocation.
  *
- * `parts` holds each predecessor's result slots (shared, not copied), `row_counts` the row count
- * of each count-only predecessor. Both are immutable after construction; `next_chunk` atomically
- * assigns each emitted chunk to one caller.
+ * `parts` holds each plain predecessor's result slots (shared, not copied), `row_counts` the row
+ * count of every predecessor (plain or count-only), read once in `initialize`. Both are immutable
+ * after construction; `next_chunk` atomically assigns each emitted chunk to one caller.
  */
 struct union_all_state final : task_private_state {
   union_all_state(std::vector<state_container> parts, std::vector<cudf::size_type> row_counts)
@@ -53,7 +53,7 @@ struct union_all_state final : task_private_state {
   }
 
   std::vector<state_container> parts;       ///< Plain-table slots per predecessor.
-  std::vector<cudf::size_type> row_counts;  ///< Row count per predecessor (count-only only).
+  std::vector<cudf::size_type> row_counts;  ///< Row count per predecessor, from `initialize`.
   std::atomic<std::size_t> next_chunk{0};   ///< Next entry of the emission order.
 };
 
@@ -115,6 +115,7 @@ state_container union_all_task::initialize(state_container_view inputs,
                             width,
                             inputs.size()));
     parts.reserve(_predecessor_count);
+    row_counts.reserve(_predecessor_count);
     for (std::size_t index = 0; index < _predecessor_count; ++index) {
       auto const part  = inputs.subspan(index * width, width);
       auto const table = to_table_view(part);
@@ -131,6 +132,7 @@ state_container union_all_task::initialize(state_container_view inputs,
                       index));
       }
       parts.push_back(make_mutable_state_copy(part));
+      row_counts.push_back(table->num_rows());
     }
   }
 
@@ -170,11 +172,7 @@ std::optional<state_container> union_all_task::next(state_container_view iterato
   }
   // Opt-in evidence: the chunk shares the predecessor's column states without device work.
   gqe::utility::evidence_op_inventory(0, "view_only_input");
-  if (gqe::utility::evidence_enabled()) {
-    // `initialize` checked that every part is a plain table.
-    gqe::utility::evidence_op_input(
-      "plain", static_cast<std::uint64_t>(to_table_view(state.parts[source])->num_rows()));
-  }
+  gqe::utility::evidence_op_input("plain", static_cast<std::uint64_t>(state.row_counts[source]));
   // The chunk shares the predecessor's column states; the iterator keeps them alive as well.
   return state.parts[source];
 }

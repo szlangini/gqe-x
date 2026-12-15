@@ -85,6 +85,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -2514,6 +2515,97 @@ TEST(PhysicalQepTransformationTest, TopKUnionAllInputIsGathered)
 
   // Normalization keeps the plan valid: the ordered Top-K result is not preserved by the union.
   EXPECT_NO_THROW(std::ignore = lower_and_normalize(&union_all, &provider));
+}
+
+TEST(PhysicalQepTransformationTest, TopKSharedByTwoUnionsIsGatheredOnce)
+{
+  // UNION ALL(T, FETCH(UNION ALL(T, A))) with T one shared Top-K relation, late materialization on.
+  auto const provider                 = make_provider_with_parquet_table("t");
+  auto parameters                     = gqe::make_optimization_parameters(/*only_defaults=*/true);
+  parameters.use_late_materialization = true;
+  auto top_k                          = std::make_shared<physical::top_k_relation>(
+    make_read("t", 2, nullptr), 0, cudf::order::DESCENDING, cudf::null_order::AFTER, 0, 2);
+  auto inner = std::make_shared<physical::union_all_relation>(top_k, make_read("t", 2, nullptr));
+  auto fetch = std::make_shared<physical::fetch_relation>(inner, /*offset=*/0, /*count=*/3);
+  physical::union_all_relation outer{top_k, fetch};
+
+  auto lowered     = make_physical_qep_transformation(&outer, &provider, parameters);
+  auto const& plan = lowered.plan;
+
+  auto const unions = tasks_of_type<qep::union_all_task>(plan);
+  ASSERT_EQ(unions.size(), 2);
+  auto const* top_k_task = single_task_of_type<qep::top_k_task>(plan);
+  ASSERT_NE(top_k_task, nullptr);
+  auto const gathers_after_top_k = plan.successors(top_k_task);
+  ASSERT_EQ(gathers_after_top_k.size(), 1);
+  auto const* gather = gathers_after_top_k.front();
+  ASSERT_NE(dynamic_cast<qep::gather_task const*>(gather), nullptr);
+  EXPECT_EQ(lowered.stable_keys.at(gather).role, qep::lowering_role::materialize_output);
+  EXPECT_EQ(lowered.physical_relations.at(gather), top_k.get());
+  // The one gather feeds both unions.
+  auto successors = plan.successors(gather);
+  std::ranges::sort(successors);
+  auto expected = unions;
+  std::ranges::sort(expected);
+  EXPECT_EQ(successors, expected);
+  EXPECT_NO_THROW(std::ignore = lower_and_normalize(&outer, &provider));
+}
+
+TEST(PhysicalQepTransformationTest, SharedNestedUnionAllStaysOneTaskPerLevel)
+{
+  // U0 = read, Ui = UNION ALL(Ui-1, Ui-1). Expanding shared unions would give 2^40 inputs.
+  constexpr std::size_t depth = 40;
+  auto const provider         = make_provider_with_parquet_table("t");
+  std::vector<std::shared_ptr<physical::relation>> levels{make_read("t", 1, nullptr)};
+  for (std::size_t level = 1; level <= depth; ++level) {
+    levels.push_back(std::make_shared<physical::union_all_relation>(levels.back(), levels.back()));
+  }
+
+  auto lowered     = make_physical_qep_transformation(levels.back().get(), &provider);
+  auto const& plan = lowered.plan;
+
+  auto const unions = tasks_of_type<qep::union_all_task>(plan);
+  ASSERT_EQ(unions.size(), depth);
+  for (auto const* task : unions) {
+    auto const* union_task = dynamic_cast<qep::union_all_task const*>(task);
+    ASSERT_NE(union_task, nullptr);
+    EXPECT_EQ(union_task->predecessor_count(), 1);
+    EXPECT_EQ(union_task->emission_order(), (std::vector<std::size_t>{0, 0}));
+  }
+  EXPECT_EQ(tasks_of_type<storage::oneshot_parquet_read_task>(plan).size(), 1);
+  EXPECT_NO_THROW(std::ignore = lower_and_normalize(levels.back().get(), &provider));
+}
+
+TEST(PhysicalQepTransformationTest, UnsharedNestedUnionAllIsFlattenedAroundASharedOne)
+{
+  // UNION ALL(UNION ALL(S, a), UNION ALL(S, b)) with S = UNION ALL(c, d) shared: the two unshared
+  // unions are flattened into the root, S stays its own task emitted twice.
+  auto const provider = make_provider_with_parquet_table("t");
+  auto a              = make_read("t", 1, nullptr);
+  auto b              = make_read("t", 1, nullptr);
+  auto shared         = std::make_shared<physical::union_all_relation>(make_read("t", 1, nullptr),
+                                                               make_read("t", 1, nullptr));
+  auto left           = std::make_shared<physical::union_all_relation>(shared, a);
+  auto right          = std::make_shared<physical::union_all_relation>(shared, b);
+  physical::union_all_relation root{left, right};
+
+  auto lowered     = make_physical_qep_transformation(&root, &provider);
+  auto const& plan = lowered.plan;
+
+  ASSERT_EQ(tasks_of_type<qep::union_all_task>(plan).size(), 2);
+  qep::union_all_task const* root_task = nullptr;
+  for (auto const* task : tasks_of_type<qep::union_all_task>(plan)) {
+    if (lowered.physical_relations.at(task) == &root) {
+      root_task = dynamic_cast<qep::union_all_task const*>(task);
+    }
+  }
+  ASSERT_NE(root_task, nullptr);
+  EXPECT_EQ(root_task->emission_order(), (std::vector<std::size_t>{0, 1, 0, 2}));
+  auto const predecessors = plan.predecessors(root_task);
+  ASSERT_EQ(predecessors.size(), 3);
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[0]), shared.get());
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[1]), a.get());
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[2]), b.get());
 }
 
 TEST(PhysicalQepTransformationTest, CountOnlyUnionAllHasNoOutputTypes)
