@@ -88,7 +88,10 @@ fn get_query_config(config_path: &String) -> QueryConfig {
     }
 }
 
-async fn create_context(table_confs: Vec<TableConfig>) -> Result<SessionContext> {
+async fn create_context(
+    table_confs: Vec<TableConfig>,
+    l2_types: Option<&gqe_cli::l2::L2Types>,
+) -> Result<SessionContext> {
     // Parse numeric literals like `0.05` as DECIMAL instead of FLOAT64 so the
     // generated Substrait plans preserve decimal arithmetic intent.
     let config =
@@ -105,6 +108,20 @@ async fn create_context(table_confs: Vec<TableConfig>) -> Result<SessionContext>
             ParquetReadOptions::default(),
         )
         .await?;
+        // Loader rule L2 columns (BIGINT microseconds in the Parquet files) are planned as their
+        // source timestamps; every table must then be in the manifest.
+        if let Some(types) = l2_types {
+            let physical = ctx.table(table.name.as_str()).await?.schema().as_arrow().clone();
+            types.check_table(&table.name, &physical)?;
+            let planning = types.planning_schema(&table.name, &physical)?;
+            ctx.deregister_table(table.name.as_str())?;
+            gqe_cli::client::register_planning_table(
+                &ctx,
+                table.name.as_str().into(),
+                &planning,
+                None,
+            )?;
+        }
     }
 
     Ok(ctx)
@@ -145,7 +162,11 @@ async fn main() -> Result<()> {
         query_config.output
     );
 
-    let ctx = create_context(query_config.tables).await?;
+    // The load manifest, if found (GQEX_LOAD_MANIFEST, or load_manifest.json in the working
+    // directory). Without one, L2 columns are plain BIGINT, and the planner rejects any timestamp
+    // operation on them.
+    let l2_types = gqe_cli::l2::L2Types::discover()?.map(|(_, types)| types);
+    let ctx = create_context(query_config.tables, l2_types.as_ref()).await?;
     let path = query_config.output;
     let sql = query_config.sql;
 
@@ -168,7 +189,7 @@ mod tests {
     /// would drop, fails instead of being serialized as a plain window function.
     #[tokio::test]
     async fn modifiers_the_substrait_producer_drops_fail() {
-        let ctx = create_context(vec![]).await.unwrap();
+        let ctx = create_context(vec![], None).await.unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int32, true),
             Field::new("x", DataType::Int32, true),
@@ -205,11 +226,47 @@ mod tests {
         }
     }
 
+    /// F2 review r1: with a load manifest, the producer plans an L2 column as its source
+    /// timestamp and writes the lowered plan; a table that the manifest lacks is an error.
+    #[tokio::test]
+    async fn l2_columns_are_typed_from_the_manifest() {
+        let dir = std::env::temp_dir().join(format!("gqe-producer-l2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parquet = dir.join("cpu.parquet").to_string_lossy().to_string();
+        SessionContext::new()
+            .sql("SELECT CAST(1451649600000000 AS BIGINT) AS time, 1 AS v")
+            .await
+            .unwrap()
+            .write_parquet(&parquet, datafusion::dataframe::DataFrameWriteOptions::new(), None)
+            .await
+            .unwrap();
+        let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [{"gqe_name": "cpu", "columns": [
+            {"name": "time", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "rule": "L2"},
+            {"name": "v", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}]}]}"#;
+        let types = gqe_cli::l2::L2Types::from_manifest(manifest).unwrap();
+        let config = |name: &str| {
+            vec![TableConfig { name: name.to_string(), file_or_directory: parquet.clone() }]
+        };
+        let sql = "SELECT time_bucket('3600 seconds', time) AS h, count(*) FROM cpu \
+                   WHERE time >= '2016-01-01 00:00:00+00:00' GROUP BY h";
+        let ctx = create_context(config("cpu"), Some(&types)).await.unwrap();
+        gqe_cli::validate::sql_to_substrait_bytes(&ctx, sql).await.unwrap();
+        // Without the manifest, time is a BIGINT: time_bucket and the string comparison fail.
+        let ctx = create_context(config("cpu"), None).await.unwrap();
+        assert!(gqe_cli::validate::sql_to_substrait_bytes(&ctx, sql).await.is_err());
+        let Err(error) = create_context(config("other"), Some(&types)).await else {
+            panic!("a table that the manifest lacks was registered");
+        };
+        let error = error.to_string();
+        assert!(error.contains("other is not in the load manifest"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// r10: the producer applies the SQL-text check. DataFusion's default session would plan the
     /// zoned cast exactly as the naive one; it fails instead, and no plan is written.
     #[tokio::test]
     async fn zoned_timestamps_fail() {
-        let ctx = create_context(vec![]).await.unwrap();
+        let ctx = create_context(vec![], None).await.unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
         let table = MemTable::try_new(schema, vec![vec![]]).unwrap();
         ctx.register_table("t", Arc::new(table)).unwrap();
@@ -262,7 +319,7 @@ mod tests {
     /// (DataFusion's Generic dialect, as `SessionContext::sql` would use).
     #[tokio::test]
     async fn checks_use_the_planning_dialect() {
-        let ctx = create_context(vec![]).await.unwrap();
+        let ctx = create_context(vec![], None).await.unwrap();
         let dialect = ctx.state().config().options().sql_parser.dialect;
         assert_eq!(dialect.to_string(), "generic");
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));

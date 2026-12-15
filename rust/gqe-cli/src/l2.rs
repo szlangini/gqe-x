@@ -42,9 +42,17 @@ pub const MANIFEST_FILE: &str = "load_manifest.json";
 /// instant as microseconds since 1970-01-01 UTC.
 pub const UTC: &str = "UTC";
 
-/// The planning types of the L2 columns: table name -> column name -> type.
+/// The load manifest formats whose column entries [`L2Types`] reads.
+const FORMATS: [&str; 2] = ["gqe-x/load_manifest/1", "gqe-x/load_manifest/3"];
+
+/// The rules of the loader; `null` is a column loaded unchanged.
+const RULES: [&str; 3] = ["L1", "L2", "L3"];
+
+/// The tables of a load manifest: table name -> column names, and the planning types of the L2
+/// columns: table name -> column name -> type.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct L2Types {
+    columns: HashMap<String, Vec<String>>,
     tables: HashMap<String, HashMap<String, DataType>>,
 }
 
@@ -66,6 +74,18 @@ impl L2Types {
         Self::from_path(&path).map(|types| Some((path, types)))
     }
 
+    /// [`L2Types::discover`], where a missing manifest is an error: for clients of a GQE-X run,
+    /// which loads every table by the manifest.
+    pub fn require() -> Result<(std::path::PathBuf, Self)> {
+        match Self::discover()? {
+            Some(found) => Ok(found),
+            None => plan_err!(
+                "GQE-X needs the load manifest: set {MANIFEST_ENV} or run in the job directory \
+                 that holds {MANIFEST_FILE}"
+            ),
+        }
+    }
+
     /// The types of the load manifest at `path`.
     pub fn from_path(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| {
@@ -75,10 +95,17 @@ impl L2Types {
             .map_err(|e| plan_datafusion_err!("load manifest {}: {e}", path.display()))
     }
 
-    /// The types of the L2 columns of a load manifest's JSON text.
+    /// The tables and L2 types of a load manifest's JSON text. The manifest must be unambiguous:
+    /// a known format, unique table and column names, a known rule (or null) on every column,
+    /// rule L2 on exactly the TIMESTAMP and TIMESTAMP WITH TIME ZONE columns and on the columns
+    /// exported with `epoch_us`, each stored as BIGINT. Anything else is an error.
     pub fn from_manifest(text: &str) -> Result<Self> {
         let manifest: serde_json::Value = serde_json::from_str(text)
             .map_err(|e| plan_datafusion_err!("GQE cannot parse the load manifest: {e}"))?;
+        let format = manifest.get("format").and_then(|f| f.as_str());
+        if !format.is_some_and(|f| FORMATS.contains(&f)) {
+            return plan_err!("the load manifest has format {format:?}, not one of {FORMATS:?}");
+        }
         let Some(tables) = manifest.get("tables").and_then(|t| t.as_array()) else {
             return plan_err!("the load manifest has no table list");
         };
@@ -90,42 +117,76 @@ impl L2Types {
             let Some(columns) = table.get("columns").and_then(|c| c.as_array()) else {
                 return plan_err!("table {name} of the load manifest has no column list");
             };
+            if types.columns.contains_key(name) {
+                return plan_err!("the load manifest lists table {name} twice");
+            }
+            let mut names = vec![];
             for column in columns {
-                if column.get("rule").and_then(|r| r.as_str()) != Some("L2") {
-                    continue;
-                }
                 let text = |key: &str| column.get(key).and_then(|v| v.as_str());
                 let Some(column_name) = text("name") else {
-                    return plan_err!("an L2 column of table {name} has no name");
+                    return plan_err!("a column of table {name} has no name");
                 };
-                let Some(source) = text("duckdb_type") else {
-                    return plan_err!(
-                        "the load manifest lacks the source type of L2 column {name}.{column_name}"
-                    );
-                };
-                if text("gqe_type") != Some("BIGINT") {
-                    return plan_err!(
-                        "L2 column {name}.{column_name} is not stored as BIGINT in the load manifest"
-                    );
+                if names.iter().any(|n| n == column_name) {
+                    return plan_err!("the load manifest lists column {name}.{column_name} twice");
                 }
-                let data_type = match source.to_ascii_uppercase().as_str() {
-                    "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
-                    "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPTZ" => {
-                        DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
+                names.push(column_name.to_string());
+                let rule = match column.get("rule") {
+                    Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(r)) if RULES.contains(&r.as_str()) => {
+                        Some(r.as_str())
                     }
                     other => {
                         return plan_err!(
-                            "GQE cannot plan L2 column {name}.{column_name} of source type \
-                             {other}: only TIMESTAMP and TIMESTAMP WITH TIME ZONE are typed"
+                            "column {name}.{column_name} has rule {other:?}, not null or one of \
+                             {RULES:?}"
                         );
                     }
                 };
-                types
-                    .tables
-                    .entry(name.to_string())
-                    .or_default()
-                    .insert(column_name.to_string(), data_type);
+                let Some(source) = text("duckdb_type") else {
+                    return plan_err!(
+                        "the load manifest lacks the source type of column {name}.{column_name}"
+                    );
+                };
+                let source = source.to_ascii_uppercase();
+                let timestamp = match source.as_str() {
+                    "TIMESTAMP" => Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
+                    "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPTZ" => {
+                        Some(DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())))
+                    }
+                    _ => None,
+                };
+                let epoch = text("export_expr").is_some_and(|e| e.contains("epoch_"));
+                let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
+                match (rule, timestamp) {
+                    (Some("L2"), Some(data_type)) => {
+                        if text("gqe_type") != Some("BIGINT") {
+                            return plan_err!(
+                                "L2 column {name}.{column_name} is not stored as BIGINT in the \
+                                 load manifest"
+                            );
+                        }
+                        types
+                            .tables
+                            .entry(name.to_string())
+                            .or_default()
+                            .insert(column_name.to_string(), data_type);
+                    }
+                    (Some("L2"), None) => {
+                        return plan_err!(
+                            "GQE cannot plan L2 column {name}.{column_name} of source type \
+                             {source}: only TIMESTAMP and TIMESTAMP WITH TIME ZONE are typed"
+                        );
+                    }
+                    _ if temporal || epoch => {
+                        return plan_err!(
+                            "column {name}.{column_name} ({source}) lacks rule L2 in the load \
+                             manifest"
+                        );
+                    }
+                    _ => {}
+                }
             }
+            types.columns.insert(name.to_string(), names);
         }
         Ok(types)
     }
@@ -133,6 +194,43 @@ impl L2Types {
     /// Whether no column is typed.
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()
+    }
+
+    /// Checks that the loaded tables `server` (name, schema) are exactly the manifest's tables
+    /// ([`L2Types::check_table`]).
+    pub fn check_loaded<'a>(
+        &self,
+        server: impl IntoIterator<Item = (&'a str, &'a Schema)>,
+    ) -> Result<()> {
+        let mut seen = vec![];
+        for (table, schema) in server {
+            self.check_table(table, schema)?;
+            seen.push(table);
+        }
+        for table in self.columns.keys() {
+            if !seen.contains(&table.as_str()) {
+                return plan_err!("table {table} of the load manifest is not on the server");
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the loaded table `table` is in the manifest with the manifest's columns, and
+    /// that each of its L2 columns is BIGINT.
+    pub fn check_table(&self, table: &str, schema: &Schema) -> Result<()> {
+        let Some(columns) = self.columns.get(table) else {
+            return plan_err!("the loaded table {table} is not in the load manifest");
+        };
+        let mut names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let mut expected: Vec<&str> = columns.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        expected.sort_unstable();
+        if names != expected {
+            return plan_err!(
+                "the loaded table {table} has columns {names:?}, the load manifest {expected:?}"
+            );
+        }
+        self.planning_schema(table, schema).map(|_| ())
     }
 
     /// The planning schema of table `table`, whose server schema is `schema`: each L2 column with
@@ -204,12 +302,34 @@ mod tests {
 
     #[test]
     fn inconsistent_manifests_are_errors() {
+        let error = |text: &str| L2Types::from_manifest(text).unwrap_err().to_string();
         let missing = MANIFEST.replace(r#""duckdb_type": "TIMESTAMP WITH TIME ZONE", "#, "");
-        let error = L2Types::from_manifest(&missing).unwrap_err().to_string();
-        assert!(error.contains("lacks the source type of L2 column cpu.time"), "{error}");
+        assert!(error(&missing).contains("lacks the source type of column cpu.time"));
         let time = MANIFEST.replace(r#""duckdb_type": "TIMESTAMP", "#, r#""duckdb_type": "TIME", "#);
-        let error = L2Types::from_manifest(&time).unwrap_err().to_string();
-        assert!(error.contains("books.timestamp of source type TIME"), "{error}");
+        assert!(error(&time).contains("books.timestamp of source type TIME"));
+        // A timestamp without rule L2, or with an unknown rule.
+        let untagged = MANIFEST.replacen(r#""rule": "L2""#, r#""rule": null"#, 1);
+        assert!(error(&untagged).contains("cpu.time (TIMESTAMP WITH TIME ZONE) lacks rule L2"), "{}", error(&untagged));
+        let unknown = MANIFEST.replacen(r#""rule": "L2""#, r#""rule": "l2""#, 1);
+        assert!(error(&unknown).contains("has rule"));
+        let no_rule = MANIFEST.replacen(r#", "rule": "L2""#, "", 1);
+        assert!(error(&no_rule).contains("has rule None"));
+        // An epoch export without rule L2.
+        let epoch = MANIFEST.replace(
+            r#"{"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}"#,
+            r#"{"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "export_expr": "epoch_us(n)", "rule": null}"#,
+        );
+        assert!(error(&epoch).contains("books.n (BIGINT) lacks rule L2"));
+        // Duplicates and conflicting entries.
+        let twice = MANIFEST.replace(
+            r#"{"name": "n", "duckdb_type""#,
+            r#"{"name": "timestamp", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "rule": "L2"}, {"name": "n", "duckdb_type""#,
+        );
+        assert!(error(&twice).contains("lists column books.timestamp twice"));
+        let table_twice = MANIFEST.replace(r#""gqe_name": "books""#, r#""gqe_name": "cpu""#);
+        assert!(error(&table_twice).contains("lists table cpu twice"));
+        let format = MANIFEST.replace("load_manifest/3", "load_manifest/9");
+        assert!(error(&format).contains("format"));
         assert!(L2Types::from_manifest("{}").is_err());
         assert!(L2Types::from_manifest("not json").is_err());
         let types = L2Types::from_manifest(MANIFEST).unwrap();
@@ -221,5 +341,21 @@ mod tests {
         let error =
             types.planning_schema("cpu", &schema(&[("x", DataType::Int64)])).unwrap_err().to_string();
         assert!(error.contains("has no L2 column time"), "{error}");
+    }
+
+    #[test]
+    fn loaded_tables_must_match_the_manifest() {
+        let types = L2Types::from_manifest(MANIFEST).unwrap();
+        let cpu = schema(&[("time", DataType::Int64), ("tags_id", DataType::Int32)]);
+        let books = schema(&[("timestamp", DataType::Int64), ("n", DataType::Int64)]);
+        types.check_loaded([("cpu", &cpu), ("books", &books)]).unwrap();
+        let error = |server: Vec<(&str, &Schema)>| types.check_loaded(server).unwrap_err().to_string();
+        assert!(error(vec![("cpu", &cpu)]).contains("table books of the load manifest is not on the server"));
+        let tags = schema(&[("id", DataType::Int32)]);
+        assert!(error(vec![("cpu", &cpu), ("books", &books), ("tags", &tags)]).contains("tags is not in the load manifest"));
+        let renamed = schema(&[("time", DataType::Int64), ("tag", DataType::Int32)]);
+        assert!(error(vec![("cpu", &renamed), ("books", &books)]).contains("has columns"));
+        let typed = schema(&[("time", DataType::Float64), ("tags_id", DataType::Int32)]);
+        assert!(error(vec![("cpu", &typed), ("books", &books)]).contains("not BIGINT"));
     }
 }
