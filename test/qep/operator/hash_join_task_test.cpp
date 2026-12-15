@@ -47,6 +47,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -813,6 +814,127 @@ TEST_F(QepHashJoinTaskTest, UniqueKeyProbeMarksAnEmptyProbeSkipped)
     EXPECT_EQ(count_events(event_kind::mark, ":hash_probe:skipped_empty"), empty ? 1u : 0u);
     EXPECT_EQ(count_events(event_kind::range_open, "hash_probe"), empty ? 0u : 1u);
   }
+}
+
+// cuDF's hash join launches no kernel for an empty build table: the constructor returns before
+// its memsets and build kernel (hash_join.cu:91/101), `join_size` returns 0 (INNER) or the probe
+// row count (LEFT) at once (size_impl.cuh:31/33), and an inner retrieve is a trivial join. So the
+// `hash_build` site of an empty build (cached at finalize, or per probe) and the `hash_probe` site
+// of an inner or count-only probe against it are skipped_empty (Prod-DS query_97). A LEFT
+// retrieve against an empty build fills the trivial left indices with kernels
+// (retrieve_impl.cuh:57, join_utils.cu:60) and keeps its range.
+TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyBuildSitesSkipped)
+{
+  namespace evidence = gqe::utility;
+  using event_kind   = evidence::detail::evidence_event;
+  for (bool const cache : {false, true}) {
+    for (bool const empty_build : {true, false}) {
+      for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+        for (bool const count_only : {true, false}) {
+          SCOPED_TRACE(::testing::Message() << "cache=" << cache << " empty_build=" << empty_build
+                                            << " left=" << (join_type == gqe::join_type_type::left)
+                                            << " count_only=" << count_only);
+          recorded_events().clear();
+          evidence::detail::set_evidence_sink(&record_event);
+          gqe::qep::hash_join_build_task build_task(
+            2, {0}, {1}, cudf::null_equality::UNEQUAL, cache);
+          gqe::qep::state_container build;
+          {
+            evidence::evidence_task_call const call{
+              "r1.build#0", "finalize", "gqe::qep::hash_join_build_task"};
+            build =
+              fold(build_task,
+                   {empty_build ? two_int64_columns({}, {}) : two_int64_columns({1, 2}, {10, 20})});
+          }
+          gqe::qep::hash_join_probe_task probe_task =
+            count_only ? gqe::qep::hash_join_probe_task{{0}, join_type, {}, {}}
+                       : gqe::qep::hash_join_probe_task{{0},
+                                                        join_type,
+                                                        {1, 3},
+                                                        {cudf::data_type{cudf::type_id::INT64},
+                                                         cudf::data_type{cudf::type_id::INT64}}};
+          {
+            evidence::evidence_task_call const call{
+              "r3.join#0", "next", "gqe::qep::hash_join_probe_task"};
+            std::ignore = probe(probe_task, build, two_int64_columns({2, 3}, {200, 300}));
+          }
+          evidence::detail::set_evidence_sink(nullptr);
+          if (!evidence::evidence_enabled()) {
+            EXPECT_TRUE(recorded_events().empty());
+            continue;
+          }
+          EXPECT_EQ(count_events(event_kind::mark, ":hash_build:skipped_empty"),
+                    empty_build ? 1u : 0u);
+          EXPECT_EQ(count_events(event_kind::range_open, "hash_build"), empty_build ? 0u : 1u);
+          bool const probe_skipped =
+            empty_build && (count_only || join_type == gqe::join_type_type::inner);
+          EXPECT_EQ(count_events(event_kind::mark, ":hash_probe:skipped_empty"),
+                    probe_skipped ? 1u : 0u);
+          EXPECT_EQ(count_events(event_kind::range_open, "hash_probe"), probe_skipped ? 0u : 1u);
+        }
+      }
+    }
+  }
+}
+
+// An empty probe is skipped_empty for every probe kind, as before.
+TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyProbeSkipped)
+{
+  namespace evidence = gqe::utility;
+  using event_kind   = evidence::detail::evidence_event;
+  gqe::qep::hash_join_build_task build_task(2, {0}, {1}, cudf::null_equality::UNEQUAL, false);
+  auto build = fold(build_task, {two_int64_columns({1, 2}, {10, 20})});
+  for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+    for (bool const count_only : {true, false}) {
+      SCOPED_TRACE(::testing::Message() << "left=" << (join_type == gqe::join_type_type::left)
+                                        << " count_only=" << count_only);
+      gqe::qep::hash_join_probe_task probe_task =
+        count_only ? gqe::qep::hash_join_probe_task{{0}, join_type, {}, {}}
+                   : gqe::qep::hash_join_probe_task{{0},
+                                                    join_type,
+                                                    {1, 3},
+                                                    {cudf::data_type{cudf::type_id::INT64},
+                                                     cudf::data_type{cudf::type_id::INT64}}};
+      recorded_events().clear();
+      evidence::detail::set_evidence_sink(&record_event);
+      {
+        evidence::evidence_task_call const call{
+          "r3.join#0", "next", "gqe::qep::hash_join_probe_task"};
+        std::ignore = probe(probe_task, build, two_int64_columns({}, {}));
+      }
+      evidence::detail::set_evidence_sink(nullptr);
+      if (!evidence::evidence_enabled()) { continue; }
+      EXPECT_EQ(count_events(event_kind::mark, ":hash_probe:skipped_empty"), 1u);
+      EXPECT_EQ(count_events(event_kind::range_open, "hash_probe"), 0u);
+    }
+  }
+}
+
+// A unique-key probe against an empty build returns before any kernel and is skipped_empty (the
+// q58 change). Its `hash_build` keeps the range: the cuco set initializes its slots with a kernel
+// even for zero keys.
+TEST_F(QepHashJoinTaskTest, UniqueKeyProbeMarksAnEmptyBuildSkipped)
+{
+  namespace evidence = gqe::utility;
+  using event_kind   = evidence::detail::evidence_event;
+  gqe::qep::unique_key_inner_join_build_task build_task(
+    2, {0}, {1}, cudf::null_equality::UNEQUAL, false, {cudf::data_type{cudf::type_id::INT64}});
+  auto build = fold(build_task, {two_int64_columns({}, {})});
+  gqe::qep::unique_key_inner_join_probe_task probe_task(
+    {0}, {1, 3}, {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::INT64}});
+  recorded_events().clear();
+  evidence::detail::set_evidence_sink(&record_event);
+  {
+    evidence::evidence_task_call const call{
+      "r3.join#0", "next", "gqe::qep::unique_key_inner_join_probe_task"};
+    auto output = gather(probe(probe_task, build, two_int64_columns({2, 3}, {200, 300})));
+    EXPECT_EQ(gqe::qep::to_table_view(output)->num_rows(), 0);
+  }
+  evidence::detail::set_evidence_sink(nullptr);
+  if (!evidence::evidence_enabled()) { return; }
+  EXPECT_EQ(count_events(event_kind::mark, ":hash_probe:skipped_empty"), 1u);
+  EXPECT_EQ(count_events(event_kind::range_open, "hash_probe"), 0u);
+  EXPECT_EQ(count_events(event_kind::range_open, "hash_build"), 1u);
 }
 
 TEST_F(QepHashJoinTaskTest, UniqueKeyConstructorRejectsUnsupportedOrMissingTypes)
