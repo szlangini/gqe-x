@@ -775,20 +775,31 @@ void record_event(evidence_event event, std::string_view message) noexcept
   }
 }
 
+/** @brief Installs the recording sink for its lifetime and removes it on any exit. */
+class scoped_evidence_sink {
+ public:
+  scoped_evidence_sink()
+  {
+    recorded_events().clear();
+    gqe::utility::detail::set_evidence_sink(&record_event);
+  }
+  ~scoped_evidence_sink() { gqe::utility::detail::set_evidence_sink(nullptr); }
+  scoped_evidence_sink(scoped_evidence_sink const&)            = delete;
+  scoped_evidence_sink& operator=(scoped_evidence_sink const&) = delete;
+};
+
 /**
  * @brief The evidence events of one task phase: `run` inside one `evidence_task_call`, with the
- * sink installed only around it, so each phase has its own inventory.
+ * sink installed only around it (and removed if `run` throws), so each phase has its own inventory.
  */
 template <typename Run>
 event_list phase_events(std::string_view label, char const* phase, std::string_view type, Run&& run)
 {
-  recorded_events().clear();
-  gqe::utility::detail::set_evidence_sink(&record_event);
   {
+    scoped_evidence_sink const sink;
     gqe::utility::evidence_task_call const call{label, phase, type};
     run();
   }
-  gqe::utility::detail::set_evidence_sink(nullptr);
   return std::exchange(recorded_events(), {});
 }
 
@@ -939,18 +950,22 @@ TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyBuildSitesSkipped)
                        << " left=" << left << " count_only=" << count_only);
           gqe::qep::hash_join_build_task build_task(
             2, {0}, {1}, cudf::null_equality::UNEQUAL, cache);
-          // Only the checked phase runs with the sink; the build chunk has its own task call.
+          // Each phase runs alone in its own task call and is checked on its own.
           gqe::qep::state_container accumulator;
-          std::ignore = phase_events(build_label, "next", "gqe::qep::hash_join_build_task", [&] {
-            accumulator = build_task.initialize(ctx_ref, stream, mr);
-            build_task.next(empty_build                    ? two_int64_columns({}, {})
-                            : kind == build_kind::disjoint ? two_int64_columns({7, 8}, {70, 80})
-                                                           : two_int64_columns({1, 2}, {10, 20}),
-                            accumulator,
-                            ctx_ref,
-                            stream,
-                            mr);
-          });
+          auto const initialize_events =
+            phase_events(build_label, "initialize", "gqe::qep::hash_join_build_task", [&] {
+              accumulator = build_task.initialize(ctx_ref, stream, mr);
+            });
+          auto const chunk_events =
+            phase_events(build_label, "next", "gqe::qep::hash_join_build_task", [&] {
+              build_task.next(empty_build                    ? two_int64_columns({}, {})
+                              : kind == build_kind::disjoint ? two_int64_columns({7, 8}, {70, 80})
+                                                             : two_int64_columns({1, 2}, {10, 20}),
+                              accumulator,
+                              ctx_ref,
+                              stream,
+                              mr);
+            });
           gqe::qep::state_container build;
           auto const build_events =
             phase_events(build_label, "finalize", "gqe::qep::hash_join_build_task", [&] {
@@ -989,17 +1004,25 @@ TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyBuildSitesSkipped)
           }
 
           if (!evidence::evidence_enabled()) {
+            EXPECT_TRUE(initialize_events.empty());
+            EXPECT_TRUE(chunk_events.empty());
             EXPECT_TRUE(build_events.empty());
             EXPECT_TRUE(probe_events.empty());
             continue;
           }
+          // initialize has no site; next has only compaction and gather sites.
+          EXPECT_EQ(join_site_trace(initialize_events, build_label, "initialize"), trace_list{});
+          EXPECT_EQ(join_site_trace(chunk_events, build_label, "next"), trace_list{});
           EXPECT_EQ(join_site_trace(build_events, build_label, "finalize"),
                     cache ? site("hash_build", empty_build) : trace_list{});
           trace_list probe_site;
           if (count_only) {
+            // A count against an empty build is host-derived: 0 (INNER) or the probe row count
+            // (LEFT).
             probe_site = site("hash_probe", empty_build);
-            if (empty_build && left) {
-              probe_site.push_back("host_count:hash_join_left_empty_build_probe_rows:2");
+            if (empty_build) {
+              probe_site.push_back(left ? "host_count:hash_join_left_empty_build_probe_rows:2"
+                                        : "host_count:hash_join_empty_build");
             }
           } else if (empty_build && !left) {
             probe_site = site("hash_probe", true);
@@ -1017,43 +1040,59 @@ TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyBuildSitesSkipped)
   }
 }
 
-// An empty probe is skipped_empty for every probe kind, as before; its count or table is empty.
+// An empty probe is skipped_empty for every probe kind, as before; its count or table is empty. A
+// count-only probe returns a host-derived zero with its host_count mark: `hash_join_empty_probe`,
+// or the empty-build mark when both sides are empty (LEFT: the probe row count, 0).
 TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyProbeSkipped)
 {
   namespace evidence = gqe::utility;
   auto const& stream = gqe::query_stream::default_stream();
   auto const mr      = cudf::get_current_device_resource_ref();
-  gqe::qep::hash_join_build_task build_task(2, {0}, {1}, cudf::null_equality::UNEQUAL, true);
-  auto build = fold(build_task, {two_int64_columns({1, 2}, {10, 20})});
-  for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
-    for (bool const count_only : {true, false}) {
-      SCOPED_TRACE(::testing::Message() << "left=" << (join_type == gqe::join_type_type::left)
-                                        << " count_only=" << count_only);
-      gqe::qep::hash_join_probe_task probe_task =
-        count_only ? gqe::qep::hash_join_probe_task{{0}, join_type, {}, {}}
-                   : gqe::qep::hash_join_probe_task{{0},
-                                                    join_type,
-                                                    {1, 3},
-                                                    {cudf::data_type{cudf::type_id::INT64},
-                                                     cudf::data_type{cudf::type_id::INT64}}};
-      auto accumulator       = probe_task.initialize(build, ctx_ref, stream, mr);
-      auto const probe_input = two_int64_columns({}, {});
-      std::optional<gqe::qep::state_container> output;
-      auto const events = phase_events(probe_label, "next", "gqe::qep::hash_join_probe_task", [&] {
-        output = probe_task.next(probe_input, accumulator, ctx_ref, stream, mr);
-      });
-      probe_task.finalize(std::move(accumulator), ctx_ref, stream, mr);
-      ASSERT_TRUE(output.has_value());
-      if (count_only) {
-        EXPECT_EQ(gqe::qep::try_row_count(*output), 0);
-      } else {
-        EXPECT_EQ(gqe::qep::to_table_view(gather(*output))->num_rows(), 0);
+  for (bool const empty_build : {false, true}) {
+    gqe::qep::hash_join_build_task build_task(2, {0}, {1}, cudf::null_equality::UNEQUAL, true);
+    auto build = fold(
+      build_task, {empty_build ? two_int64_columns({}, {}) : two_int64_columns({1, 2}, {10, 20})});
+    for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+      for (bool const count_only : {true, false}) {
+        bool const left = join_type == gqe::join_type_type::left;
+        SCOPED_TRACE(::testing::Message() << "empty_build=" << empty_build << " left=" << left
+                                          << " count_only=" << count_only);
+        gqe::qep::hash_join_probe_task probe_task =
+          count_only ? gqe::qep::hash_join_probe_task{{0}, join_type, {}, {}}
+                     : gqe::qep::hash_join_probe_task{{0},
+                                                      join_type,
+                                                      {1, 3},
+                                                      {cudf::data_type{cudf::type_id::INT64},
+                                                       cudf::data_type{cudf::type_id::INT64}}};
+        auto accumulator       = probe_task.initialize(build, ctx_ref, stream, mr);
+        auto const probe_input = two_int64_columns({}, {});
+        std::optional<gqe::qep::state_container> output;
+        auto const events =
+          phase_events(probe_label, "next", "gqe::qep::hash_join_probe_task", [&] {
+            output = probe_task.next(probe_input, accumulator, ctx_ref, stream, mr);
+          });
+        probe_task.finalize(std::move(accumulator), ctx_ref, stream, mr);
+        ASSERT_TRUE(output.has_value());
+        if (count_only) {
+          EXPECT_EQ(gqe::qep::try_row_count(*output), 0);
+        } else {
+          auto const gathered = gather(*output);
+          auto const table    = gqe::qep::to_table_view(gathered);
+          ASSERT_TRUE(table.has_value());
+          EXPECT_EQ(table->num_rows(), 0);
+        }
+        if (!evidence::evidence_enabled()) {
+          EXPECT_TRUE(events.empty());
+          continue;
+        }
+        auto expected = site("hash_probe", true);
+        if (count_only) {
+          expected.push_back(!empty_build ? "host_count:hash_join_empty_probe"
+                             : left       ? "host_count:hash_join_left_empty_build_probe_rows:0"
+                                          : "host_count:hash_join_empty_build");
+        }
+        EXPECT_EQ(join_site_trace(events, probe_label, "next"), expected);
       }
-      if (!evidence::evidence_enabled()) {
-        EXPECT_TRUE(events.empty());
-        continue;
-      }
-      EXPECT_EQ(join_site_trace(events, probe_label, "next"), site("hash_probe", true));
     }
   }
 }
@@ -1062,7 +1101,9 @@ TEST_F(QepHashJoinTaskTest, HashJoinMarksEmptyProbeSkipped)
 // so the unique-key probe marks its `hash_probe` site skipped_empty instead of opening a compute
 // range (Prod-DS query_58: 10 empty probes, each with a kernel-free hash_probe range). A nonempty
 // probe against a nonempty build still opens the range. The unique-key `hash_build` keeps its
-// range for an empty build: the cuco set initializes its slots with a kernel even for zero keys.
+// range for an empty build: the cuco set initializes its slots with a kernel even for zero keys. A
+// count-only probe with a skipped `hash_probe` returns a host-derived zero with its host_count mark
+// (`unique_key_inner_join_empty_build`, else `unique_key_inner_join_empty_probe`).
 TEST_F(QepHashJoinTaskTest, UniqueKeyProbeMarksEmptySidesSkipped)
 {
   namespace evidence = gqe::utility;
@@ -1071,55 +1112,83 @@ TEST_F(QepHashJoinTaskTest, UniqueKeyProbeMarksEmptySidesSkipped)
   for (bool const cache : {false, true}) {
     for (bool const empty_build : {true, false}) {
       for (bool const empty_probe : {true, false}) {
-        SCOPED_TRACE(::testing::Message() << "cache=" << cache << " empty_build=" << empty_build
-                                          << " empty_probe=" << empty_probe);
-        gqe::qep::unique_key_inner_join_build_task build_task(
-          2,
-          {0},
-          {1},
-          cudf::null_equality::UNEQUAL,
-          cache,
-          {cudf::data_type{cudf::type_id::INT64}});
-        auto accumulator = build_task.initialize(ctx_ref, stream, mr);
-        build_task.next(
-          empty_build ? two_int64_columns({}, {}) : two_int64_columns({1, 2}, {10, 20}),
-          accumulator,
-          ctx_ref,
-          stream,
-          mr);
-        gqe::qep::state_container build;
-        auto const build_events =
-          phase_events(build_label, "finalize", "gqe::qep::unique_key_inner_join_build_task", [&] {
-            build = build_task.finalize(std::move(accumulator), ctx_ref, stream, mr);
-          });
+        for (bool const count_only : {true, false}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "cache=" << cache << " empty_build=" << empty_build
+                       << " empty_probe=" << empty_probe << " count_only=" << count_only);
+          gqe::qep::unique_key_inner_join_build_task build_task(
+            2,
+            {0},
+            {1},
+            cudf::null_equality::UNEQUAL,
+            cache,
+            {cudf::data_type{cudf::type_id::INT64}});
+          gqe::qep::state_container accumulator;
+          auto const initialize_events = phase_events(
+            build_label, "initialize", "gqe::qep::unique_key_inner_join_build_task", [&] {
+              accumulator = build_task.initialize(ctx_ref, stream, mr);
+            });
+          auto const chunk_events =
+            phase_events(build_label, "next", "gqe::qep::unique_key_inner_join_build_task", [&] {
+              build_task.next(
+                empty_build ? two_int64_columns({}, {}) : two_int64_columns({1, 2}, {10, 20}),
+                accumulator,
+                ctx_ref,
+                stream,
+                mr);
+            });
+          gqe::qep::state_container build;
+          auto const build_events = phase_events(
+            build_label, "finalize", "gqe::qep::unique_key_inner_join_build_task", [&] {
+              build = build_task.finalize(std::move(accumulator), ctx_ref, stream, mr);
+            });
 
-        gqe::qep::unique_key_inner_join_probe_task probe_task(
-          {0},
-          {1, 3},
-          {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::INT64}});
-        auto probe_accumulator = probe_task.initialize(build, ctx_ref, stream, mr);
-        auto const probe_input =
-          empty_probe ? two_int64_columns({}, {}) : two_int64_columns({2, 3}, {200, 300});
-        std::optional<gqe::qep::state_container> output;
-        auto const probe_events =
-          phase_events(probe_label, "next", "gqe::qep::unique_key_inner_join_probe_task", [&] {
-            output = probe_task.next(probe_input, probe_accumulator, ctx_ref, stream, mr);
-          });
-        probe_task.finalize(std::move(probe_accumulator), ctx_ref, stream, mr);
-        ASSERT_TRUE(output.has_value());
-        EXPECT_EQ(gqe::qep::to_table_view(gather(*output))->num_rows(),
-                  empty_build || empty_probe ? 0 : 1);
+          auto probe_task =
+            count_only
+              ? gqe::qep::unique_key_inner_join_probe_task({0}, {}, {})
+              : gqe::qep::unique_key_inner_join_probe_task(
+                  {0},
+                  {1, 3},
+                  {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::INT64}});
+          auto probe_accumulator = probe_task.initialize(build, ctx_ref, stream, mr);
+          auto const probe_input =
+            empty_probe ? two_int64_columns({}, {}) : two_int64_columns({2, 3}, {200, 300});
+          std::optional<gqe::qep::state_container> output;
+          auto const probe_events =
+            phase_events(probe_label, "next", "gqe::qep::unique_key_inner_join_probe_task", [&] {
+              output = probe_task.next(probe_input, probe_accumulator, ctx_ref, stream, mr);
+            });
+          probe_task.finalize(std::move(probe_accumulator), ctx_ref, stream, mr);
+          ASSERT_TRUE(output.has_value());
+          auto const rows = empty_build || empty_probe ? 0 : 1;
+          if (count_only) {
+            EXPECT_EQ(gqe::qep::try_row_count(*output), rows);
+          } else {
+            auto const gathered = gather(*output);
+            auto const table    = gqe::qep::to_table_view(gathered);
+            ASSERT_TRUE(table.has_value());
+            EXPECT_EQ(table->num_rows(), rows);
+          }
 
-        if (!evidence::evidence_enabled()) {
-          EXPECT_TRUE(build_events.empty());
-          EXPECT_TRUE(probe_events.empty());
-          continue;
+          if (!evidence::evidence_enabled()) {
+            EXPECT_TRUE(initialize_events.empty());
+            EXPECT_TRUE(chunk_events.empty());
+            EXPECT_TRUE(build_events.empty());
+            EXPECT_TRUE(probe_events.empty());
+            continue;
+          }
+          EXPECT_EQ(join_site_trace(initialize_events, build_label, "initialize"), trace_list{});
+          EXPECT_EQ(join_site_trace(chunk_events, build_label, "next"), trace_list{});
+          EXPECT_EQ(join_site_trace(build_events, build_label, "finalize"),
+                    cache ? site("hash_build", false) : trace_list{});
+          auto probe_site = site("hash_probe", empty_build || empty_probe);
+          if (count_only && (empty_build || empty_probe)) {
+            probe_site.push_back(empty_build ? "host_count:unique_key_inner_join_empty_build"
+                                             : "host_count:unique_key_inner_join_empty_probe");
+          }
+          EXPECT_EQ(join_site_trace(probe_events, probe_label, "next"),
+                    concat({cache ? trace_list{} : site("hash_build", false), probe_site}));
         }
-        EXPECT_EQ(join_site_trace(build_events, build_label, "finalize"),
-                  cache ? site("hash_build", false) : trace_list{});
-        EXPECT_EQ(join_site_trace(probe_events, probe_label, "next"),
-                  concat({cache ? trace_list{} : site("hash_build", false),
-                          site("hash_probe", empty_build || empty_probe)}));
       }
     }
   }
