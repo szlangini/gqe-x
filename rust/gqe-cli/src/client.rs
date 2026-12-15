@@ -70,7 +70,9 @@ pub async fn run_against(
     sql: &str,
     parquet_output: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let result = execute(server_url, sql).await?;
+    // The binary fails closed: it needs the run's load manifest unless the run opts out.
+    let l2_types = crate::l2::L2Types::for_run()?;
+    let result = execute_with_l2(server_url, sql, l2_types.as_ref()).await?;
     present_result(&result, parquet_output).await
 }
 
@@ -234,6 +236,11 @@ pub async fn execute_with_l2(
                 crate::validate::plan_statement(&ctx, &statement_for_datafusion).await?;
                 let schema: SchemaRef =
                     Arc::new(ctx.table(table_ref.clone()).await?.schema().as_arrow().clone());
+                // With a manifest, the table must be one of its tables, before the server
+                // creates it.
+                if let Some(types) = l2_types {
+                    types.check_table(table_ref.table(), &schema)?;
+                }
 
                 // Collect all unique key constraints (single-column and composite) as key-sets.
                 let column_names: Vec<String> = create
@@ -580,8 +587,12 @@ fn register_table_schemas(
     schema: &Schema,
     row_count: Option<usize>,
 ) -> datafusion::common::Result<()> {
+    // With a manifest, every table must be one of its tables, with its columns.
     let planning = match l2_types {
-        Some(types) => types.planning_schema(table.table(), schema)?,
+        Some(types) => {
+            types.check_table(table.table(), schema)?;
+            types.planning_schema(table.table(), schema)?
+        }
         None => Arc::new(schema.clone()),
     };
     register_planning_table(ctx, table.clone(), &planning, row_count)?;

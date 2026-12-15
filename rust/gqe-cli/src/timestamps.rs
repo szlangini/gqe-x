@@ -147,12 +147,14 @@ impl ScalarUDFImpl for TimeBucket {
     }
 }
 
-/// `time_bucket(width, t)` in microseconds: `t - pmod(t - origin, width)`.
+/// `time_bucket(width, t)` in microseconds: `t - pmod(t - origin, width)`, exact for every Int64
+/// `t` (computed in 128 bits). A bucket outside Int64 is an error, as in DuckDB.
 pub fn time_bucket_micros(width: i64, t: i64) -> Result<i64> {
-    let offset = t.checked_sub(TIME_BUCKET_ORIGIN_MICROS);
-    match offset.and_then(|o| t.checked_sub(o.rem_euclid(width))) {
-        Some(bucket) => Ok(bucket),
-        None => exec_err!("time_bucket: {t} microseconds is out of range"),
+    let t128 = i128::from(t);
+    let bucket = t128 - (t128 - i128::from(TIME_BUCKET_ORIGIN_MICROS)).rem_euclid(i128::from(width));
+    match i64::try_from(bucket) {
+        Ok(bucket) => Ok(bucket),
+        Err(_) => exec_err!("time_bucket: the bucket of {t} microseconds is out of range"),
     }
 }
 
@@ -192,25 +194,14 @@ pub fn bucket_width_micros(width: &ScalarValue) -> Result<i64> {
     Ok(micros)
 }
 
-/// The microseconds of a VARCHAR width `'<n> <unit>'` (DuckDB casts it to INTERVAL).
+/// The microseconds of a VARCHAR width `'<n> <unit>'` (DuckDB casts it to INTERVAL): digits
+/// only and a unit from microseconds to hours (`crate::validate::interval_text_micros`).
 fn varchar_width_micros(text: &str) -> Result<i64> {
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    let parsed = match parts.as_slice() {
-        [count, unit] => count.parse::<i64>().ok().zip(match unit.to_ascii_lowercase().as_str() {
-            "microsecond" | "microseconds" => Some(1),
-            "millisecond" | "milliseconds" => Some(1000),
-            "second" | "seconds" => Some(MICROS_PER_SECOND),
-            "minute" | "minutes" => Some(60 * MICROS_PER_SECOND),
-            "hour" | "hours" => Some(3600 * MICROS_PER_SECOND),
-            _ => None,
-        }),
-        _ => None,
-    };
-    match parsed.and_then(|(count, unit)| count.checked_mul(unit)) {
+    match crate::validate::interval_text_micros(text, false) {
         Some(micros) => Ok(micros),
         None => plan_err!(
-            "GQE supports a time_bucket width string only as '<count> <unit>' with a unit from \
-             microseconds to hours, not '{text}'"
+            "GQE supports a time_bucket width string only as '<count> <unit>' with an unsigned \
+             integer count and a unit from microseconds to hours, not '{text}'"
         ),
     }
 }
@@ -218,39 +209,46 @@ fn varchar_width_micros(text: &str) -> Result<i64> {
 // ------------------------------------------------------------------------------------------------
 // Checks of the coerced plan
 
-/// Rejects, in the coerced plan (before DataFusion folds constant casts), the conversions to a
-/// timestamp whose value DuckDB derives from its session time zone (Europe/London in the
-/// campaign), or that DuckDB does not perform:
-/// - a string without an explicit UTC offset to a timestamp with time zone, and a string with one
-///   to a timestamp without time zone;
-/// - a timestamp without time zone, or a DATE, to a timestamp with time zone, and back;
-/// - any other non-timestamp, non-string value to a timestamp;
-/// - a function other than those that [`lower_timestamps`] lowers that returns a timestamp.
+/// The least and greatest microseconds for which GQE lowers `time_bucket` and `date_trunc`. In
+/// between, every lowered intermediate and result is an Int64 and DuckDB 1.5.6 returns a
+/// timestamp. Outside, DuckDB fails (it subtracts the 2000-01-03 origin from a TIMESTAMP WITH
+/// TIME ZONE with an overflow check, truncates only above 290309 BC, and its ICU calendar ends
+/// below INT64's maximum) where the Int64 arithmetic would return a value or wrap. One day of
+/// margin covers every width.
+pub const SAFE_MIN_MICROS: i64 = i64::MIN + TIME_BUCKET_ORIGIN_MICROS + MICROS_PER_DAY;
+/// See [`SAFE_MIN_MICROS`].
+pub const SAFE_MAX_MICROS: i64 = i64::MAX - MICROS_PER_DAY;
+
+/// Checks the coerced plan, before DataFusion's optimizer folds constants or removes casts.
+///
+/// In every plan, a cast of a number to a date, time or timestamp is rejected: DuckDB has none, and
+/// an L2 column planned without its manifest is a number.
+///
+/// In a plan that references a timestamp column (an L2 column typed by the manifest), it rejects
+/// what [`lower_timestamps`] could not lower exactly and what the optimizer could fold or drop
+/// first:
+/// - TRY_CAST to or from a temporal type (it folds unreadable strings to NULL);
+/// - a cast to a timestamp other than from a string literal that DuckDB reads alike
+///   ([`timestamp_text`]; with a UTC offset exactly for a TIMESTAMP WITH TIME ZONE), from a
+///   timestamp with the same time zone kind, or from a DATE to a TIMESTAMP; and any cast to a unit
+///   coarser than microseconds, or from nanoseconds to a coarser unit;
+/// - a cast of a timestamp to anything else (DATE, VARCHAR, numbers), and of a string to a DATE
+///   other than a literal `YYYY-MM-DD[( |T)00:00:00]`;
+/// - casts to intervals, times and durations;
+/// - temporal arithmetic, except DATE ± INTERVAL of whole days, which DuckDB and DataFusion
+///   compute alike;
+/// - any function of or returning a temporal value other than `time_bucket`, `date_trunc` and
+///   `date_part` with the widths and units that are lowered, of a timestamp column, and
+///   `coalesce`, `nullif`, `greatest` and `least`.
 pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
+    let typed = references_timestamp_columns(plan)?;
     plan.apply_with_subqueries(|node| {
         let schema = expression_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                if let Expr::Cast(Cast { expr, data_type })
-                | Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) = e
-                {
-                    if let DataType::Timestamp(_, to_tz) = data_type {
-                        check_timestamp_conversion(expr, to_tz.is_some(), &schema)?;
-                    }
-                }
-                // The optimizer folds a constant function (`now()`, `to_timestamp('…')`) into a
-                // literal that the lowering cannot tell from one of the SQL text.
-                if let Expr::ScalarFunction(f) = e {
-                    let name = f.func.name();
-                    if !LOWERED_SCALARS.contains(&name) && !VALUE_SCALARS.contains(&name) {
-                        if let Ok(t) = e.get_type(&schema) {
-                            if is_unlowered(&t) {
-                                return plan_err!(
-                                    "GQE does not support the function {name}, which returns {t}"
-                                );
-                            }
-                        }
-                    }
+                check_number_to_temporal(e, &schema)?;
+                if typed {
+                    check_typed_expr(e, &schema)?;
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
@@ -259,99 +257,413 @@ pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
     Ok(())
 }
 
-fn check_timestamp_conversion(from: &Expr, to_zoned: bool, schema: &DFSchema) -> Result<()> {
-    if let Expr::Literal(
-        ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) | ScalarValue::Utf8View(Some(text)),
-        _,
-    ) = strip_alias(from)
+fn is_temporal(t: &DataType) -> bool {
+    is_unlowered(t) || matches!(t, DataType::Date32)
+}
+
+fn is_string(t: &DataType) -> bool {
+    matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+fn string_literal(e: &Expr) -> Option<&str> {
+    match strip_alias(e) {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(text))
+            | ScalarValue::LargeUtf8(Some(text))
+            | ScalarValue::Utf8View(Some(text)),
+            _,
+        ) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// Rejects a cast of a number to a date, time or timestamp (all plans).
+fn check_number_to_temporal(e: &Expr, schema: &DFSchema) -> Result<()> {
+    if let Expr::Cast(Cast { expr, data_type })
+    | Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) = e
     {
-        return match (timestamp_text_offset(text), to_zoned) {
-            (None, _) => plan_err!(
+        let point_in_time = matches!(
+            data_type,
+            DataType::Date32
+                | DataType::Date64
+                | DataType::Timestamp(_, _)
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+        );
+        if point_in_time {
+            if let Ok(from) = expr.get_type(schema) {
+                if from.is_numeric() {
+                    return plan_err!(
+                        "GQE does not convert the number {expr} ({from}) to {data_type}: DuckDB \
+                         has no such cast"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The checks of [`check_coerced_timestamps`] for a plan with timestamp columns.
+fn check_typed_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
+    let type_of = |x: &Expr| match x.get_type(schema) {
+        Ok(t) => Ok(t),
+        Err(error) => plan_err!("GQE cannot type {x} while checking timestamps: {error}"),
+    };
+    match e {
+        Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) => {
+            if is_temporal(data_type) || is_temporal(&type_of(expr)?) {
+                return plan_err!(
+                    "GQE does not support TRY_CAST with a temporal type ({e}): DataFusion folds \
+                     values that it cannot read to NULL where DuckDB reads them"
+                );
+            }
+        }
+        Expr::Cast(Cast { expr, data_type }) => {
+            let from = type_of(expr)?;
+            match (&from, data_type) {
+                (_, DataType::Timestamp(unit, to_tz)) => {
+                    if unit_rank(unit) < unit_rank(&TimeUnit::Microsecond) {
+                        return plan_err!(
+                            "GQE does not cast to {data_type} ({e}): DuckDB rounds to the coarser \
+                             unit where DataFusion truncates"
+                        );
+                    }
+                    check_timestamp_conversion(expr, &from, unit, to_tz.is_some())?;
+                }
+                (from, _) if is_temporal(from) && !matches!(from, DataType::Date32) => {
+                    return plan_err!("GQE does not convert a timestamp to {data_type} ({e})");
+                }
+                (from, DataType::Date32) if is_string(from) => {
+                    let ok = string_literal(expr)
+                        .and_then(timestamp_text)
+                        .is_some_and(|t| t.offset.is_none() && t.midnight);
+                    if !ok {
+                        return plan_err!(
+                            "GQE converts only a literal 'YYYY-MM-DD' (or with 00:00:00) to a \
+                             DATE here, not {expr}"
+                        );
+                    }
+                }
+                (_, to) if is_unlowered(to) => {
+                    return plan_err!("GQE does not convert {from} to {to} ({e})");
+                }
+                _ => {}
+            }
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let (lt, rt) = (type_of(left)?, type_of(right)?);
+            let arithmetic = !matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+                    | Operator::And
+                    | Operator::Or
+            );
+            if arithmetic && (is_temporal(&lt) || is_temporal(&rt)) {
+                let whole_days = |x: &Expr| {
+                    matches!(
+                        strip_alias(x),
+                        Expr::Literal(
+                            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano {
+                                months: 0,
+                                nanoseconds: 0,
+                                ..
+                            })),
+                            _
+                        )
+                    )
+                };
+                let date_plus_days = match op {
+                    Operator::Plus => {
+                        (lt == DataType::Date32 && whole_days(right))
+                            || (rt == DataType::Date32 && whole_days(left))
+                    }
+                    Operator::Minus => lt == DataType::Date32 && whole_days(right),
+                    _ => false,
+                };
+                if !date_plus_days {
+                    return plan_err!(
+                        "GQE does not support temporal arithmetic ({e}) in a query on timestamp \
+                         columns: only DATE ± INTERVAL of whole days is exact"
+                    );
+                }
+            }
+        }
+        Expr::ScalarFunction(f) => check_typed_function(e, f, schema)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Checks a function of a plan with timestamp columns (see [`check_coerced_timestamps`]).
+fn check_typed_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Result<()> {
+    let name = f.func.name();
+    let arg_types: Vec<DataType> =
+        f.args.iter().map(|a| a.get_type(schema)).collect::<Result<_>>()?;
+    match name {
+        "time_bucket" => {
+            let [width, t] = f.args.as_slice() else {
+                return plan_err!("GQE supports only time_bucket(width, timestamp)");
+            };
+            match strip_alias(width) {
+                Expr::Literal(width, _) => {
+                    bucket_width_micros(width)?;
+                }
+                _ => return plan_err!("GQE supports time_bucket only with a constant width"),
+            }
+            timestamp_column(t, &arg_types[1], name, true)?;
+        }
+        "date_trunc" | "datetrunc" | "date_part" | "datepart" => {
+            let trunc = name == "date_trunc" || name == "datetrunc";
+            let ([unit, t], [_, t_type]) = (f.args.as_slice(), arg_types.as_slice()) else {
+                return plan_err!("GQE supports {name} only with a unit and a timestamp");
+            };
+            let Some(unit) = string_literal(unit) else {
+                return plan_err!("GQE supports {name} only with a constant unit");
+            };
+            let allowed: &[&str] =
+                if trunc { &["second", "minute", "hour", "day"] } else { &["minute", "hour"] };
+            if !allowed.contains(&unit.to_ascii_lowercase().as_str()) {
+                return plan_err!(
+                    "GQE supports {name} only with the units {allowed:?}, not '{unit}'"
+                );
+            }
+            timestamp_column(t, t_type, name, false)?;
+        }
+        _ => {
+            let temporal = arg_types.iter().any(is_temporal)
+                || e.get_type(schema).is_ok_and(|t| is_temporal(&t));
+            if temporal && !VALUE_SCALARS.contains(&name) {
+                return plan_err!(
+                    "GQE does not support the function {name} with temporal values in a query on \
+                     timestamp columns"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the argument `t` of `function` is a timestamp column (a timestamp with time zone
+/// only if `zoned_ok`). Lowering repeats its argument, so only a column keeps the lowered
+/// expression small.
+fn timestamp_column(t: &Expr, t_type: &DataType, function: &str, zoned_ok: bool) -> Result<()> {
+    let DataType::Timestamp(_, tz) = t_type else {
+        return plan_err!("GQE supports {function} only of a timestamp, not {t_type}");
+    };
+    if tz.is_some() && !zoned_ok {
+        return plan_err!(
+            "GQE does not support {function} of a TIMESTAMP WITH TIME ZONE: DuckDB computes it in \
+             its session time zone"
+        );
+    }
+    if column_of(t).is_none() {
+        return plan_err!("GQE supports {function} only of a column, not of {t}");
+    }
+    Ok(())
+}
+
+/// The column of `e`, through aliases and casts between timestamp units.
+fn column_of(e: &Expr) -> Option<&datafusion::common::Column> {
+    match strip_alias(e) {
+        Expr::Column(c) => Some(c),
+        Expr::Cast(Cast { expr, data_type: DataType::Timestamp(_, _) }) => column_of(expr),
+        _ => None,
+    }
+}
+
+/// Checks a cast of `from` (of type `from_type`) to a timestamp of `unit`, zoned or not.
+fn check_timestamp_conversion(
+    from: &Expr,
+    from_type: &DataType,
+    unit: &TimeUnit,
+    to_zoned: bool,
+) -> Result<()> {
+    if let Some(text) = string_literal(from) {
+        return match timestamp_text(text).map(|t| t.offset.is_some()) {
+            None => plan_err!(
                 "GQE does not read '{text}' as a timestamp: it accepts only \
-                 'YYYY-MM-DD[( |T)hh:mm:ss[.ffffff][(Z|+hh|+hh:mm|+hhmm)]]', a form that DuckDB \
-                 reads alike"
+                 'YYYY-MM-DD[( |T)hh:mm:ss[.ffffff][Z|±hh|±hhmm|±hh:mm]]' with hours 0-23, \
+                 seconds 0-59 and years 1678-2261, which DuckDB reads alike"
             ),
-            (Some(false), true) => plan_err!(
+            Some(false) if to_zoned => plan_err!(
                 "GQE does not compare '{text}' with a TIMESTAMP WITH TIME ZONE: the string has \
                  no UTC offset, so DuckDB reads it in its session time zone"
             ),
             // DuckDB ignores the offset of a string that it casts to TIMESTAMP.
-            (Some(true), false) => plan_err!(
+            Some(true) if !to_zoned => plan_err!(
                 "GQE does not convert '{text}', which has a UTC offset, to a TIMESTAMP without \
                  time zone"
             ),
             _ => Ok(()),
         };
     }
-    let Ok(from_type) = from.get_type(schema) else {
-        return plan_err!("GQE cannot check the conversion of {from} to a timestamp");
-    };
     match from_type {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => plan_err!(
-            "GQE converts only a constant string to a timestamp, not {from}"
-        ),
-        DataType::Timestamp(_, from_tz) if from_tz.is_some() == to_zoned => Ok(()),
-        DataType::Timestamp(_, _) => plan_err!(
-            "GQE does not convert between timestamps with and without time zone ({from}): DuckDB \
-             converts in its session time zone"
-        ),
-        DataType::Date32 | DataType::Date64 if !to_zoned => Ok(()),
+        t if is_string(t) => {
+            plan_err!("GQE converts only a constant string to a timestamp, not {from}")
+        }
+        DataType::Timestamp(from_unit, from_tz) => {
+            if from_tz.is_some() != to_zoned {
+                return plan_err!(
+                    "GQE does not convert between timestamps with and without time zone \
+                     ({from}): DuckDB converts in its session time zone"
+                );
+            }
+            // Nanoseconds to microseconds is exact only for a string literal that has at most
+            // six fractional digits, which timestamp_text ensures.
+            let exact_literal = matches!(
+                strip_alias(from),
+                Expr::Cast(Cast { expr, .. }) if string_literal(expr).is_some()
+            );
+            if unit_rank(unit) < unit_rank(from_unit) && !exact_literal {
+                return plan_err!(
+                    "GQE does not convert {from} to the coarser {unit:?}: DuckDB rounds where \
+                     DataFusion truncates"
+                );
+            }
+            Ok(())
+        }
+        DataType::Date32 if !to_zoned => Ok(()),
         other => plan_err!("GQE does not convert {other} to a timestamp ({from})"),
     }
 }
 
-/// Whether the timestamp string `text` has an explicit UTC offset, for a string in the form
-/// `YYYY-MM-DD[( |T)hh:mm:ss[.f{1,6}][offset]]` with offset `Z`, `±hh`, `±hhmm` or `±hh:mm`; `None`
-/// for any other string. DuckDB 1.5.6 and DataFusion read these strings alike; DuckDB rejects
-/// others that DataFusion accepts, such as `'2016-01-01 11:48:31 +0000'` (a space before the
-/// offset) or `'2016-01-01+00'`.
-pub fn timestamp_text_offset(text: &str) -> Option<bool> {
-    fn digits(s: &[u8], n: usize) -> bool {
-        s.len() >= n && s[..n].iter().all(u8::is_ascii_digit)
+/// Whether `plan` references a column of a timestamp type that a scanned table has: L2 columns
+/// typed by the manifest. Columns are matched by name, so an unrelated column with the same name
+/// only makes the checks stricter.
+fn references_timestamp_columns(plan: &LogicalPlan) -> Result<bool> {
+    let mut names = std::collections::HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            for field in scan.source.schema().fields() {
+                if is_unlowered(field.data_type()) {
+                    names.insert(field.name().clone());
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            if let Some(projection) = &scan.projection {
+                let schema = scan.source.schema();
+                if projection.iter().any(|i| is_unlowered(schema.field(*i).data_type())) {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                let name = match e {
+                    Expr::Column(c) => Some(&c.name),
+                    Expr::OuterReferenceColumn(_, c) => Some(&c.name),
+                    _ => None,
+                };
+                if name.is_some_and(|n| names.contains(n)) {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(found)
+}
+
+/// A timestamp string that DuckDB 1.5.6 and DataFusion read alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimestampText {
+    /// The UTC offset in minutes, if the string has one.
+    pub offset: Option<i32>,
+    /// Whether the time of day is absent or 00:00:00 with zero fractions.
+    pub midnight: bool,
+}
+
+/// Reads `YYYY-MM-DD[( |T)hh:mm:ss[.f{1,6}][offset]]`, offset `Z`, `±hh`, `±hhmm` or `±hh:mm`
+/// (hours up to 14), with a valid calendar date in the years 1678 to 2261 (inside the
+/// nanosecond timestamps that DataFusion parses to), hours 0-23, minutes and seconds 0-59. `None`
+/// for any other string: DuckDB reads `24:00:00` as the next midnight and rejects the leap
+/// second `23:59:60`, a space before the offset or a date with an offset, while DataFusion reads
+/// them otherwise or not at all.
+pub fn timestamp_text(text: &str) -> Option<TimestampText> {
+    fn number(s: &[u8], n: usize) -> Option<u32> {
+        if s.len() < n || !s[..n].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(s[..n].iter().fold(0, |v, d| v * 10 + u32::from(d - b'0')))
     }
     let b = text.as_bytes();
-    // YYYY-MM-DD
-    if !(digits(b, 4) && b.get(4) == Some(&b'-') && digits(&b[5..], 2) && b.get(7) == Some(&b'-')
-        && digits(&b[8..], 2))
-    {
+    let year = number(b, 4)?;
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let month = number(&b[5..], 2)?;
+    let day = number(&b[8..], 2)?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1678..=2261).contains(&year) || day == 0 || day > days {
         return None;
     }
     let mut rest = &b[10..];
     if rest.is_empty() {
-        return Some(false);
+        return Some(TimestampText { offset: None, midnight: true });
     }
-    // ( |T)hh:mm:ss
-    if !(matches!(rest[0], b' ' | b'T')
-        && digits(&rest[1..], 2)
-        && rest.get(3) == Some(&b':')
-        && digits(&rest[4..], 2)
-        && rest.get(6) == Some(&b':')
-        && digits(&rest[7..], 2))
-    {
+    if !matches!(rest[0], b' ' | b'T') || rest.get(3) != Some(&b':') || rest.get(6) != Some(&b':') {
         return None;
     }
+    let hour = number(&rest[1..], 2)?;
+    let minute = number(&rest[4..], 2)?;
+    let second = number(&rest[7..], 2)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut midnight = hour == 0 && minute == 0 && second == 0;
     rest = &rest[9..];
-    // .f{1,6}
     if rest.first() == Some(&b'.') {
         let n = rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
         if !(1..=6).contains(&n) {
             return None;
         }
+        midnight &= rest[1..=n].iter().all(|d| *d == b'0');
         rest = &rest[1 + n..];
     }
-    match rest {
-        [] => Some(false),
-        [b'Z'] => Some(true),
-        [b'+' | b'-', o @ ..] => match o {
-            [_, _] if digits(o, 2) => Some(true),
-            [_, _, _, _] if digits(o, 4) => Some(true),
-            [h1, h2, b':', m1, m2] if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()) => {
-                Some(true)
+    let offset = match rest {
+        [] => None,
+        [b'Z'] => Some(0),
+        [sign @ (b'+' | b'-'), o @ ..] => {
+            let (h, m) = match o {
+                [_, _] => (number(o, 2)?, 0),
+                [_, _, _, _] => (number(o, 2)?, number(&o[2..], 2)?),
+                [_, _, b':', _, _] => (number(o, 2)?, number(&o[3..], 2)?),
+                _ => return None,
+            };
+            if h > 14 || m > 59 {
+                return None;
             }
-            _ => None,
-        },
-        _ => None,
-    }
+            let minutes = (h * 60 + m) as i32;
+            Some(if *sign == b'-' { -minutes } else { minutes })
+        }
+        _ => return None,
+    };
+    Some(TimestampText { offset, midnight })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -365,32 +677,71 @@ pub fn timestamp_text_offset(text: &str) -> Option<bool> {
 /// rule: the optimizer requires every rule to keep the plan's output types, and a lowered plan
 /// returns Int64 where the SQL returns a timestamp.
 pub fn lower_timestamps(plan: LogicalPlan) -> Result<LogicalPlan> {
-    // Plans that read no timestamp column keep their timestamps (`CAST(d_date AS TIMESTAMP)`),
-    // which GQE evaluates itself.
-    if !scans_timestamps(&plan)? {
-        return Ok(plan);
+    match scanned_timestamps(&plan)? {
+        Scanned::None => Ok(plan),
+        // The table has timestamp columns that the query does not read: only the scans' schemas
+        // become the Int64 that GQE stores, and the query keeps its own timestamps
+        // (`CAST(EventDate AS TIMESTAMP)`), which GQE evaluates itself.
+        Scanned::Unread => lower_scans(plan),
+        Scanned::Read => {
+            let lowered = lower_plan(&plan)?;
+            if mentions_timestamps(&lowered)? {
+                return plan_err!("GQE cannot lower every timestamp of the plan to microseconds");
+            }
+            Ok(lowered)
+        }
     }
-    let lowered = lower_plan(&plan)?;
-    if mentions_timestamps(&lowered)? {
-        return plan_err!("GQE cannot lower every timestamp of the plan to microseconds");
-    }
-    Ok(lowered)
 }
 
-/// Whether `plan` (or a subquery) reads a table column with a temporal type that GQE does not
-/// store, which only an L2 column typed by its manifest has.
-fn scans_timestamps(plan: &LogicalPlan) -> Result<bool> {
-    let mut found = false;
+/// Whether a plan's scans have timestamp columns (only L2 columns typed by the manifest have
+/// them), and whether it reads one.
+#[derive(Debug, PartialEq, Eq)]
+enum Scanned {
+    None,
+    Unread,
+    Read,
+}
+
+/// The [`Scanned`] of `plan` and its subqueries: a column is read if a scan projects it or one of
+/// its pushed-down filters references it.
+fn scanned_timestamps(plan: &LogicalPlan) -> Result<Scanned> {
+    let mut scanned = Scanned::None;
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
-            if scan.source.schema().fields().iter().any(|f| is_unlowered(f.data_type())) {
-                found = true;
+            let schema = scan.source.schema();
+            let timestamps: Vec<usize> = (0..schema.fields().len())
+                .filter(|i| is_unlowered(schema.field(*i).data_type()))
+                .collect();
+            if timestamps.is_empty() {
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            let projected = match &scan.projection {
+                Some(projection) => projection.iter().any(|i| timestamps.contains(i)),
+                None => true,
+            };
+            let filtered = scan.filters.iter().any(|f| {
+                f.column_refs()
+                    .iter()
+                    .any(|c| timestamps.iter().any(|i| schema.field(*i).name() == &c.name))
+            });
+            if projected || filtered {
+                scanned = Scanned::Read;
                 return Ok(TreeNodeRecursion::Stop);
             }
+            scanned = Scanned::Unread;
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(found)
+    Ok(scanned)
+}
+
+/// `plan` with the schemas of its scans (and those of its subqueries) lowered to Int64.
+fn lower_scans(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| match &node {
+        LogicalPlan::TableScan(scan) => Ok(Transformed::yes(lower_scan(scan)?)),
+        _ => Ok(Transformed::no(node)),
+    })
+    .map(|t| t.data)
 }
 
 /// Whether a schema of `plan` (or of a subquery, or an outer reference) has a temporal type
@@ -456,8 +807,14 @@ fn lower_plan(plan: &LogicalPlan) -> Result<LogicalPlan> {
         return lower_scan(scan);
     }
     let schema = expression_schema(plan)?;
+    let original_inputs = plan.inputs();
+    // The rows that the expressions see, to bound the arguments of time_bucket and date_trunc.
+    let input = match original_inputs.as_slice() {
+        [input] => Some(*input),
+        _ => None,
+    };
     let inputs =
-        plan.inputs().into_iter().map(lower_plan).collect::<Result<Vec<LogicalPlan>>>()?;
+        original_inputs.iter().map(|i| lower_plan(i)).collect::<Result<Vec<LogicalPlan>>>()?;
     let names_matter = matches!(
         plan,
         LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) | LogicalPlan::Window(_)
@@ -466,7 +823,7 @@ fn lower_plan(plan: &LogicalPlan) -> Result<LogicalPlan> {
         .expressions()
         .into_iter()
         .map(|e| {
-            let lowered = lower_expr(&e, &schema)?;
+            let lowered = lower_expr(&e, &schema, input)?;
             // A parent references an output column by its name.
             if names_matter && lowered.schema_name().to_string() != e.schema_name().to_string() {
                 Ok(lowered.alias(e.schema_name().to_string()))
@@ -502,9 +859,13 @@ fn lower_scan(scan: &TableScan) -> Result<LogicalPlan> {
         source_schema.metadata().clone(),
     ));
     let source = Arc::new(LoweredSource { schema: lowered_schema, inner: scan.source.clone() });
-    let filter_schema = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &source_schema)?;
-    let filters =
-        scan.filters.iter().map(|f| lower_expr(f, &filter_schema)).collect::<Result<Vec<_>>>()?;
+    let filter_schema =
+        DFSchema::try_from_qualified_schema(scan.table_name.clone(), &source_schema)?;
+    let filters = scan
+        .filters
+        .iter()
+        .map(|f| lower_expr(f, &filter_schema, None))
+        .collect::<Result<Vec<_>>>()?;
     Ok(LogicalPlan::TableScan(TableScan::try_new(
         scan.table_name.clone(),
         source,
@@ -572,18 +933,20 @@ const VALUE_FUNCTIONS: [&str; 11] = [
     "row_number", "rank",
 ];
 
-/// Scalar functions of timestamps that [`lower_timestamps`] lowers, or rejects.
-const LOWERED_SCALARS: [&str; 5] = ["time_bucket", "date_trunc", "datetrunc", "date_part", "datepart"];
+/// Aggregates whose result is one of their argument's values.
+const VALUE_AGGREGATES: [&str; 5] = ["min", "max", "first_value", "last_value", "any_value"];
 
 /// Scalar functions whose timestamp result is one of their timestamp arguments.
 const VALUE_SCALARS: [&str; 4] = ["coalesce", "nullif", "greatest", "least"];
 
-fn lower_expr(e: &Expr, schema: &DFSchema) -> Result<Expr> {
+fn lower_expr(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>) -> Result<Expr> {
     match e {
         Expr::Literal(value, _) => lower_literal(value),
-        Expr::Cast(Cast { expr, data_type }) => lower_cast(e, expr, data_type, schema, false),
+        Expr::Cast(Cast { expr, data_type }) => {
+            lower_cast(e, expr, data_type, schema, input, false)
+        }
         Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) => {
-            lower_cast(e, expr, data_type, schema, true)
+            lower_cast(e, expr, data_type, schema, input, true)
         }
         Expr::OuterReferenceColumn(field, column) if is_timestamp(field.data_type()) => {
             Ok(Expr::OuterReferenceColumn(
@@ -592,7 +955,8 @@ fn lower_expr(e: &Expr, schema: &DFSchema) -> Result<Expr> {
             ))
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            let temporal = is_unlowered(&type_of(left, schema)?) || is_unlowered(&type_of(right, schema)?);
+            let temporal =
+                is_unlowered(&type_of(left, schema)?) || is_unlowered(&type_of(right, schema)?);
             let comparison = matches!(
                 op,
                 Operator::Eq
@@ -608,14 +972,20 @@ fn lower_expr(e: &Expr, schema: &DFSchema) -> Result<Expr> {
                 return plan_err!("GQE does not support {op} with a timestamp ({e})");
             }
             Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(lower_expr(left, schema)?),
+                Box::new(lower_expr(left, schema, input)?),
                 *op,
-                Box::new(lower_expr(right, schema)?),
+                Box::new(lower_expr(right, schema, input)?),
             )))
         }
-        Expr::ScalarFunction(f) => lower_scalar_function(e, f, schema),
+        Expr::ScalarFunction(f) => lower_scalar_function(e, f, schema, input),
         Expr::AggregateFunction(AggregateFunction { func, params })
-            if params.args.iter().map(|a| type_of(a, schema)).collect::<Result<Vec<_>>>()?.iter().any(is_unlowered)
+            if params
+                .args
+                .iter()
+                .map(|a| type_of(a, schema))
+                .collect::<Result<Vec<_>>>()?
+                .iter()
+                .any(is_unlowered)
                 && !VALUE_FUNCTIONS.contains(&func.name()) =>
         {
             plan_err!("GQE does not support {} of a timestamp", func.name())
@@ -632,25 +1002,25 @@ fn lower_expr(e: &Expr, schema: &DFSchema) -> Result<Expr> {
             if any_temporal && !VALUE_FUNCTIONS.contains(&fun.name()) {
                 return plan_err!("GQE does not support {} of a timestamp", fun.name());
             }
-            lower_children(e, schema)
+            lower_children(e, schema, input)
         }
         Expr::ScalarSubquery(subquery) => Ok(Expr::ScalarSubquery(lower_subquery(subquery)?)),
         Expr::Exists(Exists { subquery, negated }) => {
             Ok(Expr::Exists(Exists { subquery: lower_subquery(subquery)?, negated: *negated }))
         }
         Expr::InSubquery(InSubquery { expr, subquery, negated }) => Ok(Expr::InSubquery(InSubquery {
-            expr: Box::new(lower_expr(expr, schema)?),
+            expr: Box::new(lower_expr(expr, schema, input)?),
             subquery: lower_subquery(subquery)?,
             negated: *negated,
         })),
         Expr::Placeholder(_) => plan_err!("GQE does not plan placeholders"),
-        _ => lower_children(e, schema),
+        _ => lower_children(e, schema, input),
     }
 }
 
-fn lower_children(e: &Expr, schema: &DFSchema) -> Result<Expr> {
+fn lower_children(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>) -> Result<Expr> {
     e.clone()
-        .map_children(|child| lower_expr(&child, schema).map(Transformed::yes))
+        .map_children(|child| lower_expr(&child, schema, input).map(Transformed::yes))
         .map(|t| t.data)
 }
 
@@ -707,6 +1077,7 @@ fn lower_cast(
     inner: &Expr,
     to: &DataType,
     schema: &DFSchema,
+    input: Option<&LogicalPlan>,
     try_cast: bool,
 ) -> Result<Expr> {
     let from = type_of(inner, schema)?;
@@ -724,7 +1095,7 @@ fn lower_cast(
             {
                 return plan_err!("GQE does not truncate a timestamp to {to_unit:?} ({e})");
             }
-            lower_expr(inner, schema)
+            lower_expr(inner, schema, input)
         }
         (_, to) if is_unlowered(to) => {
             // A constant cast that the optimizer has not folded.
@@ -739,7 +1110,7 @@ fn lower_cast(
             plan_err!("GQE does not convert a timestamp to {to} ({e})")
         }
         _ => {
-            let inner = lower_expr(inner, schema)?;
+            let inner = lower_expr(inner, schema, input)?;
             Ok(if try_cast {
                 Expr::TryCast(datafusion::logical_expr::TryCast::new(Box::new(inner), to.clone()))
             } else {
@@ -758,7 +1129,12 @@ fn unit_rank(unit: &TimeUnit) -> u8 {
     }
 }
 
-fn lower_scalar_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {
+fn lower_scalar_function(
+    e: &Expr,
+    f: &ScalarFunction,
+    schema: &DFSchema,
+    input: Option<&LogicalPlan>,
+) -> Result<Expr> {
     let name = f.func.name();
     let arg_types = f.args.iter().map(|a| type_of(a, schema)).collect::<Result<Vec<_>>>()?;
     let result_type = type_of(e, schema)?;
@@ -771,7 +1147,7 @@ fn lower_scalar_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Res
                 return plan_err!("GQE supports time_bucket only with a constant width");
             };
             let width = bucket_width_micros(width)?;
-            let t = lower_expr(t, schema)?;
+            let t = bounded_column(t, schema, input, name)?;
             let origin = TIME_BUCKET_ORIGIN_MICROS.rem_euclid(width);
             Ok(sub(t.clone(), pmod_shifted(t, width, origin)))
         }
@@ -788,9 +1164,13 @@ fn lower_scalar_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Res
                 "minute" => 60 * MICROS_PER_SECOND,
                 "hour" => 3600 * MICROS_PER_SECOND,
                 "day" => MICROS_PER_DAY,
-                other => return plan_err!("GQE supports date_trunc only to second, minute, hour or day, not '{other}'"),
+                other => {
+                    return plan_err!(
+                        "GQE supports date_trunc only to second, minute, hour or day, not '{other}'"
+                    );
+                }
             };
-            let t = lower_expr(t, schema)?;
+            let t = bounded_column(t, schema, input, name)?;
             Ok(sub(t.clone(), pmod_shifted(t, width, 0)))
         }
         "date_part" | "datepart" => {
@@ -804,24 +1184,26 @@ fn lower_scalar_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Res
             let (period, unit_micros) = match unit.as_str() {
                 "minute" => (3600 * MICROS_PER_SECOND, 60 * MICROS_PER_SECOND),
                 "hour" => (MICROS_PER_DAY, 3600 * MICROS_PER_SECOND),
-                other => return plan_err!("GQE supports date_part only of minute or hour, not '{other}'"),
+                other => {
+                    return plan_err!("GQE supports date_part only of minute or hour, not '{other}'");
+                }
             };
-            let t = lower_expr(t, schema)?;
-            let part = div(pmod_shifted(t, period, 0), unit_micros);
-            Ok(if result_type == DataType::Int64 {
-                part
-            } else {
-                Expr::Cast(Cast::new(Box::new(part), result_type))
-            })
+            // The remainder is in [0, period) for every Int64, so no bound is needed. The result is
+            // BIGINT, as in DuckDB.
+            let Some(column) = column_of(t) else {
+                return plan_err!("GQE supports {name} only of a column, not of {t}");
+            };
+            let t = lower_expr(&Expr::Column(column.clone()), schema, input)?;
+            Ok(div(pmod_shifted(t, period, 0), unit_micros))
         }
         _ if arg_types.iter().any(is_unlowered) || is_unlowered(&result_type) => {
             if VALUE_SCALARS.contains(&name) {
-                lower_children(e, schema)
+                lower_children(e, schema, input)
             } else {
                 plan_err!("GQE does not support the function {name} of a timestamp")
             }
         }
-        _ => lower_children(e, schema),
+        _ => lower_children(e, schema, input),
     }
 }
 
@@ -843,6 +1225,183 @@ fn temporal_part<'a>(
         return plan_err!("GQE supports {name} only with a constant unit");
     };
     Ok((unit.to_ascii_lowercase(), t, tz.is_some()))
+}
+
+/// The lowered column argument `t` of `function`, which must be a column whose values in
+/// `input` are provably within [[`SAFE_MIN_MICROS`], [`SAFE_MAX_MICROS`]] by filters with constant
+/// bounds below it. Without both bounds the lowered Int64 arithmetic could return a value (or
+/// wrap) where DuckDB fails, so the query is rejected.
+fn bounded_column(
+    t: &Expr,
+    schema: &DFSchema,
+    input: Option<&LogicalPlan>,
+    function: &str,
+) -> Result<Expr> {
+    let Some(column) = column_of(t) else {
+        return plan_err!("GQE supports {function} only of a column, not of {t}");
+    };
+    let lower = input.and_then(|input| bound(input, column, true));
+    let upper = input.and_then(|input| bound(input, column, false));
+    if !(lower.is_some_and(|b| b >= SAFE_MIN_MICROS) && upper.is_some_and(|b| b <= SAFE_MAX_MICROS))
+    {
+        return plan_err!(
+            "GQE cannot prove that {function} of {column} stays in range: it needs filters \
+             {column} >= <timestamp> and {column} < <timestamp> below it (within about 292000 \
+             years of 1970), because the Int64 arithmetic would return values where DuckDB fails"
+        );
+    }
+    lower_expr(&Expr::Column(column.clone()), schema, input)
+}
+
+/// A lower (`lower`) or upper bound, in microseconds, of the non-NULL values of column `column`
+/// of `plan`'s output, from filters with constant bounds below it; `None` if there is none.
+fn bound(plan: &LogicalPlan, column: &datafusion::common::Column, lower: bool) -> Option<i64> {
+    let index = plan.schema().index_of_column(column).ok()?;
+    match plan {
+        LogicalPlan::Filter(filter) => {
+            let own = datafusion::logical_expr::utils::split_conjunction(&filter.predicate)
+                .into_iter()
+                .filter_map(|c| conjunct_bound(c, column, lower));
+            let own = if lower { own.max() } else { own.min() };
+            let below = bound(&filter.input, column, lower);
+            match (own, below) {
+                (Some(a), Some(b)) => Some(if lower { a.max(b) } else { a.min(b) }),
+                (a, b) => a.or(b),
+            }
+        }
+        LogicalPlan::TableScan(scan) => {
+            let own = scan.filters.iter().flat_map(|f| {
+                datafusion::logical_expr::utils::split_conjunction(f)
+                    .into_iter()
+                    .filter_map(|c| conjunct_bound(c, column, lower))
+            });
+            if lower { own.max() } else { own.min() }
+        }
+        LogicalPlan::Projection(projection) => {
+            column_of(&projection.expr[index]).and_then(|c| bound(&projection.input, c, lower))
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            let group_count = aggregate.group_expr.len();
+            if index < group_count {
+                return column_of(&aggregate.group_expr[index])
+                    .and_then(|c| bound(&aggregate.input, c, lower));
+            }
+            // min, max and other aggregates that return one of their values are within the
+            // bounds of their argument.
+            match strip_alias(aggregate.aggr_expr.get(index - group_count)?) {
+                Expr::AggregateFunction(AggregateFunction { func, params })
+                    if VALUE_AGGREGATES.contains(&func.name()) && params.args.len() == 1 =>
+                {
+                    column_of(&params.args[0]).and_then(|c| bound(&aggregate.input, c, lower))
+                }
+                _ => None,
+            }
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            let inner = datafusion::common::Column::from(alias.input.schema().qualified_field(index));
+            bound(&alias.input, &inner, lower)
+        }
+        LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(_)) => {
+            let input = plan.inputs()[0];
+            input.schema().index_of_column(column).ok()?;
+            bound(input, column, lower)
+        }
+        LogicalPlan::Join(join) => {
+            let own = if join.left.schema().index_of_column(column).is_ok() {
+                bound(&join.left, column, lower)
+            } else {
+                bound(&join.right, column, lower)
+            };
+            // In an inner join, a key equals its partner key, so it has that key's bounds too.
+            let partner = if join.join_type == datafusion::logical_expr::JoinType::Inner {
+                join.on.iter().find_map(|(l, r)| {
+                    if column_of(l) == Some(column) {
+                        column_of(r).and_then(|c| bound(&join.right, c, lower))
+                    } else if column_of(r) == Some(column) {
+                        column_of(l).and_then(|c| bound(&join.left, c, lower))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            match (own, partner) {
+                (Some(a), Some(b)) => Some(if lower { a.max(b) } else { a.min(b) }),
+                (a, b) => a.or(b),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The bound that the conjunct `c` puts on `column`: lower from `column >= x`, `column > x`,
+/// `column = x`, `column BETWEEN x AND y`, `column IN (x, ...)` (and the mirrored forms), upper
+/// likewise.
+fn conjunct_bound(c: &Expr, column: &datafusion::common::Column, lower: bool) -> Option<i64> {
+    let is_column = |e: &Expr| column_of(e) == Some(column);
+    let tighter = |a: i64, b: i64| if lower { a.max(b) } else { a.min(b) };
+    let looser = |a: i64, b: i64| if lower { a.min(b) } else { a.max(b) };
+    match c {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => {
+            match (conjunct_bound(left, column, lower), conjunct_bound(right, column, lower)) {
+                (Some(a), Some(b)) => Some(tighter(a, b)),
+                (a, b) => a.or(b),
+            }
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
+            Some(looser(conjunct_bound(left, column, lower)?, conjunct_bound(right, column, lower)?))
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let (op, literal) = if is_column(left) {
+                (*op, right)
+            } else if is_column(right) {
+                (op.swap()?, left)
+            } else {
+                return None;
+            };
+            match op {
+                Operator::GtEq | Operator::Gt | Operator::Eq if lower => literal_micros(literal, true),
+                Operator::LtEq | Operator::Lt | Operator::Eq if !lower => {
+                    literal_micros(literal, false)
+                }
+                _ => None,
+            }
+        }
+        Expr::Between(between) if !between.negated && is_column(&between.expr) => {
+            literal_micros(if lower { &between.low } else { &between.high }, lower)
+        }
+        Expr::InList(list) if !list.negated && is_column(&list.expr) => {
+            let values = list
+                .list
+                .iter()
+                .map(|v| literal_micros(v, lower))
+                .collect::<Option<Vec<_>>>()?;
+            if lower { values.into_iter().min() } else { values.into_iter().max() }
+        }
+        _ => None,
+    }
+}
+
+/// The microseconds of a timestamp literal, rounded down (`floor`) or up.
+fn literal_micros(e: &Expr, floor: bool) -> Option<i64> {
+    let Expr::Literal(value, _) = strip_alias(e) else {
+        return None;
+    };
+    match value {
+        ScalarValue::TimestampSecond(Some(v), _) => v.checked_mul(MICROS_PER_SECOND),
+        ScalarValue::TimestampMillisecond(Some(v), _) => v.checked_mul(1000),
+        ScalarValue::TimestampMicrosecond(Some(v), _) => Some(*v),
+        ScalarValue::TimestampNanosecond(Some(v), _) => {
+            let micros = v.div_euclid(1000);
+            Some(if floor || v.rem_euclid(1000) == 0 { micros } else { micros + 1 })
+        }
+        _ => None,
+    }
 }
 
 fn binary(l: Expr, op: Operator, r: Expr) -> Expr {
@@ -882,6 +1441,16 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
     use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+
+    /// DuckDB's result of an oracle case.
+    pub(crate) struct Expected {
+        /// The Arrow type that GQE returns for each column (L2 timestamps as Int64).
+        types: &'static [&'static str],
+        /// Whether the rows are in the order of the query's ORDER BY (otherwise sorted).
+        ordered: bool,
+        /// The rows as '|'-joined values, timestamps as microseconds.
+        rows: &'static [&'static str],
+    }
 
     // VALUES and CASES, generated from DuckDB 1.5.6 by oracle/timestamps_duckdb.py.
     include!("timestamps_oracle.rs");
@@ -926,11 +1495,20 @@ mod tests {
         values: &[Option<i64>],
         sql: &str,
     ) -> datafusion::common::Result<Vec<String>> {
+        Ok(lowered_result(values, sql).await?.1)
+    }
+
+    /// The column types and rows of [`lowered_rows`].
+    async fn lowered_result(
+        values: &[Option<i64>],
+        sql: &str,
+    ) -> datafusion::common::Result<(Vec<String>, Vec<String>)> {
         let planning = planning_context();
-        let plan = crate::validate::gqe_plan(planning.sql(sql).await?)?;
+        let plan = crate::validate::gqe_plan(crate::validate::plan_sql(&planning, sql).await?)?;
         let substrait = to_substrait_plan(&plan, &planning.state())?;
         let data = data_context(values);
         let plan = from_substrait_plan(&data.state(), &substrait).await?;
+        let types = plan.schema().fields().iter().map(|f| f.data_type().to_string()).collect();
         let batches = data.execute_logical_plan(plan).await?.collect().await?;
         let mut rows = vec![];
         for batch in &batches {
@@ -949,7 +1527,7 @@ mod tests {
                 rows.push(values.join("|"));
             }
         }
-        Ok(rows)
+        Ok((types, rows))
     }
 
     /// Every case of the DuckDB 1.5.6 oracle: GQE's lowered plan returns DuckDB's rows (with
@@ -960,12 +1538,23 @@ mod tests {
         runtime.block_on(async {
             let mut failures = vec![];
             for (sql, expected) in CASES {
-                let result = lowered_rows(VALUES, sql).await;
+                let result = lowered_result(VALUES, sql).await;
                 match (expected, result) {
-                    (Some(expected), Ok(mut rows)) => {
-                        rows.sort();
-                        if rows != *expected {
-                            failures.push(format!("{sql}\n  GQE    {rows:?}\n  DuckDB {expected:?}"));
+                    (Some(expected), Ok((types, mut rows))) => {
+                        if !expected.ordered {
+                            rows.sort();
+                        }
+                        if types != expected.types {
+                            failures.push(format!(
+                                "{sql}\n  GQE types    {types:?}\n  DuckDB types {:?}",
+                                expected.types
+                            ));
+                        }
+                        if rows != expected.rows {
+                            failures.push(format!(
+                                "{sql}\n  GQE    {rows:?}\n  DuckDB {:?}",
+                                expected.rows
+                            ));
                         }
                     }
                     (Some(_), Err(error)) => failures.push(format!("{sql}\n  error: {error}")),
@@ -996,7 +1585,7 @@ mod tests {
                     continue;
                 }
                 let planning = planning_context();
-                let plan = crate::validate::gqe_plan(planning.sql(sql).await.unwrap()).unwrap();
+                let plan = crate::validate::gqe_plan(crate::validate::plan_sql(&planning, sql).await.unwrap()).unwrap();
                 let substrait = to_substrait_plan(&plan, &planning.state()).unwrap();
                 for extension in &substrait.extensions {
                     use substrait::proto::extensions::simple_extension_declaration::MappingType;
@@ -1026,6 +1615,38 @@ mod tests {
             let optimized = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
             let lowered = crate::validate::gqe_plan(ctx.sql(sql).await.unwrap()).unwrap();
             assert_eq!(lowered, optimized);
+        });
+    }
+
+    /// A plan over a table with L2 columns that reads none of them keeps its own timestamps: only
+    /// the scan has the Int64 schema that GQE stores.
+    #[test]
+    fn unread_timestamp_columns_lower_only_the_scan() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let planning = planning_context();
+            let sql = "SELECT k, CAST(DATE '2016-01-01' AS TIMESTAMP) AS d FROM t WHERE k < 3";
+            let plan = crate::validate::gqe_plan(crate::validate::plan_sql(&planning, sql).await.unwrap())
+                .unwrap();
+            assert_eq!(
+                plan.schema().field(1).data_type(),
+                &DataType::Timestamp(TimeUnit::Nanosecond, None),
+                "{plan}"
+            );
+            let mut scans = vec![];
+            plan.apply(|node| {
+                if let LogicalPlan::TableScan(scan) = node {
+                    scans.push(scan.source.schema());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert_eq!(scans.len(), 1);
+            assert!(scans[0].fields().iter().all(|f| !is_unlowered(f.data_type())), "{:?}", scans[0]);
+            let (types, mut rows) = lowered_result(VALUES, sql).await.unwrap();
+            rows.sort();
+            assert_eq!(types, ["Int64", "Timestamp(ns)"]);
+            assert_eq!(rows, ["0|2016-01-01T00:00:00", "1|2016-01-01T00:00:00", "2|2016-01-01T00:00:00"]);
         });
     }
 
@@ -1080,20 +1701,33 @@ mod tests {
 
     #[test]
     fn timestamp_strings_are_read_as_duckdb_reads_them() {
-        for text in [
-            "2016-01-01 11:48:31.646325+00:00",
-            "2016-01-01 11:48:31.646325+0000",
-            "2016-01-01 11:48:31+00",
-            "2016-01-01T11:48:31Z",
-            "2016-01-01 11:48:31-05",
-            "2016-01-01 11:48:31.5+05:30",
+        let offset = |text| timestamp_text(text).map(|t| t.offset);
+        for (text, minutes) in [
+            ("2016-01-01 11:48:31.646325+00:00", 0),
+            ("2016-01-01 11:48:31.646325+0000", 0),
+            ("2016-01-01 11:48:31+00", 0),
+            ("2016-01-01T11:48:31Z", 0),
+            ("2016-01-01 11:48:31-05", -300),
+            ("2016-01-01 11:48:31.5+05:30", 330),
+            ("2016-01-01 11:48:31+14:00", 840),
+            ("2016-01-01 11:48:31-1400", -840),
         ] {
-            assert_eq!(timestamp_text_offset(text), Some(true), "{text}");
+            assert_eq!(offset(text), Some(Some(minutes)), "{text}");
         }
-        for text in ["2016-01-01", "2016-01-01 11:48:31", "2016-01-01T11:48:31.000001"] {
-            assert_eq!(timestamp_text_offset(text), Some(false), "{text}");
+        for text in [
+            "2016-01-01",
+            "2016-01-01 11:48:31",
+            "2016-01-01T11:48:31.000001",
+            "1678-01-01",
+            "2261-12-31 23:59:59.999999",
+            "2016-02-29",
+            "2000-02-29 00:00:00",
+        ] {
+            assert_eq!(offset(text), Some(None), "{text}");
         }
-        // DuckDB 1.5.6 rejects each of these (or reads it otherwise).
+        assert_eq!(timestamp_text("2016-01-01 00:00:00.000"), Some(TimestampText { offset: None, midnight: true }));
+        assert_eq!(timestamp_text("2016-01-01 00:00:00.5").map(|t| t.midnight), Some(false));
+        // DuckDB 1.5.6 rejects each of these, or it and DataFusion read it otherwise.
         for text in [
             "2016-01-01 11:48:31.646325 +0000",
             "2016-01-01 11:48:31 +00:00",
@@ -1103,12 +1737,67 @@ mod tests {
             "2016-01-01 11:48+00",
             "2016-01-01 11:48",
             "2016-01-01 11:48:31.1234567",
+            "2016-01-01 11:48:31.",
             "2016-01-01 11:48:31+00:00:00",
+            "2016-01-01 11:48:31+15:00",
+            "2016-01-01 11:48:31+05:60",
             "2016-1-1",
             " 2016-01-01",
             "2016-01-01 ",
+            "2016-01-01 24:00:00",
+            "2016-12-31 23:59:60",
+            "2016-01-01 23:60:00",
+            "2016-02-30",
+            "2015-02-29",
+            "1900-02-29",
+            "2016-13-01",
+            "2016-00-01",
+            "1677-12-31",
+            "2262-01-01",
+            "2500-01-01",
+            "+2016-01-01",
         ] {
-            assert_eq!(timestamp_text_offset(text), None, "{text}");
+            assert_eq!(timestamp_text(text), None, "{text}");
         }
+    }
+
+    /// time_bucket in 128 bits: exact for every Int64, and an error only where the bucket leaves
+    /// Int64 (where DuckDB fails too).
+    #[test]
+    fn bucket_helper_covers_the_int64_range() {
+        let minute = 60 * MICROS_PER_SECOND;
+        assert_eq!(time_bucket_micros(minute, i64::MAX).unwrap(), i64::MAX - (i64::MAX - TIME_BUCKET_ORIGIN_MICROS).rem_euclid(minute));
+        assert!(time_bucket_micros(minute, i64::MIN).is_err());
+        assert_eq!(time_bucket_micros(1, i64::MIN).unwrap(), i64::MIN);
+        assert!(time_bucket_micros(minute, SAFE_MIN_MICROS).unwrap() >= SAFE_MIN_MICROS - minute);
+    }
+
+    /// The bound proof follows filters through projections, aliases and aggregates, and needs
+    /// both bounds.
+    #[test]
+    fn bucket_bounds_come_from_filters() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let range = "ts >= TIMESTAMP '2016-01-01' AND ts < TIMESTAMP '2016-01-02'";
+            for sql in [
+                format!("SELECT time_bucket(INTERVAL '1 hour', ts) FROM t WHERE {range}"),
+                format!("SELECT time_bucket(INTERVAL '1 hour', x) FROM (SELECT ts AS x FROM t WHERE {range}) AS s"),
+                format!("SELECT time_bucket(INTERVAL '1 hour', ts) FROM (SELECT ts FROM t WHERE {range} GROUP BY ts) AS s"),
+                "SELECT date_trunc('hour', ts) FROM t WHERE ts BETWEEN TIMESTAMP '2016-01-01' AND TIMESTAMP '2016-01-02'".to_string(),
+                "SELECT date_trunc('hour', ts) FROM t WHERE ts IN (TIMESTAMP '2016-01-01', TIMESTAMP '2016-01-02')".to_string(),
+                "SELECT date_trunc('hour', a.ts) FROM t AS a JOIN t AS b ON a.k = b.k WHERE a.ts >= TIMESTAMP '2016-01-01' AND a.ts <= TIMESTAMP '2017-01-01'".to_string(),
+            ] {
+                lowered_rows(VALUES, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            for sql in [
+                "SELECT time_bucket(INTERVAL '1 hour', ts) FROM t".to_string(),
+                "SELECT time_bucket(INTERVAL '1 hour', ts) FROM t WHERE ts >= TIMESTAMP '2016-01-01'".to_string(),
+                format!("SELECT time_bucket(INTERVAL '1 hour', ts) FROM t WHERE k = 1 OR ({range})"),
+                "SELECT date_trunc('hour', a.ts) FROM t AS a JOIN t AS b ON a.k = b.k WHERE b.ts >= TIMESTAMP '2016-01-01' AND b.ts <= TIMESTAMP '2017-01-01'".to_string(),
+            ] {
+                let error = lowered_rows(VALUES, &sql).await.unwrap_err().to_string();
+                assert!(error.contains("stays in range"), "{sql}: {error}");
+            }
+        });
     }
 }

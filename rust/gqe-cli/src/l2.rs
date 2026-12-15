@@ -38,6 +38,11 @@ pub const MANIFEST_ENV: &str = "GQEX_LOAD_MANIFEST";
 /// The load manifest's file name in a harness job directory.
 pub const MANIFEST_FILE: &str = "load_manifest.json";
 
+/// Set (to any value) to run the gqe-cli and producer binaries without a load manifest, for
+/// workloads without loader rules (no L2 column). Without it they require one
+/// ([`L2Types::for_run`]).
+pub const NO_MANIFEST_ENV: &str = "GQEX_NO_LOAD_MANIFEST";
+
 /// The time zone of a column whose source is `TIMESTAMP WITH TIME ZONE`: the loader stores its
 /// instant as microseconds since 1970-01-01 UTC.
 pub const UTC: &str = "UTC";
@@ -84,6 +89,20 @@ impl L2Types {
                  that holds {MANIFEST_FILE}"
             ),
         }
+    }
+
+    /// The types for a binary run (gqe-cli, the producer): [`L2Types::require`], unless
+    /// [`NO_MANIFEST_ENV`] is set, which plans every column with its stored type. Without the
+    /// manifest an L2 column is a plain BIGINT, so the binaries fail closed rather than plan it so
+    /// by accident.
+    pub fn for_run() -> Result<Option<Self>> {
+        if std::env::var_os(NO_MANIFEST_ENV).is_some() {
+            if std::env::var_os(MANIFEST_ENV).is_some() {
+                return plan_err!("set either {MANIFEST_ENV} or {NO_MANIFEST_ENV}, not both");
+            }
+            return Ok(None);
+        }
+        Self::require().map(|(_, types)| Some(types))
     }
 
     /// The types of the load manifest at `path`.

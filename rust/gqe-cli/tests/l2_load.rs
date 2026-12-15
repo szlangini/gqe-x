@@ -64,7 +64,8 @@ async fn create_copy_select_with_an_l2_manifest() {
     let result = client::execute(
         &url,
         "SELECT time_bucket('3600 seconds', time) AS hour, count(*) AS n FROM cpu \
-         WHERE time >= '2016-01-01 00:00:00+00:00' GROUP BY hour ORDER BY hour",
+         WHERE time >= '2016-01-01 00:00:00+00:00' AND time < '2017-01-01 00:00:00+00:00' \
+         GROUP BY hour ORDER BY hour",
     )
     .await
     .expect("SELECT");
@@ -81,4 +82,22 @@ async fn create_copy_select_with_an_l2_manifest() {
         }
     }
     assert_eq!(rows, ["1451649600000000|2", "1451653200000000|1"]);
+
+    // The binary's entry point (`gqe-cli`, `run_against`) fails closed: without a manifest (none
+    // in the working directory either) it refuses to run unless the run opts out.
+    client::run_against(&url, "SELECT count(*) FROM cpu", None).await.expect("run with the manifest");
+    // SAFETY: as above, the only test of this binary.
+    unsafe { std::env::remove_var("GQEX_LOAD_MANIFEST") };
+    assert!(!std::path::Path::new("load_manifest.json").exists());
+    let error = client::run_against(&url, "SELECT count(*) FROM cpu", None)
+        .await
+        .err()
+        .expect("a run without the manifest")
+        .to_string();
+    assert!(error.contains("needs the load manifest"), "{error}");
+    unsafe { std::env::set_var("GQEX_NO_LOAD_MANIFEST", "1") };
+    assert!(gqe_cli::l2::L2Types::for_run().unwrap().is_none());
+    client::run_against(&url, "SELECT count(*) FROM cpu", None).await.expect("an opted-out run");
+    unsafe { std::env::set_var("GQEX_LOAD_MANIFEST", &manifest) };
+    assert!(gqe_cli::l2::L2Types::for_run().is_err(), "both variables set");
 }

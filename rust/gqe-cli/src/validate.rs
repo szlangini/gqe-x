@@ -204,6 +204,7 @@ pub fn check_statement_literals(
     enum Rejected {
         Literal(String),
         Zoned(String),
+        Interval(String),
     }
     let found = statements.iter().try_for_each(|statement| {
         visit_expressions(statement, |expr| {
@@ -216,7 +217,14 @@ pub fn check_statement_literals(
                         }
                     }
                 }
-                SqlExpr::Cast { data_type, format, .. } => {
+                SqlExpr::Cast { data_type, format, expr: inner, .. } => {
+                    // A string cast to an interval ('15 hour'::INTERVAL) reads like INTERVAL.
+                    if data_type.to_string().to_ascii_uppercase().starts_with("INTERVAL")
+                        && !sql_string(inner)
+                            .is_some_and(|text| interval_text_micros(text, true).is_some())
+                    {
+                        return ControlFlow::Break(Rejected::Interval(expr.to_string()));
+                    }
                     if is_zoned_sql_type(data_type) {
                         return ControlFlow::Break(Rejected::Zoned(data_type.to_string()));
                     }
@@ -229,6 +237,25 @@ pub fn check_statement_literals(
                 }
                 SqlExpr::AtTimeZone { .. } => {
                     return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
+                }
+                SqlExpr::Interval(interval) => {
+                    if !is_exact_sql_interval(interval) {
+                        return ControlFlow::Break(Rejected::Interval(expr.to_string()));
+                    }
+                }
+                SqlExpr::Function(function)
+                    if function.name.to_string().eq_ignore_ascii_case("time_bucket") =>
+                {
+                    use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+                    if let FunctionArguments::List(list) = &function.args {
+                        if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(width))) = list.args.first() {
+                            if let Some(text) = sql_string(width) {
+                                if interval_text_micros(text, false).is_none() {
+                                    return ControlFlow::Break(Rejected::Interval(width.to_string()));
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -245,7 +272,82 @@ pub fn check_statement_literals(
             "GQE does not support {what}: time zones are not supported, and DataFusion would plan \
              a zoned timestamp as a timestamp without time zone"
         ),
+        ControlFlow::Break(Rejected::Interval(text)) => plan_err!(
+            "GQE does not support the interval {text}: it accepts only INTERVAL '<n> <unit>' and \
+             INTERVAL '<n>' <unit> with an integer n and a unit from microseconds to days (to hours \
+             for a time_bucket width), which DataFusion and DuckDB read alike"
+        ),
         ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// The text of a single-quoted SQL string literal.
+fn sql_string(expr: &datafusion::sql::sqlparser::ast::Expr) -> Option<&str> {
+    use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Value};
+    match expr {
+        SqlExpr::Value(v) => match &v.value {
+            Value::SingleQuotedString(text) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The microseconds of an interval unit name, from microseconds to days (to hours if not
+/// `days`).
+fn interval_unit_micros(unit: &str, days: bool) -> Option<i64> {
+    let micros = match unit.to_ascii_lowercase().as_str() {
+        "microsecond" | "microseconds" => 1,
+        "millisecond" | "milliseconds" => 1_000,
+        "second" | "seconds" => 1_000_000,
+        "minute" | "minutes" => 60_000_000,
+        "hour" | "hours" => 3_600_000_000,
+        "day" | "days" if days => 86_400_000_000,
+        _ => return None,
+    };
+    Some(micros)
+}
+
+/// The microseconds of an interval text `'<n> <unit>'`: digits only (no sign, fraction or
+/// exponent), one space, one unit from microseconds to days (to hours if not `days`). DuckDB
+/// 1.5.6 and DataFusion read other texts differently (`'1.5 hours'`, `'+1 hour'`), or not alike.
+pub fn interval_text_micros(text: &str, days: bool) -> Option<i64> {
+    let (count, unit) = text.split_once(' ')?;
+    if count.is_empty() || !count.bytes().all(|c| c.is_ascii_digit()) || count.len() > 12 {
+        return None;
+    }
+    count.parse::<i64>().ok()?.checked_mul(interval_unit_micros(unit, days)?)
+}
+
+/// Whether a SQL `INTERVAL` is `'<n> <unit>'` ([`interval_text_micros`]) or `'<n>' <unit>` with
+/// digits only, without precisions or a second field.
+fn is_exact_sql_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -> bool {
+    use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Value};
+    // INTERVAL 15 SECOND: an unquoted integer with a unit.
+    let number = match &*interval.value {
+        SqlExpr::Value(v) => match &v.value {
+            Value::Number(n, false) if interval.leading_field.is_some() => Some(n.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(text) = sql_string(&interval.value).or(number) else {
+        return false;
+    };
+    if interval.leading_precision.is_some()
+        || interval.last_field.is_some()
+        || interval.fractional_seconds_precision.is_some()
+    {
+        return false;
+    }
+    match &interval.leading_field {
+        None => interval_text_micros(text, true).is_some(),
+        Some(field) => {
+            !text.is_empty()
+                && text.len() <= 12
+                && text.bytes().all(|c| c.is_ascii_digit())
+                && interval_unit_micros(&field.to_string(), true).is_some()
+        }
     }
 }
 
@@ -409,6 +511,7 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
             check_constant_operand(operand, schema, traced)?;
             check_string_cast_operand(operand, schema)
         })?;
+        check_string_case_and_subquery_comparisons(plan)?;
     }
     Ok(())
 }
@@ -436,6 +539,48 @@ fn check_string_cast_operand(operand: &Expr, schema: &DFSchema) -> Result<()> {
         "GQE does not support comparing {from} with a string: DataFusion would compare \
          CAST({inner} AS {to}) as text, while SQL converts the string to {from}"
     )
+}
+
+/// [`check_string_cast_operand`] for the comparisons that [`for_each_comparison`] does not visit:
+/// the operand and the WHEN values of a simple `CASE x WHEN v`, and both sides of
+/// `x IN (SELECT y ...)` (DataFusion casts the subquery's column `y`).
+fn check_string_case_and_subquery_comparisons(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        let inputs = node.inputs();
+        let schema: &DFSchema = match inputs.as_slice() {
+            [input] => input.schema(),
+            _ => node.schema(),
+        };
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                match e {
+                    Expr::Case(case) => {
+                        if let Some(operand) = &case.expr {
+                            check_string_cast_operand(operand, schema)?;
+                            for (when, _) in &case.when_then_expr {
+                                check_string_cast_operand(when, schema)?;
+                            }
+                        }
+                    }
+                    Expr::InSubquery(in_subquery) => {
+                        check_string_cast_operand(&in_subquery.expr, schema)?;
+                        let mut subquery: &LogicalPlan = &in_subquery.subquery.subquery;
+                        while let LogicalPlan::SubqueryAlias(alias) = subquery {
+                            subquery = &alias.input;
+                        }
+                        if let LogicalPlan::Projection(projection) = subquery {
+                            for item in &projection.expr {
+                                check_string_cast_operand(item, projection.input.schema())?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(())
 }
 
 /// Whether `t` is a string type (possibly dictionary-encoded).

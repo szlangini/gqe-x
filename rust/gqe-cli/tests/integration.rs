@@ -487,17 +487,25 @@ async fn l2_tables_load_with_physical_schemas() {
     ];
     let first = write_l2_parquet(dir.path(), "part0.parquet", &rows[..3]).await;
     let second = write_l2_parquet(dir.path(), "part1.parquet", &rows[3..]).await;
-    for (source, table, offset) in [
-        ("TIMESTAMP WITH TIME ZONE", "cpu", "+00:00"),
-        ("TIMESTAMP", "trades", ""),
-    ] {
-        let manifest = format!(
-            r#"{{"format": "gqe-x/load_manifest/3", "tables": [{{"gqe_name": "{table}", "columns": [
-                {{"name": "time", "duckdb_type": "{source}", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"time\")", "rule": "L2"}},
-                {{"name": "v", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}}]}}]}}"#
-        );
-        let types = gqe_cli::l2::L2Types::from_manifest(&manifest).unwrap();
-        let l2 = Some(&types);
+    // One manifest for every table that the server will hold (it must name each of them).
+    let table_entry = |table: &str, source: &str, time_type: &str| {
+        format!(
+            r#"{{"gqe_name": "{table}", "columns": [
+                {{"name": "time", "duckdb_type": "{source}", "gqe_type": "{time_type}", "export_expr": "epoch_us(\"time\")", "rule": "L2"}},
+                {{"name": "v", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}}]}}"#
+        )
+    };
+    let cases = [("TIMESTAMP WITH TIME ZONE", "cpu", "+00:00"), ("TIMESTAMP", "trades", "")];
+    let mut entries = vec![];
+    for (source, table, _) in cases {
+        entries.push(table_entry(table, source, "BIGINT"));
+        entries.push(table_entry(&format!("{table}_one"), source, "BIGINT"));
+    }
+    let manifest =
+        format!(r#"{{"format": "gqe-x/load_manifest/3", "tables": [{}]}}"#, entries.join(", "));
+    let types = gqe_cli::l2::L2Types::from_manifest(&manifest).unwrap();
+    let l2 = Some(&types);
+    for (_, table, offset) in cases {
         let create = format!("CREATE TABLE {table} (time BIGINT, v INTEGER)");
         client::execute_with_l2(&url, &create, l2).await.expect("CREATE TABLE failed");
         for path in [&first, &second] {
@@ -510,26 +518,57 @@ async fn l2_tables_load_with_physical_schemas() {
         assert_eq!(loaded.schema.field_with_name("time").unwrap().data_type(), &arrow::datatypes::DataType::Int64);
         let query = format!(
             "SELECT time_bucket('3600 seconds', time) AS hour, count(*) AS n FROM {table} \
-             WHERE time >= '2016-01-01 00:00:00{offset}' GROUP BY hour ORDER BY hour"
+             WHERE time >= '2016-01-01 00:00:00{offset}' AND time < '2017-01-01 00:00:00{offset}' \
+             GROUP BY hour ORDER BY hour"
         );
         let result = client::execute_with_l2(&url, &query, l2).await.expect("query failed");
         // The second COPY replaces the first in this test server, so only part1 remains.
         assert_eq!(result_rows(result), ["1451653200000000|1"], "{table}");
         // The same sequence within one request, on a new table.
         let other = format!("{table}_one");
-        let manifest_one = manifest.replace(&format!(r#""gqe_name": "{table}""#), &format!(r#""gqe_name": "{other}""#));
-        let types_one = gqe_cli::l2::L2Types::from_manifest(&manifest_one).unwrap();
         let sql = format!(
             "CREATE TABLE {other} (time BIGINT, v INTEGER); \
              COPY {other} FROM '{first}' (FORMAT 'parquet'); \
              SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n FROM {other} \
+             WHERE time BETWEEN '2016-01-01 00:00:00{offset}' AND '2016-01-02 00:00:00{offset}' \
              GROUP BY hour ORDER BY hour"
         );
-        let result = client::execute_with_l2(&url, &sql, Some(&types_one)).await.expect("one request failed");
+        let result = client::execute_with_l2(&url, &sql, l2).await.expect("one request failed");
         assert_eq!(result_rows(result), ["1451649600000000|3"], "{other}");
-        // A CREATE TABLE whose L2 column is not BIGINT is an error.
-        let error = client::execute_with_l2(&url, &format!("CREATE TABLE {other}_bad (time VARCHAR, v INTEGER)"), Some(&types_one))
-            .await;
-        assert!(error.is_ok(), "a table that the manifest does not name is created unchanged");
+    }
+    // Fail closed: a table that the manifest does not name, or with other columns, is an error
+    // before the server creates it.
+    let error = client::execute_with_l2(&url, "CREATE TABLE extra (time BIGINT, v INTEGER)", l2)
+        .await
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(error.contains("not in the load manifest"), "{error}");
+    let error = client::execute_with_l2(&url, "CREATE TABLE cpu_two (time VARCHAR)", l2)
+        .await
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(error.contains("not in the load manifest"), "{error}");
+    // The query without bounds cannot be lowered (see timestamps::bounded_column).
+    let error = client::execute_with_l2(
+        &url,
+        "SELECT time_bucket(INTERVAL '1 hour', time) AS hour FROM cpu",
+        l2,
+    )
+    .await
+    .err()
+    .expect("an error")
+    .to_string();
+    assert!(error.contains("stays in range"), "{error}");
+    // Without the manifest the server's tables are planned as BIGINT, and a timestamp use of the
+    // column fails loudly instead of treating microseconds as a timestamp.
+    for sql in [
+        "SELECT count(*) FROM trades WHERE time >= TIMESTAMP '2016-01-01 00:00:00'",
+        "SELECT count(*) FROM trades WHERE CAST(time AS TIMESTAMP) >= TIMESTAMP '2016-01-01 00:00:00'",
+        "SELECT time_bucket(INTERVAL '1 hour', time) FROM trades",
+        "SELECT extract(hour FROM time) FROM trades",
+    ] {
+        assert!(client::execute_with_l2(&url, sql, None).await.is_err(), "{sql}");
     }
 }

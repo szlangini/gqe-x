@@ -165,7 +165,8 @@ async fn main() -> Result<()> {
     // The load manifest, if found (GQEX_LOAD_MANIFEST, or load_manifest.json in the working
     // directory). Without one, L2 columns are plain BIGINT, and the planner rejects any timestamp
     // operation on them.
-    let l2_types = gqe_cli::l2::L2Types::discover()?.map(|(_, types)| types);
+    // Fails closed: the run's load manifest is required unless GQEX_NO_LOAD_MANIFEST is set.
+    let l2_types = gqe_cli::l2::L2Types::for_run()?;
     let ctx = create_context(query_config.tables, l2_types.as_ref()).await?;
     let path = query_config.output;
     let sql = query_config.sql;
@@ -248,7 +249,8 @@ mod tests {
             vec![TableConfig { name: name.to_string(), file_or_directory: parquet.clone() }]
         };
         let sql = "SELECT time_bucket('3600 seconds', time) AS h, count(*) FROM cpu \
-                   WHERE time >= '2016-01-01 00:00:00+00:00' GROUP BY h";
+                   WHERE time >= '2016-01-01 00:00:00+00:00' AND time < '2017-01-01 00:00:00+00:00' \
+                   GROUP BY h";
         let ctx = create_context(config("cpu"), Some(&types)).await.unwrap();
         gqe_cli::validate::sql_to_substrait_bytes(&ctx, sql).await.unwrap();
         // Without the manifest, time is a BIGINT: time_bucket and the string comparison fail.
