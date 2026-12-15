@@ -29,6 +29,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/error.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
@@ -451,9 +452,11 @@ TEST_F(QepMergeSortTaskTest, UsesExplicitStreamAndMemoryResourceForOutputAllocat
 
 namespace {
 
-std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>>& recorded_events()
+using evidence_events = std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>>;
+
+evidence_events& recorded_events()
 {
-  static std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>> events;
+  static evidence_events events;
   return events;
 }
 
@@ -465,11 +468,39 @@ void record_event(gqe::utility::detail::evidence_event event, std::string_view m
   }
 }
 
-std::size_t count_events(gqe::utility::detail::evidence_event event, std::string_view text)
+/** @brief Installs the recording sink for its lifetime and removes it on any exit. */
+class scoped_evidence_sink {
+ public:
+  scoped_evidence_sink()
+  {
+    recorded_events().clear();
+    gqe::utility::detail::set_evidence_sink(&record_event);
+  }
+  ~scoped_evidence_sink() { gqe::utility::detail::set_evidence_sink(nullptr); }
+  scoped_evidence_sink(scoped_evidence_sink const&)            = delete;
+  scoped_evidence_sink& operator=(scoped_evidence_sink const&) = delete;
+};
+
+/** @brief The events of one `finalize` call of `task` over `chunks` under task label `label`. */
+std::pair<gqe::qep::state_container, evidence_events> finalize_with_events(
+  gqe::qep::merge_sort_task const& task,
+  std::vector<gqe::qep::state_container>& chunks,
+  gqe::context_reference ctx_ref,
+  std::string_view label)
 {
-  return static_cast<std::size_t>(std::ranges::count_if(recorded_events(), [&](auto const& e) {
-    return e.first == event && e.second.find(text) != std::string::npos;
-  }));
+  auto const stream = gqe::query_stream::default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto accumulator  = task.initialize(ctx_ref, stream, mr);
+  for (auto& chunk : chunks) {
+    task.next(chunk, accumulator, ctx_ref, stream, mr);
+  }
+  gqe::qep::state_container result;
+  {
+    scoped_evidence_sink const sink;
+    gqe::utility::evidence_task_call const call{label, "finalize", "gqe::qep::merge_sort_task"};
+    result = task.finalize(std::move(accumulator), ctx_ref, stream, mr);
+  }
+  return {std::move(result), std::exchange(recorded_events(), {})};
 }
 
 }  // namespace
@@ -478,7 +509,9 @@ std::size_t count_events(gqe::utility::detail::evidence_event event, std::string
 // input has rows (merge.cu: "If there is only one non-empty table_view, return its copy"), so a
 // finalize with one non-empty and several empty chunks is marked `merge:single_chunk` with a d2d
 // `copy` site, not a `merge` range (Trading O_T: 1 non-empty + 6 empty chunks, only DtoD copies).
-// Two non-empty chunks still open a `merge` range.
+// Two non-empty chunks still open a `merge` range. The whole event sequence is checked: one task
+// range, a two-site inventory, the outcome, and a copy of exactly the lone chunk's 2 x 2 INT64
+// values (32 bytes, no validity, offsets or chars), each site once, with no lost record.
 TEST_F(QepMergeSortTaskTest, OneNonEmptyChunkIsMarkedACopy)
 {
   namespace evidence = gqe::utility;
@@ -486,27 +519,20 @@ TEST_F(QepMergeSortTaskTest, OneNonEmptyChunkIsMarkedACopy)
   auto const i64     = cudf::data_type{cudf::type_id::INT64};
   gqe::qep::merge_sort_task task{
     {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, {i64, i64}};
-  for (bool const lone : {true, false}) {
-    SCOPED_TRACE(lone);
+  std::string const task_range = "gqe_task:r5.sort#f:finalize:gqe::qep::merge_sort_task";
+  // The lone non-empty chunk in each position, alone, and next to a second non-empty chunk.
+  for (std::size_t const lone_at : {0u, 1u, 3u, 4u}) {
+    bool const lone = lone_at < 4;
+    SCOPED_TRACE(lone_at);
     std::vector<gqe::qep::state_container> chunks;
-    chunks.push_back(make_two_column_table({}, {}));
-    chunks.push_back(make_two_column_table({3, 1}, {30, 10}));
-    chunks.push_back(make_two_column_table({}, {}));
-    chunks.push_back(lone ? make_two_column_table({}, {}) : make_two_column_table({2}, {20}));
-    auto const stream = gqe::query_stream::default_stream();
-    auto const mr     = cudf::get_current_device_resource_ref();
-    auto accumulator  = task.initialize(ctx_ref, stream, mr);
-    for (auto& chunk : chunks) {
-      task.next(chunk, accumulator, ctx_ref, stream, mr);
+    for (std::size_t index = 0; index < 4; ++index) {
+      chunks.push_back(index == (lone ? lone_at : std::size_t{1}) ? make_two_column_table({3, 1}, {30, 10})
+                                                     : make_two_column_table({}, {}));
     }
-    recorded_events().clear();
-    evidence::detail::set_evidence_sink(&record_event);
-    gqe::qep::state_container result;
-    {
-      evidence::evidence_task_call const call{"r5.sort#f", "finalize", "gqe::qep::merge_sort_task"};
-      result = task.finalize(std::move(accumulator), ctx_ref, stream, mr);
-    }
-    evidence::detail::set_evidence_sink(nullptr);
+    if (!lone) { chunks[3] = make_two_column_table({2}, {20}); }
+    auto const before     = evidence::evidence_counter_snapshot();
+    auto [result, events] = finalize_with_events(task, chunks, ctx_ref, "r5.sort#f");
+    auto const after      = evidence::evidence_counter_snapshot();
 
     auto const table = gqe::qep::to_table_view(result);
     ASSERT_TRUE(table.has_value());
@@ -518,18 +544,50 @@ TEST_F(QepMergeSortTaskTest, OneNonEmptyChunkIsMarkedACopy)
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(1), int64_column_wrapper({10, 20, 30}));
     }
     if (!evidence::evidence_enabled()) {
-      EXPECT_TRUE(recorded_events().empty());
+      EXPECT_TRUE(events.empty());
       continue;
     }
-    EXPECT_EQ(count_events(event_kind::mark, ":merge:single_chunk"), lone ? 1u : 0u);
-    // The op range is `gqe_op:<label>:<site>:merge`; the task range names `merge_sort_task`.
-    EXPECT_EQ(std::ranges::count_if(recorded_events(),
-                                    [](auto const& e) {
-                                      return e.first == event_kind::range_open &&
-                                             e.second.starts_with("gqe_op:") &&
-                                             e.second.ends_with(":merge");
-                                    }),
-              lone ? 0 : 1);
-    EXPECT_EQ(count_events(event_kind::range_open, ":copy:"), lone ? 1u : 0u);
+    EXPECT_EQ(after.lost, before.lost);
+    evidence_events const expected =
+      lone ? evidence_events{{event_kind::range_open, task_range},
+                             {event_kind::mark, "gqe_evidence:op_inventory:r5.sort#f:2"},
+                             {event_kind::mark,
+                              "gqe_evidence:op_outcome:r5.sort#f:0:merge:single_chunk"},
+                             {event_kind::range_open,
+                              "gqe_op:r5.sort#f:1:copy:dir=d2d:bytes=32:part=values"},
+                             {event_kind::range_close, ""},
+                             {event_kind::range_close, ""}}
+           : evidence_events{{event_kind::range_open, task_range},
+                             {event_kind::mark, "gqe_evidence:op_inventory:r5.sort#f:1"},
+                             {event_kind::range_open, "gqe_op:r5.sort#f:0:merge"},
+                             {event_kind::range_close, ""},
+                             {event_kind::range_close, ""}};
+    EXPECT_EQ(events, expected);
+  }
+}
+
+// Codex mark-merge r1: the evidence copy path must not skip cuDF's merge validation. Repeated key
+// columns {0, 0} over a one-column table pass construction, but `cudf::merge` rejects them ("Too
+// many values in key_cols") even when only one input has rows, so finalize fails with and without
+// `GQE_EVIDENCE` (ctest runs both), and an empty or two-chunk input fails the same way.
+TEST_F(QepMergeSortTaskTest, CopyShortcutKeepsMergeValidation)
+{
+  auto const i64 = cudf::data_type{cudf::type_id::INT64};
+  gqe::qep::merge_sort_task task{{0, 0},
+                                 {cudf::order::ASCENDING, cudf::order::ASCENDING},
+                                 {cudf::null_order::AFTER, cudf::null_order::AFTER},
+                                 {i64}};
+  auto one_column = [](std::initializer_list<int64_t> values) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(int64_column_wrapper(values).release());
+    return make_owned_table(std::move(columns));
+  };
+  for (int const shape : {0, 1, 2}) {
+    SCOPED_TRACE(shape);
+    std::vector<gqe::qep::state_container> chunks;
+    chunks.push_back(one_column({2, 1}));
+    if (shape >= 1) { chunks.push_back(one_column({})); }
+    if (shape == 2) { chunks.push_back(one_column({0})); }
+    EXPECT_THROW(finalize_with_events(task, chunks, ctx_ref, "r6.sort#f"), cudf::logic_error);
   }
 }
