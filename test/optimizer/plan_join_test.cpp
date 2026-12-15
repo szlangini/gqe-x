@@ -23,8 +23,10 @@
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
+#include <gqe/logical/filter.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/read.hpp>
+#include <gqe/logical/set.hpp>
 #include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/optimizer/statistics.hpp>
@@ -43,6 +45,8 @@
 
 #include <cudf/types.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -330,18 +334,38 @@ class PlanJoinStringKeyTest : public gqe::test::BaseFixture {
     bool small_left                     = true,
     gqe::execution_backend_type backend = gqe::execution_backend_type::qep_task_graph)
   {
-    auto read = [](std::string table) {
-      return std::make_shared<gqe::logical::read_relation>(
-        std::vector<std::shared_ptr<gqe::logical::relation>>{},
-        std::vector<std::string>{"k", "n"},
-        std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
-                                     cudf::data_type(cudf::type_id::INT64)},
-        std::move(table),
-        nullptr);
-    };
+    return plan_over(read(small_left ? "small_table" : "large_table"),
+                     read(small_left ? "large_table" : "small_table"),
+                     std::move(condition),
+                     join_type,
+                     std::move(projection),
+                     backend);
+  }
+
+  /** @brief A read of `table(k STRING, n INT64)`. */
+  static std::shared_ptr<gqe::logical::relation> read(std::string table)
+  {
+    return std::make_shared<gqe::logical::read_relation>(
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<std::string>{"k", "n"},
+      std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
+                                   cudf::data_type(cudf::type_id::INT64)},
+      std::move(table),
+      nullptr);
+  }
+
+  /** @brief Plan `left <join_type> right ON condition` for `backend`. */
+  std::shared_ptr<gqe::physical::relation> plan_over(
+    std::shared_ptr<gqe::logical::relation> left,
+    std::shared_ptr<gqe::logical::relation> right,
+    std::unique_ptr<gqe::expression> condition,
+    gqe::join_type_type join_type,
+    std::vector<cudf::size_type> projection,
+    gqe::execution_backend_type backend = gqe::execution_backend_type::qep_task_graph)
+  {
     auto join = std::make_shared<gqe::logical::join_relation>(
-      read(small_left ? "small_table" : "large_table"),
-      read(small_left ? "large_table" : "small_table"),
+      std::move(left),
+      std::move(right),
       std::vector<std::shared_ptr<gqe::logical::relation>>{},
       std::move(condition),
       join_type,
@@ -854,4 +878,187 @@ TEST_F(PlanJoinStringKeyTest, SplitJoinsCheckTheOriginalProjection)
         << error.what();
     }
   }
+}
+
+namespace {
+
+/**
+ * @brief A logical read of `small_table(k STRING, n INT64)` that counts its type lookups and fails
+ * fast past `limit`: every logical schema derivation of a plan above it ends here, so the count
+ * bounds the planner's logical schema work, and an exponential traversal throws instead of hanging.
+ */
+class counting_logical_read final : public gqe::logical::read_relation {
+ public:
+  explicit counting_logical_read(std::size_t limit)
+    : gqe::logical::read_relation(
+        {},
+        {"k", "n"},
+        {cudf::data_type(cudf::type_id::STRING), cudf::data_type(cudf::type_id::INT64)},
+        "small_table",
+        nullptr),
+      _limit(limit)
+  {
+  }
+
+  [[nodiscard]] std::vector<cudf::data_type> data_types() const override
+  {
+    if (++_lookups > _limit) {
+      throw std::runtime_error("counting_logical_read: type lookups exceed the linear bound");
+    }
+    return gqe::logical::read_relation::data_types();
+  }
+
+  [[nodiscard]] std::size_t lookups() const noexcept { return _lookups; }
+
+ private:
+  std::size_t _limit;
+  mutable std::size_t _lookups = 0;
+};
+
+/** @brief The height of `value`'s expression tree (a leaf has height 1). */
+std::size_t expression_height(gqe::expression const& value)
+{
+  std::size_t height = 0;
+  for (auto const* child : value.children()) {
+    height = std::max(height, expression_height(*child));
+  }
+  return height + 1;
+}
+
+/** @brief The number of leaves of the AND tree at the top of `value`. */
+std::size_t conjunct_count(gqe::expression const& value)
+{
+  if (auto const* conjunction = dynamic_cast<gqe::logical_and_expression const*>(&value)) {
+    std::size_t count = 0;
+    for (auto const* child : conjunction->children()) {
+      count += conjunct_count(*child);
+    }
+    return count;
+  }
+  return 1;
+}
+
+}  // namespace
+
+/**
+ * Codex F8a r4: the planner derives no logical schema of a join input unless the join is split,
+ * and a split reads the physical inputs' types, which are linear in a shared UNION ALL chain. With
+ * U0 a read and Ui = UNION ALL(Ui-1, Ui-1), a logical schema lookup visits 2^i leaves; the
+ * counting leaf throws past a linear bound instead. Checked for an unsplit QEP join, a split QEP
+ * join and the same join on legacy_task_graph.
+ */
+TEST_F(PlanJoinStringKeyTest, SharedUnionInputsKeepSchemaLookupsLinear)
+{
+  constexpr std::size_t depth = 40;
+  constexpr std::size_t bound = 10 * depth;
+  struct join_case {
+    bool split;
+    gqe::execution_backend_type backend;
+  };
+  for (auto const& [split, backend] :
+       {join_case{false, gqe::execution_backend_type::qep_task_graph},
+        join_case{true, gqe::execution_backend_type::qep_task_graph},
+        join_case{true, gqe::execution_backend_type::legacy_task_graph}}) {
+    auto leaf = std::make_shared<counting_logical_read>(bound);
+    std::vector<std::shared_ptr<gqe::logical::relation>> levels{leaf};
+    for (std::size_t level = 1; level <= depth; ++level) {
+      levels.push_back(std::make_shared<gqe::logical::set_relation>(
+        levels.back(), levels.back(), gqe::logical::set_relation::set_union_all));
+    }
+    std::unique_ptr<gqe::expression> condition =
+      split ? std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal())
+            : equality_condition();
+    std::shared_ptr<gqe::physical::relation> root;
+    ASSERT_NO_THROW(root = plan_over(levels.back(),
+                                     read("large_table"),
+                                     std::move(condition),
+                                     gqe::join_type_type::inner,
+                                     {0, 2},
+                                     backend))
+      << "split=" << split << " backend=" << gqe::to_string(backend);
+    EXPECT_LE(leaf->lookups(), bound);
+    bool const is_split =
+      std::dynamic_pointer_cast<gqe::physical::filter_relation>(root) != nullptr;
+    EXPECT_EQ(is_split, split && backend == gqe::execution_backend_type::qep_task_graph)
+      << root->to_string();
+    EXPECT_EQ(root->output_data_types(),
+              (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
+                                            cudf::data_type(cudf::type_id::STRING)}));
+  }
+}
+
+/**
+ * Codex F8a r4: a join input whose own projection is out of range (a filter over two columns with
+ * projection {0, 2}). The base builder planned such joins without reading the input's schema and
+ * QEP lowering rejected the filter (physical/filter.cpp). An unsplit QEP join and a legacy join
+ * still plan as on the base, and QEP lowering still rejects the unsplit join; a split join reads
+ * the inputs' checked physical types and is rejected while it is planned. No unchecked logical
+ * schema lookup runs.
+ */
+TEST_F(PlanJoinStringKeyTest, InvalidInputProjectionsAreRejected)
+{
+  auto const bad_filter = [] {
+    return std::make_shared<gqe::logical::filter_relation>(
+      read("small_table"),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::make_unique<gqe::literal_expression<bool>>(true),
+      std::vector<cudf::size_type>{0, 2});
+  };
+  auto const split_condition = [&] {
+    return std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal());
+  };
+  try {
+    std::ignore = plan_over(
+      bad_filter(), read("large_table"), split_condition(), gqe::join_type_type::inner, {0, 2});
+    ADD_FAILURE() << "a split join over an invalid input projection was planned";
+  } catch (std::exception const& error) {
+    EXPECT_NE(std::string_view{error.what()}.find("input data types is missing for column index 2"),
+              std::string_view::npos)
+      << error.what();
+  }
+
+  unread_table_provider const provider;
+  std::shared_ptr<gqe::physical::relation> unsplit;
+  ASSERT_NO_THROW(
+    unsplit = plan_over(
+      bad_filter(), read("large_table"), equality_condition(), gqe::join_type_type::inner, {0, 2}));
+  auto const identified = gqe::physical::make_identified_plan(unsplit);
+  EXPECT_ANY_THROW(std::ignore =
+                     gqe::qep::physical_qep_transformation(identified, &provider, params));
+
+  EXPECT_NO_THROW(std::ignore = plan_over(bad_filter(),
+                                          read("large_table"),
+                                          split_condition(),
+                                          gqe::join_type_type::inner,
+                                          {0, 2},
+                                          gqe::execution_backend_type::legacy_task_graph));
+}
+
+/**
+ * Codex F8a r4: the moved conjuncts are rebuilt as a balanced AND tree, so a long residual does not
+ * become a deep expression (512 moved conjuncts as a left-deep chain would need more than 1,000
+ * nested protobuf messages, and every recursive clone and evaluation would follow the chain). The
+ * input here is the left-deep chain the parser produces.
+ */
+TEST_F(PlanJoinStringKeyTest, MovedConjunctionsAreBalanced)
+{
+  constexpr std::size_t moved                = 512;
+  std::shared_ptr<gqe::expression> condition = equal(1, 3);
+  for (std::size_t i = 0; i < moved; ++i) {
+    condition =
+      std::make_shared<gqe::logical_and_expression>(std::move(condition), substr_not_equal());
+  }
+  auto const root   = plan(condition->clone(), gqe::join_type_type::inner, {0, 2});
+  auto const filter = std::dynamic_pointer_cast<gqe::physical::filter_relation>(root);
+  ASSERT_NE(filter, nullptr);
+  auto const* moved_condition = filter->condition_unsafe();
+  ASSERT_NE(moved_condition, nullptr);
+  EXPECT_EQ(conjunct_count(*moved_condition), moved);
+  // ceil(log2(512)) = 9 AND levels above the three levels of `substr_not_equal()`.
+  EXPECT_EQ(expression_height(*moved_condition), 9U + expression_height(*substr_not_equal()));
+  auto const children = filter->children_unsafe();
+  ASSERT_EQ(children.size(), 1U);
+  auto const* join = dynamic_cast<gqe::physical::broadcast_join_relation const*>(children[0]);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->condition()->to_string(), equal(1, 3)->to_string());
 }

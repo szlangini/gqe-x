@@ -910,7 +910,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
   auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
   auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
   ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
-  constexpr std::array<exact_case, 6> cases{{
+  constexpr std::array<exact_case, 7> cases{{
     // left_integer_cast_residual: LEFT join, INTEGER casts in the residual
     {"SELECT a.n_nationkey AS k, b.n_nationkey AS m FROM nation AS a LEFT JOIN nation AS b ON "
      "a.n_regionkey = b.n_regionkey AND CAST(a.n_nationkey AS INTEGER) > CAST(b.n_nationkey AS "
@@ -1014,6 +1014,19 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
      "+---+----+\n"
      "| 8 | 50 |\n"
      "+---+----+\n"},
+    // typed_case_identity_casts_non_ast (Codex F8a r4): INTEGER casts of the INTEGER column p_size
+    // in both branches of a CASE, in an OR with a REAL comparison that moves after the join; the
+    // casts are exact, so the split join runs (DuckDB 1.5.6: 89052 / 79464437)
+    {"SELECT count(*) AS c, sum(a.p_partkey) AS s FROM part a JOIN part b ON a.p_brand = "
+     "b.p_brand AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CASE WHEN a.p_partkey "
+     "< b.p_partkey THEN CAST(a.p_size AS INTEGER) ELSE CAST(b.p_size AS INTEGER) END <= 10 OR "
+     "CAST(a.p_retailprice AS REAL) < CAST(b.p_retailprice AS REAL))",
+     "Results (1 rows):\n"
+     "+-------+----------+\n"
+     "| c     | s        |\n"
+     "+-------+----------+\n"
+     "| 89052 | 79464437 |\n"
+     "+-------+----------+\n"},
   }};
   expect_exact_results(cases);
 }
@@ -1028,7 +1041,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
 TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::string_view, 2> refused{
+  constexpr std::array<std::string_view, 3> refused{
     // mixed_cast_or_eq_real
     "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
@@ -1039,6 +1052,13 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
     "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
     "INTEGER) OR CAST(a.n_nationkey AS REAL)<CAST(b.n_nationkey AS REAL))",
+    // typed_case_smallint_real (Codex F8a r4): a CASE over the INTEGER column p_size directly
+    // beneath a SMALLINT cast; the CASE is typed INTEGER, so the cast narrows (DuckDB 1.5.6:
+    // 138307 / 141129707)
+    "SELECT count(*) AS c, sum(a.p_partkey) AS s FROM part a JOIN part b ON a.p_brand = b.p_brand "
+    "AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CAST(CASE WHEN a.p_partkey < "
+    "b.p_partkey THEN a.p_size ELSE b.p_size END AS SMALLINT) <= CAST(b.p_size AS SMALLINT) OR "
+    "CAST(a.p_retailprice AS REAL) < CAST(b.p_retailprice AS REAL))",
   };
   for (auto const sql : refused) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
@@ -1050,7 +1070,7 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
       << sql << "\nOutput:\n"
       << output;
   }
-  constexpr std::array<exact_case, 2> controls{{
+  constexpr std::array<exact_case, 3> controls{{
     // mixed_cast_or_eq_double
     {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
      "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
@@ -1073,6 +1093,18 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
      "+----+-----+\n"
      "| 46 | 326 |\n"
      "+----+-----+\n"},
+    // typed_case_smallint_double: with DOUBLE the OR has no widened cast and stays in the AST of
+    // the split join, which computes the SMALLINT cast in BIGINT (p_size is 1 to 50)
+    {"SELECT count(*) AS c, sum(a.p_partkey) AS s FROM part a JOIN part b ON a.p_brand = "
+     "b.p_brand AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CAST(CASE WHEN "
+     "a.p_partkey < b.p_partkey THEN a.p_size ELSE b.p_size END AS SMALLINT) <= CAST(b.p_size AS "
+     "SMALLINT) OR CAST(a.p_retailprice AS DOUBLE) < CAST(b.p_retailprice AS DOUBLE))",
+     "Results (1 rows):\n"
+     "+--------+-----------+\n"
+     "| c      | s         |\n"
+     "+--------+-----------+\n"
+     "| 138307 | 141129707 |\n"
+     "+--------+-----------+\n"},
   }};
   ASSERT_NO_FATAL_FAILURE(expect_exact_results(controls));
 
