@@ -1000,6 +1000,85 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
   expect_exact_results(cases);
 }
 
+// Codex F8a r1: an OR that mixes a narrowing integer cast with a cast the join AST widens. The
+// AST computes the TRY_CAST in INT64 without wrapping; the regular evaluator wraps it. With a
+// substring key (a non-AST residual) QEP would have to move the OR into a filter after the join, so
+// it refuses the join; DuckDB 1.5.6 returns (4, 52) for equal substrings and (46, 326) for unequal
+// ones, the filter would give (12, 221) and (69, 814). With DOUBLE instead of REAL the OR stays in
+// the join and QEP returns DuckDB's results. legacy_task_graph is unchanged: it keeps the substring
+// key and returns (4, 52).
+TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  constexpr std::array<std::string_view, 2> refused{
+    // mixed_cast_or_eq_real
+    "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+    "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
+    "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+    "INTEGER) OR CAST(a.n_nationkey AS REAL)<CAST(b.n_nationkey AS REAL))",
+    // mixed_cast_or_ne_real
+    "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+    "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+    "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+    "INTEGER) OR CAST(a.n_nationkey AS REAL)<CAST(b.n_nationkey AS REAL))",
+  };
+  for (auto const sql : refused) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("GQE does not support an inner join residual that needs a filter after "
+                          "the join and contains a cast to an integer type narrower than BIGINT"),
+              std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+  constexpr std::array<exact_case, 2> controls{{
+    // mixed_cast_or_eq_double
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
+     "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+     "INTEGER) OR CAST(a.n_nationkey AS DOUBLE)<CAST(b.n_nationkey AS DOUBLE))",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| c | s  |\n"
+     "+---+----+\n"
+     "| 4 | 52 |\n"
+     "+---+----+\n"},
+    // mixed_cast_or_ne_double
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+     "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+     "INTEGER) OR CAST(a.n_nationkey AS DOUBLE)<CAST(b.n_nationkey AS DOUBLE))",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 46 | 326 |\n"
+     "+----+-----+\n"},
+  }};
+  expect_exact_results(controls);
+
+  auto const legacy_backend = gqe::to_string(gqe::execution_backend_type::legacy_task_graph);
+  auto [legacy_exit_code, legacy_output] = set_execution_backend(legacy_backend);
+  ASSERT_EQ(legacy_exit_code, 0) << "SET execution_backend failed. Output:\n" << legacy_output;
+  constexpr std::array<exact_case, 1> legacy{{
+    // mixed_cast_or_eq_real
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
+     "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+     "INTEGER) OR CAST(a.n_nationkey AS REAL)<CAST(b.n_nationkey AS REAL))",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| c | s  |\n"
+     "+---+----+\n"
+     "| 4 | 52 |\n"
+     "+---+----+\n"},
+  }};
+  expect_exact_results(legacy);
+}
+
 /**
  * @brief Inner equi-joins whose residual the cuDF join AST cannot evaluate (SUBSTR, IN lists, CASE)
  * filter the residual after the join (F8). Before F8 QEP lowering rejected them ("mixed join

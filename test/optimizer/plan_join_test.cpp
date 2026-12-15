@@ -317,12 +317,14 @@ class PlanJoinStringKeyTest : public gqe::test::BaseFixture {
 
   /**
    * @brief Plan `small_table <join_type> large_table ON condition` (or `large_table <join_type>
-   * small_table` if `small_left` is false) for the QEP backend.
+   * small_table` if `small_left` is false) for the QEP backend unless `backend` says otherwise.
    */
-  std::shared_ptr<gqe::physical::relation> plan(std::unique_ptr<gqe::expression> condition,
-                                                gqe::join_type_type join_type,
-                                                std::vector<cudf::size_type> projection,
-                                                bool small_left = true)
+  std::shared_ptr<gqe::physical::relation> plan(
+    std::unique_ptr<gqe::expression> condition,
+    gqe::join_type_type join_type,
+    std::vector<cudf::size_type> projection,
+    bool small_left                     = true,
+    gqe::execution_backend_type backend = gqe::execution_backend_type::qep_task_graph)
   {
     auto read = [](std::string table) {
       return std::make_shared<gqe::logical::read_relation>(
@@ -340,7 +342,7 @@ class PlanJoinStringKeyTest : public gqe::test::BaseFixture {
       std::move(condition),
       join_type,
       std::move(projection));
-    params.execution_backend = gqe::execution_backend_type::qep_task_graph;
+    params.execution_backend = backend;
     gqe::physical_plan_builder builder(catalog.get(), &params);
     return builder.build(join.get());
   }
@@ -598,4 +600,82 @@ TEST_F(PlanJoinStringKeyTest, CountOnlyJoinsAreNotSplit)
               std::string::npos)
       << error.what();
   }
+}
+
+/**
+ * Codex F8a r1: legacy_task_graph evaluates computed equality operands as join keys, so its plan
+ * stays as on 12ccf29: `a.n = b.n AND SUBSTR(a.k) = SUBSTR(b.k) AND a.n <= b.n` keeps the substring
+ * equality in the join (for 70,000 rows with one `n` and unique substrings, dropping it would grow
+ * the join from 70,000 to 2,450,035,000 rows). QEP splits it into a filter after the join.
+ */
+TEST_F(PlanJoinStringKeyTest, LegacyJoinsKeepComputedKeys)
+{
+  auto const condition = [] {
+    return std::make_unique<gqe::logical_and_expression>(
+      std::make_shared<gqe::logical_and_expression>(
+        equal(1, 3),
+        std::make_shared<gqe::equal_expression>(
+          std::make_shared<gqe::substr_expression>(
+            std::make_shared<gqe::column_reference_expression>(0), 0, 1),
+          std::make_shared<gqe::substr_expression>(
+            std::make_shared<gqe::column_reference_expression>(2), 0, 1))),
+      std::make_shared<gqe::less_equal_expression>(
+        std::make_shared<gqe::column_reference_expression>(1),
+        std::make_shared<gqe::column_reference_expression>(3)));
+  };
+  auto const legacy = plan(condition(),
+                           gqe::join_type_type::inner,
+                           {0, 2},
+                           true,
+                           gqe::execution_backend_type::legacy_task_graph);
+  auto const join   = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(legacy);
+  ASSERT_NE(join, nullptr) << legacy->to_string();
+  EXPECT_EQ(join->condition()->to_string(), condition()->to_string());
+  EXPECT_EQ(join->projection_indices(), (std::vector<cudf::size_type>{0, 2}));
+  auto const qep    = plan(condition(), gqe::join_type_type::inner, {0, 2});
+  auto const filter = std::dynamic_pointer_cast<gqe::physical::filter_relation>(qep);
+  ASSERT_NE(filter, nullptr) << qep->to_string();
+  EXPECT_NE(filter->condition_unsafe()->to_string().find("substr"), std::string::npos);
+}
+
+/**
+ * Codex F8a r1: a conjunct that must move into the filter after the join (a cast the join AST
+ * widens, here in an OR) and also contains a cast to an integer type narrower than BIGINT is
+ * refused on QEP: the AST computes that cast in INT64, the regular evaluator wraps it (DuckDB
+ * (4, 52), the filter (12, 221) on nation). The same OR with a DOUBLE cast stays in the join, and
+ * legacy_task_graph plans the REAL case unchanged.
+ */
+TEST_F(PlanJoinStringKeyTest, MixedCastConjunctsAreRefusedAfterTheJoin)
+{
+  auto const condition = [](cudf::type_id type) {
+    auto const narrowing = std::make_shared<gqe::less_equal_expression>(
+      std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                             cudf::data_type{cudf::type_id::INT32}),
+      std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(3),
+                                             cudf::data_type{cudf::type_id::INT32}));
+    return std::make_unique<gqe::logical_and_expression>(
+      std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+      std::make_shared<gqe::logical_or_expression>(narrowing, cast_greater(1, 3, type)));
+  };
+  try {
+    std::ignore = plan(condition(cudf::type_id::FLOAT32), gqe::join_type_type::inner, {0, 2});
+    ADD_FAILURE() << "a mixed-cast conjunct was moved after the join";
+  } catch (std::invalid_argument const& error) {
+    EXPECT_NE(std::string_view{error.what()}.find(
+                "GQE does not support an inner join residual that needs a filter after the join "
+                "and contains a cast to an integer type narrower than BIGINT"),
+              std::string_view::npos)
+      << error.what();
+  }
+  auto const control = plan(condition(cudf::type_id::FLOAT64), gqe::join_type_type::inner, {0, 2});
+  auto const filter  = std::dynamic_pointer_cast<gqe::physical::filter_relation>(control);
+  ASSERT_NE(filter, nullptr) << control->to_string();
+  EXPECT_EQ(filter->condition_unsafe()->to_string(), substr_not_equal()->to_string());
+  auto const legacy = plan(condition(cudf::type_id::FLOAT32),
+                           gqe::join_type_type::inner,
+                           {0, 2},
+                           true,
+                           gqe::execution_backend_type::legacy_task_graph);
+  ASSERT_NE(std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(legacy), nullptr)
+    << legacy->to_string();
 }
