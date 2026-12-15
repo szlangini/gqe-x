@@ -681,13 +681,39 @@ async fn execute_substrait_plan(
 
     let request = tonic::Request::new(descriptor);
 
-    let flight_info = client.get_flight_info(request).await?.into_inner();
+    let flight_info = match client.get_flight_info(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) => {
+            report_query_id(None, Some(&status));
+            return Err(status.into());
+        }
+    };
+    report_query_id(flight_info.endpoint.first(), None);
 
     let ticket = flight_info.endpoint[0].ticket.clone().unwrap();
     let do_get_request = tonic::Request::new(ticket);
 
     let stream = client.do_get(do_get_request).await?.into_inner();
     decode_flight_data_stream(stream).await
+}
+
+/// With `GQE_CLI_PRINT_QUERY_ID` set, prints to stderr the query id that the server returned for
+/// a query: the endpoint's `app_metadata` verbatim (`gqe_query_id_metadata: <text>`), or the
+/// `gqe-query-id` trailer of an error (`gqe_query_id_trailer: <id>`). The C++ test
+/// `flight_sql_query_id_test` compares it with the query's evidence marks.
+fn report_query_id(endpoint: Option<&arrow_flight::FlightEndpoint>, status: Option<&tonic::Status>) {
+    if std::env::var_os("GQE_CLI_PRINT_QUERY_ID").is_none() {
+        return;
+    }
+    if let Some(endpoint) = endpoint {
+        eprintln!(
+            "gqe_query_id_metadata: {}",
+            String::from_utf8_lossy(&endpoint.app_metadata)
+        );
+    }
+    if let Some(id) = status.and_then(|s| s.metadata().get("gqe-query-id")) {
+        eprintln!("gqe_query_id_trailer: {}", id.to_str().unwrap_or("<not ASCII>"));
+    }
 }
 
 /// Execute a Substrait plan via DoPut (for statements that don't return rows).

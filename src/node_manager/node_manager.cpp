@@ -257,8 +257,8 @@ arrow::Status node_manager::serve_impl()
   // Create the Flight service with execution callbacks.
   _service = std::make_unique<service>(
     _catalog.get(),
-    [this](void const* data, std::size_t size) {
-      return _teardown.guard([&] { return execute_substrait_query(data, size); });
+    [this](void const* data, std::size_t size, std::optional<utility::uuid>* query_id) {
+      return _teardown.guard([&] { return execute_substrait_query(data, size, query_id); });
     },
     [this](void const* data, std::size_t size) {
       return _teardown.guard([&] { return execute_substrait_statement(data, size); });
@@ -628,13 +628,17 @@ std::shared_ptr<task_manager_group> node_manager::acquire_ready_group()
 // ============================================================================
 
 node_manager::execution_result node_manager::execute_on_task_managers(
-  std::shared_ptr<gqe::physical::relation> physical_plan, bool* is_dispatched)
+  std::shared_ptr<gqe::physical::relation> physical_plan,
+  bool* is_dispatched,
+  std::optional<utility::uuid>* query_id_out)
 {
   if (is_dispatched != nullptr) { *is_dispatched = false; }
   auto identified_plan       = physical::make_identified_plan(physical_plan);
   auto serialized_plan       = rpc::serialize_physical_plan(identified_plan);
   auto serialized_opt_params = rpc::serialize_optimization_parameters(_config.opt_params);
   auto query_id              = utility::uuid::generate();
+  // Reported to the Flight client (E1): the same id as in the task managers' query marks.
+  if (query_id_out != nullptr) { *query_id_out = query_id; }
 
   // Build the table catalog: only the tables referenced by this plan.
   table_name_collector collector;
@@ -920,8 +924,8 @@ gqe::optimizer::optimization_configuration make_default_optimizer_rules()
 
 }  // namespace
 
-std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(void const* data,
-                                                                          std::size_t size)
+std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(
+  void const* data, std::size_t size, std::optional<utility::uuid>* query_id)
 {
   std::scoped_lock guard(_execute_mutex);
   _teardown.throw_if_begun();
@@ -957,7 +961,7 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(void c
   physical_plan->accept(collector);
   refresh_stats_tables_if_stale(collector.table_names);
 
-  auto batch = execute_on_task_managers(physical_plan).batch;
+  auto batch = execute_on_task_managers(physical_plan, nullptr, query_id).batch;
   return relabel_batch_columns(std::move(batch), query.output_column_names);
 }
 

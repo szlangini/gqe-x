@@ -28,6 +28,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace gqe {
@@ -46,9 +48,20 @@ namespace gqe::node_manager {
  */
 class service : public arrow::flight::FlightServerBase {
  public:
-  /** @brief Callback invoked to execute a Substrait SELECT plan. */
-  using execute_query_callback =
-    std::function<std::shared_ptr<arrow::RecordBatch>(void const* data, std::size_t size)>;
+  /**
+   * @brief Callback invoked to execute a Substrait SELECT plan.
+   *
+   * It sets `*query_id` to the id of the query's execution on the task managers as soon as that
+   * exists, also if it then throws (see `node_manager::execute_on_task_managers`).
+   */
+  using execute_query_callback = std::function<std::shared_ptr<arrow::RecordBatch>(
+    void const* data, std::size_t size, std::optional<utility::uuid>* query_id)>;
+
+  /** @brief Key of the query id in the `app_metadata` JSON object of a query's endpoint. */
+  static constexpr std::string_view query_id_metadata_key = "gqe_query_id";
+
+  /** @brief gRPC trailer that carries the query id of a query that failed after it began. */
+  static constexpr std::string_view query_id_trailer = "gqe-query-id";
 
   /** @brief Callback invoked to execute a Substrait write/DDL plan. */
   using execute_statement_callback =
@@ -115,13 +128,27 @@ class service : public arrow::flight::FlightServerBase {
   /** @} */
 
  private:
-  /** Build a FlightInfo wrapping a ticket for the cached @p batch. */
+  /**
+   * Build a FlightInfo wrapping a ticket for the cached @p batch. Its single endpoint carries
+   * @p app_metadata.
+   */
   [[nodiscard]] arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> make_flight_info(
-    std::shared_ptr<arrow::RecordBatch> batch, arrow::flight::FlightDescriptor const& descriptor);
+    std::shared_ptr<arrow::RecordBatch> batch,
+    arrow::flight::FlightDescriptor const& descriptor,
+    std::string app_metadata = "");
 
-  /** Execute a Substrait SELECT plan and return a FlightInfo ticket for the result. */
+  /**
+   * Execute a Substrait SELECT plan and return a FlightInfo ticket for the result.
+   *
+   * The endpoint's `app_metadata` is `{"gqe_query_id":"<uuid>"}` with the query id that the task
+   * managers' evidence marks `gqe_evidence:query:<uuid>` carry (`utility::uuid::to_string`:
+   * lowercase, hyphenated). An error after the id exists carries it in the trailer
+   * `gqe-query-id: <uuid>` (through @p context); an error before carries none.
+   */
   [[nodiscard]] arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> execute_substrait_select(
-    std::string const& plan_bytes, arrow::flight::FlightDescriptor const& descriptor);
+    arrow::flight::ServerCallContext const& context,
+    std::string const& plan_bytes,
+    arrow::flight::FlightDescriptor const& descriptor);
 
   /** Execute a physical-plan SELECT and return a FlightInfo ticket for the result. */
   [[nodiscard]] arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>>

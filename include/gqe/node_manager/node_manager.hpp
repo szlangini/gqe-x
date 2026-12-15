@@ -27,6 +27,7 @@
 #include <gqe/storage/segment_layout.hpp>
 #include <gqe/storage/shared_memory.hpp>
 #include <gqe/types.hpp>
+#include <gqe/utility/uuid.hpp>
 
 #include <grpcpp/channel.h>
 
@@ -308,12 +309,15 @@ class node_manager {
    *
    * @param data Raw bytes of the serialised Substrait plan.
    * @param size Size of @p data in bytes.
+   * @param[out] query_id If not null, set to the query id of the plan's execution on the task
+   *        managers as soon as it exists (see @ref execute_on_task_managers), also if the call
+   *        then fails. It stays empty if the call fails before that.
    * @return The query result as an Arrow RecordBatch, or nullptr if the plan
    *         produced no output.
    * @throws std::logic_error if the plan is a write operation.
    */
-  [[nodiscard]] std::shared_ptr<arrow::RecordBatch> execute_substrait_query(void const* data,
-                                                                            std::size_t size);
+  [[nodiscard]] std::shared_ptr<arrow::RecordBatch> execute_substrait_query(
+    void const* data, std::size_t size, std::optional<utility::uuid>* query_id = nullptr);
 
   /**
    * @brief Execute a Substrait write/DDL plan.
@@ -394,10 +398,16 @@ class node_manager {
    * @param[out] is_dispatched If not null, set to true once the plan may have
    *        reached a task manager. It stays false if the call fails before the
    *        first dispatch, in which case no task manager executed the plan.
+   * @param[out] query_id If not null, set to the query id that this call generates and sends to
+   *        every task manager in `ExecutePlanRequest.query_id`, as soon as it is generated (before
+   *        anything else that can fail). The task managers' evidence marks
+   *        `gqe_evidence:query:<uuid>` carry the same id.
    * @return Combined query results and/or write statistics from all ranks.
    */
   [[nodiscard]] execution_result execute_on_task_managers(
-    std::shared_ptr<gqe::physical::relation> physical_plan, bool* is_dispatched = nullptr);
+    std::shared_ptr<gqe::physical::relation> physical_plan,
+    bool* is_dispatched                    = nullptr,
+    std::optional<utility::uuid>* query_id = nullptr);
 
   /**
    * @brief Re-materialize the statistics tables on the task managers if they are stale.

@@ -90,7 +90,7 @@ service::service(gqe::catalog* catalog,
 {
 }
 
-arrow::Status service::GetFlightInfo(arrow::flight::ServerCallContext const& /*context*/,
+arrow::Status service::GetFlightInfo(arrow::flight::ServerCallContext const& context,
                                      arrow::flight::FlightDescriptor const& descriptor,
                                      std::unique_ptr<arrow::flight::FlightInfo>* info)
 {
@@ -109,7 +109,7 @@ arrow::Status service::GetFlightInfo(arrow::flight::ServerCallContext const& /*c
     if (!any.UnpackTo(&cmd)) {
       return arrow::Status::Invalid("Unable to unpack CommandStatementSubstraitPlan");
     }
-    ARROW_ASSIGN_OR_RAISE(*info, execute_substrait_select(cmd.plan().plan(), descriptor));
+    ARROW_ASSIGN_OR_RAISE(*info, execute_substrait_select(context, cmd.plan().plan(), descriptor));
     return arrow::Status::OK();
   }
 
@@ -185,7 +185,9 @@ arrow::Status service::DoPut(arrow::flight::ServerCallContext const& /*context*/
 }
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::make_flight_info(
-  std::shared_ptr<arrow::RecordBatch> batch, arrow::flight::FlightDescriptor const& descriptor)
+  std::shared_ptr<arrow::RecordBatch> batch,
+  arrow::flight::FlightDescriptor const& descriptor,
+  std::string app_metadata)
 {
   auto handle = utility::uuid::generate();
   {
@@ -199,7 +201,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::make_flight_i
     arrow::flight::FlightEndpoint{arrow::flight::Ticket{std::move(ticket_payload)},
                                   /*locations=*/{},
                                   /*expiration_time=*/std::nullopt,
-                                  /*app_metadata=*/""}};
+                                  /*app_metadata=*/std::move(app_metadata)}};
 
   ARROW_ASSIGN_OR_RAISE(auto flight_info,
                         arrow::flight::FlightInfo::Make(*batch->schema(),
@@ -213,15 +215,24 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::make_flight_i
 }
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_substrait_select(
-  std::string const& plan_bytes, arrow::flight::FlightDescriptor const& descriptor)
+  arrow::flight::ServerCallContext const& context,
+  std::string const& plan_bytes,
+  arrow::flight::FlightDescriptor const& descriptor)
 {
+  std::optional<utility::uuid> query_id;
+  // An error after the query id exists names it in a trailer, so that the client can bind it.
+  auto const fail = [&](arrow::Status status) {
+    if (query_id) { context.AddTrailer(std::string(query_id_trailer), query_id->to_string()); }
+    return status;
+  };
+
   std::shared_ptr<arrow::RecordBatch> result_batch;
   try {
-    result_batch = _on_query(plan_bytes.data(), plan_bytes.size());
+    result_batch = _on_query(plan_bytes.data(), plan_bytes.size(), &query_id);
   } catch (std::invalid_argument const& e) {
-    return arrow::Status::Invalid(e.what());
+    return fail(arrow::Status::Invalid(e.what()));
   } catch (std::exception const& e) {
-    return to_flight_status(e);
+    return fail(to_flight_status(e));
   }
 
   if (!result_batch) {
@@ -229,7 +240,16 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_subst
     result_batch =
       arrow::RecordBatch::Make(empty_schema, 0, std::vector<std::shared_ptr<arrow::Array>>{});
   }
-  return make_flight_info(std::move(result_batch), descriptor);
+  // The text is `utility::uuid::to_string`, as in the evidence mark `gqe_evidence:query:<uuid>`.
+  // A plan that ran on no task manager (no output relation) has no id and no metadata.
+  std::string app_metadata;
+  if (query_id) {
+    app_metadata = std::string("{\"") + std::string(query_id_metadata_key) + "\":\"" +
+                   query_id->to_string() + "\"}";
+  }
+  auto info = make_flight_info(std::move(result_batch), descriptor, std::move(app_metadata));
+  if (!info.ok()) { return fail(info.status()); }
+  return info;
 }
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_physical_plan_select(

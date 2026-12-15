@@ -1509,6 +1509,22 @@ set_tests_properties(
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
              PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 6 tests")
 
+# E1: the query id in a Flight reply (app_metadata, error trailer) is the id of the query's
+# evidence marks. Needs a GPU, evidence on, and the node manager's log file.
+add_executable(flight_sql_query_id_test integration/flight_sql_query_id_test.cpp
+                                        ${FLIGHT_SQL_COMMON_SOURCES})
+target_link_libraries(flight_sql_query_id_test PRIVATE ${ARROW_FLIGHT_SQL_LIBS}
+                                                       GTest::gtest Boost::process)
+target_compile_definitions(flight_sql_query_id_test
+                           PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
+add_test(NAME flight_sql_query_id_test COMMAND flight_sql_query_id_test)
+set_tests_properties(
+  flight_sql_query_id_test
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_EVIDENCE=set:1;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_query_id_test.log"
+             FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 2 tests")
+
 add_executable(
   flight_sql_physical_plan_tpch_test
   integration/flight_sql_physical_plan_tpch_test.cpp
