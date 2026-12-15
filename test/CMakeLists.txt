@@ -1514,11 +1514,14 @@ target_compile_definitions(flight_sql_tpch_test
 # The GQE-X semantics tests (ANY_VALUE, DISTINCT, NULL window partitions, timestamp casts) expect
 # the results of the committed SF0.01 fixture, so they never depend on an external dataset. They
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
-# runs the other tests against the configured TPC-H data. PASS_REGULAR_EXPRESSION must name the
-# number of tests in GQEX_SEMANTICS_TESTS.
+# runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
     "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans"
 )
+# The semantics entry must pass exactly the tests of its filter; the count is derived from the
+# filter so that it cannot go stale.
+string(REPLACE ":" ";" GQEX_SEMANTICS_TEST_LIST "${GQEX_SEMANTICS_TESTS}")
+list(LENGTH GQEX_SEMANTICS_TEST_LIST GQEX_SEMANTICS_TEST_COUNT)
 add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
                                            --gtest_filter=-${GQEX_SEMANTICS_TESTS})
 set(GQEX_TPCH_FIXTURE ${CMAKE_CURRENT_SOURCE_DIR}/resource/gqex_tpch_sf0.01)
@@ -1529,7 +1532,8 @@ set_tests_properties(
   PROPERTIES ENVIRONMENT_MODIFICATION
              "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
-             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 8 tests")
+             PASS_REGULAR_EXPRESSION
+             "\\[  PASSED  \\] ${GQEX_SEMANTICS_TEST_COUNT} tests")
 
 # E1: the query id in a Flight reply (app_metadata, error trailer) is the id of the query's
 # evidence marks. Needs a GPU, evidence on, and the node manager's log file.
