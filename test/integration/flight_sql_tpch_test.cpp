@@ -193,7 +193,9 @@ void expect_exact_results(std::array<exact_case, N> const& cases)
   ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
   for (auto const& query : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
-    ASSERT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+    // Non-fatal, so one run reports every failing case.
+    EXPECT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+    if (exit_code != 0) { continue; }
     EXPECT_NE(output.find(query.expected), std::string::npos)
       << "Expected:\n" << query.expected << "for: " << query.sql << "\nOutput:\n" << output;
   }
@@ -628,10 +630,12 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
      "| 16500 | 1500 | 12457496 | 1  | 1500 |\n"
      "+-------+------+----------+----+------+\n"},
     // union_types_nulls
-    {"SELECT k, v FROM (SELECT p_size AS k, CASE WHEN p_size < 0 THEN p_partkey END AS v FROM "
-     "part WHERE p_partkey <= 3 UNION ALL SELECT n_nationkey, CASE WHEN n_nationkey % 2 = 0 "
-     "THEN NULL ELSE n_regionkey END FROM nation WHERE n_nationkey < 4) u ORDER BY k NULLS "
-     "LAST, v NULLS LAST",
+    // Both CASEs have an ELSE: the server's Substrait consumer rejects an IfThen without one
+    // (KNOWN-GQE-LIMITS B-19).
+    {"SELECT k, v FROM (SELECT p_size AS k, CASE WHEN p_size >= 0 THEN NULL ELSE p_partkey END "
+     "AS v FROM part WHERE p_partkey <= 3 UNION ALL SELECT n_nationkey, CASE WHEN n_nationkey % "
+     "2 = 0 THEN NULL ELSE n_regionkey END FROM nation WHERE n_nationkey < 4) u ORDER BY k "
+     "NULLS LAST, v NULLS LAST",
      "Results (7 rows):\n"
      "+----+---+\n"
      "| k  | v |\n"
