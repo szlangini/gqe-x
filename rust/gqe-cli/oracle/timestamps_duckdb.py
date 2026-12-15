@@ -175,9 +175,11 @@ REJECTIONS = {
     "SELECT k, time_bucket(INTERVAL '-1 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
         "GQE does not support the interval INTERVAL '-1 hour': it accepts only IN",
     "SELECT k, time_bucket(INTERVAL -1 HOUR, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
-        "GQE does not support the interval INTERVAL -1 HOUR: it accepts only INTE",
+        # A DuckDB syntax error, rejected while parsing (src/sql_dialect.rs).
+        "GQE does not read INTERVAL -: DuckDB rejects a signed number and a unit after INTERVAL",
     "SELECT k, time_bucket(INTERVAL 1.5 HOUR, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
-        "GQE does not support the interval INTERVAL 1.5 HOUR: it accepts only INT",
+        # A DuckDB syntax error, rejected while parsing (src/sql_dialect.rs).
+        "GQE does not read INTERVAL 1.5: DuckDB does not read INTERVAL before a non-integer number",
     "SELECT k, time_bucket(INTERVAL '1' DAY, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
         "GQE supports time_bucket only with a fixed width below one day, not 0 mo",
     "SELECT k, time_bucket('15 hour'::INTERVAL, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":

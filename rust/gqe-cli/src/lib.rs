@@ -21,6 +21,7 @@ pub mod flight_ext;
 pub mod functions;
 pub mod l2;
 pub mod server;
+pub mod sql_dialect;
 pub mod substrait_ext;
 pub mod timestamps;
 pub mod validate;
