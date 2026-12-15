@@ -242,7 +242,7 @@ mod tests {
             .await
             .unwrap();
         let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [{"gqe_name": "cpu", "columns": [
-            {"name": "time", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "rule": "L2"},
+            {"name": "time", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"time\")", "rule": "L2"},
             {"name": "v", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}]}]}"#;
         let types = gqe_cli::l2::L2Types::from_manifest(manifest).unwrap();
         let config = |name: &str| {

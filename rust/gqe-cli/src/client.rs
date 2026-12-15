@@ -589,6 +589,8 @@ fn register_table_schemas(
 ) -> datafusion::common::Result<()> {
     // With a manifest, every table must be one of its tables, with its columns.
     let planning = match l2_types {
+        // GQE's own statistics tables keep their server types, as without a manifest.
+        Some(_) if crate::l2::is_system_table(table.table()) => Arc::new(schema.clone()),
         Some(types) => {
             types.check_table(table.table(), schema)?;
             types.planning_schema(table.table(), schema)?

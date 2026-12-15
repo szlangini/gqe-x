@@ -313,41 +313,48 @@ fn interval_unit_micros(unit: &str, days: bool) -> Option<i64> {
 /// 1.5.6 and DataFusion read other texts differently (`'1.5 hours'`, `'+1 hour'`), or not alike.
 pub fn interval_text_micros(text: &str, days: bool) -> Option<i64> {
     let (count, unit) = text.split_once(' ')?;
+    interval_count_micros(count, unit, days, false)
+}
+
+/// The microseconds of `count` `unit`s, where `count` is digits only. The value must fit the
+/// nanoseconds of DataFusion's interval (and so DuckDB's microseconds and 32-bit days). An
+/// unquoted count (`INTERVAL 15 SECOND`) must also be a 32-bit integer, which is all that
+/// DuckDB 1.5.6's parser accepts (`INTERVAL 2147483648 MICROSECOND` is a syntax error).
+fn interval_count_micros(count: &str, unit: &str, days: bool, unquoted: bool) -> Option<i64> {
     if count.is_empty() || !count.bytes().all(|c| c.is_ascii_digit()) || count.len() > 12 {
         return None;
     }
-    count.parse::<i64>().ok()?.checked_mul(interval_unit_micros(unit, days)?)
+    let count = count.parse::<i64>().ok()?;
+    if unquoted && count > i64::from(i32::MAX) {
+        return None;
+    }
+    let micros = count.checked_mul(interval_unit_micros(unit, days)?)?;
+    micros.checked_mul(1000)?;
+    Some(micros)
 }
 
-/// Whether a SQL `INTERVAL` is `'<n> <unit>'` ([`interval_text_micros`]) or `'<n>' <unit>` with
-/// digits only, without precisions or a second field.
+/// Whether a SQL `INTERVAL` is `'<n> <unit>'` ([`interval_text_micros`]), `'<n>' <unit>` or
+/// `<n> <unit>` with digits only, without precisions or a second field.
 fn is_exact_sql_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -> bool {
     use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Value};
-    // INTERVAL 15 SECOND: an unquoted integer with a unit.
-    let number = match &*interval.value {
-        SqlExpr::Value(v) => match &v.value {
-            Value::Number(n, false) if interval.leading_field.is_some() => Some(n.as_str()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(text) = sql_string(&interval.value).or(number) else {
-        return false;
-    };
     if interval.leading_precision.is_some()
         || interval.last_field.is_some()
         || interval.fractional_seconds_precision.is_some()
     {
         return false;
     }
+    let (text, unquoted) = match &*interval.value {
+        SqlExpr::Value(v) => match &v.value {
+            Value::SingleQuotedString(text) => (text.as_str(), false),
+            // INTERVAL 15 SECOND: an unquoted integer with a unit.
+            Value::Number(n, false) if interval.leading_field.is_some() => (n.as_str(), true),
+            _ => return false,
+        },
+        _ => return false,
+    };
     match &interval.leading_field {
         None => interval_text_micros(text, true).is_some(),
-        Some(field) => {
-            !text.is_empty()
-                && text.len() <= 12
-                && text.bytes().all(|c| c.is_ascii_digit())
-                && interval_unit_micros(&field.to_string(), true).is_some()
-        }
+        Some(field) => interval_count_micros(text, &field.to_string(), true, unquoted).is_some(),
     }
 }
 
@@ -521,6 +528,10 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
 /// `int_col = '05'` or `bigint_time >= '2016-01-01 …'` compares text, while DuckDB casts the string
 /// to the other operand's type.
 fn check_string_cast_operand(operand: &Expr, schema: &DFSchema) -> Result<()> {
+    // `(SELECT 5) = '05'`: DataFusion casts the subquery's own output to text.
+    if let Expr::ScalarSubquery(subquery) = strip_alias(operand) {
+        return check_subquery_outputs(&subquery.subquery);
+    }
     let (inner, to) = match strip_alias(operand) {
         Expr::Cast(c) => (&c.expr, &c.data_type),
         Expr::TryCast(c) => (&c.expr, &c.data_type),
@@ -541,11 +552,32 @@ fn check_string_cast_operand(operand: &Expr, schema: &DFSchema) -> Result<()> {
     )
 }
 
+/// [`check_string_cast_operand`] of the output expressions of a subquery's plan.
+fn check_subquery_outputs(plan: &LogicalPlan) -> Result<()> {
+    let mut plan = plan;
+    while let LogicalPlan::SubqueryAlias(alias) = plan {
+        plan = &alias.input;
+    }
+    if let LogicalPlan::Projection(projection) = plan {
+        for item in &projection.expr {
+            check_string_cast_operand(item, projection.input.schema())?;
+        }
+    }
+    Ok(())
+}
+
 /// [`check_string_cast_operand`] for the comparisons that [`for_each_comparison`] does not visit:
-/// the operand and the WHEN values of a simple `CASE x WHEN v`, and both sides of
-/// `x IN (SELECT y ...)` (DataFusion casts the subquery's column `y`).
+/// the operand and the WHEN values of a simple `CASE x WHEN v`, both sides of
+/// `x IN (SELECT y ...)` (DataFusion casts the subquery's column `y`), and join keys.
 fn check_string_case_and_subquery_comparisons(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
+        // Join keys (`JOIN ... USING (id)` between an integer and a string column).
+        if let LogicalPlan::Join(join) = node {
+            for (left, right) in &join.on {
+                check_string_cast_operand(left, join.left.schema())?;
+                check_string_cast_operand(right, join.right.schema())?;
+            }
+        }
         let inputs = node.inputs();
         let schema: &DFSchema = match inputs.as_slice() {
             [input] => input.schema(),
@@ -564,15 +596,7 @@ fn check_string_case_and_subquery_comparisons(plan: &LogicalPlan) -> Result<()> 
                     }
                     Expr::InSubquery(in_subquery) => {
                         check_string_cast_operand(&in_subquery.expr, schema)?;
-                        let mut subquery: &LogicalPlan = &in_subquery.subquery.subquery;
-                        while let LogicalPlan::SubqueryAlias(alias) = subquery {
-                            subquery = &alias.input;
-                        }
-                        if let LogicalPlan::Projection(projection) = subquery {
-                            for item in &projection.expr {
-                                check_string_cast_operand(item, projection.input.schema())?;
-                            }
-                        }
+                        check_subquery_outputs(&in_subquery.subquery.subquery)?;
                     }
                     _ => {}
                 }

@@ -604,3 +604,51 @@ async fn gqex_tpch_fixture_loads_with_its_manifest() {
     .await;
     assert!(plan_only.is_ok(), "{:?}", plan_only.err().map(|e| e.to_string()));
 }
+
+/// build-029: every GQE server registers its statistics tables (`_gqe_table_stats`,
+/// `_gqe_column_stats`) at startup, and discovery returns them. With a manifest they are skipped
+/// by name (exactly those names) and planned with their server types as before; a partly loaded
+/// suite is accepted; any other table outside the manifest, `_gqe_foo` included, is an error.
+#[tokio::test]
+async fn system_tables_and_partial_loads_pass_the_manifest() {
+    let (addr, _server_task) = start_server();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let url = format!("http://{addr}");
+    let dir = tempfile::tempdir().unwrap();
+    let part = write_l2_parquet(dir.path(), "cpu.parquet", &[(1451649600000000, 1), (-1, 2)]).await;
+    // The test server has no statistics tables: create both, as every GQE server registers them
+    // (node_manager.cpp `register_stats_tables`; GetTables lists every catalog table).
+    for create in [
+        "CREATE TABLE _gqe_table_stats (table_name VARCHAR, n BIGINT)",
+        "CREATE TABLE _gqe_column_stats (table_name VARCHAR, n BIGINT)",
+    ] {
+        client::execute_with_l2(&url, create, None).await.expect("system table");
+    }
+    let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [
+        {"gqe_name": "cpu", "columns": [
+            {"name": "time", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"time\")", "rule": "L2"},
+            {"name": "v", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}]},
+        {"gqe_name": "tags", "columns": [
+            {"name": "id", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}]}]}"#;
+    let types = gqe_cli::l2::L2Types::from_manifest(manifest).unwrap();
+    let l2 = Some(&types);
+    client::execute_with_l2(&url, "CREATE TABLE cpu (time BIGINT, v INTEGER)", l2).await.expect("CREATE");
+    client::execute_with_l2(&url, &format!("COPY cpu FROM '{part}' (FORMAT parquet)"), l2).await.expect("COPY");
+    // tags is not loaded yet.
+    let result = client::execute_with_l2(&url, "SELECT count(*) FROM cpu", l2).await.expect("count");
+    assert_eq!(result_rows(result), ["2"]);
+    for table in ["_gqe_table_stats", "_gqe_column_stats"] {
+        let result = client::execute_with_l2(&url, &format!("SELECT count(*) FROM {table}"), l2)
+            .await
+            .expect("the statistics table is planned as before");
+        assert_eq!(result_rows(result), ["0"], "{table}");
+    }
+    // Any other table that the manifest does not name fails every request.
+    client::execute_with_l2(&url, "CREATE TABLE _gqe_foo (x BIGINT)", None).await.expect("_gqe_foo");
+    let error = client::execute_with_l2(&url, "SELECT count(*) FROM cpu", l2)
+        .await
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(error.contains("_gqe_foo is not in the load manifest"), "{error}");
+}

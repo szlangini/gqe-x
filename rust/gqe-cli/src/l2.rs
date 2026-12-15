@@ -43,6 +43,18 @@ pub const MANIFEST_FILE: &str = "load_manifest.json";
 /// ([`L2Types::for_run`]).
 pub const NO_MANIFEST_ENV: &str = "GQEX_NO_LOAD_MANIFEST";
 
+/// The system tables that every GQE server registers at startup (the node manager's statistics
+/// tables, `include/gqe/node_manager/stats_tables.hpp`: `table_stats_table_name` and
+/// `column_stats_table_name`). Discovery returns them with the loaded tables. They are not loaded
+/// by the manifest, so the manifest checks skip exactly these names; they are planned as before
+/// (with their server types).
+pub const GQE_SYSTEM_TABLES: [&str; 2] = ["_gqe_table_stats", "_gqe_column_stats"];
+
+/// Whether `table` is one of [`GQE_SYSTEM_TABLES`] (exact names).
+pub fn is_system_table(table: &str) -> bool {
+    GQE_SYSTEM_TABLES.contains(&table)
+}
+
 /// The time zone of a column whose source is `TIMESTAMP WITH TIME ZONE`: the loader stores its
 /// instant as microseconds since 1970-01-01 UTC.
 pub const UTC: &str = "UTC";
@@ -121,6 +133,8 @@ impl L2Types {
     pub fn from_manifest(text: &str) -> Result<Self> {
         let manifest: serde_json::Value = serde_json::from_str(text)
             .map_err(|e| plan_datafusion_err!("GQE cannot parse the load manifest: {e}"))?;
+        // serde_json keeps the last of duplicate keys; the manifest must not have any.
+        check_unique_keys(text)?;
         let format = manifest.get("format").and_then(|f| f.as_str());
         if !format.is_some_and(|f| FORMATS.contains(&f)) {
             return plan_err!("the load manifest has format {format:?}, not one of {FORMATS:?}");
@@ -174,7 +188,20 @@ impl L2Types {
                     }
                     _ => None,
                 };
-                let epoch = text("export_expr").is_some_and(|e| e.contains("epoch_"));
+                let export = text("export_expr");
+                let epoch = export.is_some_and(|e| e.contains("epoch_"));
+                // The loader reads the column under its source name (`EventTime` for
+                // ClickBench's `eventtime`).
+                let source_name = match column.get("source_name") {
+                    None => column_name,
+                    Some(serde_json::Value::String(n)) => n.as_str(),
+                    Some(other) => {
+                        return plan_err!(
+                            "column {name}.{column_name} has source_name {other}, not a string"
+                        );
+                    }
+                };
+                let quoted = format!("\"{}\"", source_name.replace('"', "\"\""));
                 let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
                 match (rule, timestamp) {
                     (Some("L2"), Some(data_type)) => {
@@ -183,6 +210,23 @@ impl L2Types {
                                 "L2 column {name}.{column_name} is not stored as BIGINT in the \
                                  load manifest"
                             );
+                        }
+                        // Exactly the microseconds since 1970-01-01 (UTC for a TIMESTAMP WITH
+                        // TIME ZONE) of the source column itself.
+                        let expected = format!("epoch_us({quoted})");
+                        if export != Some(expected.as_str()) {
+                            return plan_err!(
+                                "L2 column {name}.{column_name} is exported as {export:?}, not \
+                                 {expected}: GQE plans it as microseconds of its source column"
+                            );
+                        }
+                        if let Some(parquet) = column.get("parquet_type") {
+                            if parquet.as_str() != Some("int64") {
+                                return plan_err!(
+                                    "L2 column {name}.{column_name} has parquet_type {parquet}, \
+                                     not int64"
+                                );
+                            }
                         }
                         types
                             .tables
@@ -202,6 +246,13 @@ impl L2Types {
                              manifest"
                         );
                     }
+                    // A column without a rule is the source column, unchanged.
+                    (None, _) if export.is_some_and(|e| e != quoted) => {
+                        return plan_err!(
+                            "column {name}.{column_name} has no rule but is exported as \
+                             {export:?}, not {quoted}"
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -216,7 +267,7 @@ impl L2Types {
     }
 
     /// Checks that each table on the server (name, schema) is one of the manifest's tables, with
-    /// its columns ([`L2Types::check_table`]). Manifest tables that are not on the server yet are
+    /// its columns ([`L2Types::check_table`]), except GQE's own [`GQE_SYSTEM_TABLES`]. Manifest tables that are not on the server yet are
     /// fine: the harness loads one table at a time and counts its rows before loading the next,
     /// and `strict_run.verify_load` checks completeness after loading (a missing table also fails
     /// planning).
@@ -225,7 +276,9 @@ impl L2Types {
         server: impl IntoIterator<Item = (&'a str, &'a Schema)>,
     ) -> Result<()> {
         for (table, schema) in server {
-            self.check_table(table, schema)?;
+            if !is_system_table(table) {
+                self.check_table(table, schema)?;
+            }
         }
         Ok(())
     }
@@ -278,16 +331,60 @@ impl L2Types {
     }
 }
 
+/// Rejects a JSON text in which an object has the same key twice (after unescaping). The text
+/// is already known to be valid JSON.
+fn check_unique_keys(text: &str) -> Result<()> {
+    // One entry per open object or array: the keys seen (objects) and whether a key comes next.
+    let mut stack: Vec<Option<(std::collections::HashSet<String>, bool)>> = vec![];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => stack.push(Some((Default::default(), true))),
+            b'[' => stack.push(None),
+            b'}' | b']' => {
+                stack.pop();
+            }
+            b',' => {
+                if let Some(Some((_, expecting_key))) = stack.last_mut() {
+                    *expecting_key = true;
+                }
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                if let Some(Some((keys, expecting_key))) = stack.last_mut() {
+                    if *expecting_key {
+                        let key: String = serde_json::from_str(&text[start..=i]).map_err(|e| {
+                            plan_datafusion_err!("GQE cannot parse the load manifest: {e}")
+                        })?;
+                        if !keys.insert(key.clone()) {
+                            return plan_err!("the load manifest has the key {key:?} twice in an object");
+                        }
+                        *expecting_key = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MANIFEST: &str = r#"{"format": "gqe-x/load_manifest/3", "tables": [
         {"gqe_name": "cpu", "columns": [
-            {"name": "time", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "rule": "L2"},
+            {"name": "time", "duckdb_type": "TIMESTAMP WITH TIME ZONE", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"time\")", "rule": "L2"},
             {"name": "tags_id", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}]},
         {"gqe_name": "books", "columns": [
-            {"name": "timestamp", "duckdb_type": "TIMESTAMP", "gqe_type": "BIGINT", "rule": "L2"},
+            {"name": "timestamp", "source_name": "Timestamp", "duckdb_type": "TIMESTAMP", "gqe_type": "BIGINT", "parquet_type": "int64", "export_expr": "epoch_us(\"Timestamp\")", "rule": "L2"},
             {"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}]}]}"#;
 
     fn schema(fields: &[(&str, DataType)]) -> Schema {
@@ -343,6 +440,38 @@ mod tests {
         assert!(error(&twice).contains("lists column books.timestamp twice"));
         let table_twice = MANIFEST.replace(r#""gqe_name": "books""#, r#""gqe_name": "cpu""#);
         assert!(error(&table_twice).contains("lists table cpu twice"));
+        // The export of an L2 column must be exactly the microseconds of its source column.
+        let replace = |from: &str, to: &str| {
+            assert!(MANIFEST.contains(from), "{from}");
+            MANIFEST.replacen(from, to, 1)
+        };
+        let millis = replace(r#"epoch_us(\"time\")"#, r#"epoch_ms(\"time\")"#);
+        assert!(error(&millis).contains("exported as Some(\"epoch_ms"), "{}", error(&millis));
+        let other = replace(r#"epoch_us(\"time\")"#, r#"epoch_us(\"tags_id\")"#);
+        assert!(error(&other).contains("not epoch_us(\"time\")"), "{}", error(&other));
+        let named = replace(r#"epoch_us(\"Timestamp\")"#, r#"epoch_us(\"timestamp\")"#);
+        assert!(error(&named).contains("not epoch_us(\"Timestamp\")"), "{}", error(&named));
+        let unexported = replace(r#", "export_expr": "epoch_us(\"time\")""#, "");
+        assert!(error(&unexported).contains("exported as None"), "{}", error(&unexported));
+        let parquet = replace(r#""parquet_type": "int64""#, r#""parquet_type": "int32""#);
+        assert!(error(&parquet).contains("parquet_type"), "{}", error(&parquet));
+        let plain = MANIFEST.replace(
+            r#"{"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}"#,
+            r#"{"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "export_expr": "\"m\"", "rule": null}"#,
+        );
+        assert!(error(&plain).contains("no rule but is exported"), "{}", error(&plain));
+        // Duplicate keys, which serde_json would resolve to the last one.
+        let duplicate = replace(
+            r#""duckdb_type": "TIMESTAMP WITH TIME ZONE","#,
+            r#""duckdb_type": "TIMESTAMP WITH TIME ZONE", "duckdb_type": "TIMESTAMP","#,
+        );
+        assert!(error(&duplicate).contains("key \"duckdb_type\" twice"), "{}", error(&duplicate));
+        let escaped = replace(r#""gqe_type": "BIGINT", "export_expr""#, r#""gqe_type": "BIGINT", "gqe_\u0074ype": "BIGINT", "export_expr""#);
+        assert!(error(&escaped).contains("twice"), "{}", error(&escaped));
+        let top = MANIFEST.replacen(r#"{"format""#, r#"{"tables": [], "format""#, 1);
+        assert!(error(&top).contains("key \"tables\" twice"), "{}", error(&top));
+        // Keys may repeat in different objects, and strings may contain braces and quotes.
+        L2Types::from_manifest(&MANIFEST.replacen(r#""gqe_name": "cpu""#, r#""note": "{\"a\": [1, \"}\"]}", "gqe_name": "cpu""#, 1)).unwrap();
         let format = MANIFEST.replace("load_manifest/3", "load_manifest/9");
         assert!(error(&format).contains("format"));
         assert!(L2Types::from_manifest("{}").is_err());
@@ -368,6 +497,11 @@ mod tests {
         // A partly loaded server (the harness loads and counts one table at a time).
         types.check_loaded([("cpu", &cpu)]).unwrap();
         types.check_loaded(std::iter::empty()).unwrap();
+        // GQE's statistics tables are on every server; other `_gqe_` names are not exempt.
+        let stats = schema(&[("table_name", DataType::Utf8)]);
+        types.check_loaded([("_gqe_column_stats", &stats), ("_gqe_table_stats", &stats), ("cpu", &cpu)]).unwrap();
+        assert!(error(vec![("_gqe_foo", &stats), ("cpu", &cpu)]).contains("_gqe_foo is not in the load manifest"));
+        assert!(error(vec![("_GQE_COLUMN_STATS", &stats)]).contains("not in the load manifest"));
         let tags = schema(&[("id", DataType::Int32)]);
         assert!(error(vec![("cpu", &cpu), ("books", &books), ("tags", &tags)]).contains("tags is not in the load manifest"));
         let renamed = schema(&[("time", DataType::Int64), ("tag", DataType::Int32)]);
