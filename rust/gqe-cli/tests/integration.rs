@@ -426,3 +426,110 @@ tpch_test!(tpch_q19, 19);
 tpch_test!(tpch_q20, 20);
 tpch_test!(tpch_q21, 21);
 tpch_test!(tpch_q22, 22);
+
+/// Writes the rows `(time µs, v)` to a new Parquet file `name` in `dir`, with an Int64 `time`
+/// column, as the GQE-X loader exports an L2 column.
+async fn write_l2_parquet(dir: &std::path::Path, name: &str, rows: &[(i64, i32)]) -> String {
+    let values: Vec<String> = rows.iter().map(|(t, v)| format!("({t}, {v})")).collect();
+    let sql = format!(
+        "SELECT CAST(column1 AS BIGINT) AS time, CAST(column2 AS INT) AS v FROM (VALUES {})",
+        values.join(", ")
+    );
+    let ctx = datafusion::prelude::SessionContext::new();
+    let path = dir.join(name).to_string_lossy().to_string();
+    ctx.sql(&sql)
+        .await
+        .unwrap()
+        .write_parquet(&path, datafusion::dataframe::DataFrameWriteOptions::new(), None)
+        .await
+        .unwrap();
+    path
+}
+
+/// The rows of a query result as `|`-joined strings.
+fn result_rows(result: client::ExecuteResult) -> Vec<String> {
+    let client::ExecuteResult::Query(batches) = result else {
+        panic!("expected a query result");
+    };
+    let mut rows = vec![];
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let values: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|c| arrow::util::display::array_value_to_string(c, row).unwrap())
+                .collect();
+            rows.push(values.join("|"));
+        }
+    }
+    rows
+}
+
+/// F2 review r1 (blocker): the harness loads a table with separate CREATE TABLE and COPY
+/// requests, then queries it. With a load manifest that marks `cpu.time` as an L2 column, the
+/// table is planned with a timestamp `time`, but CREATE and COPY must use the physical BIGINT
+/// (encoding a timestamp column for COPY panics). The query then plans with the timestamp type
+/// and runs on the BIGINT microseconds. Covers a zoned and a naive source type, separate requests
+/// and one request, and a repeated COPY.
+#[tokio::test]
+async fn l2_tables_load_with_physical_schemas() {
+    let (addr, _server_task) = start_server();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let url = format!("http://{addr}");
+    let dir = tempfile::tempdir().unwrap();
+    // 2016-01-01 12:00:00, +1 µs, 12:59:59.999999, 13:00:00 and 1969-12-31 23:59:59.999999 UTC.
+    let rows = [
+        (1451649600000000, 1),
+        (1451649600000001, 2),
+        (1451653199999999, 3),
+        (1451653200000000, 4),
+        (-1, 5),
+    ];
+    let first = write_l2_parquet(dir.path(), "part0.parquet", &rows[..3]).await;
+    let second = write_l2_parquet(dir.path(), "part1.parquet", &rows[3..]).await;
+    for (source, table, offset) in [
+        ("TIMESTAMP WITH TIME ZONE", "cpu", "+00:00"),
+        ("TIMESTAMP", "trades", ""),
+    ] {
+        let manifest = format!(
+            r#"{{"format": "gqe-x/load_manifest/3", "tables": [{{"gqe_name": "{table}", "columns": [
+                {{"name": "time", "duckdb_type": "{source}", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"time\")", "rule": "L2"}},
+                {{"name": "v", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}}]}}]}}"#
+        );
+        let types = gqe_cli::l2::L2Types::from_manifest(&manifest).unwrap();
+        let l2 = Some(&types);
+        let create = format!("CREATE TABLE {table} (time BIGINT, v INTEGER)");
+        client::execute_with_l2(&url, &create, l2).await.expect("CREATE TABLE failed");
+        for path in [&first, &second] {
+            client::execute_with_l2(&url, &format!("COPY {table} FROM '{path}' (FORMAT 'parquet')"), l2)
+                .await
+                .expect("COPY failed");
+        }
+        let tables = client::discover(&url).await.unwrap();
+        let loaded = tables.iter().find(|t| t.name == table).unwrap();
+        assert_eq!(loaded.schema.field_with_name("time").unwrap().data_type(), &arrow::datatypes::DataType::Int64);
+        let query = format!(
+            "SELECT time_bucket('3600 seconds', time) AS hour, count(*) AS n FROM {table} \
+             WHERE time >= '2016-01-01 00:00:00{offset}' GROUP BY hour ORDER BY hour"
+        );
+        let result = client::execute_with_l2(&url, &query, l2).await.expect("query failed");
+        // The second COPY replaces the first in this test server, so only part1 remains.
+        assert_eq!(result_rows(result), ["1451653200000000|1"], "{table}");
+        // The same sequence within one request, on a new table.
+        let other = format!("{table}_one");
+        let manifest_one = manifest.replace(&format!(r#""gqe_name": "{table}""#), &format!(r#""gqe_name": "{other}""#));
+        let types_one = gqe_cli::l2::L2Types::from_manifest(&manifest_one).unwrap();
+        let sql = format!(
+            "CREATE TABLE {other} (time BIGINT, v INTEGER); \
+             COPY {other} FROM '{first}' (FORMAT 'parquet'); \
+             SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n FROM {other} \
+             GROUP BY hour ORDER BY hour"
+        );
+        let result = client::execute_with_l2(&url, &sql, Some(&types_one)).await.expect("one request failed");
+        assert_eq!(result_rows(result), ["1451649600000000|3"], "{other}");
+        // A CREATE TABLE whose L2 column is not BIGINT is an error.
+        let error = client::execute_with_l2(&url, &format!("CREATE TABLE {other}_bad (time VARCHAR, v INTEGER)"), Some(&types_one))
+            .await;
+        assert!(error.is_ok(), "a table that the manifest does not name is created unchanged");
+    }
+}

@@ -118,10 +118,28 @@ pub enum ExecuteResult {
     Statement(i64),
 }
 
-/// Execute SQL via Flight SQL + Substrait and return the result.
+/// Execute SQL via Flight SQL + Substrait and return the result. Loader rule L2 columns are typed
+/// from the run's load manifest, if any (`crate::l2::L2Types::discover`).
 pub async fn execute(
     server_url: &str,
     sql: &str,
+) -> Result<ExecuteResult, Box<dyn std::error::Error>> {
+    let l2_types = crate::l2::L2Types::discover()?.map(|(path, types)| {
+        info!("Typing loader rule L2 columns from {}", path.display());
+        types
+    });
+    execute_with_l2(server_url, sql, l2_types.as_ref()).await
+}
+
+/// [`execute`] with the L2 column types `l2_types` (none: every column has its server type).
+///
+/// Each table has two schemas: the physical one, which the server stores (an L2 column is BIGINT),
+/// and the planning one, where an L2 column is a timestamp. CREATE TABLE and COPY always use the
+/// physical schema; queries are planned with the planning schema.
+pub async fn execute_with_l2(
+    server_url: &str,
+    sql: &str,
+    l2_types: Option<&crate::l2::L2Types>,
 ) -> Result<ExecuteResult, Box<dyn std::error::Error>> {
     // 1. Connect to the server
     let mut client = connect(server_url).await?;
@@ -149,20 +167,15 @@ pub async fn execute(
         SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true");
     let ctx = SessionContext::new_with_config(config);
     crate::functions::register_gqe_functions(&ctx);
-    // Loader rule L2 columns are planned as the timestamps that the SQL compares them with.
-    let l2_types = crate::l2::L2Types::discover()?.map(|(path, types)| {
-        info!("Typing loader rule L2 columns from {}", path.display());
-        types
-    });
+    // The physical schema of each table (as the server stores it), for CREATE TABLE and COPY.
+    let mut physical: HashMap<TableReference, SchemaRef> = HashMap::new();
     for table_info in &discovered_tables {
-        let schema = match &l2_types {
-            Some(types) => types.planning_schema(&table_info.name, &table_info.schema)?,
-            None => Arc::new(table_info.schema.as_ref().clone()),
-        };
-        register_planning_table(
+        register_table_schemas(
             &ctx,
+            &mut physical,
+            l2_types,
             TableReference::bare(table_info.name.clone()),
-            &schema,
+            &table_info.schema,
             table_info.row_count,
         )?;
     }
@@ -289,7 +302,7 @@ pub async fn execute(
                 last_result = ExecuteResult::Statement(rows);
                 // GQE does not enforce NOT NULL, so plan the new table with nullable columns.
                 ctx.deregister_table(table_ref.clone())?;
-                register_planning_table(&ctx, table_ref, &schema, None)?;
+                register_table_schemas(&ctx, &mut physical, l2_types, table_ref, &schema, None)?;
             }
 
             // DROP TABLE — encode as Substrait DDL
@@ -311,6 +324,7 @@ pub async fn execute(
                 };
                 let rows = execute_substrait_update(&mut client, plan_bytes).await?;
                 last_result = ExecuteResult::Statement(rows);
+                physical.remove(&table_ref);
                 let _ = ctx.deregister_table(table_ref);
             }
 
@@ -339,8 +353,17 @@ pub async fn execute(
                     .unwrap_or_else(|| "parquet".to_string());
                 info!("Sending COPY to server: {table_name} FROM '{file_path}' (FORMAT {format})");
 
-                let schema: SchemaRef =
-                    Arc::new(ctx.table(table_ref.clone()).await?.schema().as_arrow().clone());
+                // The physical schema: an L2 column is loaded as the BIGINT that the server stores,
+                // never as its planning timestamp type.
+                let schema: SchemaRef = match physical.get(&table_ref) {
+                    Some(schema) => schema.clone(),
+                    None => {
+                        return Err(format!(
+                            "GQE has no physical schema of table {table_name} for COPY"
+                        )
+                        .into());
+                    }
+                };
 
                 let plan_bytes = crate::substrait_ext::write::encode_copy_from(
                     &table_name,
@@ -352,7 +375,7 @@ pub async fn execute(
                 info!("COPY loaded {rows_affected} row(s) into {table_name}");
 
                 ctx.deregister_table(table_ref.clone())?;
-                register_planning_table(&ctx, table_ref, &schema, None)?;
+                register_table_schemas(&ctx, &mut physical, l2_types, table_ref, &schema, None)?;
             }
 
             // SHOW <name> | SHOW ALL
@@ -546,6 +569,26 @@ async fn discover_tables(
 /// Registers a server table for planning. Every column is planned as nullable: GQE does not
 /// enforce NOT NULL, and DataFusion removes `IS NOT NULL` filters and NULL-safe joins on columns
 /// declared NOT NULL.
+/// Registers table `table` for planning with the planning schema of its physical schema `schema`
+/// (L2 columns typed by `l2_types`), and records its physical schema (all columns nullable, as
+/// the planning tables) in `physical`.
+fn register_table_schemas(
+    ctx: &SessionContext,
+    physical: &mut HashMap<TableReference, SchemaRef>,
+    l2_types: Option<&crate::l2::L2Types>,
+    table: TableReference,
+    schema: &Schema,
+    row_count: Option<usize>,
+) -> datafusion::common::Result<()> {
+    let planning = match l2_types {
+        Some(types) => types.planning_schema(table.table(), schema)?,
+        None => Arc::new(schema.clone()),
+    };
+    register_planning_table(ctx, table.clone(), &planning, row_count)?;
+    physical.insert(table, Arc::new(all_nullable(schema)));
+    Ok(())
+}
+
 pub fn register_planning_table(
     ctx: &SessionContext,
     table: TableReference,
