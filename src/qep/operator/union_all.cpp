@@ -19,6 +19,7 @@
 
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf/table/table_view.hpp>
 
@@ -131,6 +132,9 @@ state_container union_all_task::initialize(state_container_view inputs,
     }
   }
 
+  // Opt-in evidence: initialization only shares the input states or reads host row counts.
+  gqe::utility::evidence_op_inventory(
+    0, _output_data_types.empty() ? "count_only_input" : "initialize_host_only");
   auto iterator = std::make_unique<union_all_state>(std::move(parts), std::move(row_counts));
   return state_container_builder().add_state(state_kind::task_private{std::move(iterator)}).build();
 }
@@ -142,9 +146,19 @@ std::optional<state_container> union_all_task::next(state_container_view iterato
 {
   auto& state      = get_task_private_state<union_all_state>(iterator, 0);
   auto const chunk = state.next_chunk.fetch_add(1, std::memory_order_relaxed);
-  if (chunk >= _emission_order.size()) { return std::nullopt; }
+  if (chunk >= _emission_order.size()) {
+    // Opt-in evidence: the iterator is exhausted.
+    gqe::utility::evidence_op_inventory(0, "end_of_stream");
+    return std::nullopt;
+  }
   auto const source = _emission_order[chunk];
-  if (_output_data_types.empty()) { return make_row_count_container(state.row_counts[source]); }
+  if (_output_data_types.empty()) {
+    // Opt-in evidence: a host row count, without row data.
+    gqe::utility::evidence_op_inventory(0, "count_only_input");
+    return make_row_count_container(state.row_counts[source]);
+  }
+  // Opt-in evidence: the chunk shares the predecessor's column states without device work.
+  gqe::utility::evidence_op_inventory(0, "view_only_input");
   // The chunk shares the predecessor's column states; the iterator keeps them alive as well.
   return state.parts[source];
 }
