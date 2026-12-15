@@ -121,6 +121,8 @@ class build_state : public task_private_state {
   }
 
   [[nodiscard]] cudf::table_view build_keys() const noexcept { return _build_keys; }
+  /** @brief The build row count, without copying the key view (evidence checks). */
+  [[nodiscard]] cudf::size_type build_key_rows() const noexcept { return _build_keys.num_rows(); }
 
   [[nodiscard]] detail::join_materialized_column_layout const& column_layout() const noexcept
   {
@@ -393,8 +395,7 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
   // probe, `unique_key_join::inner_join` returns empty match vectors before any kernel.
   utility::evidence_op_range evidence_probe;
   if (utility::evidence_op_plan_active()) {
-    evidence_probe.open("hash_probe",
-                        build.build_keys().num_rows() == 0 || probe_keys.num_rows() == 0);
+    evidence_probe.open("hash_probe", build.build_key_rows() == 0 || probe_keys.num_rows() == 0);
   }
   auto [probe_matches, build_matches] =
     join->inner_join(probe_keys, cudf::column_view{}, stream, mr);
