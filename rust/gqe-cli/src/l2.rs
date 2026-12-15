@@ -215,21 +215,17 @@ impl L2Types {
         self.tables.is_empty()
     }
 
-    /// Checks that the loaded tables `server` (name, schema) are exactly the manifest's tables
-    /// ([`L2Types::check_table`]).
+    /// Checks that each table on the server (name, schema) is one of the manifest's tables, with
+    /// its columns ([`L2Types::check_table`]). Manifest tables that are not on the server yet are
+    /// fine: the harness loads one table at a time and counts its rows before loading the next,
+    /// and `strict_run.verify_load` checks completeness after loading (a missing table also fails
+    /// planning).
     pub fn check_loaded<'a>(
         &self,
         server: impl IntoIterator<Item = (&'a str, &'a Schema)>,
     ) -> Result<()> {
-        let mut seen = vec![];
         for (table, schema) in server {
             self.check_table(table, schema)?;
-            seen.push(table);
-        }
-        for table in self.columns.keys() {
-            if !seen.contains(&table.as_str()) {
-                return plan_err!("table {table} of the load manifest is not on the server");
-            }
         }
         Ok(())
     }
@@ -369,7 +365,9 @@ mod tests {
         let books = schema(&[("timestamp", DataType::Int64), ("n", DataType::Int64)]);
         types.check_loaded([("cpu", &cpu), ("books", &books)]).unwrap();
         let error = |server: Vec<(&str, &Schema)>| types.check_loaded(server).unwrap_err().to_string();
-        assert!(error(vec![("cpu", &cpu)]).contains("table books of the load manifest is not on the server"));
+        // A partly loaded server (the harness loads and counts one table at a time).
+        types.check_loaded([("cpu", &cpu)]).unwrap();
+        types.check_loaded(std::iter::empty()).unwrap();
         let tags = schema(&[("id", DataType::Int32)]);
         assert!(error(vec![("cpu", &cpu), ("books", &books), ("tags", &tags)]).contains("tags is not in the load manifest"));
         let renamed = schema(&[("time", DataType::Int64), ("tag", DataType::Int32)]);
