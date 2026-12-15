@@ -131,6 +131,7 @@ pub fn any_value_udaf() -> AggregateUDF {
 /// plans SQL for GQE must call this on its `SessionContext` before planning.
 pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udaf(any_value_udaf());
+    ctx.register_udf(crate::timestamps::time_bucket_udf());
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {

@@ -154,6 +154,15 @@ pub async fn plan_sql(
     }
 }
 
+/// The plan that GQE receives for `df`: DataFusion's optimized plan, with the timestamps of loader
+/// rule L2 columns lowered to Int64 microseconds ([`crate::timestamps::lower_timestamps`]) and the
+/// lowered plan checked again. Every Substrait plan for GQE is produced from this plan.
+pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
+    let plan = crate::timestamps::lower_timestamps(df.into_optimized_plan()?)?;
+    check_plan(&plan, Pass::Optimized)?;
+    Ok(plan)
+}
+
 /// The encoded Substrait plan of `sql`: `datafusion_substrait::serializer::serialize_bytes`, with
 /// the statement parsed, checked and planned by [`plan_sql`].
 pub async fn sql_to_substrait_bytes(
@@ -161,7 +170,7 @@ pub async fn sql_to_substrait_bytes(
     sql: &str,
 ) -> Result<Vec<u8>> {
     use prost::Message;
-    let plan = plan_sql(ctx, sql).await?.into_optimized_plan()?;
+    let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
     let proto = datafusion_substrait::logical_plan::producer::to_substrait_plan(&plan, &ctx.state())?;
     Ok(proto.encode_to_vec())
 }
@@ -395,6 +404,7 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
         check_constant_grouping(plan)?;
     }
     if pass == Pass::Coerced {
+        crate::timestamps::check_coerced_timestamps(plan)?;
         for_each_comparison(plan, |operand, _, schema, traced| {
             check_constant_operand(operand, schema, traced)?;
             check_string_cast_operand(operand, schema)

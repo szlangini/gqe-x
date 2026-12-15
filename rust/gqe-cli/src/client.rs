@@ -377,7 +377,7 @@ pub async fn execute(
                 let sql_text = stmt.to_string();
                 info!("Planning SQL: {}", &sql_text[..sql_text.len().min(80)]);
                 let df = crate::validate::plan_statement(&ctx, &stmt).await?;
-                let plan = df.into_optimized_plan()?;
+                let plan = crate::validate::gqe_plan(df)?;
 
                 let substrait_plan = to_substrait_plan(&plan, &ctx.state())?;
 

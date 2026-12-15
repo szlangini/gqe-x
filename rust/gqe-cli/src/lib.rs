@@ -22,6 +22,7 @@ pub mod functions;
 pub mod l2;
 pub mod server;
 pub mod substrait_ext;
+pub mod timestamps;
 pub mod validate;
 
 /// Generated bindings used only for the `prost::Name` impl; bytes stay opaque.
