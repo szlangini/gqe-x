@@ -213,6 +213,7 @@ add_library(
   rpc/serialization/relation_deserialization.cpp
   rpc/serialization/relation_serialization.cpp
   rpc/serialization/optimization_parameters.cpp
+  rpc/serialization/plan_message.cpp
   rpc/serialization/statistics.cpp
   rpc/serialization/storage.cpp
   rpc/serialization/uuid.cpp

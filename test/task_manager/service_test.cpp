@@ -17,6 +17,11 @@
 
 #include <gqe/task_manager/service.hpp>
 
+#include <gqe/physical/plan.hpp>
+#include <gqe/physical/read.hpp>
+#include <gqe/physical/set.hpp>
+#include <gqe/rpc/serialization/physical_plan.hpp>
+#include <gqe/rpc/serialization/plan_message.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/storage/shared_memory.hpp>
 #include <gqe/task_manager/owner_thread.hpp>
@@ -470,4 +475,170 @@ TEST_F(TaskManagerServicePoisoningTest, ExecutePlanReportsNodeFatalInsteadOfFata
   EXPECT_FALSE(response.rank_fatal());
   EXPECT_TRUE(response.arrow_ipc_result().empty());
   EXPECT_NE(response.error_message().find("earlier operation"), std::string::npos);
+}
+
+namespace {
+
+/**
+ * @brief A left-deep chain of `num_unions` binary UNION ALLs over one-column reads, as the
+ * Substrait parser builds a (num_unions + 1)-input UNION ALL; about two messages per union.
+ */
+std::shared_ptr<gqe::physical::relation> make_union_chain(int num_unions)
+{
+  auto const make_read = [] {
+    return std::make_shared<gqe::physical::read_relation>(
+      std::vector<std::shared_ptr<gqe::physical::relation>>{},
+      std::vector<std::string>{"k"},
+      "t",
+      nullptr,
+      std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)});
+  };
+  std::shared_ptr<gqe::physical::relation> root = make_read();
+  for (int i = 0; i < num_unions; ++i) {
+    root = std::make_shared<gqe::physical::union_all_relation>(std::move(root), make_read());
+  }
+  return root;
+}
+
+/** @brief Number of UNION ALLs on the left spine of `root`. */
+int union_depth(gqe::physical::relation const* root)
+{
+  int depth = 0;
+  while (root->type() == gqe::physical::relation::relation_type::union_all) {
+    ++depth;
+    root = root->children_unsafe()[0];
+  }
+  return depth;
+}
+
+/**
+ * @brief The service with an execute callback that records the depth of the plan it receives
+ * (KNOWN-GQE-LIMITS B-24: plans nested deeper than protobuf's default bound of 100 messages).
+ */
+class TaskManagerServiceDeepPlanTest : public ::testing::Test {
+ protected:
+  TaskManagerServiceDeepPlanTest()
+    : svc(owner,
+          [this](gqe::physical::identified_plan plan, auto&&...) -> service::execution_result {
+            received_union_depth = union_depth(plan.root().get());
+            return {"result", false, {}};
+          })
+  {
+    svc.on_init_nvshmem([](int, int, std::string_view) -> service::init_nvshmem_result {
+      return {nullptr, "localhost:1"};
+    });
+    svc.on_set_peer_info([](std::vector<gqe::peer_info>) {});
+    svc.on_fail_stop([](std::string_view) {});
+  }
+
+  void SetUp() override
+  {
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&svc);
+    server = builder.BuildAndStart();
+    ASSERT_NE(server, nullptr);
+    stub = gqe::proto::TaskManagerService::NewStub(server->InProcessChannel({}));
+
+    grpc::ClientContext init_ctx;
+    set_test_deadline(init_ctx);
+    gqe::proto::InitNvshmemRequest init_request;
+    init_request.set_rank(0);
+    init_request.set_num_ranks(1);
+    gqe::proto::InitNvshmemResponse init_response;
+    ASSERT_TRUE(stub->InitNvshmem(&init_ctx, init_request, &init_response).ok());
+    ASSERT_TRUE(init_response.success());
+    grpc::ClientContext peer_ctx;
+    set_test_deadline(peer_ctx);
+    gqe::proto::SetPeerInfoRequest peer_request;
+    gqe::proto::SetPeerInfoResponse peer_response;
+    ASSERT_TRUE(stub->SetPeerInfo(&peer_ctx, peer_request, &peer_response).ok());
+    ASSERT_TRUE(peer_response.success());
+    ASSERT_EQ(svc.state(), task_manager_state::ready);
+  }
+
+  void TearDown() override
+  {
+    server->Shutdown();
+    owner.stop();
+  }
+
+  /** @brief An ExecutePlan request for `plan`, as bytes (`as_bytes`) or as the message field. */
+  static gqe::proto::ExecutePlanRequest make_request(std::shared_ptr<gqe::physical::relation> plan,
+                                                     bool as_bytes)
+  {
+    gqe::proto::ExecutePlanRequest request;
+    *request.mutable_query_id() = gqe::rpc::serialize_uuid(gqe::utility::uuid::generate());
+    auto serialized =
+      gqe::rpc::serialize_physical_plan(gqe::physical::make_identified_plan(std::move(plan)));
+    if (as_bytes) {
+      request.set_physical_plan_bytes(serialized.SerializeAsString());
+    } else {
+      *request.mutable_physical_plan() = std::move(serialized);
+    }
+    return request;
+  }
+
+  grpc::Status execute(gqe::proto::ExecutePlanRequest const& request,
+                       gqe::proto::ExecutePlanResponse& response)
+  {
+    grpc::ClientContext ctx;
+    set_test_deadline(ctx);
+    return stub->ExecutePlan(&ctx, request, &response);
+  }
+
+  int received_union_depth = -1;  ///< Written by the execute callback on the owner thread.
+  owner_thread owner;
+  service svc;
+  std::unique_ptr<grpc::Server> server;
+  std::unique_ptr<gqe::proto::TaskManagerService::Stub> stub;
+};
+
+}  // namespace
+
+// A 300-union chain (about 600 nested messages) arrives intact as bytes; before F7 the node
+// manager sent the message field, which gRPC rejected (INTERNAL, empty message: Prod-DS U200).
+TEST_F(TaskManagerServiceDeepPlanTest, DeepPlanAsBytesIsExecuted)
+{
+  gqe::proto::ExecutePlanResponse response;
+  ASSERT_TRUE(execute(make_request(make_union_chain(300), /*as_bytes=*/true), response).ok());
+  EXPECT_TRUE(response.success()) << response.error_message();
+  EXPECT_EQ(response.arrow_ipc_result(), "result");
+  EXPECT_EQ(received_union_depth, 300);
+}
+
+// The old transport: the same plan as the message field fails in gRPC's own parse, before the
+// handler, with an empty message. A shallow plan in the message field still works.
+TEST_F(TaskManagerServiceDeepPlanTest, DeepPlanAsMessageFieldFailsInGrpcParse)
+{
+  gqe::proto::ExecutePlanResponse response;
+  auto const status = execute(make_request(make_union_chain(300), /*as_bytes=*/false), response);
+  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
+  EXPECT_EQ(received_union_depth, -1);
+
+  gqe::proto::ExecutePlanResponse shallow_response;
+  ASSERT_TRUE(
+    execute(make_request(make_union_chain(10), /*as_bytes=*/false), shallow_response).ok());
+  EXPECT_TRUE(shallow_response.success()) << shallow_response.error_message();
+  EXPECT_EQ(received_union_depth, 10);
+}
+
+// Beyond `plan_message_recursion_limit` the task manager answers with an error and stays healthy.
+TEST_F(TaskManagerServiceDeepPlanTest, PlanBeyondTheBoundFailsLoudly)
+{
+  gqe::proto::ExecutePlanResponse response;
+  ASSERT_TRUE(execute(make_request(make_union_chain(gqe::rpc::plan_message_recursion_limit),
+                                   /*as_bytes=*/true),
+                      response)
+                .ok());
+  EXPECT_FALSE(response.success());
+  EXPECT_NE(response.error_message().find("nested deeper than 1000 messages"), std::string::npos)
+    << response.error_message();
+  EXPECT_EQ(received_union_depth, -1);
+  EXPECT_EQ(svc.state(), task_manager_state::ready);
+
+  gqe::proto::ExecutePlanResponse next_response;
+  ASSERT_TRUE(execute(make_request(make_union_chain(5), /*as_bytes=*/true), next_response).ok());
+  EXPECT_TRUE(next_response.success()) << next_response.error_message();
+  EXPECT_EQ(received_union_depth, 5);
 }

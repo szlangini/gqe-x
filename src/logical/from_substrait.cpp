@@ -37,6 +37,7 @@
 #include <gqe/logical/sort.hpp>
 #include <gqe/logical/window.hpp>
 #include <gqe/logical/write.hpp>
+#include <gqe/rpc/serialization/plan_message.hpp>
 #include <gqe/types.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/helpers.hpp>
@@ -242,7 +243,13 @@ std::vector<gqe::parsed_query> gqe::substrait_parser::from_file(std::string subs
     throw std::runtime_error(std::format("Substrait file {} does not exist", substrait_file));
   std::ifstream query_plan_stream(substrait_file, std::ios::binary);
   substrait::Plan query_plan;
-  query_plan.ParseFromIstream(&query_plan_stream);
+  if (!gqe::rpc::parse_plan_message(query_plan, query_plan_stream)) {
+    throw std::invalid_argument(std::format(
+      "Failed to parse Substrait plan from file {} (malformed, or nested deeper than {} "
+      "messages)",
+      substrait_file,
+      gqe::rpc::plan_message_recursion_limit));
+  }
 
   return from_plan(query_plan);
 }
@@ -251,8 +258,11 @@ std::vector<gqe::parsed_query> gqe::substrait_parser::from_binary(const void* da
                                                                   std::size_t size)
 {
   substrait::Plan query_plan;
-  if (!query_plan.ParseFromArray(data, static_cast<int>(size))) {
-    throw std::invalid_argument("Failed to parse Substrait plan from binary data");
+  if (!gqe::rpc::parse_plan_message(query_plan, data, size)) {
+    throw std::invalid_argument(
+      std::format("Failed to parse Substrait plan from binary data (malformed, or nested deeper "
+                  "than {} messages)",
+                  gqe::rpc::plan_message_recursion_limit));
   }
 
   return from_plan(query_plan);

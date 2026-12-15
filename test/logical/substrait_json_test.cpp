@@ -16,11 +16,13 @@
  */
 
 // Unit tests for substrait_parser::from_json: a JSON plan imports the same as its binary form,
-// and invalid JSON or unknown fields are rejected.
+// and invalid JSON or unknown fields are rejected. Also from_binary on plans nested deeper than
+// protobuf's default bound of 100 messages (KNOWN-GQE-LIMITS B-24).
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/logical/from_substrait.hpp>
+#include <gqe/rpc/serialization/plan_message.hpp>
 #include <gqe/utility/tpch.hpp>
 #include <gqe_test/base_fixture.hpp>
 
@@ -127,4 +129,59 @@ TEST_F(SubstraitJsonTest, MalformedJsonIsRejected)
 
   gqe::substrait_parser parser(&catalog, &opms);
   EXPECT_THROW(parser.from_json(json), std::invalid_argument);
+}
+
+namespace {
+
+/**
+ * @brief Wrap the root relation of `plan` in `num_filters` filters with the condition `true`; each
+ * adds two nested messages (`Rel`, `FilterRel`).
+ */
+void wrap_in_filters(substrait::Plan& plan, int num_filters)
+{
+  auto* root = plan.mutable_relations(0)->mutable_root()->mutable_input();
+  for (int i = 0; i < num_filters; ++i) {
+    substrait::Rel wrapper;
+    auto* filter = wrapper.mutable_filter();
+    filter->mutable_condition()->mutable_literal()->set_boolean(true);
+    filter->mutable_input()->Swap(root);
+    root->Swap(&wrapper);
+  }
+}
+
+}  // namespace
+
+// 100 filters nest the plan about 200 messages deep: above protobuf's default bound of 100, where
+// the decode failed before F7 (Prod-DS query_join_J200), and below the raised bound.
+TEST_F(SubstraitJsonTest, BinaryPlanDeeperThanTheProtobufDefaultIsParsed)
+{
+  std::string shallow;
+  ASSERT_TRUE(plan.SerializeToString(&shallow));
+  gqe::substrait_parser shallow_parser(&catalog, &opms);
+  auto const expected = shallow_parser.from_binary(shallow.data(), shallow.size());
+  ASSERT_EQ(expected.size(), 1u);
+
+  wrap_in_filters(plan, 100);
+  std::string binary;
+  ASSERT_TRUE(plan.SerializeToString(&binary));
+  substrait::Plan default_parse;
+  ASSERT_FALSE(default_parse.ParseFromString(binary));
+
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const queries = parser.from_binary(binary.data(), binary.size());
+  ASSERT_EQ(queries.size(), 1u);
+  EXPECT_EQ(queries[0].output_column_names, expected[0].output_column_names);
+}
+
+// Beyond `plan_message_recursion_limit` the decode fails with a named error, not a crash.
+TEST_F(SubstraitJsonTest, BinaryPlanBeyondTheBoundIsRejected)
+{
+  wrap_in_filters(plan, gqe::rpc::plan_message_recursion_limit);
+  std::string binary;
+  ASSERT_TRUE(plan.SerializeToString(&binary));
+
+  gqe::substrait_parser parser(&catalog, &opms);
+  EXPECT_THAT([&] { parser.from_binary(binary.data(), binary.size()); },
+              ::testing::ThrowsMessage<std::invalid_argument>(
+                ::testing::HasSubstr("nested deeper than 1000 messages")));
 }

@@ -1516,7 +1516,7 @@ target_compile_definitions(flight_sql_tpch_test
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
 # runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
-    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll"
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans"
 )
 add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
                                            --gtest_filter=-${GQEX_SEMANTICS_TESTS})

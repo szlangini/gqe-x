@@ -72,10 +72,15 @@ message RefreshStatsResponse {
 }
 
 message ExecutePlanRequest {
+  // Used only when physical_plan_bytes is empty. gRPC parses this field with protobuf's default
+  // nesting bound (100 messages), which deep plans exceed.
   PhysicalRelation      physical_plan           = 1;
   Uuid                  query_id                = 2;
   repeated StorageDescriptor table_catalog      = 3;
   OptimizationParameters optimization_parameters = 4;
+  // The serialized PhysicalRelation. The task manager parses it with
+  // gqe::rpc::plan_message_recursion_limit; the node manager always sets it.
+  bytes                 physical_plan_bytes     = 5;
 }
 
 message ExecutePlanResponse {

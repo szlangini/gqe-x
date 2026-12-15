@@ -767,6 +767,113 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
   EXPECT_EQ(rows, expected_rows) << output;
 }
 
+namespace {
+
+/**
+ * @brief `num_branches` UNION ALL branches `SELECT <select> FROM nation WHERE n_nationkey = i %
+ * 25`; with `empty_every` > 0, every `empty_every`-th branch selects no row instead.
+ */
+std::string nation_union_branches(int num_branches, std::string_view select, int empty_every = 0)
+{
+  std::string sql;
+  for (int i = 0; i < num_branches; ++i) {
+    if (i > 0) { sql += " UNION ALL "; }
+    bool const is_empty = empty_every > 0 && i % empty_every == empty_every - 1;
+    sql += std::format(
+      "SELECT {} FROM nation WHERE {}",
+      select,
+      is_empty ? std::string("n_nationkey < 0") : std::format("n_nationkey = {}", i % 25));
+  }
+  return sql;
+}
+
+/** @brief `n_nationkey + n_regionkey + n_nationkey + ...` with `num_terms` terms. */
+std::string nested_sum(int num_terms)
+{
+  std::string sql;
+  for (int i = 0; i < num_terms; ++i) {
+    if (i > 0) { sql += " + "; }
+    sql += i % 2 == 0 ? "n_nationkey" : "n_regionkey";
+  }
+  return sql;
+}
+
+}  // namespace
+
+/**
+ * @brief Plans nested deeper than protobuf's default bound of 100 messages (KNOWN-GQE-LIMITS B-24)
+ * run end to end. Before F7 the task manager's gRPC parse of an 80-branch UNION ALL (79 nested
+ * binary unions in the physical plan) failed with an empty INTERNAL error and the task manager was
+ * restarted (Prod-DS query_union_U200), and the node manager rejected the 40-term sum's Substrait
+ * plan (depth 128: "Failed to parse Substrait plan from binary data", as Prod-DS query_join_J200).
+ * The SQL is the same as in the DuckDB oracle cases that produced the expected tables.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDeepPlans)
+{
+  auto const union_grouped_sql = "SELECT k, name, count(*) AS c FROM (" +
+                                 nation_union_branches(80, "n_nationkey AS k, n_name AS name") +
+                                 ") u GROUP BY k, name ORDER BY k";
+  auto const union_aggregates_sql =
+    "SELECT count(*) AS c, sum(k) AS s, min(k) AS lo, max(k) AS hi FROM (" +
+    nation_union_branches(80, "n_nationkey AS k", 10) + ") u";
+  auto const expression_sql = "SELECT n_nationkey AS k, " + nested_sum(40) +
+                              " AS e FROM nation WHERE n_nationkey < 4 ORDER BY k";
+  std::array<exact_case, 3> const cases{{
+    // deep_union_grouped
+    {union_grouped_sql,
+     "Results (25 rows):\n"
+     "+----+----------------+---+\n"
+     "| k  | name           | c |\n"
+     "+----+----------------+---+\n"
+     "| 0  | ALGERIA        | 4 |\n"
+     "| 1  | ARGENTINA      | 4 |\n"
+     "| 2  | BRAZIL         | 4 |\n"
+     "| 3  | CANADA         | 4 |\n"
+     "| 4  | EGYPT          | 4 |\n"
+     "| 5  | ETHIOPIA       | 3 |\n"
+     "| 6  | FRANCE         | 3 |\n"
+     "| 7  | GERMANY        | 3 |\n"
+     "| 8  | INDIA          | 3 |\n"
+     "| 9  | INDONESIA      | 3 |\n"
+     "| 10 | IRAN           | 3 |\n"
+     "| 11 | IRAQ           | 3 |\n"
+     "| 12 | JAPAN          | 3 |\n"
+     "| 13 | JORDAN         | 3 |\n"
+     "| 14 | KENYA          | 3 |\n"
+     "| 15 | MOROCCO        | 3 |\n"
+     "| 16 | MOZAMBIQUE     | 3 |\n"
+     "| 17 | PERU           | 3 |\n"
+     "| 18 | CHINA          | 3 |\n"
+     "| 19 | ROMANIA        | 3 |\n"
+     "| 20 | SAUDI ARABIA   | 3 |\n"
+     "| 21 | VIETNAM        | 3 |\n"
+     "| 22 | RUSSIA         | 3 |\n"
+     "| 23 | UNITED KINGDOM | 3 |\n"
+     "| 24 | UNITED STATES  | 3 |\n"
+     "+----+----------------+---+\n"},
+    // deep_union_aggregates: 8 of the 80 branches are empty.
+    {union_aggregates_sql,
+     "Results (1 rows):\n"
+     "+----+-----+----+----+\n"
+     "| c  | s   | lo | hi |\n"
+     "+----+-----+----+----+\n"
+     "| 72 | 808 | 0  | 24 |\n"
+     "+----+-----+----+----+\n"},
+    // deep_expression
+    {expression_sql,
+     "Results (4 rows):\n"
+     "+---+----+\n"
+     "| k | e  |\n"
+     "+---+----+\n"
+     "| 0 | 0  |\n"
+     "| 1 | 40 |\n"
+     "| 2 | 60 |\n"
+     "| 3 | 80 |\n"
+     "+---+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,

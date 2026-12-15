@@ -33,6 +33,7 @@
 #include <gqe/physical/write.hpp>
 #include <gqe/rpc/serialization/optimization_parameters.hpp>
 #include <gqe/rpc/serialization/physical_plan.hpp>
+#include <gqe/rpc/serialization/plan_message.hpp>
 #include <gqe/rpc/serialization/statistics.hpp>
 #include <gqe/rpc/serialization/storage.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
@@ -634,7 +635,9 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 {
   if (is_dispatched != nullptr) { *is_dispatched = false; }
   auto identified_plan       = physical::make_identified_plan(physical_plan);
-  auto serialized_plan       = rpc::serialize_physical_plan(identified_plan);
+  // Sent as bytes: the task manager parses them with `rpc::plan_message_recursion_limit`, while
+  // gRPC would parse a message field with protobuf's default bound of 100 (KNOWN-GQE-LIMITS B-24).
+  auto const serialized_plan = rpc::serialize_physical_plan(identified_plan).SerializeAsString();
   auto serialized_opt_params = rpc::serialize_optimization_parameters(_config.opt_params);
   auto query_id              = utility::uuid::generate();
   // Reported to the Flight client (E1): the same id as in the task managers' query marks.
@@ -711,7 +714,7 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 
       rpcs[i].future = std::async(std::launch::async, [&, i]() {
         proto::ExecutePlanRequest request;
-        *request.mutable_physical_plan()           = serialized_plan;
+        request.set_physical_plan_bytes(serialized_plan);
         *request.mutable_query_id()                = rpc::serialize_uuid(query_id);
         *request.mutable_table_catalog()           = table_catalog;
         *request.mutable_optimization_parameters() = serialized_opt_params;
@@ -1067,8 +1070,11 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_physical_plan_query(vo
   _teardown.throw_if_begun();
 
   proto::PhysicalRelation pr;
-  if (!pr.ParseFromArray(data, static_cast<int>(size))) {
-    throw std::runtime_error("Failed to parse PhysicalRelation from binary data");
+  if (!rpc::parse_plan_message(pr, data, size)) {
+    throw std::runtime_error(
+      std::format("Failed to parse PhysicalRelation from binary data (malformed, or nested deeper "
+                  "than {} messages)",
+                  rpc::plan_message_recursion_limit));
   }
 
   auto physical_plan = gqe::rpc::deserialize_physical_plan(pr).root();

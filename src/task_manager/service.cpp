@@ -20,6 +20,7 @@
 #include <gqe/node_manager/fault_boundary.hpp>
 #include <gqe/rpc/serialization/optimization_parameters.hpp>
 #include <gqe/rpc/serialization/physical_plan.hpp>
+#include <gqe/rpc/serialization/plan_message.hpp>
 #include <gqe/rpc/serialization/storage.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
@@ -31,6 +32,7 @@
 
 #include <format>
 #include <future>
+#include <stdexcept>
 #include <thread>
 
 namespace gqe::task_manager {
@@ -195,7 +197,21 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
     node_manager::respond_to_operation(*response, _rank, "ExecutePlan", [&] {
       auto const query_id = rpc::deserialize_uuid(request->query_id());
       GQE_LOG_TRACE("Task manager rank {}: received request (query {})", _rank, query_id);
-      auto identified_plan = rpc::deserialize_physical_plan(request->physical_plan());
+      // The node manager sends the plan as bytes, parsed here with a raised nesting bound
+      // (KNOWN-GQE-LIMITS B-24); the message field is the fallback for other senders.
+      proto::PhysicalRelation plan_from_bytes;
+      auto const* plan = &request->physical_plan();
+      if (!request->physical_plan_bytes().empty()) {
+        auto const& bytes = request->physical_plan_bytes();
+        if (!rpc::parse_plan_message(plan_from_bytes, bytes.data(), bytes.size())) {
+          throw std::invalid_argument(std::format(
+            "ExecutePlan: cannot parse the physical plan (malformed, or nested deeper than {} "
+            "messages)",
+            rpc::plan_message_recursion_limit));
+        }
+        plan = &plan_from_bytes;
+      }
+      auto identified_plan = rpc::deserialize_physical_plan(*plan);
 
       std::vector<storage::descriptor> descriptors;
       descriptors.reserve(request->table_catalog_size());
