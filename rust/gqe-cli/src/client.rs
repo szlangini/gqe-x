@@ -685,7 +685,7 @@ async fn execute_substrait_plan(
         Ok(response) => response.into_inner(),
         Err(status) => {
             report_query_id(None, Some(&status));
-            return Err(status.into());
+            return Err(without_query_id(status).into());
         }
     };
     report_query_id(flight_info.endpoint.first(), None);
@@ -697,11 +697,19 @@ async fn execute_substrait_plan(
     decode_flight_data_stream(stream).await
 }
 
+/// `status` without the `gqe-query-id` trailer: gqe-cli prints errors with their metadata (Debug),
+/// and prints the id only with `GQE_CLI_PRINT_QUERY_ID` ([`report_query_id`]).
+fn without_query_id(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().remove("gqe-query-id");
+    status
+}
+
 /// With `GQE_CLI_PRINT_QUERY_ID` set, prints to stderr the query id that the server returned for
 /// a query: the endpoint's `app_metadata` verbatim (`gqe_query_id_metadata: <text>`), or the
 /// `gqe-query-id` trailer of an error (`gqe_query_id_trailer: <id>`). The C++ test
-/// `flight_sql_query_id_test` compares it with the query's evidence marks.
-fn report_query_id(endpoint: Option<&arrow_flight::FlightEndpoint>, status: Option<&tonic::Status>) {
+/// `flight_sql_query_id_test` compares it with the query's evidence marks. Without the variable
+/// gqe-cli's output does not change: the caller strips the trailer from the returned error.
+pub(crate) fn report_query_id(endpoint: Option<&arrow_flight::FlightEndpoint>, status: Option<&tonic::Status>) {
     if std::env::var_os("GQE_CLI_PRINT_QUERY_ID").is_none() {
         return;
     }
@@ -1128,6 +1136,20 @@ async fn decode_flight_data_stream(
 
 #[cfg(test)]
 mod tests {
+    /// The returned error does not show the trailer id (Codex E1 r1); other metadata stays.
+    #[test]
+    fn errors_are_printed_without_the_query_id() {
+        let id = "0f8a0f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+        let mut status = tonic::Status::unknown("outside the range of the target type");
+        status.metadata_mut().insert("gqe-query-id", id.parse().unwrap());
+        status.metadata_mut().insert("x-other", "kept".parse().unwrap());
+        assert!(format!("{status:?}").contains(id));
+        let error: Box<dyn std::error::Error> = without_query_id(status).into();
+        let printed = format!("{error:?} {error}");
+        assert!(!printed.contains(id), "{printed}");
+        assert!(printed.contains("kept") && printed.contains("outside the range"), "{printed}");
+    }
+
     use super::*;
     use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
     use datafusion::sql::sqlparser::parser::Parser;

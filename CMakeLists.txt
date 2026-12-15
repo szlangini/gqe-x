@@ -299,6 +299,7 @@ if(GQE_ENABLE_RUST_CLI)
     add_dependencies(flight_sql_ddl_test gqe-cli)
     add_dependencies(flight_sql_tpch_test gqe-cli)
     add_dependencies(flight_sql_lifecycle_test gqe-cli)
+    add_dependencies(flight_sql_query_id_test gqe-cli)
   endif()
 endif()
 

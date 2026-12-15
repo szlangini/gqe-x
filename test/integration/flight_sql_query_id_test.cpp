@@ -37,8 +37,10 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <format>
+#include <memory>
 #include <fstream>
 #include <optional>
 #include <regex>
@@ -46,6 +48,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace gqe_test {
 
@@ -70,36 +73,149 @@ std::optional<std::string> line_after(std::string const& output, std::string_vie
   return std::nullopt;
 }
 
-/** @brief The number of lines of the log file that contain @p needle. */
-std::size_t count_log_lines(std::string_view needle)
+/** @brief One evidence log line of a query: `query=<id> backend=<b>` or `query_end=<id>:<status>:…`. */
+struct query_event {
+  bool is_end;
+  std::string id;
+  std::string detail;  ///< The backend, or the status of a query_end.
+  bool operator==(query_event const&) const = default;
+};
+
+/** @brief The query events in @p text, in order. */
+std::vector<query_event> query_events(std::string const& text)
 {
-  std::ifstream file(std::getenv("GQE_LOG_FILE"));
-  std::size_t count = 0;
+  static std::regex const opening(R"re(GQE_EVIDENCE query=([^ ]+) backend=([^ \r\n]+))re");
+  static std::regex const closing(R"re(GQE_EVIDENCE query_end=([^:]+):([^:]+):)re");
+  std::vector<query_event> events;
+  std::istringstream lines(text);
   std::string line;
-  while (std::getline(file, line)) {
-    if (line.find(needle) != std::string::npos) { ++count; }
+  std::smatch match;
+  while (std::getline(lines, line)) {
+    if (std::regex_search(line, match, opening)) {
+      events.push_back({false, match[1].str(), match[2].str()});
+    } else if (std::regex_search(line, match, closing)) {
+      events.push_back({true, match[1].str(), match[2].str()});
+    }
   }
-  return count;
+  return events;
 }
 
 /**
- * @brief Wait until the log has @p expected lines with @p needle (the task managers' logs arrive
- * asynchronously), and return the final count.
+ * @brief Whether @p events are exactly one query's pair: `query=<id> backend=<backend>`, then
+ * `query_end=<id>:<status>`. Returns the reason if not.
  */
-std::size_t wait_for_log_lines(std::string_view needle, std::size_t expected)
+std::optional<std::string> pair_mismatch(std::vector<query_event> const& events,
+                                         std::string const& id,
+                                         std::string_view backend,
+                                         std::string_view status)
 {
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-  auto count          = count_log_lines(needle);
-  while (count < expected && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    count = count_log_lines(needle);
+  if (events.size() != 2) { return std::format("{} query events, not 2", events.size()); }
+  if (events[0] != query_event{false, id, std::string(backend)}) {
+    return std::format("first event is not query={} backend={}", id, backend);
   }
-  // Give a duplicate the chance to arrive too.
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  return count_log_lines(needle);
+  if (events[1] != query_event{true, id, std::string(status)}) {
+    return std::format("second event is not query_end={}:{}", id, status);
+  }
+  return std::nullopt;
 }
 
+/** @brief The log file's text from byte @p offset on. */
+std::string log_from(std::size_t offset)
+{
+  std::ifstream file(std::getenv("GQE_LOG_FILE"), std::ios::binary);
+  file.seekg(static_cast<std::streamoff>(offset));
+  std::ostringstream text;
+  text << file.rdbuf();
+  return text.str();
+}
+
+/** @brief The log file's size. */
+std::size_t log_size() { return log_from(0).size(); }
+
+/**
+ * @brief Wait until every query in the log is closed and no query event arrived for 2 s (the task
+ * managers' logs arrive asynchronously); return the log size then.
+ */
+std::size_t drained_log_size()
+{
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  auto last           = query_events(log_from(0)).size();
+  auto quiet_since    = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto const events = query_events(log_from(0));
+    if (events.size() != last) {
+      last        = events.size();
+      quiet_since = std::chrono::steady_clock::now();
+      continue;
+    }
+    std::ptrdiff_t open = 0;  // Opened minus closed queries.
+    for (auto const& event : events) {
+      open += event.is_end ? -1 : 1;
+    }
+    if (open == 0 && std::chrono::steady_clock::now() - quiet_since >= std::chrono::seconds(2)) {
+      return log_size();
+    }
+  }
+  ADD_FAILURE() << "The log did not drain";
+  return log_size();
+}
+
+/**
+ * @brief The query events after byte @p offset, once a query_end arrived and nothing more for 2 s.
+ */
+std::vector<query_event> events_after(std::size_t offset)
+{
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  std::vector<query_event> events;
+  auto quiet_since = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto current = query_events(log_from(offset));
+    if (current != events) {
+      events      = std::move(current);
+      quiet_since = std::chrono::steady_clock::now();
+      continue;
+    }
+    bool const closed = !events.empty() && events.back().is_end;
+    if (closed && std::chrono::steady_clock::now() - quiet_since >= std::chrono::seconds(2)) {
+      break;
+    }
+  }
+  return events;
+}
+
+constexpr std::string_view qep_backend = "qep_task_graph";
+
 }  // namespace
+
+/** @brief The pair check rejects stale, swapped and extra events (no server needed). */
+TEST(QueryIdPairTest, RejectsWrongPairs)
+{
+  std::string const a = "11111111-2222-4333-8444-555555555555";
+  std::string const b = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+  auto const log      = std::format(
+    "[t] [gpu0] [info] [thread 1] GQE_EVIDENCE query={} backend=qep_task_graph\n"
+         "[t] [gpu0] [info] [thread 1] GQE_EVIDENCE query_end={}:ok:lost=0:emitted=9\n",
+    a,
+    a);
+  auto const events = query_events(log);
+  EXPECT_EQ(pair_mismatch(events, a, qep_backend, "ok"), std::nullopt);
+  // Another request's id (swapped or stale), another backend or status.
+  EXPECT_NE(pair_mismatch(events, b, qep_backend, "ok"), std::nullopt);
+  EXPECT_NE(pair_mismatch(events, a, "legacy_task_graph", "ok"), std::nullopt);
+  EXPECT_NE(pair_mismatch(events, a, qep_backend, "error"), std::nullopt);
+  // An earlier query's pair still in the window, or an open query.
+  auto const two = query_events(
+    log + std::format("[t] [gpu0] [info] [thread 1] GQE_EVIDENCE query={} backend=qep_task_graph\n"
+                      "[t] [gpu0] [info] [thread 1] GQE_EVIDENCE query_end={}:ok:lost=0\n",
+                      b,
+                      b));
+  EXPECT_NE(pair_mismatch(two, b, qep_backend, "ok"), std::nullopt);
+  EXPECT_NE(pair_mismatch({events[0]}, a, qep_backend, "ok"), std::nullopt);
+  // A swapped order.
+  EXPECT_NE(pair_mismatch({events[1], events[0]}, a, qep_backend, "ok"), std::nullopt);
+}
 
 class FlightSqlQueryIdTest : public ::testing::Test {
  protected:
@@ -118,67 +234,73 @@ class FlightSqlQueryIdTest : public ::testing::Test {
                                g_config.load_script,
                                g_config.data_path))
       << "Failed to start the server: " << g_server.load_error();
+    // Both tests run on the QEP backend, and check it in the marks' log lines.
+    _backend = std::make_unique<scoped_session_option>(
+      g_config.client_bin, g_server.port(), "execution_backend", std::format("'{}'", qep_backend));
+    ASSERT_TRUE(_backend->is_set()) << _backend->error_output();
     // gqe-cli prints the reply's query id (rust/gqe-cli/src/client.rs, report_query_id).
     setenv("GQE_CLI_PRINT_QUERY_ID", "1", /*overwrite=*/1);
   }
 
-  /** @brief Run @p sql, which must succeed, and return the query id of its reply. */
-  std::string successful_query_id(std::string_view sql)
+  void TearDown() override { _backend.reset(); }
+
+  /**
+   * @brief Run @p sql alone and check that the evidence after it is exactly one pair with the
+   * reply's id; return the id.
+   */
+  std::string checked_query_id(std::string_view sql, bool succeeds)
   {
+    auto const offset        = drained_log_size();
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
-    EXPECT_EQ(exit_code, 0) << sql << " failed. Output:\n" << output;
-    auto const metadata = line_after(output, "gqe_query_id_metadata: ");
-    EXPECT_TRUE(metadata.has_value()) << "No app_metadata. Output:\n" << output;
-    if (!metadata) { return {}; }
-    // The exact JSON text, with the id in `utility::uuid::to_string` form.
-    static std::regex const json(R"re(^\{"gqe_query_id":"([^"]*)"\}$)re");
-    std::smatch match;
-    EXPECT_TRUE(std::regex_match(*metadata, match, json)) << "app_metadata: " << *metadata;
-    if (match.size() != 2) { return {}; }
-    auto id = match[1].str();
-    EXPECT_TRUE(is_canonical_uuid(id)) << id;
-    EXPECT_EQ(line_after(output, "gqe_query_id_trailer: "), std::nullopt) << output;
-    return id;
+    std::optional<std::string> id;
+    if (succeeds) {
+      EXPECT_EQ(exit_code, 0) << sql << " failed. Output:\n" << output;
+      auto const metadata = line_after(output, "gqe_query_id_metadata: ");
+      EXPECT_TRUE(metadata.has_value()) << "No app_metadata. Output:\n" << output;
+      // The exact JSON text.
+      static std::regex const json(R"re(^\{"gqe_query_id":"([^"]*)"\}$)re");
+      std::smatch match;
+      if (metadata && std::regex_match(*metadata, match, json)) { id = match[1].str(); }
+      EXPECT_TRUE(id.has_value()) << "app_metadata: " << metadata.value_or("<none>");
+      EXPECT_EQ(line_after(output, "gqe_query_id_trailer: "), std::nullopt) << output;
+    } else {
+      EXPECT_NE(exit_code, 0) << "Output:\n" << output;
+      EXPECT_NE(output.find("outside the range of the target type"), std::string::npos) << output;
+      EXPECT_EQ(line_after(output, "gqe_query_id_metadata: "), std::nullopt) << output;
+      id = line_after(output, "gqe_query_id_trailer: ");
+      EXPECT_TRUE(id.has_value()) << "No gqe-query-id trailer. Output:\n" << output;
+    }
+    if (!id) { return {}; }
+    EXPECT_TRUE(is_canonical_uuid(*id)) << *id;
+    auto const events = events_after(offset);
+    auto const reason = pair_mismatch(events, *id, qep_backend, succeeds ? "ok" : "error");
+    EXPECT_EQ(reason, std::nullopt) << sql << ": " << reason.value_or("") << "\nLog after it:\n"
+                                    << log_from(offset);
+    return *id;
   }
+
+ private:
+  std::unique_ptr<scoped_session_option> _backend;
 };
 
 TEST_F(FlightSqlQueryIdTest, ReplyCarriesTheUuidOfTheQueryMarks)
 {
-  auto const first  = successful_query_id("SELECT count(*) AS n FROM region");
-  auto const second = successful_query_id("SELECT r_name FROM region ORDER BY r_name");
+  auto const first  = checked_query_id("SELECT count(*) AS n FROM region", true);
+  auto const second = checked_query_id("SELECT r_name FROM region ORDER BY r_name", true);
   ASSERT_FALSE(first.empty());
   ASSERT_FALSE(second.empty());
   EXPECT_NE(first, second);
-
-  for (auto const& id : {first, second}) {
-    // One rank: exactly one opening and one successful closing mark with this id.
-    EXPECT_EQ(wait_for_log_lines(std::format("GQE_EVIDENCE query={} backend=", id), 1), 1U) << id;
-    EXPECT_EQ(wait_for_log_lines(std::format("GQE_EVIDENCE query_end={}:ok:", id), 1), 1U) << id;
-  }
 }
 
 TEST_F(FlightSqlQueryIdTest, ErrorTrailerCarriesTheUuidOfTheQueryMarks)
 {
   // The overflow is found while the task manager executes the query (eval.cpp), after the id
   // exists (as in QepFlightSqlTpchTest.RejectsTimestampCastOverflow).
-  scoped_session_option const backend(
-    g_config.client_bin, g_server.port(), "execution_backend", "'qep_task_graph'");
-  ASSERT_TRUE(backend.is_set()) << backend.error_output();
-
-  auto [exit_code, output] =
-    run_sql(g_config.client_bin,
-            g_server.port(),
-            "SELECT max(CAST(CASE WHEN o_orderkey > 0 THEN DATE '2500-01-01' ELSE o_orderdate END "
-            "AS TIMESTAMP)) AS t FROM orders");
-  ASSERT_NE(exit_code, 0) << "Output:\n" << output;
-  ASSERT_NE(output.find("outside the range of the target type"), std::string::npos) << output;
-  EXPECT_EQ(line_after(output, "gqe_query_id_metadata: "), std::nullopt) << output;
-
-  auto const trailer = line_after(output, "gqe_query_id_trailer: ");
-  ASSERT_TRUE(trailer.has_value()) << "No gqe-query-id trailer. Output:\n" << output;
-  EXPECT_TRUE(is_canonical_uuid(*trailer)) << *trailer;
-  EXPECT_EQ(wait_for_log_lines(std::format("GQE_EVIDENCE query={} backend=", *trailer), 1), 1U);
-  EXPECT_EQ(wait_for_log_lines(std::format("GQE_EVIDENCE query_end={}:error:", *trailer), 1), 1U);
+  auto const id = checked_query_id(
+    "SELECT max(CAST(CASE WHEN o_orderkey > 0 THEN DATE '2500-01-01' ELSE o_orderdate END "
+    "AS TIMESTAMP)) AS t FROM orders",
+    false);
+  EXPECT_FALSE(id.empty());
 }
 
 }  // namespace gqe_test

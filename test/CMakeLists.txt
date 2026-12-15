@@ -1523,7 +1523,9 @@ set_tests_properties(
   PROPERTIES ENVIRONMENT_MODIFICATION
              "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_EVIDENCE=set:1;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_query_id_test.log"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
-             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 2 tests")
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 3 tests")
+# The test runs these binaries; gqe-cli (root CMakeLists.txt) prints the reply's query id.
+add_dependencies(flight_sql_query_id_test gqe_node_manager gqe_task_manager)
 
 add_executable(
   flight_sql_physical_plan_tpch_test
