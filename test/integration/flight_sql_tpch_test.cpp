@@ -789,6 +789,131 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
 }
 
 /**
+ * F4'b: SQL `||` (Substrait str_concat, Prod-DS query_6, query_80 and query_98: "SubstraitParser
+ * cannot parse binary scalar function"). A NULL operand makes the result NULL (DuckDB), a literal
+ * operand is filled to a column. The expected tables come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesStringConcatenation)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // concat_nulls_literals: NULL || x is NULL; literal operands on either side
+    {"SELECT n_nationkey, CASE WHEN n_regionkey = 1 THEN NULL ELSE n_name END || ' / ' || "
+     "r_name AS label, 'n' || n_name AS prefixed FROM nation JOIN region ON n_regionkey = "
+     "r_regionkey WHERE n_nationkey < 8 ORDER BY n_nationkey",
+     "Results (8 rows):\n"
+     "+-------------+---------------------+------------+\n"
+     "| n_nationkey | label               | prefixed   |\n"
+     "+-------------+---------------------+------------+\n"
+     "| 0           | ALGERIA / AFRICA    | nALGERIA   |\n"
+     "| 1           |                     | nARGENTINA |\n"
+     "| 2           |                     | nBRAZIL    |\n"
+     "| 3           |                     | nCANADA    |\n"
+     "| 4           | EGYPT / MIDDLE EAST | nEGYPT     |\n"
+     "| 5           | ETHIOPIA / AFRICA   | nETHIOPIA  |\n"
+     "| 6           | FRANCE / EUROPE     | nFRANCE    |\n"
+     "| 7           | GERMANY / EUROPE    | nGERMANY   |\n"
+     "+-------------+---------------------+------------+\n"},
+    // concat_coalesce_query80_shape: query_80: coalesce(a, '') || ', ' || coalesce(b, '')
+    {"SELECT c_custkey, coalesce(CASE WHEN c_custkey < 4 THEN NULL ELSE c_name END, '') || ', "
+     "' || coalesce(c_mktsegment, '') AS customername FROM customer WHERE c_custkey <= 6 ORDER "
+     "BY c_custkey",
+     "Results (6 rows):\n"
+     "+-----------+--------------------------------+\n"
+     "| c_custkey | customername                   |\n"
+     "+-----------+--------------------------------+\n"
+     "| 1         | , BUILDING                     |\n"
+     "| 2         | , AUTOMOBILE                   |\n"
+     "| 3         | , AUTOMOBILE                   |\n"
+     "| 4         | Customer#000000004, MACHINERY  |\n"
+     "| 5         | Customer#000000005, HOUSEHOLD  |\n"
+     "| 6         | Customer#000000006, AUTOMOBILE |\n"
+     "+-----------+--------------------------------+\n"},
+    // concat_union_query6_shape: query_6/query_98: 'prefix' || id in UNION ALL branches
+    {"SELECT channel, id FROM (SELECT 'region channel' AS channel, 'region' || r_name AS id "
+     "FROM region UNION ALL SELECT 'nation channel' AS channel, 'nation' || n_name AS id FROM "
+     "nation WHERE n_nationkey < 3) AS x ORDER BY channel, id",
+     "Results (8 rows):\n"
+     "+----------------+-------------------+\n"
+     "| channel        | id                |\n"
+     "+----------------+-------------------+\n"
+     "| nation channel | nationALGERIA     |\n"
+     "| nation channel | nationARGENTINA   |\n"
+     "| nation channel | nationBRAZIL      |\n"
+     "| region channel | regionAFRICA      |\n"
+     "| region channel | regionAMERICA     |\n"
+     "| region channel | regionASIA        |\n"
+     "| region channel | regionEUROPE      |\n"
+     "| region channel | regionMIDDLE EAST |\n"
+     "+----------------+-------------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F4'b: strlen / octet_length count bytes, length / character_length count UTF-8 characters (code
+ * points), as in DuckDB (ClickBench q27/q28 STRLEN, Prod-DS J50/J100/J200 character_length).
+ * Multibyte and combining characters, NULL inputs, a filter and aggregates. The expected tables
+ * come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesStringLengths)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // lengths_multibyte: U+00E4 U+20AC U+1D11E add 9 bytes and 3 characters; 'e' + U+0301 adds
+    // 3 bytes and 2 characters
+    {"SELECT n_name, strlen(n_name || '\303\244\342\202\254\360\235\204\236') AS bytes, "
+     "length(n_name || '\303\244\342\202\254\360\235\204\236') AS chars, "
+     "character_length(n_name || 'e\314\201') AS combining_chars, strlen(n_name || 'e\314\201') AS "
+     "combining_bytes FROM nation WHERE n_nationkey < 6 ORDER BY n_name",
+     "Results (6 rows):\n"
+     "+-----------+-------+-------+-----------------+-----------------+\n"
+     "| n_name    | bytes | chars | combining_chars | combining_bytes |\n"
+     "+-----------+-------+-------+-----------------+-----------------+\n"
+     "| ALGERIA   | 16    | 10    | 9               | 10              |\n"
+     "| ARGENTINA | 18    | 12    | 11              | 12              |\n"
+     "| BRAZIL    | 15    | 9     | 8               | 9               |\n"
+     "| CANADA    | 15    | 9     | 8               | 9               |\n"
+     "| EGYPT     | 14    | 8     | 7               | 8               |\n"
+     "| ETHIOPIA  | 17    | 11    | 10              | 11              |\n"
+     "+-----------+-------+-------+-----------------+-----------------+\n"},
+    // lengths_nulls: NULL strings have NULL lengths; x || NULL is NULL
+    {"SELECT n_name, strlen(CASE WHEN n_regionkey = 2 THEN NULL ELSE n_name END) AS bytes, "
+     "length(CASE WHEN n_regionkey = 2 THEN NULL ELSE n_name END) AS chars, strlen(n_name || "
+     "NULL) AS null_concat FROM nation WHERE n_nationkey < 10 ORDER BY n_name",
+     "Results (10 rows):\n"
+     "+-----------+-------+-------+-------------+\n"
+     "| n_name    | bytes | chars | null_concat |\n"
+     "+-----------+-------+-------+-------------+\n"
+     "| ALGERIA   | 7     | 7     |             |\n"
+     "| ARGENTINA | 9     | 9     |             |\n"
+     "| BRAZIL    | 6     | 6     |             |\n"
+     "| CANADA    | 6     | 6     |             |\n"
+     "| EGYPT     | 5     | 5     |             |\n"
+     "| ETHIOPIA  | 8     | 8     |             |\n"
+     "| FRANCE    | 6     | 6     |             |\n"
+     "| GERMANY   | 7     | 7     |             |\n"
+     "| INDIA     |       |       |             |\n"
+     "| INDONESIA |       |       |             |\n"
+     "+-----------+-------+-------+-------------+\n"},
+    // lengths_filter_aggregate_q27_shape: ClickBench q27: AVG(STRLEN(x)), a length filter, SUM of
+    // lengths
+    {"SELECT n_regionkey, AVG(STRLEN(n_name)) AS l, COUNT(*) AS c, sum(length(n_name || "
+     "r_name)) AS total_chars FROM nation JOIN region ON n_regionkey = r_regionkey WHERE "
+     "n_name <> '' AND strlen(n_name) > 4 GROUP BY n_regionkey HAVING COUNT(*) > 2 ORDER BY l "
+     "DESC, n_regionkey LIMIT 4",
+     "Results (4 rows):\n"
+     "+-------------+-------------------+---+-------------+\n"
+     "| n_regionkey | l                 | c | total_chars |\n"
+     "+-------------+-------------------+---+-------------+\n"
+     "| 1           | 8.5               | 4 | 62          |\n"
+     "| 3           | 8.0               | 5 | 70          |\n"
+     "| 4           | 7.666666666666667 | 3 | 56          |\n"
+     "| 0           | 7.4               | 5 | 67          |\n"
+     "+-------------+-------------------+---+-------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * F13: round(DOUBLE, n) as DuckDB 1.5.6 computes it: std::round(x * 10^n) / 10^n (n < 0:
  * std::round(x / 10^-n) * 10^-n), halves away from zero. Prod-DS query_84 failed with "Unable to
  * evaluate scalar_function_expression round". gqe-cli accepts round only under the guard
