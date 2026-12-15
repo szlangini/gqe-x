@@ -591,3 +591,34 @@ TEST_F(QepMergeSortTaskTest, CopyShortcutKeepsMergeValidation)
     EXPECT_THROW(finalize_with_events(task, chunks, ctx_ref, "r6.sort#f"), cudf::logic_error);
   }
 }
+
+// Codex mark-merge r2: a finalize whose chunks are all empty returns a schema-preserving empty
+// table without merging, in both evidence modes (ctest runs both). cuDF's merge matches dictionary
+// keys before it checks for empty inputs, and an empty gathered DICTIONARY32 column has no children
+// (cuDF 26.10.02 gather.cuh:410, match_keys.cu:103), so merging it reads a missing child. One empty
+// chunk and three empty chunks, with an INT64 key and a DICTIONARY32 payload.
+TEST_F(QepMergeSortTaskTest, AllEmptyChunksSkipTheMerge)
+{
+  auto const i64        = cudf::data_type{cudf::type_id::INT64};
+  auto const dictionary = cudf::data_type{cudf::type_id::DICTIONARY32};
+  gqe::qep::merge_sort_task task{
+    {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, {i64, dictionary}};
+  for (std::size_t const count : {1u, 3u}) {
+    SCOPED_TRACE(count);
+    std::vector<gqe::qep::state_container> chunks;
+    for (std::size_t index = 0; index < count; ++index) {
+      std::vector<std::unique_ptr<cudf::column>> columns;
+      columns.push_back(int64_column_wrapper({}).release());
+      columns.push_back(cudf::make_empty_column(dictionary));
+      chunks.push_back(make_owned_table(std::move(columns)));
+    }
+    auto [result, events] = finalize_with_events(task, chunks, ctx_ref, "r7.sort#f");
+    auto const table      = gqe::qep::to_table_view(result);
+    ASSERT_TRUE(table.has_value());
+    EXPECT_EQ(table->num_rows(), 0);
+    ASSERT_EQ(table->num_columns(), 2);
+    EXPECT_EQ(table->column(0).type(), i64);
+    EXPECT_EQ(table->column(1).type(), dictionary);
+  }
+}
+
