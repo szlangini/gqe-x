@@ -121,6 +121,7 @@ pub fn parse_sql(
             }
         }
     }
+    let words: Vec<Token> = tokens.iter().map(|t| t.token.clone()).collect();
     let mut parser = Parser::new(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit)
         .with_tokens_with_locations(tokens);
@@ -130,7 +131,7 @@ pub fn parse_sql(
     if rest.token != Token::EOF {
         return plan_err!("GQE cannot parse the SQL text: unexpected {rest} after the statements");
     }
-    crate::sql_dialect::check_interval_names(&statements)
+    crate::sql_dialect::check_interval_names(&statements, &words)
         .map_err(|e| datafusion::common::plan_datafusion_err!("GQE cannot parse the SQL text: {e}"))?;
     Ok(statements)
 }
@@ -156,7 +157,9 @@ pub async fn plan_statement(
             return Err(error);
         }
     };
-    check_interval_binding(&plan)?;
+    if crate::sql_dialect::uses_interval_name(statement) {
+        check_interval_scope(&plan)?;
+    }
     // Before DataFusion folds any interval (the plan is not optimized yet).
     if crate::timestamps::references_timestamp_columns(&plan)? {
         check_statement_intervals(std::slice::from_ref(statement))?;
@@ -164,54 +167,38 @@ pub async fn plan_statement(
     ctx.execute_logical_plan(plan).await
 }
 
-/// Rejects a SELECT whose alias `interval` (any case, quoted or not) meets an input column or
-/// a table or table alias named `interval` (any case) in the scope of that SELECT. DuckDB folds
-/// the case of quoted names too, and resolves an alias against an input column differently from
-/// DataFusion in some clauses (ORDER BY expressions, HAVING); without such a conflict both bind
-/// `interval` to the alias. The scope is every relation below the Projection down to the tables
-/// and derived tables of its FROM clause (their columns and names), which over-approximates it.
-fn check_interval_binding(plan: &LogicalPlan) -> Result<()> {
+/// For a statement that reads `interval` as a name (`sql_dialect::check_interval_names`, which
+/// leaves only the outermost SELECT's alias `interval` for it to mean): rejects the plan if any
+/// relation in it, at any depth (base tables with all their columns, derived tables, CTEs, column
+/// alias lists of joins), is named interval or has a column named interval, in any case. DuckDB
+/// and DataFusion would then resolve `interval` by different rules.
+fn check_interval_scope(plan: &LogicalPlan) -> Result<()> {
     fn named(name: &str) -> bool {
         name.eq_ignore_ascii_case("interval")
     }
-    fn schema_conflict(schema: &DFSchema) -> bool {
-        schema
-            .iter()
-            .any(|(qualifier, field)| named(field.name()) || qualifier.is_some_and(|q| named(q.table())))
-    }
-    fn scope_conflict(plan: &LogicalPlan) -> bool {
-        match plan {
-            LogicalPlan::TableScan(scan) => {
-                named(scan.table_name.table()) || schema_conflict(scan.projected_schema.as_ref())
-            }
-            LogicalPlan::SubqueryAlias(alias) => {
-                named(alias.alias.table()) || schema_conflict(alias.schema.as_ref())
-            }
-            _ => schema_conflict(plan.schema()) || plan.inputs().into_iter().any(scope_conflict),
-        }
-    }
-    let mut found = false;
+    let mut found = None;
     plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Projection(projection) = node {
-            let alias = projection
-                .expr
-                .iter()
-                .any(|e| matches!(e, Expr::Alias(alias) if named(&alias.name)));
-            if alias && scope_conflict(&projection.input) {
-                found = true;
-                return Ok(TreeNodeRecursion::Stop);
+        let (name, schema) = match node {
+            LogicalPlan::TableScan(scan) => (scan.table_name.table().to_string(), scan.source.schema()),
+            LogicalPlan::SubqueryAlias(alias) => {
+                (alias.alias.table().to_string(), std::sync::Arc::clone(alias.schema.inner()))
             }
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        if named(&name) || schema.fields().iter().any(|f| named(f.name())) {
+            found = Some(name);
+            return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    if found {
-        return plan_err!(
-            "GQE does not plan a SELECT alias interval where a column, table or table alias \
-             named interval (in any case) is also in scope: DuckDB and DataFusion may bind \
+    match found {
+        Some(relation) => plan_err!(
+            "GQE does not plan the alias interval where the relation {relation} is named interval \
+             or has a column named interval (in any case): DuckDB and DataFusion may bind \
              interval differently"
-        );
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Parses the single statement `sql` as `ctx.sql` would ([`parse_sql`]), checks it and plans that
