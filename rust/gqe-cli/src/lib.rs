@@ -19,12 +19,16 @@ pub mod client;
 pub mod distinct;
 pub mod flight_ext;
 pub mod functions;
+pub mod guard;
 pub mod l2;
 pub mod server;
 pub mod sql_dialect;
 pub mod substrait_ext;
 pub mod timestamps;
 pub mod validate;
+
+#[cfg(test)]
+mod guard_regressions;
 
 /// Generated bindings used only for the `prost::Name` impl; bytes stay opaque.
 /// Two modules because cross-package proto refs (`gqe.proto` → `proto`)

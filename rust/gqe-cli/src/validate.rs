@@ -215,11 +215,14 @@ pub async fn plan_sql(
     }
 }
 
-/// The plan that GQE receives for `df`: DataFusion's optimized plan, with the timestamps of loader
-/// rule L2 columns lowered to Int64 microseconds ([`crate::timestamps::lower_timestamps`]) and the
-/// lowered plan checked again. Every Substrait plan for GQE is produced from this plan.
+/// The plan that GQE receives for `df`: DataFusion's optimized plan, decided by the guards of
+/// newly supported shapes ([`crate::guard::decide`], which removes the guards), with the timestamps
+/// of loader rule L2 columns lowered to Int64 microseconds
+/// ([`crate::timestamps::lower_timestamps`]) and the lowered plan checked again. Every Substrait
+/// plan for GQE is produced from this plan.
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
-    let plan = crate::timestamps::lower_timestamps(df.into_optimized_plan()?)?;
+    let plan = crate::guard::decide(df.into_optimized_plan()?)?;
+    let plan = crate::timestamps::lower_timestamps(plan)?;
     check_plan(&plan, Pass::Optimized)?;
     Ok(plan)
 }
@@ -1581,10 +1584,21 @@ impl RejectUnsupportedModifiers {
     }
 }
 
+/// Checks `plan` without the guards of [`crate::guard`], which the checks do not know.
+fn check_unguarded(plan: &LogicalPlan, pass: Pass) -> Result<()> {
+    if crate::guard::has_guards(plan) {
+        check_plan(&crate::guard::strip(plan.clone())?, pass)
+    } else {
+        check_plan(plan, pass)
+    }
+}
+
 impl AnalyzerRule for RejectUnsupportedModifiers {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        check_plan(&plan, self.pass)?;
-        Ok(plan)
+        check_unguarded(&plan, self.pass)?;
+        // Then the candidates of newly supported shapes that the guards cannot verify are marked;
+        // `gqe_plan` decides on those that survive optimization.
+        crate::guard::mark(plan, self.pass)
     }
 
     fn name(&self) -> &str {
@@ -1609,7 +1623,7 @@ impl OptimizerRule for RejectUnsupportedModifiers {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        check_plan(&plan, self.pass)?;
+        check_unguarded(&plan, self.pass)?;
         Ok(Transformed::no(plan))
     }
 }

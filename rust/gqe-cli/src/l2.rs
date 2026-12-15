@@ -90,6 +90,11 @@ const RULES: [&str; 3] = ["L1", "L2", "L3"];
 pub struct L2Types {
     columns: HashMap<String, Vec<String>>,
     tables: HashMap<String, HashMap<String, DataType>>,
+    /// The source types of the columns that GQE stores as FLOAT64 (DOUBLE columns and the
+    /// loader-converted, rule L1, DECIMAL columns): table name -> column name -> DuckDB type. The
+    /// server advertises each as DECIMAL(15, 2) whatever its source type, so the guards of new
+    /// shapes read it from the planning schema ([`crate::guard::SOURCE_TYPE_KEY`]).
+    sources: HashMap<String, HashMap<String, String>>,
 }
 
 impl L2Types {
@@ -234,6 +239,14 @@ impl L2Types {
                     );
                 }
                 let quoted = format!("\"{}\"", source_name.replace('"', "\"\""));
+                // GQE stores both as FLOAT64, which the server advertises as DECIMAL(15, 2).
+                if rule == Some("L1") || text("gqe_type") == Some("DOUBLE") {
+                    types
+                        .sources
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(column_name.to_string(), source.clone());
+                }
                 let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
                 match (rule, timestamp) {
                     (Some("L2"), Some(data_type)) => {
@@ -365,8 +378,11 @@ impl L2Types {
     /// The planning schema of table `table`, whose server schema is `schema`: each L2 column with
     /// its source type. An L2 column that the table lacks, or that is not Int64, is an error.
     pub fn planning_schema(&self, table: &str, schema: &Schema) -> Result<SchemaRef> {
-        let Some(columns) = self.tables.get(table) else {
-            return Ok(Arc::new(schema.clone()));
+        let sources = self.sources.get(table);
+        let empty = HashMap::new();
+        let columns = match (self.tables.get(table), sources) {
+            (None, None) => return Ok(Arc::new(schema.clone())),
+            (columns, _) => columns.unwrap_or(&empty),
         };
         for (name, _) in columns {
             match schema.field_with_name(name) {
@@ -383,9 +399,19 @@ impl L2Types {
         let fields: Vec<Field> = schema
             .fields()
             .iter()
-            .map(|f| match columns.get(f.name()) {
-                Some(t) => f.as_ref().clone().with_data_type(t.clone()),
-                None => f.as_ref().clone(),
+            .map(|f| {
+                let field = match columns.get(f.name()) {
+                    Some(t) => f.as_ref().clone().with_data_type(t.clone()),
+                    None => f.as_ref().clone(),
+                };
+                match sources.and_then(|s| s.get(f.name())) {
+                    Some(source) => {
+                        let mut metadata = field.metadata().clone();
+                        metadata.insert(crate::guard::SOURCE_TYPE_KEY.to_string(), source.clone());
+                        field.with_metadata(metadata)
+                    }
+                    None => field,
+                }
             })
             .collect();
         Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
@@ -471,6 +497,36 @@ mod tests {
         // A table without L2 columns is unchanged.
         let other = schema(&[("time", DataType::Int64)]);
         assert_eq!(types.planning_schema("tags", &other).unwrap().as_ref(), &other);
+    }
+
+    /// Columns that GQE stores as FLOAT64 carry their manifest source type as field metadata: the
+    /// server advertises each as DECIMAL(15, 2), whatever its source (Codex F13 r3).
+    #[test]
+    fn l1_columns_carry_their_source_types() {
+        use crate::guard::SOURCE_TYPE_KEY;
+        let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [
+            {"gqe_name": "sales", "columns": [
+                {"name": "price", "duckdb_type": "DECIMAL(18,2)", "gqe_type": "DOUBLE", "rule": "L1"},
+                {"name": "big", "duckdb_type": "HUGEINT", "gqe_type": "DOUBLE", "rule": "L1"},
+                {"name": "x", "duckdb_type": "DOUBLE", "gqe_type": "DOUBLE", "rule": null},
+                {"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}]}]}"#;
+        let types = L2Types::from_manifest(manifest).unwrap();
+        let server = schema(&[
+            ("price", DataType::Decimal128(15, 2)),
+            ("big", DataType::Decimal128(15, 2)),
+            ("x", DataType::Decimal128(15, 2)),
+            ("n", DataType::Int64),
+        ]);
+        let planned = types.planning_schema("sales", &server).unwrap();
+        let source = |i: usize| planned.field(i).metadata().get(SOURCE_TYPE_KEY).cloned();
+        assert_eq!(source(0).as_deref(), Some("DECIMAL(18,2)"));
+        assert_eq!(source(1).as_deref(), Some("HUGEINT"));
+        assert_eq!(source(2).as_deref(), Some("DOUBLE"));
+        assert_eq!(source(3), None);
+        assert_eq!(planned.field(0).data_type(), &DataType::Decimal128(15, 2));
+        // A table that the manifest does not list is unchanged.
+        let other = schema(&[("time", DataType::Int64)]);
+        assert_eq!(types.planning_schema("other", &other).unwrap().as_ref(), &other);
     }
 
     #[test]
