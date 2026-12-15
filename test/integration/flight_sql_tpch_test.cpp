@@ -631,11 +631,11 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
      "+-------+------+----------+----+------+\n"},
     // union_types_nulls
     // Both CASEs have an ELSE: the server's Substrait consumer rejects an IfThen without one
-    // (KNOWN-GQE-LIMITS B-19).
+    // (KNOWN-GQE-LIMITS B-19). Equalities replace `%`, which the consumer does not parse (B-20).
     {"SELECT k, v FROM (SELECT p_size AS k, CASE WHEN p_size >= 0 THEN NULL ELSE p_partkey END "
-     "AS v FROM part WHERE p_partkey <= 3 UNION ALL SELECT n_nationkey, CASE WHEN n_nationkey % "
-     "2 = 0 THEN NULL ELSE n_regionkey END FROM nation WHERE n_nationkey < 4) u ORDER BY k "
-     "NULLS LAST, v NULLS LAST",
+     "AS v FROM part WHERE p_partkey <= 3 UNION ALL SELECT n_nationkey, CASE WHEN n_nationkey = "
+     "0 OR n_nationkey = 2 THEN NULL ELSE n_regionkey END FROM nation WHERE n_nationkey < 4) u "
+     "ORDER BY k NULLS LAST, v NULLS LAST",
      "Results (7 rows):\n"
      "+----+---+\n"
      "| k  | v |\n"
