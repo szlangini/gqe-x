@@ -396,10 +396,45 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     }
     if pass == Pass::Coerced {
         for_each_comparison(plan, |operand, _, schema, traced| {
-            check_constant_operand(operand, schema, traced)
+            check_constant_operand(operand, schema, traced)?;
+            check_string_cast_operand(operand, schema)
         })?;
     }
     Ok(())
+}
+
+/// Rejects a comparison, `BETWEEN` or `IN` operand that is a cast of a non-string value to a
+/// string type. DataFusion compares a number (or a timestamp) with a string as strings, so
+/// `int_col = '05'` or `bigint_time >= '2016-01-01 …'` compares text, while DuckDB casts the string
+/// to the other operand's type.
+fn check_string_cast_operand(operand: &Expr, schema: &DFSchema) -> Result<()> {
+    let (inner, to) = match strip_alias(operand) {
+        Expr::Cast(c) => (&c.expr, &c.data_type),
+        Expr::TryCast(c) => (&c.expr, &c.data_type),
+        _ => return Ok(()),
+    };
+    if !is_string_type(to) {
+        return Ok(());
+    }
+    // An operand whose type cannot be derived here (an outer reference) is not a known string.
+    let from = inner.get_type(schema).ok();
+    if from.as_ref().is_some_and(is_string_type) {
+        return Ok(());
+    }
+    let from = from.map_or("a value of unknown type".to_string(), |t| t.to_string());
+    plan_err!(
+        "GQE does not support comparing {from} with a string: DataFusion would compare \
+         CAST({inner} AS {to}) as text, while SQL converts the string to {from}"
+    )
+}
+
+/// Whether `t` is a string type (possibly dictionary-encoded).
+fn is_string_type(t: &DataType) -> bool {
+    match t {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+        DataType::Dictionary(_, value) => is_string_type(value),
+        _ => false,
+    }
 }
 
 /// Rejects an aggregate whose grouping keys are all constants (`GROUP BY 1 + 1`). DataFusion

@@ -1478,6 +1478,35 @@ mod tests {
         });
     }
 
+    /// F2: DataFusion compares a number with a string as text (`CAST(x AS Utf8) = '05'`); DuckDB
+    /// casts the string to the number's type. Such a comparison is rejected.
+    #[test]
+    fn comparisons_of_non_strings_as_strings_are_rejected() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for sql in [
+                "SELECT count(*) FROM t WHERE x = '05'",
+                "SELECT count(*) FROM t WHERE big >= '2016-01-01 11:48:31+00:00'",
+                "SELECT count(*) FROM t WHERE '7' < v",
+                "SELECT count(*) FROM t WHERE x BETWEEN '1' AND '9'",
+                "SELECT count(*) FROM t WHERE x IN ('1', '2')",
+                "SELECT count(*) FROM t WHERE CAST(x AS VARCHAR) = '5'",
+            ] {
+                let error = planning_error(&gqe, sql).await;
+                assert!(error.contains("with a string"), "{sql}: {error}");
+            }
+            for sql in [
+                "SELECT count(*) FROM t WHERE y = '05'",
+                "SELECT count(*) FROM t WHERE x = 5 AND y IN ('a', 'b')",
+                "SELECT count(*) FROM t WHERE CAST(y AS VARCHAR) = 'a'",
+                "SELECT CAST(x AS VARCHAR) AS s FROM t",
+            ] {
+                substrait(&gqe, sql).await;
+            }
+        });
+    }
+
     /// r12: texts whose tokens the parser would read differently from DuckDB, or not entirely.
     #[test]
     fn ambiguous_sql_texts_are_rejected() {
