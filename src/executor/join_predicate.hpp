@@ -64,6 +64,18 @@ struct join_predicate_columns {
 [[nodiscard]] bool is_join_predicate_supported(expression const& predicate);
 
 /**
+ * @brief Return whether `predicate` contains a cast that the join AST computes in a wider type with
+ * another value: a cast to FLOAT32 (computed in FLOAT64), to a fixed-point type (computed in
+ * FLOAT64) or to BOOL8 (computed in INT64, which keeps the value instead of its truth value).
+ * Integer casts are computed in INT64, which keeps every in-range value.
+ *
+ * `make_join_predicate` still accepts such casts, as the base engine did, so joins it executed
+ * before are unchanged (KNOWN-GQE-LIMITS B-27). A planner that has a choice, such as the split of
+ * an inner join's non-AST residual (`plan_join`), evaluates them with the regular evaluator.
+ */
+[[nodiscard]] bool has_widened_join_predicate_cast(expression const& predicate);
+
+/**
  * @brief Owns a cuDF AST join predicate and every node and scalar it references.
  *
  * Column references in the GQE expression address the combined

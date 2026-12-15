@@ -19,6 +19,7 @@
 
 #include <gqe/executor/eval.hpp>
 #include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
 
@@ -138,4 +139,48 @@ TEST_F(JoinPredicateTest, RejectsMissingAndOutOfRangeReferencesOnEitherSide)
   gqe::column_reference_expression negative(-1);
   EXPECT_THROW((void)gqe::detail::make_join_predicate(negative, 3, left, right, stream, mr),
                std::invalid_argument);
+}
+
+// The join AST has only CAST_TO_INT64 and CAST_TO_FLOAT64 and lowers every numeric cast to one of
+// them, as the base engine did, so LEFT, semi/anti and keyless joins it executed keep working
+// (Codex F8 r3). A cast to FLOAT32 or to fixed point then has another value than the cast (Codex F8
+// r1: `CAST(x AS REAL) > CAST(y AS REAL)` kept rows that differ below FLOAT32 precision; r2:
+// decimals above 2^53); `has_widened_join_predicate_cast` reports them so that a split join can
+// filter them after the join. Integer casts run in INT64, which keeps every in-range value. A cast
+// to BOOL8 is lowered as CAST_TO_INT64 too (cuDF counts BOOL8 as integral), which keeps the value
+// instead of its truth value (Codex F8 r4: 92 / 1090 instead of 8 / 50), so it is reported as well.
+TEST_F(JoinPredicateTest, CastsKeepTheBaseLoweringAndWidenedCastsAreReported)
+{
+  auto const stream     = cudf::get_default_stream();
+  auto const mr         = cudf::get_current_device_resource_ref();
+  auto const compare_as = [](cudf::type_id type) {
+    auto const target = type == cudf::type_id::DECIMAL32 || type == cudf::type_id::DECIMAL64 ||
+                            type == cudf::type_id::DECIMAL128
+                          ? cudf::data_type{type, 0}
+                          : cudf::data_type{type};
+    return gqe::greater_expression(
+      std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(0),
+                                             target),
+      std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                             target));
+  };
+  for (auto type : {cudf::type_id::FLOAT32,
+                    cudf::type_id::BOOL8,
+                    cudf::type_id::DECIMAL32,
+                    cudf::type_id::DECIMAL64,
+                    cudf::type_id::DECIMAL128,
+                    cudf::type_id::INT16,
+                    cudf::type_id::INT32,
+                    cudf::type_id::INT64,
+                    cudf::type_id::FLOAT64}) {
+    auto const predicate = compare_as(type);
+    bool const widened   = type == cudf::type_id::FLOAT32 || type == cudf::type_id::BOOL8 ||
+                         type == cudf::type_id::DECIMAL32 || type == cudf::type_id::DECIMAL64 ||
+                         type == cudf::type_id::DECIMAL128;
+    EXPECT_TRUE(gqe::detail::is_join_predicate_supported(predicate)) << predicate.to_string();
+    EXPECT_NO_THROW((void)gqe::detail::make_join_predicate(predicate, 1, stream, mr))
+      << predicate.to_string();
+    EXPECT_EQ(gqe::detail::has_widened_join_predicate_cast(predicate), widened)
+      << predicate.to_string();
+  }
 }

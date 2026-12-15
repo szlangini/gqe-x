@@ -15,12 +15,19 @@
  * limitations under the License.
  */
 
+#include "../../executor/join_predicate.hpp"
+#include "../utility.hpp"
+
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
+#include <gqe/physical/filter.hpp>
 #include <gqe/physical/join.hpp>
 
 #include <cassert>
+#include <memory>
+#include <numeric>
+#include <optional>
 
 namespace gqe {
 
@@ -53,6 +60,91 @@ bool is_equality_only_condition(expression const* condition)
              is_equality_only_condition(child_exprs[1]);
     default: return false;
   }
+}
+
+/** @brief Append the top-level conjuncts of `condition` (through either AND flavour). */
+void collect_conjuncts(expression const* condition, std::vector<expression const*>& conjuncts)
+{
+  if (condition->type() == expression::expression_type::binary_op) {
+    auto const op = static_cast<binary_op_expression const*>(condition)->binary_operator();
+    if (op == cudf::binary_operator::LOGICAL_AND || op == cudf::binary_operator::NULL_LOGICAL_AND) {
+      for (auto const* child : condition->children()) {
+        collect_conjuncts(child, conjuncts);
+      }
+      return;
+    }
+  }
+  conjuncts.push_back(condition);
+}
+
+/** @brief Clone the conjunction of `conjuncts` (which must be nonempty). */
+[[nodiscard]] std::unique_ptr<expression> make_conjunction(
+  std::vector<expression const*> const& conjuncts)
+{
+  assert(!conjuncts.empty());
+  std::shared_ptr<expression> result = conjuncts.front()->clone();
+  for (std::size_t i = 1; i < conjuncts.size(); ++i) {
+    result = std::make_shared<logical_and_expression>(std::move(result), conjuncts[i]->clone());
+  }
+  return result->clone();
+}
+
+/** @brief An inner-join condition split into a join part and a part filtered after the join. */
+struct inner_join_condition_split {
+  std::unique_ptr<expression> join_condition;    ///< Equality keys plus AST-supported conjuncts.
+  std::unique_ptr<expression> filter_condition;  ///< Conjuncts the join AST cannot evaluate.
+};
+
+/**
+ * @brief Split the conjuncts of an inner equi-join residual that the cuDF join AST cannot evaluate
+ * (`gqe::detail::is_join_predicate_supported`) into a filter above the join.
+ *
+ * QEP lowers an inner join with equality keys and a residual as a mixed join, which evaluates the
+ * residual with the cuDF AST, so `SUBSTR`, `CASE` or `IN` lists over strings fail there (Prod-DS
+ * query_8, query_18 and query_50: "mixed join residual is not supported by the cuDF AST"). For an
+ * inner join a row survives iff every conjunct is true, so the join can keep the equality keys and
+ * the supported conjuncts and a filter can evaluate the rest on the join output with the regular
+ * expression evaluator. Outer, semi and anti joins are not split: their residual decides matches.
+ *
+ * Only joins the base engine could not execute are split: a residual the join AST supports keeps
+ * its join unchanged, casts included (Codex F8 r3). In a split join a conjunct with a cast the AST
+ * would compute in a wider type with another value (to FLOAT32, to fixed point or to BOOL8,
+ * `has_widened_join_predicate_cast`) is filtered after the join too, where the evaluator computes
+ * it in its type; integer casts stay in the AST, which computes them in INT64 without wrapping.
+ *
+ * @return The split, or `std::nullopt` if the join keeps its condition unchanged.
+ */
+[[nodiscard]] std::optional<inner_join_condition_split> split_unsupported_inner_residual(
+  logical::join_relation const& node, cudf::size_type left_num_columns)
+{
+  auto const* condition = node.condition();
+  // A join with an empty projection is count-only; QEP lowers no filter with an empty projection
+  // (its project task needs a column), so such a join keeps its condition and fails loudly in QEP
+  // lowering as before.
+  if (node.join_type() != join_type_type::inner || condition == nullptr ||
+      contains_subquery(condition) || node.projection_indices().empty()) {
+    return std::nullopt;
+  }
+  auto const analysis = optimizer::utility::analyze_join_condition(condition, left_num_columns);
+  if (!analysis.has_value() || analysis->keys.left.empty() || analysis->residual == nullptr ||
+      gqe::detail::is_join_predicate_supported(*analysis->residual)) {
+    return std::nullopt;
+  }
+  std::vector<expression const*> conjuncts;
+  collect_conjuncts(condition, conjuncts);
+  std::vector<expression const*> join_conjuncts;
+  std::vector<expression const*> filter_conjuncts;
+  for (auto const* conjunct : conjuncts) {
+    bool const in_join = gqe::detail::is_join_predicate_supported(*conjunct) &&
+                         !gqe::detail::has_widened_join_predicate_cast(*conjunct);
+    (in_join ? join_conjuncts : filter_conjuncts).push_back(conjunct);
+  }
+  if (join_conjuncts.empty() || filter_conjuncts.empty()) { return std::nullopt; }
+  auto join_condition = make_conjunction(join_conjuncts);
+  auto const kept =
+    optimizer::utility::analyze_join_condition(join_condition.get(), left_num_columns);
+  if (!kept.has_value() || kept->keys.left.empty()) { return std::nullopt; }
+  return inner_join_condition_split{std::move(join_condition), make_conjunction(filter_conjuncts)};
 }
 
 }  // namespace
@@ -119,7 +211,11 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
    * - mark-join is in use, OR
    * - the user opt-in is set AND the join condition is equality-only.
    */
-  bool const is_equality_only = is_equality_only_condition(node.condition());
+  auto const left_num_columns = static_cast<cudf::size_type>(children_logical[0]->num_columns());
+  auto split                  = split_unsupported_inner_residual(node, left_num_columns);
+  auto const* join_condition  = split ? split->join_condition.get() : node.condition();
+
+  bool const is_equality_only = is_equality_only_condition(join_condition);
   bool const use_hash_map_cache =
     use_mark_join || ((_params && _params->join_use_hash_map_cache) && is_equality_only);
 
@@ -143,20 +239,36 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
   // we construct the join with null left/right filter conditions. If left/right filter conditions
   // are provided, then use_hash_map_cache cannot be used when it's not unique-key-join, perfect
   // join, or mark join.
-  return std::make_shared<physical::broadcast_join_relation>(std::move(children_physical[0]),
-                                                             std::move(children_physical[1]),
-                                                             std::move(subqueries_physical),
-                                                             node.join_type(),
-                                                             node.condition()->clone(),
-                                                             node.projection_indices(),
-                                                             policy,
-                                                             unique_keys_pol,
-                                                             use_perfect_hashing,
-                                                             /*left_filter_condition=*/nullptr,
-                                                             /*right_filter_condition=*/nullptr,
-                                                             use_hash_map_cache,
-                                                             use_mark_join,
-                                                             use_like_shift_and);
+  // A split join emits all input columns, so the filter above it reads the original condition
+  // coordinates and applies the original projection.
+  std::vector<cudf::size_type> join_projection = node.projection_indices();
+  if (split) {
+    join_projection.resize(
+      static_cast<std::size_t>(left_num_columns + children_logical[1]->num_columns()));
+    std::iota(join_projection.begin(), join_projection.end(), cudf::size_type{0});
+  }
+  auto join =
+    std::make_shared<physical::broadcast_join_relation>(std::move(children_physical[0]),
+                                                        std::move(children_physical[1]),
+                                                        std::move(subqueries_physical),
+                                                        node.join_type(),
+                                                        join_condition->clone(),
+                                                        std::move(join_projection),
+                                                        policy,
+                                                        unique_keys_pol,
+                                                        use_perfect_hashing,
+                                                        /*left_filter_condition=*/nullptr,
+                                                        /*right_filter_condition=*/nullptr,
+                                                        use_hash_map_cache,
+                                                        use_mark_join,
+                                                        use_like_shift_and);
+  if (!split) { return join; }
+  return std::make_shared<physical::filter_relation>(
+    std::move(join),
+    std::vector<std::shared_ptr<physical::relation>>{},
+    std::move(split->filter_condition),
+    node.projection_indices(),
+    use_like_shift_and);
 }
 
 }  // namespace gqe

@@ -67,6 +67,24 @@ namespace {
          dynamic_cast<literal_expression<cudf::timestamp_D> const*>(&predicate) != nullptr;
 }
 
+/**
+ * @brief Whether the join AST computes a cast to `type` in a wider type with another value.
+ *
+ * The AST has only `CAST_TO_INT64` and `CAST_TO_FLOAT64` (`predicate_rewriter`), as in the base
+ * engine. An integer cast computed in INT64 has the value of the cast whenever the value is in
+ * range, which is also when DuckDB's CAST succeeds; a narrowing cast is not wrapped as the regular
+ * evaluator would wrap it. A FLOAT32 cast computed in FLOAT64 keeps digits FLOAT32 rounds away
+ * (`CAST(x AS REAL) > CAST(y AS REAL)`, Codex F8 r1), and a fixed-point cast computed in FLOAT64
+ * loses digits above 2^53 in native decimal mode (Codex F8 r2). cuDF counts BOOL8 as integral, so
+ * a cast to BOOL8 is computed as CAST_TO_INT64 and keeps the value instead of its truth value
+ * (`CAST(a AS BOOLEAN) <> CAST(b AS BOOLEAN)` compares a and b, Codex F8 r4).
+ */
+[[nodiscard]] bool is_widened_cast(cudf::data_type type)
+{
+  return type.id() == cudf::type_id::FLOAT32 || type.id() == cudf::type_id::BOOL8 ||
+         cudf::is_fixed_point(type);
+}
+
 [[nodiscard]] bool is_supported_predicate(expression const& predicate)
 {
   using expression_type             = expression::expression_type;
@@ -280,6 +298,17 @@ std::optional<join_predicate_columns> try_collect_join_predicate_columns(
 bool is_join_predicate_supported(expression const& predicate)
 {
   return is_supported_predicate(predicate);
+}
+
+bool has_widened_join_predicate_cast(expression const& predicate)
+{
+  if (predicate.type() == expression::expression_type::cast) {
+    auto const* cast = dynamic_cast<cast_expression const*>(&predicate);
+    if (cast != nullptr && is_widened_cast(cast->out_type())) { return true; }
+  }
+  return std::ranges::any_of(predicate.children(), [](auto const* child) {
+    return child != nullptr && has_widened_join_predicate_cast(*child);
+  });
 }
 
 join_predicate::join_predicate(cudf::ast::expression const* root, std::vector<owned_object> objects)
