@@ -197,7 +197,9 @@ void expect_exact_results(std::array<exact_case, N> const& cases)
     EXPECT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
     if (exit_code != 0) { continue; }
     EXPECT_NE(output.find(query.expected), std::string::npos)
-      << "Expected:\n" << query.expected << "for: " << query.sql << "\nOutput:\n" << output;
+      << "Expected:\n"
+      << query.expected << "for: " << query.sql << "\nOutput:\n"
+      << output;
   }
 }
 
@@ -881,10 +883,14 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDeepPlans)
  * The parser executes them as equi-joins on a constant key. The cases cover inner and left joins,
  * a left join with an empty right input (NULL padding), NULLs in both inputs, chains of joins with
  * one-row inputs and a CASE over scalar subqueries (the shape of Prod-DS query_49).
+ * `query_49_shape` is Prod-DS query_49 as written, with store_sales/ss_quantity/ss_ext_list_price/
+ * ss_net_profit replaced by part/p_size/p_partkey/p_size, reason/r_reason_sk by region/r_regionkey
+ * and thresholds that take both CASE branches. Its unreferenced `FROM region WHERE ... LIMIT 100`
+ * is an empty ProjectRel above a FetchRel, below the key project (projection_pushdown).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesKeylessJoins)
 {
-  constexpr std::array<exact_case, 10> cases{{
+  constexpr std::array<exact_case, 11> cases{{
     // cross_scalar_aggregates
     {"SELECT a.c, b.m, a.c * b.m AS p FROM (SELECT count(*) AS c FROM nation) a, (SELECT "
      "max(r_regionkey) AS m FROM region) b",
@@ -999,6 +1005,114 @@ TEST_F(QepFlightSqlTpchTest, ExecutesKeylessJoins)
      "+------+---+----+\n"
      "| 1500 | 0 | 50 |\n"
      "+------+---+----+\n"},
+    // query_49_shape
+    {"SELECT CASE WHEN (SELECT count(*) FROM part WHERE p_size BETWEEN 1 AND 10) > 400 THEN "
+     "(SELECT avg(p_partkey) FROM part WHERE p_size BETWEEN 1 AND 10) ELSE (SELECT avg(p_size) "
+     "FROM part WHERE p_size BETWEEN 1 AND 10) END AS bucket1, CASE WHEN (SELECT count(*) FROM "
+     "part WHERE p_size BETWEEN 11 AND 20) > 400 THEN (SELECT avg(p_partkey) FROM part WHERE "
+     "p_size BETWEEN 11 AND 20) ELSE (SELECT avg(p_size) FROM part WHERE p_size BETWEEN 11 AND "
+     "20) END AS bucket2, CASE WHEN (SELECT count(*) FROM part WHERE p_size BETWEEN 21 AND 30) "
+     "> 399 THEN (SELECT avg(p_partkey) FROM part WHERE p_size BETWEEN 21 AND 30) ELSE (SELECT "
+     "avg(p_size) FROM part WHERE p_size BETWEEN 21 AND 30) END AS bucket3, CASE WHEN (SELECT "
+     "count(*) FROM part WHERE p_size BETWEEN 31 AND 40) > 400 THEN (SELECT avg(p_partkey) "
+     "FROM part WHERE p_size BETWEEN 31 AND 40) ELSE (SELECT avg(p_size) FROM part WHERE "
+     "p_size BETWEEN 31 AND 40) END AS bucket4, CASE WHEN (SELECT count(*) FROM part WHERE "
+     "p_size BETWEEN 41 AND 50) > 394 THEN (SELECT avg(p_partkey) FROM part WHERE p_size "
+     "BETWEEN 41 AND 50) ELSE (SELECT avg(p_size) FROM part WHERE p_size BETWEEN 41 AND 50) "
+     "END AS bucket5 FROM region WHERE r_regionkey = 1 LIMIT 100",
+     "Results (1 rows):\n"
+     "+------------------+--------------------+---------+--------------------+--------------------+"
+     "\n"
+     "| bucket1          | bucket2            | bucket3 | bucket4            | bucket5            "
+     "|\n"
+     "+------------------+--------------------+---------+--------------------+--------------------+"
+     "\n"
+     "| 997.476076555024 | 15.686075949367089 | 996.965 | 35.482142857142854 | 1001.5645569620253 "
+     "|\n"
+     "+------------------+--------------------+---------+--------------------+--------------------+"
+     "\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief Uncorrelated EXISTS and NOT EXISTS over column-bearing inputs (F6): keyless left-semi and
+ * left-anti joins on the constant key, with an empty and a nonempty subquery each, duplicate left
+ * keys (customer, 1500 rows), string columns and an empty result under an ungrouped aggregate.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesKeylessExistsJoins)
+{
+  constexpr std::array<exact_case, 6> cases{{
+    // exists_nonempty
+    {"SELECT c_nationkey AS k, count(c_custkey) AS c, max(c_custkey) AS m FROM customer WHERE "
+     "EXISTS (SELECT 1 FROM region WHERE r_regionkey = 2) AND c_nationkey < 4 GROUP BY "
+     "c_nationkey ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+----+------+\n"
+     "| k | c  | m    |\n"
+     "+---+----+------+\n"
+     "| 0 | 61 | 1475 |\n"
+     "| 1 | 59 | 1492 |\n"
+     "| 2 | 68 | 1451 |\n"
+     "| 3 | 69 | 1499 |\n"
+     "+---+----+------+\n"},
+    // exists_empty
+    {"SELECT max(c_custkey) AS m, sum(c_nationkey) AS s FROM customer WHERE EXISTS (SELECT 1 "
+     "FROM region WHERE r_regionkey < 0)",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| m | s |\n"
+     "+---+---+\n"
+     "|   |   |\n"
+     "+---+---+\n"},
+    // not_exists_empty
+    {"SELECT c_nationkey AS k, count(c_custkey) AS c, max(c_custkey) AS m FROM customer WHERE "
+     "NOT EXISTS (SELECT 1 FROM region WHERE r_regionkey < 0) AND c_nationkey < 4 GROUP BY "
+     "c_nationkey ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+----+------+\n"
+     "| k | c  | m    |\n"
+     "+---+----+------+\n"
+     "| 0 | 61 | 1475 |\n"
+     "| 1 | 59 | 1492 |\n"
+     "| 2 | 68 | 1451 |\n"
+     "| 3 | 69 | 1499 |\n"
+     "+---+----+------+\n"},
+    // not_exists_nonempty
+    {"SELECT max(c_custkey) AS m, sum(c_nationkey) AS s FROM customer WHERE NOT EXISTS (SELECT "
+     "1 FROM region WHERE r_regionkey = 2)",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| m | s |\n"
+     "+---+---+\n"
+     "|   |   |\n"
+     "+---+---+\n"},
+    // exists_strings
+    {"SELECT n_name, n_regionkey AS r FROM nation WHERE EXISTS (SELECT r_name FROM region "
+     "WHERE r_name = 'ASIA') AND n_regionkey = 2 ORDER BY n_name",
+     "Results (5 rows):\n"
+     "+-----------+---+\n"
+     "| n_name    | r |\n"
+     "+-----------+---+\n"
+     "| CHINA     | 2 |\n"
+     "| INDIA     | 2 |\n"
+     "| INDONESIA | 2 |\n"
+     "| JAPAN     | 2 |\n"
+     "| VIETNAM   | 2 |\n"
+     "+-----------+---+\n"},
+    // not_exists_rows
+    {"SELECT c_custkey AS id, c_nationkey AS k, c_mktsegment AS seg FROM customer WHERE NOT "
+     "EXISTS (SELECT 1 FROM nation WHERE n_nationkey > 100) AND c_custkey < 6 ORDER BY id",
+     "Results (5 rows):\n"
+     "+----+----+------------+\n"
+     "| id | k  | seg        |\n"
+     "+----+----+------------+\n"
+     "| 1  | 15 | BUILDING   |\n"
+     "| 2  | 13 | AUTOMOBILE |\n"
+     "| 3  | 1  | AUTOMOBILE |\n"
+     "| 4  | 4  | MACHINERY  |\n"
+     "| 5  | 3  | HOUSEHOLD  |\n"
+     "+----+----+------------+\n"},
   }};
   expect_exact_results(cases);
 }
@@ -1032,6 +1146,12 @@ TEST_F(QepFlightSqlTpchTest, RejectsKeylessJoinsOverCountOnlyInputs)
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    // The key project's diagnostic, not the boolean-literal visitor failure before F6.
+    EXPECT_NE(output.find("input is not a column-bearing logical relation"), std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+    EXPECT_EQ(output.find("literal_expression"), std::string::npos) << sql << "\nOutput:\n"
+                                                                    << output;
   }
 }
 

@@ -27,6 +27,27 @@
 
 namespace gqe::optimizer {
 
+namespace {
+
+/** @brief `true` if `project` outputs no column and holds no subquery. */
+[[nodiscard]] bool is_empty_project(gqe::logical::project_relation const& project)
+{
+  return project.const_output_expressions_unsafe().empty() && project.subqueries_unsafe().empty();
+}
+
+/** @brief `relation`, or the first relation below it that is not an empty project. */
+[[nodiscard]] std::shared_ptr<gqe::logical::relation> skip_empty_projects(
+  std::shared_ptr<gqe::logical::relation> relation)
+{
+  while (relation->type() == gqe::logical::relation::relation_type::project &&
+         is_empty_project(static_cast<gqe::logical::project_relation const&>(*relation))) {
+    relation = relation->children_safe()[0];
+  }
+  return relation;
+}
+
+}  // namespace
+
 class projection_pushdown::apply_visitor : public gqe::logical::relation_visitor {
  public:
   apply_visitor(projection_pushdown const& rule, bool& rule_applied)
@@ -47,6 +68,17 @@ class projection_pushdown::apply_visitor : public gqe::logical::relation_visitor
       auto grandchildren = project->children_safe();
       assert(grandchildren.size() == 1);
       auto& grandchild = grandchildren[0];
+
+      // A project without output expressions below another project has no columns, so the parent
+      // references none of its columns, only its row count. Its input has the same row count, so
+      // the parent reads that input instead. DataFusion emits such a project above a FetchRel or
+      // SortRel (Prod-DS query_49: `FROM reason WHERE ... LIMIT 100` as the left input of a
+      // keyless join, which F6 wraps in a key project); a 0-column project task fails.
+      if (rel->type() == relation_t::project && is_empty_project(*project)) {
+        projection_pushdown::replace_child_at(rel, i, skip_empty_projects(grandchild));
+        _rule_applied = true;
+        continue;
+      }
 
       std::shared_ptr<logical::relation> replacement;
       switch (grandchild->type()) {
@@ -286,6 +318,16 @@ std::shared_ptr<gqe::logical::relation> gqe::optimizer::projection_pushdown::app
     auto children = project->children_safe();
     assert(children.size() == 1);
     auto& child = children[0];
+    if (child->type() == relation_t::project) {
+      auto const empty_project = std::static_pointer_cast<logical::project_relation>(child);
+      if (is_empty_project(*empty_project)) {
+        // As in the visitor: the root reads the empty project's input.
+        projection_pushdown::replace_child_at(
+          root.get(), 0, skip_empty_projects(empty_project->children_safe()[0]));
+        rule_applied = true;
+      }
+      return root;
+    }
     switch (child->type()) {
       case relation_t::filter:
         return try_pushdown<logical::filter_relation>(project, child, rule_applied);

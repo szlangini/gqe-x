@@ -23,6 +23,7 @@
 #include <gqe/expression/expression.hpp>
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/logical/fetch.hpp>
 #include <gqe/logical/filter.hpp>
 #include <gqe/logical/project.hpp>
 #include <gqe/logical/read.hpp>
@@ -415,4 +416,97 @@ TYPED_TEST(ProjectionPushdown, EmptyProjectAboveFilter)
   auto test_type = ProjectionPushdown<TypeParam>::test_type::empty_project_above_filter;
 
   this->projection_pushdown_helper(test_type);
+}
+
+namespace {
+
+/** @brief `temp_table(column_0 INT64, column_1 INT64)`, `LIMIT 100`. */
+std::shared_ptr<gqe::logical::relation> make_limited_read()
+{
+  auto read = std::make_shared<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>(),
+    std::vector<std::string>{"column_0", "column_1"},
+    std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64),
+                                 cudf::data_type(cudf::type_id::INT64)},
+    "temp_table",
+    nullptr);
+  return std::make_shared<gqe::logical::fetch_relation>(std::move(read), 0, 100);
+}
+
+/** @brief A project of `input` without output expressions (DataFusion's empty ProjectRel). */
+std::shared_ptr<gqe::logical::relation> make_empty_project(
+  std::shared_ptr<gqe::logical::relation> input)
+{
+  return std::make_shared<gqe::logical::project_relation>(
+    std::move(input),
+    std::vector<std::shared_ptr<gqe::logical::relation>>(),
+    std::vector<std::unique_ptr<gqe::expression>>());
+}
+
+/** @brief `SELECT 0 FROM input`, the key project of a keyless join (F6). */
+std::shared_ptr<gqe::logical::relation> make_literal_project(
+  std::shared_ptr<gqe::logical::relation> input)
+{
+  std::vector<std::unique_ptr<gqe::expression>> expressions;
+  expressions.push_back(std::make_unique<gqe::literal_expression<int32_t>>(0));
+  return std::make_shared<gqe::logical::project_relation>(
+    std::move(input),
+    std::vector<std::shared_ptr<gqe::logical::relation>>(),
+    std::move(expressions));
+}
+
+}  // namespace
+
+class EmptyProjectBelowProject : public gqe::test::BaseFixture {
+ protected:
+  std::shared_ptr<gqe::logical::relation> optimize(std::shared_ptr<gqe::logical::relation> plan)
+  {
+    gqe::optimizer::optimization_configuration config(
+      {gqe::optimizer::logical_optimization_rule_type::projection_pushdown}, {});
+    optimizer = std::make_unique<gqe::optimizer::logical_optimizer>(&config, &catalog);
+    return optimizer->optimize(std::move(plan));
+  }
+
+  [[nodiscard]] std::size_t rule_count() const
+  {
+    return optimizer->get_rule_count(
+      gqe::optimizer::logical_optimization_rule_type::projection_pushdown);
+  }
+
+  gqe::catalog catalog{get_task_manager_ctx()};
+  std::unique_ptr<gqe::optimizer::logical_optimizer> optimizer;
+};
+
+// Prod-DS query_49: `FROM reason WHERE ... LIMIT 100` without referenced columns is an empty
+// ProjectRel above a FetchRel; F6 puts the keyless join's key project above it. A 0-column project
+// task fails, so the key project must read the fetch directly (same row count).
+TEST_F(EmptyProjectBelowProject, RootProjectReadsTheEmptyProjectsInput)
+{
+  auto const optimized = optimize(make_literal_project(make_empty_project(make_limited_read())));
+  EXPECT_EQ(rule_count(), 1u);
+  EXPECT_EQ(*optimized, *make_literal_project(make_limited_read()));
+}
+
+TEST_F(EmptyProjectBelowProject, InnerProjectReadsTheEmptyProjectsInput)
+{
+  // A chain of empty projects is skipped as a whole.
+  auto const plan = std::make_shared<gqe::logical::fetch_relation>(
+    make_literal_project(make_empty_project(make_empty_project(make_limited_read()))), 0, 10);
+  auto const optimized = optimize(plan);
+  EXPECT_EQ(rule_count(), 1u);
+  auto const expected = std::make_shared<gqe::logical::fetch_relation>(
+    make_literal_project(make_limited_read()), 0, 10);
+  EXPECT_EQ(*optimized, *expected);
+}
+
+TEST_F(EmptyProjectBelowProject, EmptyProjectBelowAnotherRelationIsKept)
+{
+  // Only a project ignores its input's columns; other parents keep the empty project.
+  auto const plan =
+    std::make_shared<gqe::logical::fetch_relation>(make_empty_project(make_limited_read()), 0, 10);
+  auto const optimized = optimize(plan);
+  EXPECT_EQ(rule_count(), 0u);
+  EXPECT_EQ(*optimized,
+            *std::make_shared<gqe::logical::fetch_relation>(
+              make_empty_project(make_limited_read()), 0, 10));
 }

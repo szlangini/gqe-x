@@ -228,6 +228,32 @@ TEST_F(SubstraitJoinTest, PostJoinFilterKeepsTheSubstraitColumnLayout)
   expect_constant_key_join(children[0], gqe::join_type_type::inner, {0, 1, 3});
 }
 
+TEST_F(SubstraitJoinTest, PostJoinFilterReadsTheFirstRightColumn)
+{
+  // `n_name < n_name` over the Substrait columns n_nationkey, n_regionkey, n_name: field 2 is the
+  // first right column. In the joined layout `left (2), left key, right (1), right key` it is
+  // column 3, next to the INT32 left key at column 2; the join's projection must map the filter's
+  // field 2 to n_name (STRING), not to the key.
+  auto const root = parse(
+    join_plan("JOIN_TYPE_INNER", {"k", "r", "name"}, R"(, "postJoinFilter": )" + less_than(2, 2)));
+  auto const* filter = dynamic_cast<gqe::logical::filter_relation const*>(root.get());
+  ASSERT_NE(filter, nullptr);
+  auto const* condition = dynamic_cast<gqe::binary_op_expression const*>(filter->condition());
+  ASSERT_NE(condition, nullptr);
+  auto const operands = condition->children();
+  ASSERT_EQ(operands.size(), 2u);
+  EXPECT_EQ(column_index(operands[0]), 2);
+  EXPECT_EQ(column_index(operands[1]), 2);
+
+  auto const children = filter->children_unsafe();
+  ASSERT_EQ(children.size(), 1u);
+  expect_constant_key_join(children[0], gqe::join_type_type::inner, {0, 1, 3});
+  auto const filter_input_types = children[0]->data_types();
+  ASSERT_EQ(filter_input_types.size(), 3u);
+  EXPECT_EQ(filter_input_types[2], cudf::data_type(cudf::type_id::STRING));
+  EXPECT_EQ(condition->data_type(filter_input_types), cudf::data_type(cudf::type_id::BOOL8));
+}
+
 TEST_F(SubstraitJoinTest, JoinWithAnExpressionIsUnchanged)
 {
   auto const root = parse(
