@@ -393,9 +393,11 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
 
   // The join returns [probe, build] positions in compacted key coordinates. With an empty build or
   // probe, `unique_key_join::inner_join` returns empty match vectors before any kernel.
+  bool const build_empty = build.build_key_rows() == 0;
+  bool const probe_empty = probe_keys.num_rows() == 0;
   utility::evidence_op_range evidence_probe;
   if (utility::evidence_op_plan_active()) {
-    evidence_probe.open("hash_probe", build.build_key_rows() == 0 || probe_keys.num_rows() == 0);
+    evidence_probe.open("hash_probe", build_empty || probe_empty);
   }
   auto [probe_matches, build_matches] =
     join->inner_join(probe_keys, cudf::column_view{}, stream, mr);
@@ -406,6 +408,12 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
               "unique_key_inner_join_probe_task::next: match-vector sizes differ");
 
   if (_projection_indices.empty()) {
+    // Opt-in evidence: a count without a probe kernel is a host-derived zero.
+    if (build_empty) {
+      gqe::utility::evidence_mark("host_count", "unique_key_inner_join_empty_build");
+    } else if (probe_empty) {
+      gqe::utility::evidence_mark("host_count", "unique_key_inner_join_empty_probe");
+    }
     auto const match_count = static_cast<cudf::size_type>(probe_matches->size());
     build.order_deallocation_after_stream_use(stream_handle);
     order_deallocation_after_stream_use(materialized_probe.states(), stream_handle);

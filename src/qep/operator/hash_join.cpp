@@ -414,12 +414,17 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
     }
     auto const match_count = probe_hash_join_size(*join, probe_keys, _join_type, stream_handle);
     evidence_probe.close();
-    // Opt-in evidence: the LEFT count against an empty build is the probe row count, a value taken
-    // from metadata on the host.
+    // Opt-in evidence: a count without a probe kernel is host-derived. Against an empty build it
+    // is 0 (INNER) or the probe row count (LEFT, taken from metadata); against an empty probe it
+    // is 0.
     if (build_empty && _join_type == join_type_type::left) {
       gqe::utility::evidence_mark("host_count",
                                   "hash_join_left_empty_build_probe_rows",
                                   gqe::utility::evidence_number(match_count));
+    } else if (build_empty) {
+      gqe::utility::evidence_mark("host_count", "hash_join_empty_build");
+    } else if (probe_keys.num_rows() == 0) {
+      gqe::utility::evidence_mark("host_count", "hash_join_empty_probe");
     }
     GQE_EXPECTS(
       match_count <= static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
