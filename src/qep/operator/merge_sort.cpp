@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -169,11 +170,23 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   auto const stream = stream_handle.ref();
   utility::nvtx_scoped_range range{"qep::merge_sort_task::finalize"};
   auto& accumulator_data = get_accumulator(accumulator);
-  // Opt-in evidence: several chunks take one `merge` site. A single chunk takes
-  // `merge:single_chunk` and a device-to-device `copy` site, because cuDF copies a lone input.
+  // cuDF merges by copying when exactly one input has rows (merge.cu: "If there is only one
+  // non-empty table_view, return its copy"); a single chunk is that case too.
+  auto const& chunks = accumulator_data.sorted_chunks;
+  std::optional<std::size_t> lone_chunk;
+  for (std::size_t index = 0; index < chunks.size(); ++index) {
+    if (chunks.size() > 1 && chunks[index].num_rows() == 0) { continue; }
+    if (lone_chunk.has_value()) {
+      lone_chunk.reset();
+      break;
+    }
+    lone_chunk = index;
+  }
+  // Opt-in evidence: several chunks take one `merge` site. A lone (non-empty) chunk takes
+  // `merge:single_chunk` and a device-to-device `copy` site, because cuDF copies it.
   if (utility::evidence_enabled()) {
-    auto const chunks = accumulator_data.sorted_chunks.size();
-    utility::evidence_op_inventory(chunks == 0 ? 0 : (chunks == 1 ? 2 : 1), "empty_input");
+    utility::evidence_op_inventory(chunks.empty() ? 0 : (lone_chunk.has_value() ? 2 : 1),
+                                   "empty_input");
   }
   if (accumulator_data.sorted_chunks.empty()) {
     return make_empty_state_container(_output_data_types);
@@ -185,16 +198,17 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
     sorted_chunk_views.push_back(chunk.view());
   }
 
-  // Opt-in evidence: cuDF merges a single table by copying it, so the evidence path copies that
-  // table column by column with each column's string dispatch mark (`copy_table_with_evidence`),
-  // which yields the same table.
+  // Opt-in evidence: cuDF merges a lone non-empty table by copying it, so the evidence path copies
+  // that table column by column with each column's string dispatch mark
+  // (`copy_table_with_evidence`), which yields the same table.
   utility::evidence_op_range evidence_merge;
   std::vector<evidence_offsets_adjust> evidence_adjust;
   if (utility::evidence_op_plan_active()) {
-    if (sorted_chunk_views.size() == 1) {
+    if (lone_chunk.has_value()) {
       utility::evidence_op_outcome("merge", "single_chunk");
-      auto const payload = evidence_table_payload(sorted_chunk_views.front(), stream);
-      evidence_adjust    = evidence_offsets_adjust_plan(sorted_chunk_views.front(), stream);
+      auto const& lone   = sorted_chunk_views[*lone_chunk];
+      auto const payload = evidence_table_payload(lone, stream);
+      evidence_adjust    = evidence_offsets_adjust_plan(lone, stream);
       evidence_merge.open_copy(
         utility::evidence_copy_direction::d2d, payload, payload.total() == 0);
     } else {
@@ -204,9 +218,9 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
     }
   }
   auto merged =
-    sorted_chunk_views.size() == 1 && !evidence_adjust.empty()
+    lone_chunk.has_value() && !evidence_adjust.empty()
       ? std::make_unique<cudf::table>(
-          copy_table_with_evidence(sorted_chunk_views.front(), evidence_adjust, stream, mr))
+          copy_table_with_evidence(sorted_chunk_views[*lone_chunk], evidence_adjust, stream, mr))
       : cudf::merge(
           sorted_chunk_views, _key_column_indices, _column_orders, _null_precedences, stream, mr);
   evidence_merge.close();
