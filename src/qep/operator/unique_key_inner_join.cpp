@@ -100,7 +100,9 @@ class build_state : public task_private_state {
 
     if (!is_hash_map_cache_enabled) { return; }
 
-    // Opt-in evidence: building the cached hash table is one `hash_build` site.
+    // Opt-in evidence: building the cached hash table is one `hash_build` site. Unlike cuDF's hash
+    // join it is not skipped for an empty build: the cuco set initializes its slots with a kernel
+    // even for zero keys.
     utility::evidence_op_range evidence_build;
     if (utility::evidence_op_plan_active()) { evidence_build.open("hash_build"); }
     _cached_join = std::make_unique<gqe::unique_key_join>(
@@ -377,6 +379,7 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
   std::unique_ptr<gqe::unique_key_join> local_join;
   auto const* join = build.cached_join();
   if (join == nullptr) {
+    // Not skipped for an empty build: the cuco set initializes its slots with a kernel.
     utility::evidence_op_range evidence_build;
     if (utility::evidence_op_plan_active()) { evidence_build.open("hash_build"); }
     local_join = std::make_unique<gqe::unique_key_join>(

@@ -98,10 +98,11 @@ class build_state : public task_private_state {
     GQE_EXPECTS(relation.has_value(), "hash_join build_state: states must form a plain table");
     _build_keys = relation->select(_column_layout.remap(_build_key_indices));
     if (is_hash_map_cache_enabled) {
-      // Opt-in evidence: building the cached hash table is one `hash_build` site.
+      // Opt-in evidence: building the cached hash table is one `hash_build` site. cuDF returns
+      // before its memsets and build kernel for an empty build table (hash_join.cu:91/101).
       utility::evidence_op_range evidence_build;
       if (utility::evidence_op_plan_active()) {
-        evidence_build.open("hash_build");
+        evidence_build.open("hash_build", _build_keys.num_rows() == 0);
       }
       _cached_join = std::make_unique<cudf::hash_join>(_build_keys, _null_equality, stream, mr);
       evidence_build.close();
@@ -389,9 +390,10 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
   std::unique_ptr<cudf::hash_join> local_join;
   auto const* join = build.cached_join();
   if (join == nullptr) {
+    // cuDF returns before its memsets and build kernel for an empty build table.
     utility::evidence_op_range evidence_build;
     if (utility::evidence_op_plan_active()) {
-      evidence_build.open("hash_build");
+      evidence_build.open("hash_build", build.build_keys().num_rows() == 0);
     }
     local_join =
       std::make_unique<cudf::hash_join>(build.build_keys(), build.null_equality(), stream, mr);
@@ -401,10 +403,12 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
 
   // An empty projection is count-only, so avoid materializing match position lists.
   if (_projection_indices.empty()) {
-    // cuDF launches no probe kernel for an empty probe side.
+    // cuDF launches no probe kernel for an empty probe side, and `join_size` returns 0 (INNER) or
+    // the probe row count (LEFT) at once for an empty build (size_impl.cuh:31/33).
+    bool const build_empty = build.build_keys().num_rows() == 0;
     utility::evidence_op_range evidence_probe;
     if (utility::evidence_op_plan_active()) {
-      evidence_probe.open("hash_probe", probe_keys.num_rows() == 0);
+      evidence_probe.open("hash_probe", probe_keys.num_rows() == 0 || build_empty);
     }
     auto const match_count = probe_hash_join_size(*join, probe_keys, _join_type, stream_handle);
     evidence_probe.close();
@@ -418,16 +422,18 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
     return make_row_count_container(static_cast<cudf::size_type>(match_count));
   }
 
-  // cuDF launches no probe kernel for an empty probe side.
+  // cuDF launches no probe kernel for an empty probe side, nor for an inner join against an empty
+  // build (a trivial join). A LEFT join against an empty build fills the trivial left indices with
+  // kernels (retrieve_impl.cuh:57, join_utils.cu:60), so it keeps its range.
+  bool const skips_probe = probe_keys.num_rows() == 0 || (_join_type == join_type_type::inner &&
+                                                          build.build_keys().num_rows() == 0);
   utility::evidence_op_range evidence_probe;
-  if (utility::evidence_op_plan_active()) {
-    evidence_probe.open("hash_probe", probe_keys.num_rows() == 0);
-  }
+  if (utility::evidence_op_plan_active()) { evidence_probe.open("hash_probe", skips_probe); }
   auto [probe_matches, build_matches] =
     probe_hash_join(*join, probe_keys, _join_type, stream_handle, mr);
   // Opt-in evidence: without matches cuDF skips the retrieve kernel after the count and the sizes
   // scan. The mark lies inside the open probe range.
-  if (probe_keys.num_rows() > 0 && probe_matches != nullptr && probe_matches->size() == 0) {
+  if (!skips_probe && probe_matches != nullptr && probe_matches->size() == 0) {
     gqe::utility::evidence_mark("host_count", "hash_join_probe_zero_matches");
   }
   evidence_probe.close();
