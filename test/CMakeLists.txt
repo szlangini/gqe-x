@@ -452,6 +452,10 @@ target_link_libraries(qep_hash_join_task_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_hash_join_task_test PUBLIC cudf::cudftestutil
                                                      cudf::cudftestutil_impl)
 add_test(NAME qep_hash_join COMMAND qep_hash_join_task_test)
+add_test(NAME qep_hash_join_evidence COMMAND qep_hash_join_task_test
+         --gtest_filter=*UniqueKeyProbeMarksAnEmptyProbeSkipped)
+set_tests_properties(qep_hash_join_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                     GQE_EVIDENCE=set:1)
 
 add_executable(qep_equality_semi_anti_join_task_test
                qep/operator/equality_semi_anti_join_task_test.cpp)

@@ -25,6 +25,7 @@
 #include <gqe/qep/operator/unique_key_inner_join.hpp>
 #include <gqe/qep/shapes/indirect_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
@@ -36,12 +37,16 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -745,6 +750,68 @@ TEST_F(QepHashJoinTaskTest, UniqueKeyJoinPreservesDuplicateProbesAcrossBlocks)
     auto gathered = gather(result);
     auto sorted   = cudf::sort(*gqe::qep::to_table_view(gathered));
     CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected_sorted->view());
+  }
+}
+
+namespace {
+
+std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>>& recorded_events()
+{
+  static std::vector<std::pair<gqe::utility::detail::evidence_event, std::string>> events;
+  return events;
+}
+
+void record_event(gqe::utility::detail::evidence_event event, std::string_view message) noexcept
+{
+  try {
+    recorded_events().emplace_back(event, std::string{message});
+  } catch (...) {
+  }
+}
+
+/** @brief The number of recorded events whose message contains `text`. */
+std::size_t count_events(gqe::utility::detail::evidence_event event, std::string_view text)
+{
+  return static_cast<std::size_t>(std::ranges::count_if(recorded_events(), [&](auto const& e) {
+    return e.first == event && e.second.find(text) != std::string::npos;
+  }));
+}
+
+}  // namespace
+
+// ctest runs this binary with and without `GQE_EVIDENCE`. `unique_key_join::inner_join` returns
+// before any kernel when the probe (or the build) has no rows, so the unique-key probe marks its
+// `hash_probe` site skipped_empty instead of opening a compute range (Prod-DS query_58: 10 empty
+// probes, each with a kernel-free hash_probe range). A non-empty probe still opens the range.
+TEST_F(QepHashJoinTaskTest, UniqueKeyProbeMarksAnEmptyProbeSkipped)
+{
+  namespace evidence = gqe::utility;
+  using event_kind   = evidence::detail::evidence_event;
+  gqe::qep::unique_key_inner_join_build_task build_task(
+    2, {0}, {1}, cudf::null_equality::UNEQUAL, false, {cudf::data_type{cudf::type_id::INT64}});
+  auto build = fold(build_task, {two_int64_columns({1, 2}, {10, 20})});
+  gqe::qep::unique_key_inner_join_probe_task probe_task(
+    {0}, {1, 3}, {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::INT64}});
+  for (bool const empty : {true, false}) {
+    SCOPED_TRACE(empty);
+    recorded_events().clear();
+    evidence::detail::set_evidence_sink(&record_event);
+    {
+      evidence::evidence_task_call const call{
+        "r3.join#0", "next", "gqe::qep::unique_key_inner_join_probe_task"};
+      auto output =
+        gather(probe(probe_task,
+                     build,
+                     empty ? two_int64_columns({}, {}) : two_int64_columns({2, 3}, {200, 300})));
+      EXPECT_EQ(gqe::qep::to_table_view(output)->num_rows(), empty ? 0 : 1);
+    }
+    evidence::detail::set_evidence_sink(nullptr);
+    if (!evidence::evidence_enabled()) {
+      EXPECT_TRUE(recorded_events().empty());
+      continue;
+    }
+    EXPECT_EQ(count_events(event_kind::mark, ":hash_probe:skipped_empty"), empty ? 1u : 0u);
+    EXPECT_EQ(count_events(event_kind::range_open, "hash_probe"), empty ? 0u : 1u);
   }
 }
 
