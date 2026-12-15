@@ -251,7 +251,12 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   // (`copy_table_with_evidence`), which yields the same table. cuDF's input checks run first, so
   // evidence never changes whether a merge fails (Codex mark-merge r1).
   bool const evidence_copy = lone_chunk.has_value() && utility::evidence_op_plan_active();
-  if (evidence_copy) {
+  // All chunks empty: a copy of the first (empty) chunk, with evidence on or off. cudf::merge
+  // matches dictionary keys before it checks for empty inputs, and an empty gathered dictionary
+  // column has no keys child (Codex mark-merge r2).
+  bool const all_empty = std::ranges::all_of(
+    sorted_chunk_views, [](cudf::table_view const& view) { return view.num_rows() == 0; });
+  if (evidence_copy || all_empty) {
     check_merge_inputs(sorted_chunk_views, _key_column_indices, _column_orders);
   }
   utility::evidence_op_range evidence_merge;
@@ -271,7 +276,8 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
     }
   }
   auto merged =
-    evidence_copy && !evidence_adjust.empty()
+    all_empty ? std::make_unique<cudf::table>(sorted_chunk_views.front(), stream, mr)
+    : evidence_copy && !evidence_adjust.empty()
       ? std::make_unique<cudf::table>(
           copy_table_with_evidence(sorted_chunk_views[*lone_chunk], evidence_adjust, stream, mr))
       : cudf::merge(
