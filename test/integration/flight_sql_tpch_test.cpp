@@ -544,6 +544,193 @@ TEST_F(QepFlightSqlTpchTest, RejectsTimestampCastOverflow)
   EXPECT_EQ(output.find("1915-06-14"), std::string::npos) << output;
 }
 
+/**
+ * @brief UNION ALL (and UNION, an aggregate over UNION ALL) runs on the QEP backend.
+ *
+ * The cases cover strings, duplicate rows, empty branches, INT32/INT64 unification with NULLs,
+ * column naming from the first branch, Top-K branches, a union under COUNT(*) over column-less
+ * scans, as a join input, under grouped and DISTINCT aggregates, and as the query root. The root
+ * union has no ORDER BY, so only its banner and header are compared.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
+{
+  constexpr std::array<exact_case, 13> cases{{
+    // union_strings
+    {"SELECT r_name AS name, r_regionkey AS k FROM region UNION ALL SELECT n_name, n_nationkey "
+     "FROM nation WHERE n_nationkey < 3 ORDER BY name, k",
+     "Results (8 rows):\n"
+     "+-------------+---+\n"
+     "| name        | k |\n"
+     "+-------------+---+\n"
+     "| AFRICA      | 0 |\n"
+     "| ALGERIA     | 0 |\n"
+     "| AMERICA     | 1 |\n"
+     "| ARGENTINA   | 1 |\n"
+     "| ASIA        | 2 |\n"
+     "| BRAZIL      | 2 |\n"
+     "| EUROPE      | 3 |\n"
+     "| MIDDLE EAST | 4 |\n"
+     "+-------------+---+\n"},
+    // union_duplicates
+    {"SELECT k, name FROM (SELECT r_regionkey AS k, r_name AS name FROM region UNION ALL "
+     "SELECT r_regionkey, r_name FROM region WHERE r_regionkey < 3) u ORDER BY k, name",
+     "Results (8 rows):\n"
+     "+---+-------------+\n"
+     "| k | name        |\n"
+     "+---+-------------+\n"
+     "| 0 | AFRICA      |\n"
+     "| 0 | AFRICA      |\n"
+     "| 1 | AMERICA     |\n"
+     "| 1 | AMERICA     |\n"
+     "| 2 | ASIA        |\n"
+     "| 2 | ASIA        |\n"
+     "| 3 | EUROPE      |\n"
+     "| 4 | MIDDLE EAST |\n"
+     "+---+-------------+\n"},
+    // union_empty_branch
+    {"SELECT n_name AS name FROM nation WHERE n_nationkey < 2 UNION ALL SELECT r_name FROM "
+     "region WHERE r_regionkey < 0 ORDER BY name",
+     "Results (2 rows):\n"
+     "+-----------+\n"
+     "| name      |\n"
+     "+-----------+\n"
+     "| ALGERIA   |\n"
+     "| ARGENTINA |\n"
+     "+-----------+\n"},
+    // union_both_empty
+    {"SELECT count(*) AS c, count(k) AS ck, sum(k) AS s FROM (SELECT n_nationkey AS k FROM "
+     "nation WHERE n_nationkey < 0 UNION ALL SELECT r_regionkey FROM region WHERE r_regionkey "
+     "< 0) u",
+     "Results (1 rows):\n"
+     "+---+----+---+\n"
+     "| c | ck | s |\n"
+     "+---+----+---+\n"
+     "| 0 | 0  |   |\n"
+     "+---+----+---+\n"},
+    // union_count_star
+    {"SELECT count(*) AS c FROM (SELECT o_orderkey AS k FROM orders UNION ALL SELECT "
+     "o_orderkey FROM orders UNION ALL SELECT c_custkey FROM customer) u",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| c     |\n"
+     "+-------+\n"
+     "| 31500 |\n"
+     "+-------+\n"},
+    // union_aggregates
+    {"SELECT count(*) AS c, count(DISTINCT k) AS d, sum(k) AS s, min(k) AS lo, max(k) AS hi "
+     "FROM (SELECT o_custkey AS k FROM orders UNION ALL SELECT c_custkey FROM customer) u",
+     "Results (1 rows):\n"
+     "+-------+------+----------+----+------+\n"
+     "| c     | d    | s        | lo | hi   |\n"
+     "+-------+------+----------+----+------+\n"
+     "| 16500 | 1500 | 12457496 | 1  | 1500 |\n"
+     "+-------+------+----------+----+------+\n"},
+    // union_types_nulls
+    {"SELECT k, v FROM (SELECT p_size AS k, CASE WHEN p_size < 0 THEN p_partkey END AS v FROM "
+     "part WHERE p_partkey <= 3 UNION ALL SELECT n_nationkey, CASE WHEN n_nationkey % 2 = 0 "
+     "THEN NULL ELSE n_regionkey END FROM nation WHERE n_nationkey < 4) u ORDER BY k NULLS "
+     "LAST, v NULLS LAST",
+     "Results (7 rows):\n"
+     "+----+---+\n"
+     "| k  | v |\n"
+     "+----+---+\n"
+     "| 0  |   |\n"
+     "| 1  | 1 |\n"
+     "| 1  |   |\n"
+     "| 2  |   |\n"
+     "| 3  | 1 |\n"
+     "| 7  |   |\n"
+     "| 21 |   |\n"
+     "+----+---+\n"},
+    // union_grouped
+    {"SELECT k, count(*) AS c, sum(t) AS s FROM (SELECT n_regionkey AS k, 1 AS t FROM nation "
+     "UNION ALL SELECT r_regionkey, 10 FROM region) u GROUP BY k ORDER BY k",
+     "Results (5 rows):\n"
+     "+---+---+----+\n"
+     "| k | c | s  |\n"
+     "+---+---+----+\n"
+     "| 0 | 6 | 15 |\n"
+     "| 1 | 6 | 15 |\n"
+     "| 2 | 6 | 15 |\n"
+     "| 3 | 6 | 15 |\n"
+     "| 4 | 6 | 15 |\n"
+     "+---+---+----+\n"},
+    // union_top_k_branches
+    {"SELECT k FROM (SELECT * FROM (SELECT o_orderkey AS k FROM orders ORDER BY o_orderkey "
+     "DESC LIMIT 3) a UNION ALL SELECT * FROM (SELECT c_custkey FROM customer ORDER BY "
+     "c_custkey LIMIT 2) b) u ORDER BY k",
+     "Results (5 rows):\n"
+     "+-------+\n"
+     "| k     |\n"
+     "+-------+\n"
+     "| 1     |\n"
+     "| 2     |\n"
+     "| 59974 |\n"
+     "| 59975 |\n"
+     "| 60000 |\n"
+     "+-------+\n"},
+    // union_join
+    {"SELECT n.n_name AS name, count(*) AS c FROM (SELECT c_nationkey AS k FROM customer WHERE "
+     "c_custkey <= 10 UNION ALL SELECT s_nationkey FROM supplier WHERE s_suppkey <= 10) u JOIN "
+     "nation n ON n.n_nationkey = u.k GROUP BY n.n_name ORDER BY c DESC, name",
+     "Results (15 rows):\n"
+     "+----------------+---+\n"
+     "| name           | c |\n"
+     "+----------------+---+\n"
+     "| PERU           | 3 |\n"
+     "| ARGENTINA      | 2 |\n"
+     "| ETHIOPIA       | 2 |\n"
+     "| MOROCCO        | 2 |\n"
+     "| CANADA         | 1 |\n"
+     "| CHINA          | 1 |\n"
+     "| EGYPT          | 1 |\n"
+     "| INDIA          | 1 |\n"
+     "| IRAN           | 1 |\n"
+     "| IRAQ           | 1 |\n"
+     "| JORDAN         | 1 |\n"
+     "| KENYA          | 1 |\n"
+     "| SAUDI ARABIA   | 1 |\n"
+     "| UNITED KINGDOM | 1 |\n"
+     "| UNITED STATES  | 1 |\n"
+     "+----------------+---+\n"},
+    // union_cte_branches
+    {"WITH base AS (SELECT n_nationkey AS k, n_regionkey AS r FROM nation) SELECT b, count(*) "
+     "AS c, sum(k) AS s FROM (SELECT k, 1 AS b FROM base WHERE r = 0 UNION ALL SELECT k, 2 AS "
+     "b FROM base WHERE r = 1 UNION ALL SELECT k, 3 AS b FROM base WHERE k < 3 UNION ALL "
+     "SELECT k, 4 AS b FROM base WHERE r = 0) u GROUP BY b ORDER BY b",
+     "Results (4 rows):\n"
+     "+---+---+----+\n"
+     "| b | c | s  |\n"
+     "+---+---+----+\n"
+     "| 1 | 5 | 50 |\n"
+     "| 2 | 5 | 47 |\n"
+     "| 3 | 3 | 3  |\n"
+     "| 4 | 5 | 50 |\n"
+     "+---+---+----+\n"},
+    // union_distinct
+    {"SELECT k FROM (SELECT n_regionkey AS k FROM nation UNION SELECT r_regionkey FROM region) "
+     "u ORDER BY k",
+     "Results (5 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "| 1 |\n"
+     "| 2 |\n"
+     "| 3 |\n"
+     "| 4 |\n"
+     "+---+\n"},
+    // union_root
+    {"SELECT r_name AS name, 1 AS branch FROM region UNION ALL SELECT n_name, 2 FROM nation "
+     "WHERE n_nationkey < 3",
+     "Results (8 rows):\n"
+     "+-------------+--------+\n"
+     "| name        | branch |\n"
+     "+-------------+--------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,

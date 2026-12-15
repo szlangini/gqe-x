@@ -181,6 +181,7 @@ add_library(
   qep/operator/mixed_semi_anti_join.cpp
   qep/operator/unique_key_inner_join.cpp
   qep/operator/intermediate_state_read.cpp
+  qep/operator/union_all.cpp
   qep/operator/intermediate_state_write.cpp
   qep/operator/join_materialized_column_layout.cpp
   qep/operator/join_materialization.cpp

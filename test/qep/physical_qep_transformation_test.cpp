@@ -28,6 +28,7 @@
 #include <gqe/physical/bounded_hash_aggregate.hpp>
 #include <gqe/physical/fetch.hpp>
 #include <gqe/physical/filter.hpp>
+#include <gqe/physical/gen_ident_col.hpp>
 #include <gqe/physical/join.hpp>
 #include <gqe/physical/project.hpp>
 #include <gqe/physical/read.hpp>
@@ -56,6 +57,7 @@
 #include <gqe/qep/operator/project.hpp>
 #include <gqe/qep/operator/reduce_aggregate.hpp>
 #include <gqe/qep/operator/top_k.hpp>
+#include <gqe/qep/operator/union_all.hpp>
 #include <gqe/qep/operator/unique_key_inner_join.hpp>
 #include <gqe/qep/pipeline_normalization.hpp>
 #include <gqe/qep/query_execution_plan.hpp>
@@ -2370,9 +2372,172 @@ TEST(PhysicalQepTransformationTest, UnsupportedRelationKindThrows)
 {
   auto const provider = make_provider_with_parquet_table("t");
   auto read           = make_read("t", 1, nullptr);
-  physical::union_all_relation union_all{read, make_read("t", 1, nullptr)};
+  physical::gen_ident_col_relation gen_ident_col{read};
+
+  EXPECT_THROW(std::ignore = make_physical_qep_transformation(&gen_ident_col, &provider),
+               std::logic_error);
+}
+
+/** @brief The union task of a lowered plan, with its configuration checked for `inputs`. */
+qep::union_all_task const* union_task_of(qep::query_execution_plan const& plan)
+{
+  auto const* task = single_task_of_type<qep::union_all_task>(plan);
+  return dynamic_cast<qep::union_all_task const*>(task);
+}
+
+TEST(PhysicalQepTransformationTest, UnionAllLowersToOneTaskOverItsInputs)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  auto left           = make_read("t", 2, nullptr);
+  auto right          = make_read("t", 2, nullptr);
+  physical::union_all_relation union_all{left, right};
+
+  auto lowered     = make_physical_qep_transformation(&union_all, &provider);
+  auto const& plan = lowered.plan;
+
+  ASSERT_EQ(plan.tasks().size(), 3);
+  auto const* union_task = union_task_of(plan);
+  ASSERT_NE(union_task, nullptr);
+  auto const reads = tasks_of_type<storage::oneshot_parquet_read_task>(plan);
+  ASSERT_EQ(reads.size(), 2);
+  auto const predecessors = plan.predecessors(union_task);
+  ASSERT_EQ(predecessors.size(), 2);
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[0]), left.get());
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[1]), right.get());
+  EXPECT_EQ(union_task->predecessor_count(), 2);
+  EXPECT_EQ(union_task->emission_order(), (std::vector<std::size_t>{0, 1}));
+  EXPECT_EQ(union_task->output_data_types(),
+            (std::vector<cudf::data_type>{int64_type(), int64_type()}));
+  EXPECT_EQ(lowered.output_data_types.at(union_task), union_all.output_data_types());
+  EXPECT_EQ(lowered.physical_relations.at(union_task), &union_all);
+  EXPECT_EQ(lowered.stable_keys.at(union_task).role, qep::lowering_role::read);
+  EXPECT_TRUE(plan.successors(union_task).empty());
+}
+
+TEST(PhysicalQepTransformationTest, UnionAllInputsAreMaterializedByNormalization)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  physical::union_all_relation union_all{make_read("t", 2, nullptr), make_read("t", 2, nullptr)};
+
+  auto normalized  = lower_and_normalize(&union_all, &provider);
+  auto const& plan = normalized.plan();
+
+  auto const* union_task = union_task_of(plan);
+  ASSERT_NE(union_task, nullptr);
+  // Each read feeds a gather and an intermediate writer; both writers feed the union, which
+  // gets its own terminal gather and writer.
+  auto const predecessors = plan.predecessors(union_task);
+  ASSERT_EQ(predecessors.size(), 2);
+  for (auto const* writer : predecessors) {
+    ASSERT_NE(dynamic_cast<qep::intermediate_state_write_task const*>(writer), nullptr);
+    auto const gathers = plan.predecessors(writer);
+    ASSERT_EQ(gathers.size(), 1);
+    ASSERT_NE(dynamic_cast<qep::gather_task const*>(gathers.front()), nullptr);
+    auto const reads = plan.predecessors(gathers.front());
+    ASSERT_EQ(reads.size(), 1);
+    EXPECT_NE(dynamic_cast<storage::oneshot_parquet_read_task const*>(reads.front()), nullptr);
+  }
+  EXPECT_NE(predecessors[0], predecessors[1]);
+  EXPECT_EQ(tasks_of_type<qep::intermediate_state_write_task>(plan).size(), 3);
+}
+
+TEST(PhysicalQepTransformationTest, NestedUnionAllIsFlattenedInOrder)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  auto a              = make_read("t", 1, nullptr);
+  auto b              = make_read("t", 1, nullptr);
+  auto c              = make_read("t", 1, nullptr);
+  auto inner          = std::make_shared<physical::union_all_relation>(a, b);
+  physical::union_all_relation outer{inner, c};
+
+  auto lowered     = make_physical_qep_transformation(&outer, &provider);
+  auto const& plan = lowered.plan;
+
+  ASSERT_EQ(tasks_of_type<qep::union_all_task>(plan).size(), 1);
+  auto const* union_task = union_task_of(plan);
+  ASSERT_NE(union_task, nullptr);
+  EXPECT_EQ(union_task->emission_order(), (std::vector<std::size_t>{0, 1, 2}));
+  auto const predecessors = plan.predecessors(union_task);
+  ASSERT_EQ(predecessors.size(), 3);
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[0]), a.get());
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[1]), b.get());
+  EXPECT_EQ(lowered.physical_relations.at(predecessors[2]), c.get());
+  EXPECT_EQ(lowered.physical_relations.at(union_task), &outer);
+}
+
+TEST(PhysicalQepTransformationTest, SharedUnionAllInputIsEmittedPerOccurrence)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  auto shared         = make_read("t", 1, nullptr);
+  auto other          = make_read("t", 1, nullptr);
+  auto inner          = std::make_shared<physical::union_all_relation>(shared, other);
+  physical::union_all_relation outer{inner, shared};
+
+  auto lowered     = make_physical_qep_transformation(&outer, &provider);
+  auto const& plan = lowered.plan;
+
+  ASSERT_EQ(tasks_of_type<storage::oneshot_parquet_read_task>(plan).size(), 2);
+  auto const* union_task = union_task_of(plan);
+  ASSERT_NE(union_task, nullptr);
+  EXPECT_EQ(union_task->predecessor_count(), 2);
+  EXPECT_EQ(union_task->emission_order(), (std::vector<std::size_t>{0, 1, 0}));
+  EXPECT_EQ(plan.predecessors(union_task).size(), 2);
+
+  // The same input on both sides: one edge, emitted twice.
+  physical::union_all_relation twice{shared, shared};
+  auto lowered_twice     = make_physical_qep_transformation(&twice, &provider);
+  auto const* twice_task = union_task_of(lowered_twice.plan);
+  ASSERT_NE(twice_task, nullptr);
+  EXPECT_EQ(twice_task->emission_order(), (std::vector<std::size_t>{0, 0}));
+  EXPECT_EQ(lowered_twice.plan.predecessors(twice_task).size(), 1);
+}
+
+TEST(PhysicalQepTransformationTest, TopKUnionAllInputIsGathered)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  auto top_k          = std::make_shared<physical::top_k_relation>(
+    make_read("t", 2, nullptr), 0, cudf::order::DESCENDING, cudf::null_order::AFTER, 0, 2);
+  physical::union_all_relation union_all{top_k, make_read("t", 2, nullptr)};
+
+  auto lowered     = make_physical_qep_transformation(&union_all, &provider);
+  auto const& plan = lowered.plan;
+
+  auto const* union_task = union_task_of(plan);
+  ASSERT_NE(union_task, nullptr);
+  auto const* gather = single_task_of_type<qep::gather_task>(plan);
+  ASSERT_NE(gather, nullptr);
+  auto const* top_k_task = single_task_of_type<qep::top_k_task>(plan);
+  EXPECT_EQ(plan.predecessors(gather), std::vector<qep::task const*>{top_k_task});
+  EXPECT_EQ(plan.predecessors(union_task).front(), gather);
+  EXPECT_EQ(lowered.physical_relations.at(gather), top_k.get());
+  EXPECT_EQ(lowered.stable_keys.at(gather).role, qep::lowering_role::materialize_output);
+
+  // Normalization keeps the plan valid: the ordered Top-K result is not preserved by the union.
+  EXPECT_NO_THROW(std::ignore = lower_and_normalize(&union_all, &provider));
+}
+
+TEST(PhysicalQepTransformationTest, CountOnlyUnionAllHasNoOutputTypes)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  physical::union_all_relation union_all{make_read("t", 0, nullptr), make_read("t", 0, nullptr)};
+
+  auto lowered           = make_physical_qep_transformation(&union_all, &provider);
+  auto const* union_task = union_task_of(lowered.plan);
+  ASSERT_NE(union_task, nullptr);
+  EXPECT_TRUE(union_task->output_data_types().empty());
+}
+
+TEST(PhysicalQepTransformationTest, UnionAllRejectsInputsOfOtherTypes)
+{
+  auto const provider = make_provider_with_parquet_table("t");
+  physical::union_all_relation union_all{make_read("t", 1, nullptr),
+                                         make_read("t", 1, nullptr, {}, int32_type())};
 
   EXPECT_THROW(std::ignore = make_physical_qep_transformation(&union_all, &provider),
+               std::logic_error);
+
+  physical::union_all_relation widths{make_read("t", 1, nullptr), make_read("t", 2, nullptr)};
+  EXPECT_THROW(std::ignore = make_physical_qep_transformation(&widths, &provider),
                std::logic_error);
 }
 

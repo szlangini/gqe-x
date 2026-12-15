@@ -566,6 +566,27 @@ target_link_libraries(qep_intermediate_state_read_task_test
 add_test(NAME qep_intermediate_state_read
          COMMAND qep_intermediate_state_read_task_test)
 
+add_executable(qep_union_all_task_test qep/operator/union_all_task_test.cpp)
+target_include_directories(qep_union_all_task_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_union_all_task_test PUBLIC gqe)
+target_link_libraries(qep_union_all_task_test PUBLIC GTest::gtest_main
+                                                     GTest::gmock)
+target_link_libraries(qep_union_all_task_test PUBLIC cudf::cudftestutil
+                                                     cudf::cudftestutil_impl)
+add_test(NAME qep_union_all COMMAND qep_union_all_task_test)
+
+add_executable(qep_union_all_integration_test
+               executor/qep_union_all_integration_test.cpp)
+target_include_directories(qep_union_all_integration_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_union_all_integration_test PUBLIC gqe)
+target_link_libraries(qep_union_all_integration_test PUBLIC GTest::gtest_main
+                                                            GTest::gmock)
+target_link_libraries(qep_union_all_integration_test
+                      PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
+add_test(NAME qep_union_all_integration COMMAND qep_union_all_integration_test)
+
 add_executable(qep_intermediate_state_read_integration_test
                executor/qep_intermediate_state_read_integration_test.cpp)
 target_include_directories(qep_intermediate_state_read_integration_test
@@ -1495,7 +1516,7 @@ target_compile_definitions(flight_sql_tpch_test
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
 # runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
-    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow"
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll"
 )
 add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
                                            --gtest_filter=-${GQEX_SEMANTICS_TESTS})
@@ -1507,7 +1528,7 @@ set_tests_properties(
   PROPERTIES ENVIRONMENT_MODIFICATION
              "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
-             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 6 tests")
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 7 tests")
 
 # E1: the query id in a Flight reply (app_metadata, error trailer) is the id of the query's
 # evidence marks. Needs a GPU, evidence on, and the node manager's log file.

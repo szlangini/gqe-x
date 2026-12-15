@@ -37,6 +37,7 @@
 #include <gqe/physical/join.hpp>
 #include <gqe/physical/project.hpp>
 #include <gqe/physical/read.hpp>
+#include <gqe/physical/set.hpp>
 #include <gqe/physical/sort.hpp>
 #include <gqe/physical/top_k.hpp>
 #include <gqe/physical/write.hpp>
@@ -59,6 +60,7 @@
 #include <gqe/qep/operator/project.hpp>
 #include <gqe/qep/operator/reduce_aggregate.hpp>
 #include <gqe/qep/operator/top_k.hpp>
+#include <gqe/qep/operator/union_all.hpp>
 #include <gqe/qep/operator/unique_key_inner_join.hpp>
 #include <gqe/storage/readable_view.hpp>
 #include <gqe/storage/table.hpp>
@@ -1290,13 +1292,89 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
     _result = {fetch_ptr, output_data_types};
   }
-  void visit(physical::union_all_relation*) override { throw_unsupported("union_all"); }
+  /**
+   * @brief Lower a UNION ALL, with directly nested UNION ALL inputs, into one `union_all_task`.
+   *
+   * Substrait's n-ary SetRel arrives as a left-deep chain of binary unions. The chain is flattened
+   * so that each input is materialized once, not once per nesting level. Each distinct lowered
+   * input becomes one predecessor; an input that occurs again (a shared subplan) is emitted again
+   * from the same predecessor, because a QEP allows one edge per task pair.
+   *
+   * The union task is an iterate task, so normalization places a gather and an intermediate
+   * writer after every pipelined input, which yields plain or count-only results. A Top-K
+   * terminal is a pipeline breaker whose output may stay indirect, so it is gathered here, as
+   * `lower_root` does for a terminal Top-K. Every input must have exactly the union's column
+   * types; the producer (DataFusion) casts the branches to the common type.
+   *
+   * The union task carries the `read` role: it reads its materialized inputs, and the role names
+   * the only task this relation produces.
+   */
+  void visit(physical::union_all_relation* rel) override
+  {
+    std::vector<physical::relation*> inputs;
+    collect_union_all_inputs(rel, inputs);
+    // `union_all_relation::output_data_types` only asserts equal input types (debug builds), so
+    // the union's types are its first input's, and every input is checked against them below.
+    auto const output_data_types = inputs.front()->output_data_types();
+
+    std::vector<task*> predecessors;
+    std::vector<std::size_t> emission_order;
+    std::unordered_map<task*, std::size_t> predecessor_index;
+    emission_order.reserve(inputs.size());
+    for (auto* input : inputs) {
+      GQE_EXPECTS(input->output_data_types() == output_data_types,
+                  "physical_qep_transformation: UNION ALL inputs must have the column types of "
+                  "the union output");
+      auto lowered     = lower(input);
+      auto const found = predecessor_index.find(lowered.terminal);
+      if (found != predecessor_index.end()) {
+        emission_order.push_back(found->second);
+        continue;
+      }
+      auto const index = predecessors.size();
+      predecessor_index.emplace(lowered.terminal, index);
+      if (dynamic_cast<top_k_task*>(lowered.terminal) != nullptr) {
+        lowered = gather_for_ordinary_boundary(
+          std::move(lowered), input, lowering_role::materialize_output);
+      }
+      predecessors.push_back(lowered.terminal);
+      emission_order.push_back(index);
+    }
+
+    auto union_task = std::make_unique<union_all_task>(
+      predecessors.size(), std::move(emission_order), output_data_types);
+    auto* union_ptr = add_task(std::move(union_task), rel, output_data_types, lowering_role::read);
+    for (auto* predecessor : predecessors) {
+      _qep_builder->add_successor(predecessor, union_ptr);
+    }
+    _result = {union_ptr, output_data_types};
+  }
   void visit(physical::user_defined_relation*) override { throw_unsupported("user_defined"); }
   void visit(physical::window_relation*) override { throw_unsupported("window"); }
   void visit(physical::gen_ident_col_relation*) override { throw_unsupported("gen_ident_col"); }
   void visit(physical::shuffle_relation*) override { throw_unsupported("shuffle"); }
 
  private:
+  /**
+   * @brief Append the inputs of `rel`, a UNION ALL, in order, expanding directly nested UNION ALL
+   * inputs.
+   */
+  static void collect_union_all_inputs(physical::relation* rel,
+                                       std::vector<physical::relation*>& inputs)
+  {
+    auto const children = rel->children_unsafe();
+    GQE_EXPECTS(children.size() == 2,
+                "physical_qep_transformation: union_all_relation must have exactly two children");
+    for (auto* child : children) {
+      GQE_EXPECTS(child != nullptr, "physical_qep_transformation: null UNION ALL input");
+      if (child->type() == physical::relation::relation_type::union_all) {
+        collect_union_all_inputs(child, inputs);
+      } else {
+        inputs.push_back(child);
+      }
+    }
+  }
+
   /**
    * @brief Register a task and all physical-lowering metadata associated with it.
    *
