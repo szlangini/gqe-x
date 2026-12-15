@@ -1,0 +1,362 @@
+{
+ "format": "gqe-x/load_manifest/3",
+ "family": "gqex_tpch_sf0.01",
+ "tables": [
+  {
+   "gqe_name": "nation",
+   "duckdb_ident": "nation",
+   "columns": [
+    {
+     "name": "n_nationkey",
+     "source_name": "n_nationkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"n_nationkey\"",
+     "rule": null
+    },
+    {
+     "name": "n_name",
+     "source_name": "n_name",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"n_name\"",
+     "rule": null
+    },
+    {
+     "name": "n_regionkey",
+     "source_name": "n_regionkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"n_regionkey\"",
+     "rule": null
+    },
+    {
+     "name": "n_comment",
+     "source_name": "n_comment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"n_comment\"",
+     "rule": null
+    }
+   ]
+  },
+  {
+   "gqe_name": "region",
+   "duckdb_ident": "region",
+   "columns": [
+    {
+     "name": "r_regionkey",
+     "source_name": "r_regionkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"r_regionkey\"",
+     "rule": null
+    },
+    {
+     "name": "r_name",
+     "source_name": "r_name",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"r_name\"",
+     "rule": null
+    },
+    {
+     "name": "r_comment",
+     "source_name": "r_comment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"r_comment\"",
+     "rule": null
+    }
+   ]
+  },
+  {
+   "gqe_name": "part",
+   "duckdb_ident": "part",
+   "columns": [
+    {
+     "name": "p_partkey",
+     "source_name": "p_partkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"p_partkey\"",
+     "rule": null
+    },
+    {
+     "name": "p_name",
+     "source_name": "p_name",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"p_name\"",
+     "rule": null
+    },
+    {
+     "name": "p_mfgr",
+     "source_name": "p_mfgr",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"p_mfgr\"",
+     "rule": null
+    },
+    {
+     "name": "p_brand",
+     "source_name": "p_brand",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"p_brand\"",
+     "rule": null
+    },
+    {
+     "name": "p_type",
+     "source_name": "p_type",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"p_type\"",
+     "rule": null
+    },
+    {
+     "name": "p_size",
+     "source_name": "p_size",
+     "duckdb_type": "INTEGER",
+     "gqe_type": "INTEGER",
+     "export_expr": "\"p_size\"",
+     "rule": null
+    },
+    {
+     "name": "p_container",
+     "source_name": "p_container",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"p_container\"",
+     "rule": null
+    },
+    {
+     "name": "p_retailprice",
+     "source_name": "p_retailprice",
+     "duckdb_type": "DECIMAL(15,2)",
+     "gqe_type": "DECIMAL(15,2)",
+     "export_expr": "\"p_retailprice\"",
+     "rule": null
+    },
+    {
+     "name": "p_comment",
+     "source_name": "p_comment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"p_comment\"",
+     "rule": null
+    }
+   ]
+  },
+  {
+   "gqe_name": "supplier",
+   "duckdb_ident": "supplier",
+   "columns": [
+    {
+     "name": "s_suppkey",
+     "source_name": "s_suppkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"s_suppkey\"",
+     "rule": null
+    },
+    {
+     "name": "s_name",
+     "source_name": "s_name",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"s_name\"",
+     "rule": null
+    },
+    {
+     "name": "s_address",
+     "source_name": "s_address",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"s_address\"",
+     "rule": null
+    },
+    {
+     "name": "s_nationkey",
+     "source_name": "s_nationkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"s_nationkey\"",
+     "rule": null
+    },
+    {
+     "name": "s_phone",
+     "source_name": "s_phone",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"s_phone\"",
+     "rule": null
+    },
+    {
+     "name": "s_acctbal",
+     "source_name": "s_acctbal",
+     "duckdb_type": "DECIMAL(15,2)",
+     "gqe_type": "DECIMAL(15,2)",
+     "export_expr": "\"s_acctbal\"",
+     "rule": null
+    },
+    {
+     "name": "s_comment",
+     "source_name": "s_comment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"s_comment\"",
+     "rule": null
+    }
+   ]
+  },
+  {
+   "gqe_name": "customer",
+   "duckdb_ident": "customer",
+   "columns": [
+    {
+     "name": "c_custkey",
+     "source_name": "c_custkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"c_custkey\"",
+     "rule": null
+    },
+    {
+     "name": "c_name",
+     "source_name": "c_name",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"c_name\"",
+     "rule": null
+    },
+    {
+     "name": "c_address",
+     "source_name": "c_address",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"c_address\"",
+     "rule": null
+    },
+    {
+     "name": "c_nationkey",
+     "source_name": "c_nationkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"c_nationkey\"",
+     "rule": null
+    },
+    {
+     "name": "c_phone",
+     "source_name": "c_phone",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"c_phone\"",
+     "rule": null
+    },
+    {
+     "name": "c_acctbal",
+     "source_name": "c_acctbal",
+     "duckdb_type": "DECIMAL(15,2)",
+     "gqe_type": "DECIMAL(15,2)",
+     "export_expr": "\"c_acctbal\"",
+     "rule": null
+    },
+    {
+     "name": "c_mktsegment",
+     "source_name": "c_mktsegment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"c_mktsegment\"",
+     "rule": null
+    },
+    {
+     "name": "c_comment",
+     "source_name": "c_comment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"c_comment\"",
+     "rule": null
+    }
+   ]
+  },
+  {
+   "gqe_name": "orders",
+   "duckdb_ident": "orders",
+   "columns": [
+    {
+     "name": "o_orderkey",
+     "source_name": "o_orderkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"o_orderkey\"",
+     "rule": null
+    },
+    {
+     "name": "o_custkey",
+     "source_name": "o_custkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"o_custkey\"",
+     "rule": null
+    },
+    {
+     "name": "o_orderstatus",
+     "source_name": "o_orderstatus",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"o_orderstatus\"",
+     "rule": null
+    },
+    {
+     "name": "o_totalprice",
+     "source_name": "o_totalprice",
+     "duckdb_type": "DECIMAL(15,2)",
+     "gqe_type": "DECIMAL(15,2)",
+     "export_expr": "\"o_totalprice\"",
+     "rule": null
+    },
+    {
+     "name": "o_orderdate",
+     "source_name": "o_orderdate",
+     "duckdb_type": "DATE",
+     "gqe_type": "DATE",
+     "export_expr": "\"o_orderdate\"",
+     "rule": null
+    },
+    {
+     "name": "o_orderpriority",
+     "source_name": "o_orderpriority",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"o_orderpriority\"",
+     "rule": null
+    },
+    {
+     "name": "o_clerk",
+     "source_name": "o_clerk",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"o_clerk\"",
+     "rule": null
+    },
+    {
+     "name": "o_shippriority",
+     "source_name": "o_shippriority",
+     "duckdb_type": "INTEGER",
+     "gqe_type": "INTEGER",
+     "export_expr": "\"o_shippriority\"",
+     "rule": null
+    },
+    {
+     "name": "o_comment",
+     "source_name": "o_comment",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"o_comment\"",
+     "rule": null
+    }
+   ]
+  }
+ ]
+}

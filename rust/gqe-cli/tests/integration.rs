@@ -572,3 +572,35 @@ async fn l2_tables_load_with_physical_schemas() {
         assert!(client::execute_with_l2(&url, sql, None).await.is_err(), "{sql}");
     }
 }
+
+/// The committed SF0.01 fixture of `flight_sql_gqex_semantics_test` loads through gqe-cli with
+/// its load manifest (`test/resource/gqex_tpch_sf0.01/load_manifest.json`, no L2 column), as
+/// `scripts/load_tpch.py` loads it: schema.sql in one request, then one COPY per table. Its
+/// columns are planned as stored, so a CAST of a DATE to TIMESTAMP keeps GQE's own cast.
+#[tokio::test]
+async fn gqex_tpch_fixture_loads_with_its_manifest() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/resource/gqex_tpch_sf0.01");
+    let types = gqe_cli::l2::L2Types::from_path(&fixture.join("load_manifest.json")).unwrap();
+    assert!(types.is_empty(), "the fixture has no L2 column");
+    let l2 = Some(&types);
+    let (addr, _server_task) = start_server();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let url = format!("http://{addr}");
+    let schema = std::fs::read_to_string(fixture.join("schema.sql")).unwrap();
+    client::execute_with_l2(&url, &schema, l2).await.expect("schema.sql");
+    for table in ["nation", "region", "part", "supplier", "customer", "orders"] {
+        let dir = fixture.join(table);
+        client::execute_with_l2(&url, &format!("COPY {table} FROM '{}' (FORMAT parquet)", dir.display()), l2)
+            .await
+            .unwrap_or_else(|e| panic!("COPY {table}: {e}"));
+    }
+    let result = client::execute_with_l2(&url, "SELECT count(*) FROM nation", l2).await.expect("count");
+    assert_eq!(result_rows(result), ["25"]);
+    let plan_only = client::execute_with_l2(
+        &url,
+        "SELECT max(CAST(o_orderdate AS TIMESTAMP)) FROM orders",
+        l2,
+    )
+    .await;
+    assert!(plan_only.is_ok(), "{:?}", plan_only.err().map(|e| e.to_string()));
+}

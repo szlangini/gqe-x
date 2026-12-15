@@ -164,6 +164,9 @@ class FlightSqlLifecycleTest : public ::testing::TestWithParam<int> {
     // os.environ["GQE_CLI"].
     setenv("GQE_CLI", client_bin_, /*overwrite=*/0);
     data_path_   = std::getenv("TPCH_DATA_PATH");
+    // gqe-cli needs a load manifest. These tests create their own tables (restart_probe, ...),
+    // none with L2 columns, so they run without one (GQEX_NO_LOAD_MANIFEST).
+    gqe_test::configure_load_manifest(nullptr);
     queries_dir_ = std::getenv("TPCH_QUERIES");
 
     num_gpus_ = GetParam();

@@ -155,6 +155,16 @@ std::pair<int, std::string> run_tpch_query(std::string_view run_script,
 int detect_gpu_count();
 
 /**
+ * Choose the load manifest of the gqe-cli processes that this test starts (load_tpch.py,
+ * run_sql), which inherit the environment. gqe-cli requires one (GQEX_LOAD_MANIFEST) unless
+ * GQEX_NO_LOAD_MANIFEST is set. A variable that the caller already set is kept. Otherwise
+ * @p data_path/load_manifest.json is used if it exists (the committed SF0.01 fixture), else
+ * GQEX_NO_LOAD_MANIFEST=1: the configured TPC-H data and the tables that the DDL and lifecycle
+ * tests create have no loader rule L2 columns, so every column is planned as stored.
+ */
+void configure_load_manifest(char const* data_path);
+
+/**
  * Read an environment variable, returning @p fallback if it is not set.
  */
 inline const char* env_or(const char* name, const char* fallback)

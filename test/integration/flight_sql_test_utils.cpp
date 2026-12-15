@@ -37,7 +37,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <format>
+#include <system_error>
 
 namespace gqe_test {
 
@@ -113,6 +115,23 @@ std::vector<pid_t> find_child_pids(pid_t parent)
   }
   closedir(dir);
   return children;
+}
+
+void configure_load_manifest(char const* data_path)
+{
+  if (std::getenv("GQEX_LOAD_MANIFEST") != nullptr ||
+      std::getenv("GQEX_NO_LOAD_MANIFEST") != nullptr) {
+    return;
+  }
+  if (data_path != nullptr && data_path[0] != '\0') {
+    auto const manifest = std::filesystem::path(data_path) / "load_manifest.json";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(manifest, ec)) {
+      setenv("GQEX_LOAD_MANIFEST", manifest.c_str(), /*overwrite=*/1);
+      return;
+    }
+  }
+  setenv("GQEX_NO_LOAD_MANIFEST", "1", /*overwrite=*/1);
 }
 
 std::pair<int, std::string> run_sql(std::string_view client_bin, int port, std::string_view sql)

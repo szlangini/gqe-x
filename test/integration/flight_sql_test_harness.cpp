@@ -78,6 +78,8 @@ class HarnessEnvironment : public ::testing::Environment {
     // os.environ["GQE_CLI"].
     setenv("GQE_CLI", cfg.client_bin, /*overwrite=*/0);
     cfg.data_path          = std::getenv("TPCH_DATA_PATH");
+    // gqe-cli needs a load manifest: the fixture's, or none for data without L2 columns.
+    configure_load_manifest(cfg.data_path);
     cfg.queries_dir        = std::getenv("TPCH_QUERIES");
     cfg.physical_plans_dir = std::getenv("TPCH_PHYSICAL_PLANS");
     cfg.ref_results        = std::getenv("TPCH_REF_RESULTS");

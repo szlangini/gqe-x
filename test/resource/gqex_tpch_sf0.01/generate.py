@@ -3,12 +3,13 @@
 
 """Generate the TPC-H SF0.01 fixture of the Flight SQL semantics tests.
 
-Run with DuckDB 1.5.6 (tpch extension): python generate.py OUTPUT_DIR. Writes schema.sql and one
+Run with DuckDB 1.5.6 (tpch extension): python generate.py OUTPUT_DIR. Writes schema.sql,
+load_manifest.json (the gqe-x load manifest that gqe-cli requires; no L2 column) and one
 parquet file per table (nation, region, supplier, customer, orders, part), with BIGINT keys,
 DECIMAL(15, 2) amounts and DATE dates. The expected results in flight_sql_tpch_test.cpp were
 computed with DuckDB 1.5.6 over these files.
 """
-import duckdb, os, sys
+import duckdb, json, os, sys
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
 c = duckdb.connect()
@@ -37,6 +38,21 @@ with open(os.path.join(out, "schema.sql"), "w") as f:
         if t not in TABLES:
             continue
         f.write(f"CREATE TABLE {t} ({cols});\n")
+# The load manifest of the fixture (gqe-x/load_manifest/3): every column keeps its type (no
+# loader rule; no L2 timestamp column), so gqe-cli plans each column as stored.
+manifest = {"format": "gqe-x/load_manifest/3", "family": "gqex_tpch_sf0.01", "tables": []}
+for t, cols in schema.items():
+    if t not in TABLES:
+        continue
+    columns = []
+    for col in cols.split(", "):  # not `c`, the DuckDB connection below
+        name, sql_type = col.split()[0], " ".join(col.split()[1:]).replace(" NOT NULL", "")
+        columns.append({"name": name, "source_name": name, "duckdb_type": sql_type,
+                        "gqe_type": sql_type, "export_expr": f'"{name}"', "rule": None})
+    manifest["tables"].append({"gqe_name": t, "duckdb_ident": t, "columns": columns})
+with open(os.path.join(out, "load_manifest.json"), "w") as f:
+    json.dump(manifest, f, indent=1)
+    f.write("\n")
 for t, cols in schema.items():
     if t not in TABLES:
         continue
