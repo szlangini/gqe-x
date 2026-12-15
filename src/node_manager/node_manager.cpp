@@ -62,6 +62,7 @@
 #include <future>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -637,7 +638,19 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   auto identified_plan = physical::make_identified_plan(physical_plan);
   // Sent as bytes: the task manager parses them with `rpc::plan_message_recursion_limit`, while
   // gRPC would parse a message field with protobuf's default bound of 100 (KNOWN-GQE-LIMITS B-24).
-  auto const serialized_plan = rpc::serialize_physical_plan(identified_plan).SerializeAsString();
+  // `SerializeAsString` returns an empty string on failure, which the task manager would take for a
+  // legacy request without field 5 and reject with a misleading node-ID error. Fail here instead,
+  // before anything is dispatched.
+  std::string serialized_plan;
+  {
+    auto const plan_message = rpc::serialize_physical_plan(identified_plan);
+    if (!plan_message.SerializeToString(&serialized_plan)) {
+      throw std::runtime_error(std::format(
+        "Node manager: cannot serialize the physical plan ({} bytes; protobuf serializes at most "
+        "2 GiB)",
+        plan_message.ByteSizeLong()));
+    }
+  }
   auto serialized_opt_params = rpc::serialize_optimization_parameters(_config.opt_params);
   auto query_id              = utility::uuid::generate();
   // Reported to the Flight client (E1): the same id as in the task managers' query marks.
