@@ -65,6 +65,237 @@ WIDTHS = [
 IN_RANGE = "ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'"
 TZ_IN_RANGE = "tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'"
 
+# The start of GQE's planning error for each case that it must reject (from lowered_rows: the
+# SQL checks, the coerced-plan checks or the lowering; never Substrait or execution).
+REJECTIONS = {
+    "SELECT k FROM t WHERE tz >= '2022-07-01 00:00:00'":
+        "GQE does not compare '2022-07-01 00:00:00' with a TIMESTAMP WITH TIME ZO",
+    "SELECT k FROM t WHERE tz BETWEEN '2016-01-01' AND '2022-07-01'":
+        "GQE does not compare '2016-01-01' with a TIMESTAMP WITH TIME ZONE: the s",
+    "SELECT k FROM t WHERE tz IN ('2022-07-01 00:00:00')":
+        "GQE does not compare '2022-07-01 00:00:00' with a TIMESTAMP WITH TIME ZO",
+    "SELECT k FROM t WHERE tz >= TIMESTAMP '2022-07-01 00:00:00'":
+        "GQE does not convert between timestamps with and without time zone (CAST",
+    "SELECT a.k FROM t AS a JOIN t AS b ON a.ts = b.tz":
+        "GQE does not convert between timestamps with and without time zone (a.ts",
+    "SELECT k FROM t WHERE tz >= '2016-01-02 11:22:40.646325 +0000' AND tz < '2016-01-02 23:22:40.646325 +0000'":
+        "GQE does not read '2016-01-02 11:22:40.646325 +0000' as a timestamp: it",
+    "SELECT k FROM t WHERE tz >= '2016-01-02 11:22:40 Z'":
+        "GQE does not read '2016-01-02 11:22:40 Z' as a timestamp: it accepts onl",
+    "SELECT k FROM t WHERE tz >= '2016-01-02 11:22:40 UTC'":
+        "GQE does not read '2016-01-02 11:22:40 UTC' as a timestamp: it accepts o",
+    "SELECT k FROM t WHERE ts >= '2016-01-02+00'":
+        "GQE does not read '2016-01-02+00' as a timestamp: it accepts only 'YYYY-",
+    "SELECT k FROM t WHERE ts >= '2022-07-01 00:00:00+01'":
+        "GQE does not convert '2022-07-01 00:00:00+01', which has a UTC offset, t",
+    "SELECT k FROM t WHERE ts >= '2016-01-01 24:00:00'":
+        "GQE does not read '2016-01-01 24:00:00' as a timestamp: it accepts only",
+    "SELECT k FROM t WHERE ts >= TIMESTAMP '2016-01-01 24:00:00'":
+        "GQE does not read '2016-01-01 24:00:00' as a timestamp: it accepts only",
+    "SELECT k FROM t WHERE ts < '2016-12-31 23:59:60'":
+        "GQE does not read '2016-12-31 23:59:60' as a timestamp: it accepts only",
+    "SELECT k FROM t WHERE ts < TIMESTAMP '2500-01-01'":
+        "GQE does not read '2500-01-01' as a timestamp: it accepts only 'YYYY-MM-",
+    "SELECT k FROM t WHERE ts > '1600-01-01'":
+        "GQE does not read '1600-01-01' as a timestamp: it accepts only 'YYYY-MM-",
+    "SELECT k FROM t WHERE tz < '2016-01-01 00:00:00+15:00'":
+        "GQE does not read '2016-01-01 00:00:00+15:00' as a timestamp: it accepts",
+    "SELECT k FROM t WHERE ts < '2016-02-30'":
+        "GQE does not read '2016-02-30' as a timestamp: it accepts only 'YYYY-MM-",
+    "SELECT k FROM t WHERE ts < '2016-01-01 00:00:00.0000001'":
+        "GQE does not read '2016-01-01 00:00:00.0000001' as a timestamp: it accep",
+    "SELECT k FROM t WHERE ts < '2016-1-1'":
+        "GQE does not read '2016-1-1' as a timestamp: it accepts only 'YYYY-MM-DD",
+    "SELECT k, CAST(ts AS TIMESTAMP(3)) FROM t":
+        "GQE does not cast to Timestamp(ms) (CAST(t.ts AS Timestamp(ms))): DuckDB",
+    "SELECT k FROM t WHERE CAST(ts AS TIMESTAMP(3)) = TIMESTAMP '2016-01-01'":
+        "GQE does not cast to Timestamp(ms) (CAST(t.ts AS Timestamp(ms))): DuckDB",
+    "SELECT k FROM t WHERE CAST(ts AS TIMESTAMP(0)) BETWEEN TIMESTAMP '2016-01-01' AND TIMESTAMP '2016-01-02'":
+        "GQE does not cast to Timestamp(s) (CAST(t.ts AS Timestamp(s))): DuckDB r",
+    "SELECT k FROM t WHERE CAST(ts AS TIMESTAMP(3)) IN (TIMESTAMP '2016-01-01')":
+        "GQE does not cast to Timestamp(ms) (CAST(t.ts AS Timestamp(ms))): DuckDB",
+    "SELECT k FROM t WHERE ts >= CAST('2016-01-01 00:00:00.999999' AS TIMESTAMP(3))":
+        "GQE does not cast to Timestamp(ms) (CAST(t.ts AS Timestamp(ms))): DuckDB",
+    "SELECT k FROM t WHERE ts >= CAST(TIMESTAMP '2016-01-01 00:00:00.999999' AS TIMESTAMP(0))":
+        "GQE does not cast to Timestamp(s) (CAST(t.ts AS Timestamp(s))): DuckDB r",
+    "SELECT k, TRY_CAST(ts AS DATE) FROM t":
+        "GQE does not support TRY_CAST with a temporal type (TRY_CAST(t.ts AS Dat",
+    "SELECT k FROM t WHERE ts >= TRY_CAST('2016-01-01' AS TIMESTAMP)":
+        "GQE does not support TRY_CAST with a temporal type (TRY_CAST(Utf8(\"2016-",
+    "SELECT k FROM t WHERE ts >= TRY_CAST('2016-01-01 24:00:00' AS TIMESTAMP)":
+        "GQE does not support TRY_CAST with a temporal type (TRY_CAST(Utf8(\"2016-",
+    "SELECT k FROM t WHERE ts IN (TRY_CAST('2016-02-30' AS TIMESTAMP), TIMESTAMP '1970-01-01')":
+        "GQE does not support TRY_CAST with a temporal type (TRY_CAST(Utf8(\"2016-",
+    "SELECT k FROM t WHERE ts > CAST(k AS TIMESTAMP)":
+        "GQE does not convert the number t.k (Int64) to Timestamp(s): DuckDB has",
+    "SELECT k FROM t WHERE ts > TIMESTAMP '1970-01-01' AND CAST(k AS VARCHAR) > CAST(ts AS VARCHAR)":
+        "GQE does not convert a timestamp to Utf8View (CAST(t.ts AS Utf8View))",
+    "SELECT k, time_bucket(INTERVAL '1 day', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports time_bucket only with a fixed width below one day, not 0 mo",
+    "SELECT k, time_bucket(INTERVAL '1 month', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1 month': it accepts only IN",
+    "SELECT k, time_bucket(INTERVAL '1 year', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1 year': it accepts only INT",
+    "SELECT k, time_bucket('1 day', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval '1 day': it accepts only INTERVAL '<n>",
+    "SELECT k, time_bucket('1 week', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval '1 week': it accepts only INTERVAL '<n",
+    "SELECT k, time_bucket(INTERVAL '1 day 1 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1 day 1 hour': it accepts on",
+    "SELECT k, time_bucket('1 hour 30 minutes', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval '1 hour 30 minutes': it accepts only I",
+    "SELECT k, time_bucket(INTERVAL '1 hour 30 minutes', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1 hour 30 minutes': it accep",
+    "SELECT k, time_bucket(INTERVAL '0 seconds', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports time_bucket only with a width above zero and below one day,",
+    "SELECT k, time_bucket(INTERVAL '1.5' HOUR, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1.5' HOUR: it accepts only I",
+    "SELECT k, time_bucket(INTERVAL '1.0000001 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1.0000001 hour': it accepts",
+    "SELECT k, time_bucket(INTERVAL '1.5 hours', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '1.5 hours': it accepts only",
+    "SELECT k, time_bucket(INTERVAL '+1 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '+1 hour': it accepts only IN",
+    "SELECT k, time_bucket('+1 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval '+1 hour': it accepts only INTERVAL '<",
+    "SELECT k, time_bucket('1.5 hours', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval '1.5 hours': it accepts only INTERVAL",
+    "SELECT k, time_bucket(INTERVAL '-1 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '-1 hour': it accepts only IN",
+    "SELECT k, time_bucket(INTERVAL -1 HOUR, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL -1 HOUR: it accepts only INTE",
+    "SELECT k, time_bucket(INTERVAL 1.5 HOUR, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL 1.5 HOUR: it accepts only INT",
+    "SELECT k, time_bucket(INTERVAL '1' DAY, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports time_bucket only with a fixed width below one day, not 0 mo",
+    "SELECT k, time_bucket('15 hour'::INTERVAL, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports time_bucket only with a constant width",
+    "SELECT k, time_bucket('1 HOURS ', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval '1 HOURS ': it accepts only INTERVAL '",
+    "SELECT k, time_bucket(INTERVAL '01:00:00', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL '01:00:00': it accepts only I",
+    "SELECT k, time_bucket(INTERVAL '1 hour', ts, TIMESTAMP '2000-01-01 00:30:00') FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "time_bucket(UserDefined)",
+    "SELECT k, time_bucket(INTERVAL '1 hour', ts, INTERVAL '30 minutes') FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "time_bucket(UserDefined)",
+    "SELECT k, time_bucket(INTERVAL '1 hour', tz, 'Europe/London') FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
+        "time_bucket(UserDefined)",
+    "SELECT k, time_bucket(INTERVAL '7 minutes', ts) FROM t":
+        "GQE cannot prove that time_bucket of t.ts stays in range: it needs filte",
+    "SELECT k, time_bucket(INTERVAL '7 minutes', tz) FROM t WHERE tz IS NOT NULL":
+        "GQE cannot prove that time_bucket of t.tz stays in range: it needs filte",
+    "SELECT k, time_bucket(INTERVAL '1 hour', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01'":
+        "GQE cannot prove that time_bucket of t.ts stays in range: it needs filte",
+    "SELECT k, time_bucket(INTERVAL '1 hour', ts) FROM t WHERE ts < TIMESTAMP '2261-12-31'":
+        "GQE cannot prove that time_bucket of t.ts stays in range: it needs filte",
+    "SELECT k, date_trunc('hour', ts) FROM t WHERE ts < TIMESTAMP '2261-12-31'":
+        "GQE cannot prove that date_trunc of t.ts stays in range: it needs filter",
+    "SELECT k, date_trunc('hour', ts) FROM t WHERE k > 0 OR ts >= TIMESTAMP '1678-01-01'":
+        "GQE cannot prove that date_trunc of t.ts stays in range: it needs filter",
+    "SELECT time_bucket(INTERVAL '1 hour', a.ts) AS h FROM t AS a LEFT JOIN (SELECT max(ts) AS m FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31') AS b ON a.ts = b.m":
+        "GQE cannot prove that time_bucket of a.ts stays in range: it needs filte",
+    "SELECT time_bucket(INTERVAL '1 hour', m) FROM (SELECT count(ts) AS n, sum(k) AS m2, max(ts) AS m FROM t WHERE ts >= TIMESTAMP '1678-01-01') AS b":
+        "GQE cannot prove that time_bucket of b.m stays in range: it needs filter",
+    "SELECT k, time_bucket(INTERVAL '1 hour', time_bucket(INTERVAL '1 minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports time_bucket only of a column, not of time_bucket(IntervalMo",
+    "SELECT k, date_trunc('hour', date_trunc('minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports date_trunc only of a column, not of date_trunc(Utf8(\"minute",
+    "SELECT k, extract(hour FROM date_trunc('minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports date_part only of a column, not of date_trunc(Utf8(\"minute\"",
+    "SELECT k, extract(hour FROM coalesce(ts, tz)) FROM t":
+        "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
+    "SELECT k, date_trunc('month', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",",
+    "SELECT k, date_trunc('year', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",",
+    "SELECT k, date_trunc('week', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",",
+    "SELECT k, date_trunc('second', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
+        "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
+    "SELECT k, date_trunc('minute', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
+        "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
+    "SELECT k, date_trunc('hour', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
+        "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
+    "SELECT k, date_trunc('day', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
+        "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
+    "SELECT k, extract(year FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'YEAR",
+    "SELECT k, extract(month FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'MONT",
+    "SELECT k, extract(dow FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'DOW'",
+    "SELECT k, extract(second FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'SECO",
+    "SELECT k, extract(epoch FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'EPOC",
+    "SELECT k, extract(microsecond FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'MICR",
+    "SELECT k, extract(hour FROM tz) FROM t":
+        "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
+    "SELECT k, extract(minute FROM tz) FROM t":
+        "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
+    "SELECT k, CAST(ts AS DATE) FROM t":
+        "GQE does not convert a timestamp to Date32 (CAST(t.ts AS Date32))",
+    "SELECT k, CAST(ts AS VARCHAR) FROM t":
+        "GQE does not convert a timestamp to Utf8View (CAST(t.ts AS Utf8View))",
+    "SELECT k, CAST(tz AS VARCHAR) FROM t":
+        "GQE does not convert a timestamp to Utf8View (CAST(t.tz AS Utf8View))",
+    "SELECT k FROM t WHERE CAST(ts AS DATE) = DATE '2016-01-01'":
+        "GQE does not convert a timestamp to Date32 (CAST(t.ts AS Date32))",
+    "SELECT k, ts + INTERVAL '1 hour' FROM t":
+        "GQE does not support temporal arithmetic (t.ts + IntervalMonthDayNano(\"I",
+    "SELECT k, ts - TIMESTAMP '2000-01-01' FROM t":
+        "GQE does not support temporal arithmetic (t.ts - CAST(CAST(Utf8(\"2000-01",
+    "SELECT k FROM t WHERE ts > now()":
+        "GQE does not convert now() to the coarser Microsecond: DuckDB rounds whe",
+    "SELECT k FROM t WHERE ts >= DATE '2000-01-01' + INTERVAL '1 hour'":
+        "GQE does not support temporal arithmetic (CAST(Utf8(\"2000-01-01\") AS Dat",
+    "SELECT k FROM t WHERE ts >= TIMESTAMP '2016-01-01' + INTERVAL '1 hour'":
+        "GQE does not convert CAST(Utf8(\"2016-01-01\") AS Timestamp(ns)) + Interva",
+    "SELECT k FROM t WHERE ts >= TIMESTAMP '2016-01-01' - INTERVAL '1 day'":
+        "GQE does not convert CAST(Utf8(\"2016-01-01\") AS Timestamp(ns)) - Interva",
+    "SELECT k FROM t WHERE ts >= DATE '2016-01-31' + INTERVAL '1 month'":
+        "GQE does not support the interval INTERVAL '1 month': it accepts only IN",
+    "SELECT k FROM t WHERE ts >= DATE '2016-01-01' + INTERVAL '1.5' DAY":
+        "GQE does not support the interval INTERVAL '1.5' DAY: it accepts only IN",
+    "SELECT k FROM t WHERE ts >= CAST('2016-01-01 12:00:00' AS DATE)":
+        "GQE converts only a literal 'YYYY-MM-DD' (or with 00:00:00) to a DATE he",
+    "SELECT k FROM t WHERE ts > 0":
+        "Cannot infer common argument type for comparison operation Timestamp(µs)",
+    "SELECT k FROM t WHERE time_bucket('1 hour', TRY_CAST('2000-01-01 24:00:00' AS TIMESTAMP)) IS NULL":
+        "GQE supports time_bucket only of a loader rule L2 timestamp column, not",
+    "SELECT k FROM t WHERE time_bucket('1 hour', TIMESTAMP '2016-01-01 00:30:00+01') = TIMESTAMP '2016-01-01'":
+        "GQE supports time_bucket only of a loader rule L2 timestamp column, not",
+    "SELECT k FROM t WHERE time_bucket('1 hour', CAST(TIMESTAMP '2016-01-01 00:59:59.9999' AS TIMESTAMP(0))) = TIMESTAMP '2016-01-01'":
+        "GQE supports time_bucket only of a loader rule L2 timestamp column, not",
+    "SELECT k FROM t WHERE CAST(ts AS TIMESTAMP(9)) > TIMESTAMP '2016-01-01'":
+        "GQE does not convert to nanoseconds (CAST(ts AS TIMESTAMP(9))): DuckDB f",
+    "SELECT k, CAST(ts AS TIMESTAMP(9)) FROM t":
+        "GQE does not convert to nanoseconds (CAST(ts AS TIMESTAMP(9))): DuckDB f",
+    "SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' AND length(CAST(DATE '2016-11-01' + INTERVAL '1 day' AS VARCHAR)) = 10":
+        "GQE supports DATE ± INTERVAL (CAST(Utf8(\"2016-11-01\") AS Date32) + Inter",
+    "SELECT k, DATE '2016-11-01' + INTERVAL '1 day' FROM t WHERE ts IS NULL":
+        "GQE supports DATE ± INTERVAL (CAST(Utf8(\"2016-11-01\") AS Date32) + Inter",
+    "SELECT k, time_bucket(INTERVAL 2147483648 MICROSECOND, ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE does not support the interval INTERVAL 2147483648 MICROSECOND: it ac",
+    "SELECT k FROM t WHERE ts IN (SELECT '2016-01-01')":
+        "GQE does not compare a timestamp with the string output of a subquery (C",
+    "SELECT k FROM t WHERE ts >= (SELECT '2016-01-01')":
+        "GQE does not compare a timestamp with the string output of a subquery (C",
+    "SELECT k FROM t WHERE ts >= (SELECT max(CAST('2016-01-01' AS VARCHAR)) FROM t)":
+        "GQE does not compare a timestamp with the string output of a subquery (C",
+    "SELECT k FROM t WHERE (SELECT 5) = '05'":
+        "GQE does not support comparing Int64 with a string: DataFusion would com",
+    "SELECT a.k FROM t AS a JOIN (SELECT '05' AS k) AS b USING (k)":
+        "GQE does not support comparing Int64 with a string: DataFusion would com",
+    "SELECT k FROM t WHERE k IN (SELECT '05')":
+        "GQE does not support comparing Int64 with a string: DataFusion would com",
+    "SELECT k FROM t WHERE '05' IN (SELECT k FROM t)":
+        "GQE does not support comparing Int64 with a string: DataFusion would com",
+    "SELECT k, CASE k WHEN '05' THEN 1 END FROM t":
+        "GQE does not support comparing Int64 with a string: DataFusion would com",
+}
+
 CASES = []  # (sql, reject)
 
 
@@ -73,6 +304,7 @@ def ok(sql):
 
 
 def reject(sql):
+    assert sql in REJECTIONS, f"no expected rejection for {sql}"
     CASES.append((sql, True))
 
 
@@ -218,6 +450,32 @@ reject("SELECT k FROM t WHERE ts >= TIMESTAMP '2016-01-01' - INTERVAL '1 day'")
 reject("SELECT k FROM t WHERE ts >= DATE '2016-01-31' + INTERVAL '1 month'")
 reject("SELECT k FROM t WHERE ts >= DATE '2016-01-01' + INTERVAL '1.5' DAY")
 reject("SELECT k FROM t WHERE ts >= CAST('2016-01-01 12:00:00' AS DATE)")
+# Codex r2. A timestamp column compared with a number (DuckDB has no such comparison).
+reject("SELECT k FROM t WHERE ts > 0")
+# time_bucket in a query that reads no L2 column: DataFusion would fold it over constants.
+reject("SELECT k FROM t WHERE time_bucket('1 hour', TRY_CAST('2000-01-01 24:00:00' AS TIMESTAMP)) IS NULL")
+reject("SELECT k FROM t WHERE time_bucket('1 hour', TIMESTAMP '2016-01-01 00:30:00+01') = TIMESTAMP '2016-01-01'")
+reject("SELECT k FROM t WHERE time_bucket('1 hour', CAST(TIMESTAMP '2016-01-01 00:59:59.9999' AS TIMESTAMP(0))) "
+       "= TIMESTAMP '2016-01-01'")
+# Conversions to nanoseconds: DuckDB fails beyond 2262.
+reject("SELECT k FROM t WHERE CAST(ts AS TIMESTAMP(9)) > TIMESTAMP '2016-01-01'")
+reject("SELECT k, CAST(ts AS TIMESTAMP(9)) FROM t")
+# DATE ± INTERVAL outside a comparison: DuckDB returns a TIMESTAMP, DataFusion a DATE.
+reject("SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' "
+       "AND length(CAST(DATE '2016-11-01' + INTERVAL '1 day' AS VARCHAR)) = 10")
+reject("SELECT k, DATE '2016-11-01' + INTERVAL '1 day' FROM t WHERE ts IS NULL")
+ok("SELECT k FROM t WHERE ts BETWEEN DATE '2015-12-31' AND DATE '2016-01-01' + INTERVAL '1 day'")
+ok("SELECT k FROM t WHERE ts IN (DATE '2015-12-31' + INTERVAL '1 day', DATE '2022-06-18')")
+# Unquoted interval counts beyond DuckDB's parser (32-bit).
+ok(f"SELECT k, time_bucket(INTERVAL 2147483647 MICROSECOND, ts) FROM t WHERE {IN_RANGE}")
+reject(f"SELECT k, time_bucket(INTERVAL 2147483648 MICROSECOND, ts) FROM t WHERE {IN_RANGE}")
+# String subquery outputs compared with a timestamp (DuckDB rejects them).
+reject("SELECT k FROM t WHERE ts IN (SELECT '2016-01-01')")
+reject("SELECT k FROM t WHERE ts >= (SELECT '2016-01-01')")
+reject("SELECT k FROM t WHERE ts >= (SELECT max(CAST('2016-01-01' AS VARCHAR)) FROM t)")
+# Strings compared with numbers through a scalar subquery or join keys (class B, guarded).
+reject("SELECT k FROM t WHERE (SELECT 5) = '05'")
+reject("SELECT a.k FROM t AS a JOIN (SELECT '05' AS k) AS b USING (k)")
 # Strings compared with numbers: DataFusion compares text, DuckDB numbers.
 reject("SELECT k FROM t WHERE k IN (SELECT '05')")
 reject("SELECT k FROM t WHERE '05' IN (SELECT k FROM t)")
@@ -227,7 +485,8 @@ reject("SELECT k, CASE k WHEN '05' THEN 1 END FROM t")
 # The rows of the extremes. DuckDB 1.5.6 propagates column statistics through date_trunc and
 # time_bucket while planning, so a query with them fails on a table that holds the extremes even if
 # its filters exclude them. Such a case is run on the other rows; GQE, which filters first, returns
-# that result over the whole table (a divergence noted in KNOWN-GQE-LIMITS.md).
+# that result over the whole table: a known divergence (KNOWN-GQE-LIMITS.md), labelled as such in
+# the generated case (`divergence`) and reported apart by the test.
 EXTREME_ROWS = [i for i, v in enumerate(VALUES) if v is not None and not -2**62 < v < 2**62]
 
 # The Arrow type that GQE returns for a DuckDB result type (L2: timestamps as Int64).
@@ -277,10 +536,12 @@ def main():
     for v in VALUES:
         out.write(f"    {'None' if v is None else f'Some({v})'},\n")
     out.write("];\n\n")
-    out.write("/// (SQL, DuckDB's result, or None where GQE must reject the SQL).\n")
-    out.write("pub(crate) const CASES: &[(&str, Option<Expected>)] = &[\n")
+    out.write("/// (SQL, DuckDB's result, or the start of GQE's planning error where it must reject the\n")
+    out.write("/// SQL).\n")
+    out.write("pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[\n")
     for sql, rejected in CASES:
         note = ""
+        note_error = None
         try:
             result = run(con, sql)
         except duckdb.Error as e:
@@ -288,7 +549,8 @@ def main():
                 con.execute("CREATE OR REPLACE VIEW t AS SELECT * FROM t_in_range")
                 try:
                     result = run(con, sql)
-                    note = f" (on the rows in range; on all rows: {str(e).splitlines()[0]})"
+                    note_error = str(e).splitlines()[0]
+                    note = f" (KNOWN DIVERGENCE: on the rows in range; on all rows: {note_error})"
                 except duckdb.Error:
                     result = None
                 con.execute("CREATE OR REPLACE VIEW t AS SELECT * FROM t_full")
@@ -299,15 +561,17 @@ def main():
         types, rows, ordered, text = result
         if rejected:
             out.write(f"    // DuckDB {text}{note}\n")
-            out.write(f"    ({rust_str(sql)}, None),\n")
+            out.write(f"    ({rust_str(sql)}, Err({rust_str(REJECTIONS[sql])})),\n")
         else:
             assert rows is not None, f"{sql}: {text}"
             gqe_types = [GQE_TYPES[t] for t in types]
             out.write(f"    // DuckDB types {types}{note}\n")
-            out.write(f"    ({rust_str(sql)}, Some(Expected {{\n")
+            out.write(f"    ({rust_str(sql)}, Ok(Expected {{\n")
             out.write(f"        types: &[{', '.join(rust_str(t) for t in gqe_types)}],\n")
             out.write(f"        ordered: {'true' if ordered else 'false'},\n")
             out.write(f"        rows: &[{', '.join(rust_str(r) for r in rows)}],\n")
+            divergence = f"DuckDB on all rows: {note_error}" if note else None
+            out.write(f"        divergence: {'None' if divergence is None else 'Some(' + rust_str(divergence) + ')'},\n")
             out.write("    })),\n")
     out.write("];\n")
 

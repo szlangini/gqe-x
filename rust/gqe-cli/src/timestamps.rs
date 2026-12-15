@@ -245,16 +245,95 @@ pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let schema = expression_schema(node)?;
         node.apply_expressions(|expr| {
+            let compared = compared_date_arithmetic(expr, &schema);
+            // Inner conversions of numbers and TRY_CASTs first, for a precise message.
             expr.apply(|e| {
                 check_number_to_temporal(e, &schema)?;
                 if typed {
-                    check_typed_expr(e, &schema)?;
+                    if let Expr::TryCast(_) = e {
+                        check_typed_expr(e, &schema, &compared)?;
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            expr.apply(|e| {
+                if typed {
+                    check_typed_expr(e, &schema, &compared)?;
+                } else if let Expr::ScalarFunction(f) = e {
+                    // time_bucket is GQE-X's own function, lowered only for L2 columns. In any
+                    // other plan DataFusion would fold it over constants that it reads unlike
+                    // DuckDB (TRY_CAST, offsets, rounding) or send it to GQE, which lacks it.
+                    if f.func.name() == "time_bucket" {
+                        return plan_err!(
+                            "GQE supports time_bucket only of a loader rule L2 timestamp column, \
+                             not in {e}"
+                        );
+                    }
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
         })
     })?;
     Ok(())
+}
+
+/// The DATE ± INTERVAL expressions of `expr` that are operands of a comparison (=, <, BETWEEN,
+/// IN, ...) with a DATE or timestamp, possibly cast to a DATE or timestamp. There DuckDB's
+/// TIMESTAMP result (midnight) and DataFusion's DATE compare alike; anywhere else (output, text,
+/// functions) they differ.
+fn compared_date_arithmetic(expr: &Expr, schema: &DFSchema) -> std::collections::HashSet<*const Expr> {
+    fn arithmetic(e: &Expr) -> Option<&Expr> {
+        match strip_alias(e) {
+            Expr::Cast(Cast { expr, data_type: DataType::Date32 | DataType::Timestamp(_, _) }) => {
+                arithmetic(expr)
+            }
+            b @ Expr::BinaryExpr(BinaryExpr { op: Operator::Plus | Operator::Minus, .. }) => Some(b),
+            _ => None,
+        }
+    }
+    let point = |e: &Expr| {
+        e.get_type(schema).is_ok_and(|t| matches!(t, DataType::Date32 | DataType::Timestamp(_, _)))
+    };
+    let mut compared = std::collections::HashSet::new();
+    let mut mark = |operand: &Expr, others: &[&Expr]| {
+        if let Some(a) = arithmetic(operand) {
+            if others.iter().all(|o| point(o)) {
+                compared.insert(a as *const Expr);
+            }
+        }
+    };
+    let _ = expr.apply(|e| {
+        match e {
+            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                if matches!(
+                    op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                        | Operator::IsDistinctFrom
+                        | Operator::IsNotDistinctFrom
+                ) =>
+            {
+                mark(left, &[right]);
+                mark(right, &[left]);
+            }
+            Expr::Between(b) => {
+                mark(&b.low, &[&b.expr]);
+                mark(&b.high, &[&b.expr]);
+            }
+            Expr::InList(list) => {
+                for item in &list.list {
+                    mark(item, &[&list.expr]);
+                }
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    compared
 }
 
 fn is_temporal(t: &DataType) -> bool {
@@ -305,7 +384,11 @@ fn check_number_to_temporal(e: &Expr, schema: &DFSchema) -> Result<()> {
 }
 
 /// The checks of [`check_coerced_timestamps`] for a plan with timestamp columns.
-fn check_typed_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
+fn check_typed_expr(
+    e: &Expr,
+    schema: &DFSchema,
+    compared: &std::collections::HashSet<*const Expr>,
+) -> Result<()> {
     let type_of = |x: &Expr| match x.get_type(schema) {
         Ok(t) => Ok(t),
         Err(error) => plan_err!("GQE cannot type {x} while checking timestamps: {error}"),
@@ -323,6 +406,10 @@ fn check_typed_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
             let from = type_of(expr)?;
             match (&from, data_type) {
                 (_, DataType::Timestamp(unit, to_tz)) => {
+                    // A cast to nanoseconds here is DataFusion's own (it compares a timestamp
+                    // with a string in nanoseconds) and the lowering compares microseconds, as
+                    // DuckDB does. An explicit TIMESTAMP(7..9) is rejected in the SQL text
+                    // (`validate::check_statement_literals`).
                     if unit_rank(unit) < unit_rank(&TimeUnit::Microsecond) {
                         return plan_err!(
                             "GQE does not cast to {data_type} ({e}): DuckDB rounds to the coarser \
@@ -394,10 +481,48 @@ fn check_typed_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
                          columns: only DATE ± INTERVAL of whole days is exact"
                     );
                 }
+                if !compared.contains(&(e as *const Expr)) {
+                    return plan_err!(
+                        "GQE supports DATE ± INTERVAL ({e}) only as an operand of a comparison \
+                         with a date or timestamp: DuckDB returns a TIMESTAMP, DataFusion a DATE"
+                    );
+                }
             }
         }
         Expr::ScalarFunction(f) => check_typed_function(e, f, schema)?,
+        // `ts IN (SELECT '2016-11-02')`, `ts >= (SELECT '2016-11-02')`: DuckDB rejects comparing
+        // a timestamp with a VARCHAR subquery; DataFusion converts the subquery's output.
+        Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. }) => check_subquery_conversions(&subquery.subquery)?,
         _ => {}
+    }
+    Ok(())
+}
+
+/// Rejects a subquery whose output expressions convert a string to a date or time, which
+/// DataFusion inserts to compare the output with a timestamp.
+fn check_subquery_conversions(plan: &LogicalPlan) -> Result<()> {
+    let mut plan = plan;
+    while let LogicalPlan::SubqueryAlias(alias) = plan {
+        plan = &alias.input;
+    }
+    let LogicalPlan::Projection(projection) = plan else {
+        return Ok(());
+    };
+    for item in &projection.expr {
+        let (inner, to) = match strip_alias(item) {
+            Expr::Cast(Cast { expr, data_type }) => (expr, data_type),
+            Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) => (expr, data_type),
+            _ => continue,
+        };
+        if is_temporal(to) && inner.get_type(projection.input.schema()).is_ok_and(|t| is_string(&t))
+        {
+            return plan_err!(
+                "GQE does not compare a timestamp with the string output of a subquery ({item}): \
+                 DuckDB rejects it"
+            );
+        }
     }
     Ok(())
 }
@@ -1450,6 +1575,9 @@ mod tests {
         ordered: bool,
         /// The rows as '|'-joined values, timestamps as microseconds.
         rows: &'static [&'static str],
+        /// A known divergence: DuckDB's result on the whole table (an error), where `rows` is
+        /// its result without the extreme values.
+        divergence: Option<&'static str>,
     }
 
     // VALUES and CASES, generated from DuckDB 1.5.6 by oracle/timestamps_duckdb.py.
@@ -1537,10 +1665,17 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let mut failures = vec![];
+            let mut divergences = vec![];
             for (sql, expected) in CASES {
-                let result = lowered_result(VALUES, sql).await;
-                match (expected, result) {
-                    (Some(expected), Ok((types, mut rows))) => {
+                match expected {
+                    Ok(expected) => {
+                        let (types, mut rows) = match lowered_result(VALUES, sql).await {
+                            Ok(result) => result,
+                            Err(error) => {
+                                failures.push(format!("{sql}\n  error: {error}"));
+                                continue;
+                            }
+                        };
                         if !expected.ordered {
                             rows.sort();
                         }
@@ -1556,12 +1691,31 @@ mod tests {
                                 expected.rows
                             ));
                         }
+                        if let Some(divergence) = expected.divergence {
+                            divergences.push(format!("{sql}: {divergence}"));
+                        }
                     }
-                    (Some(_), Err(error)) => failures.push(format!("{sql}\n  error: {error}")),
-                    (None, Ok(rows)) => failures.push(format!("{sql}\n  planned: {rows:?}")),
-                    (None, Err(_)) => {}
+                    // The rejection is GQE's planning error (the SQL checks, the coerced-plan
+                    // checks or the lowering), not a Substrait or execution error.
+                    Err(reason) => {
+                        let planning = planning_context();
+                        let planned = match crate::validate::plan_sql(&planning, sql).await {
+                            Ok(df) => crate::validate::gqe_plan(df),
+                            Err(error) => Err(error),
+                        };
+                        match planned {
+                            Ok(plan) => failures.push(format!("{sql}\n  planned: {plan}")),
+                            Err(error) if !error.to_string().contains(reason) => failures
+                                .push(format!("{sql}\n  expected {reason:?}\n  error {error}")),
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
+            // Known divergences: DuckDB fails these on the whole table (statistics of the
+            // extremes) and returns these rows once the extremes are gone; GQE filters first.
+            eprintln!("{} known divergences:\n{}", divergences.len(), divergences.join("\n"));
+            assert_eq!(divergences.len(), 4, "{divergences:?}");
             assert!(failures.is_empty(), "{} of {} cases:\n{}", failures.len(), CASES.len(), failures.join("\n"));
         });
     }
@@ -1581,7 +1735,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             for (sql, expected) in CASES {
-                if expected.is_none() {
+                if expected.is_err() {
                     continue;
                 }
                 let planning = planning_context();

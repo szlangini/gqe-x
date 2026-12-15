@@ -205,6 +205,7 @@ pub fn check_statement_literals(
         Literal(String),
         Zoned(String),
         Interval(String),
+        Nanoseconds(String),
     }
     let found = statements.iter().try_for_each(|statement| {
         visit_expressions(statement, |expr| {
@@ -218,6 +219,11 @@ pub fn check_statement_literals(
                     }
                 }
                 SqlExpr::Cast { data_type, format, expr: inner, .. } => {
+                    // An explicit conversion to nanoseconds: DuckDB fails for values outside
+                    // 1677-2262, while GQE stores (and the lowering compares) microseconds.
+                    if is_nanosecond_sql_type(data_type) {
+                        return ControlFlow::Break(Rejected::Nanoseconds(expr.to_string()));
+                    }
                     // A string cast to an interval ('15 hour'::INTERVAL) reads like INTERVAL.
                     if data_type.to_string().to_ascii_uppercase().starts_with("INTERVAL")
                         && !sql_string(inner)
@@ -271,6 +277,10 @@ pub fn check_statement_literals(
         ControlFlow::Break(Rejected::Zoned(what)) => plan_err!(
             "GQE does not support {what}: time zones are not supported, and DataFusion would plan \
              a zoned timestamp as a timestamp without time zone"
+        ),
+        ControlFlow::Break(Rejected::Nanoseconds(text)) => plan_err!(
+            "GQE does not convert to nanoseconds ({text}): DuckDB fails for values outside \
+             1677-2262, while GQE holds microseconds"
         ),
         ControlFlow::Break(Rejected::Interval(text)) => plan_err!(
             "GQE does not support the interval {text}: it accepts only INTERVAL '<n> <unit>' and \
@@ -356,6 +366,21 @@ fn is_exact_sql_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -
         None => interval_text_micros(text, true).is_some(),
         Some(field) => interval_count_micros(text, &field.to_string(), true, unquoted).is_some(),
     }
+}
+
+/// Whether a SQL type is a timestamp with more than microsecond precision (`TIMESTAMP(9)`,
+/// `TIMESTAMP_NS`, `DATETIME(9)`).
+fn is_nanosecond_sql_type(data_type: &datafusion::sql::sqlparser::ast::DataType) -> bool {
+    let text = data_type.to_string().to_ascii_uppercase();
+    if text.contains("TIMESTAMP_NS") {
+        return true;
+    }
+    ["TIMESTAMP(", "DATETIME(", "TIMESTAMPTZ("].iter().any(|prefix| {
+        text.strip_prefix(prefix)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .is_some_and(|p| p > 6)
+    })
 }
 
 /// Whether a SQL type is, or contains, a time or timestamp with time zone.
