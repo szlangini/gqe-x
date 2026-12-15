@@ -738,15 +738,18 @@ TEST_F(PlanJoinStringKeyTest, ExactIntegerCastsAreMovedAfterTheJoin)
   auto const to = [](std::shared_ptr<gqe::expression> value, cudf::type_id type) {
     return std::make_shared<gqe::cast_expression>(std::move(value), cudf::data_type{type});
   };
+  // The conjunct that moves into the filter: a nested OR around `exact`.
+  auto const moved = [&](std::shared_ptr<gqe::expression> exact) {
+    return std::make_shared<gqe::logical_or_expression>(
+      std::make_shared<gqe::logical_or_expression>(
+        std::make_shared<gqe::less_equal_expression>(
+          exact, to(std::make_shared<gqe::literal_expression<int32_t>>(7), cudf::type_id::INT32)),
+        cast_greater(1, 3, cudf::type_id::FLOAT32)),
+      cast_greater(3, 1, cudf::type_id::FLOAT32));
+  };
   auto const condition = [&](std::shared_ptr<gqe::expression> exact) {
     return std::make_unique<gqe::logical_and_expression>(
-      std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
-      std::make_shared<gqe::logical_or_expression>(
-        std::make_shared<gqe::logical_or_expression>(
-          std::make_shared<gqe::less_equal_expression>(
-            exact, to(std::make_shared<gqe::literal_expression<int32_t>>(7), cudf::type_id::INT32)),
-          cast_greater(1, 3, cudf::type_id::FLOAT32)),
-        cast_greater(3, 1, cudf::type_id::FLOAT32)));
+      std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()), moved(exact));
   };
   auto const int16_value = [] { return std::make_shared<gqe::literal_expression<int16_t>>(5); };
   auto const uint8_value = [] { return std::make_shared<gqe::literal_expression<uint8_t>>(5); };
@@ -767,8 +770,17 @@ TEST_F(PlanJoinStringKeyTest, ExactIntegerCastsAreMovedAfterTheJoin)
     auto const planned = plan(condition(value), gqe::join_type_type::inner, {0, 2});
     auto const filter  = std::dynamic_pointer_cast<gqe::physical::filter_relation>(planned);
     ASSERT_NE(filter, nullptr) << value->to_string() << "\n" << planned->to_string();
-    EXPECT_NE(filter->condition_unsafe()->to_string().find("substr"), std::string::npos)
-      << filter->condition_unsafe()->to_string();
+    // The whole nested OR moves into the filter after the SUBSTR conjunct; the join keeps the key.
+    auto const expected_filter =
+      std::make_shared<gqe::logical_and_expression>(substr_not_equal(), moved(value));
+    EXPECT_EQ(filter->condition_unsafe()->to_string(), expected_filter->to_string());
+    EXPECT_EQ(filter->projection_indices(), (std::vector<cudf::size_type>{0, 2}));
+    auto const children = filter->children_unsafe();
+    ASSERT_EQ(children.size(), 1U);
+    auto const* join = dynamic_cast<gqe::physical::broadcast_join_relation const*>(children[0]);
+    ASSERT_NE(join, nullptr) << children[0]->to_string();
+    EXPECT_EQ(join->condition()->to_string(), equal(1, 3)->to_string());
+    EXPECT_EQ(join->projection_indices(), (std::vector<cudf::size_type>{0, 1, 2, 3}));
   }
   auto const narrowing = std::make_shared<gqe::if_then_else_expression>(
     cast_greater(1, 3, cudf::type_id::FLOAT32),
@@ -783,5 +795,63 @@ TEST_F(PlanJoinStringKeyTest, ExactIntegerCastsAreMovedAfterTheJoin)
                                           "BIGINT"),
       std::string_view::npos)
       << error.what();
+  }
+}
+
+/**
+ * Codex F8a r3: a CASE whose branches have different inferred types (INT32 and INT64) beneath a
+ * cast to SMALLINT; gqe's if_then_else data_type() asserts equal branch types, so the guard must
+ * not call it. The moved cast is refused (its input type cannot be determined) instead of
+ * aborting.
+ */
+TEST_F(PlanJoinStringKeyTest, MixedTypeCaseUnderAMovedCastIsRefused)
+{
+  auto const mixed_case = std::make_shared<gqe::if_then_else_expression>(
+    std::make_shared<gqe::less_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                           std::make_shared<gqe::column_reference_expression>(3)),
+    std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                           cudf::data_type{cudf::type_id::INT32}),
+    std::make_shared<gqe::add_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                          std::make_shared<gqe::column_reference_expression>(3)));
+  auto condition = std::make_unique<gqe::logical_and_expression>(
+    std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+    std::make_shared<gqe::logical_or_expression>(
+      std::make_shared<gqe::less_equal_expression>(
+        std::make_shared<gqe::cast_expression>(mixed_case, cudf::data_type{cudf::type_id::INT16}),
+        std::make_shared<gqe::literal_expression<int16_t>>(3)),
+      cast_greater(1, 3, cudf::type_id::FLOAT32)));
+  try {
+    std::ignore = plan(std::move(condition), gqe::join_type_type::inner, {0, 2});
+    ADD_FAILURE() << "a cast over a mixed-type CASE was moved after the join";
+  } catch (std::invalid_argument const& error) {
+    EXPECT_NE(
+      std::string_view{error.what()}.find("contains a cast to an integer type narrower than "
+                                          "BIGINT"),
+      std::string_view::npos)
+      << error.what();
+  }
+}
+
+/**
+ * Codex F8a r3: a split join emits all input columns and the filter above it applies the original
+ * projection, so that projection is checked against the joined width (both bounds) before the
+ * split is built, with QEP's join message.
+ */
+TEST_F(PlanJoinStringKeyTest, SplitJoinsCheckTheOriginalProjection)
+{
+  for (auto const& projection :
+       {std::vector<cudf::size_type>{-1, 2}, std::vector<cudf::size_type>{0, 4}}) {
+    try {
+      std::ignore =
+        plan(std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+             gqe::join_type_type::inner,
+             projection);
+      ADD_FAILURE() << "a split join with projection index " << projection.front() << ", "
+                    << projection.back() << " was planned";
+    } catch (std::exception const& error) {
+      EXPECT_NE(std::string_view{error.what()}.find("join projection index is out of range"),
+                std::string_view::npos)
+        << error.what();
+    }
   }
 }
