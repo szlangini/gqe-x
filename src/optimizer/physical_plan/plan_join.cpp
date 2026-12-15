@@ -20,6 +20,7 @@
 
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/cast.hpp>
+#include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/utility.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
@@ -31,7 +32,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <exception>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -98,12 +98,49 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
 }
 
 /**
+ * @brief The type of `value` where it is known without gqe's assertion-based inference: a column
+ * reference (validated by the caller), a literal, a cast (its target), and a CASE whose two
+ * branches have the same known type. Anything else is unknown. gqe's `data_type()` is not called
+ * on non-literal nodes because `if_then_else_expression::data_type` asserts equal branch types
+ * (Codex F8a r3).
+ */
+[[nodiscard]] std::optional<cudf::data_type> known_type(
+  expression const& value, std::vector<cudf::data_type> const& column_types)
+{
+  auto const children = value.children();
+  switch (value.type()) {
+    case expression::expression_type::column_reference: {
+      auto const index = static_cast<column_reference_expression const&>(value).column_idx();
+      if (index < 0 || static_cast<std::size_t>(index) >= column_types.size()) {
+        return std::nullopt;
+      }
+      return column_types[static_cast<std::size_t>(index)];
+    }
+    case expression::expression_type::literal: return value.data_type(column_types);
+    case expression::expression_type::cast:
+      return static_cast<cast_expression const&>(value).out_type();
+    case expression::expression_type::if_then_else: {
+      if (children.size() != 3 || children[1] == nullptr || children[2] == nullptr) {
+        return std::nullopt;
+      }
+      auto const then_type = known_type(*children[1], column_types);
+      auto const else_type = known_type(*children[2], column_types);
+      if (!then_type.has_value() || !else_type.has_value() || *then_type != *else_type) {
+        return std::nullopt;
+      }
+      return then_type;
+    }
+    default: return std::nullopt;
+  }
+}
+
+/**
  * @brief Whether `value` contains a cast to an integer type other than INT64 that can change its
  * input's value: the join AST computes every integer cast in INT64 without wrapping, the regular
  * evaluator in the target type, which wraps (and TRY_CAST does not return NULL, KNOWN-GQE-LIMITS
  * B-27). Casts from the same type or from a smaller integer type of a compatible sign are exact.
- * A type that cannot be determined counts as narrowing. The caller validates every column reference
- * in `value` against `column_types` first.
+ * An input type `known_type` cannot determine (for example arithmetic, which gqe types as INT64,
+ * FLOAT64 or DECIMAL, or a CASE with differently typed branches) counts as narrowing.
  */
 [[nodiscard]] bool has_narrowing_integer_cast(expression const& value,
                                               std::vector<cudf::data_type> const& column_types)
@@ -115,16 +152,13 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
     if (cudf::is_integral(out) && out.id() != cudf::type_id::BOOL8 &&
         out.id() != cudf::type_id::INT64) {
       if (children.size() != 1 || children[0] == nullptr) { return true; }
-      try {
-        auto const in = children[0]->data_type(column_types);
-        bool const exact =
-          in.id() == out.id() || (cudf::is_integral(in) && in.id() != cudf::type_id::BOOL8 &&
-                                  cudf::size_of(in) < cudf::size_of(out) &&
-                                  (cudf::is_unsigned(in) || !cudf::is_unsigned(out)));
-        if (!exact) { return true; }
-      } catch (std::exception const&) {
-        return true;
-      }
+      auto const in = known_type(*children[0], column_types);
+      if (!in.has_value()) { return true; }
+      bool const exact =
+        in->id() == out.id() || (cudf::is_integral(*in) && in->id() != cudf::type_id::BOOL8 &&
+                                 cudf::size_of(*in) < cudf::size_of(out) &&
+                                 (cudf::is_unsigned(*in) || !cudf::is_unsigned(out)));
+      if (!exact) { return true; }
     }
   }
   auto const children = value.children();
@@ -203,10 +237,15 @@ struct inner_join_condition_split {
   auto column_types      = children_logical[0]->data_types();
   auto const right_types = children_logical[1]->data_types();
   column_types.insert(column_types.end(), right_types.begin(), right_types.end());
+  auto const joined_width = static_cast<cudf::size_type>(column_types.size());
+  // The split join emits all columns and the filter applies the original projection, which QEP's
+  // join check (`index >= 0 && index < width`) no longer sees (Codex F8a r3).
+  GQE_EXPECTS(std::ranges::all_of(node.projection_indices(),
+                                  [&](auto index) { return index >= 0 && index < joined_width; }),
+              "physical_plan_builder: join projection index is out of range");
   // Column references read their type by unchecked index, so every moved reference is validated
   // against the joined width before any type is inferred (Codex F8a r2); std::out_of_range if not.
-  gqe::validate_column_references(gqe::collect_column_references(filter_conjuncts),
-                                  static_cast<cudf::size_type>(column_types.size()));
+  gqe::validate_column_references(gqe::collect_column_references(filter_conjuncts), joined_width);
   GQE_EXPECTS(std::ranges::none_of(filter_conjuncts,
                                    [&](auto const* conjunct) {
                                      return has_narrowing_integer_cast(*conjunct, column_types);
