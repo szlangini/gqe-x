@@ -33,7 +33,10 @@
 #include <substrait/plan.pb.h>
 
 #include <fstream>
+#include <ios>
+#include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 
 /**
@@ -184,4 +187,66 @@ TEST_F(SubstraitJsonTest, BinaryPlanBeyondTheBoundIsRejected)
   EXPECT_THAT([&] { parser.from_binary(binary.data(), binary.size()); },
               ::testing::ThrowsMessage<std::invalid_argument>(
                 ::testing::HasSubstr("nested deeper than 1000 messages")));
+}
+
+namespace {
+
+/** @brief Serves `data`, then fails the next read, as an I/O error would. */
+class failing_after_data_buffer : public std::streambuf {
+ public:
+  explicit failing_after_data_buffer(std::string data) : _data(std::move(data)) {}
+
+ protected:
+  int_type underflow() override
+  {
+    if (_served) { throw std::ios_base::failure("simulated read error"); }
+    _served = true;
+    setg(_data.data(), _data.data(), _data.data() + _data.size());
+    return traits_type::to_int_type(_data.front());
+  }
+
+ private:
+  std::string _data;
+  bool _served = false;
+};
+
+}  // namespace
+
+// The stream overload accepts only a stream that is readable before the parse and ends at a clean
+// end of file. Before F7 r2 an unopened file or a read error after a valid prefix parsed as an
+// empty or partial plan.
+TEST(PlanMessageStreamTest, StreamMustBeReadableAndEndCleanly)
+{
+  substrait::Plan plan;
+  plan.add_relations()->mutable_root()->add_names("n_nationkey");
+  plan.add_relations()->mutable_root()->add_names("n_name");
+  auto const bytes = plan.SerializeAsString();
+  substrait::Plan first_relation_only;
+  *first_relation_only.add_relations() = plan.relations(0);
+  auto const prefix                    = first_relation_only.SerializeAsString();
+  ASSERT_EQ(bytes.compare(0, prefix.size(), prefix), 0);
+
+  {
+    std::istringstream input(bytes);
+    substrait::Plan parsed;
+    EXPECT_TRUE(gqe::rpc::parse_plan_message(parsed, input));
+    EXPECT_EQ(parsed.relations_size(), 2);
+  }
+  {
+    std::istringstream input(bytes);
+    input.setstate(std::ios::failbit);
+    substrait::Plan parsed;
+    EXPECT_FALSE(gqe::rpc::parse_plan_message(parsed, input));
+  }
+  {
+    std::ifstream input("/nonexistent/gqe-x/plan.bin", std::ios::binary);
+    substrait::Plan parsed;
+    EXPECT_FALSE(gqe::rpc::parse_plan_message(parsed, input));
+  }
+  {
+    failing_after_data_buffer buffer(prefix);
+    std::istream input(&buffer);
+    substrait::Plan parsed;
+    EXPECT_FALSE(gqe::rpc::parse_plan_message(parsed, input));
+  }
 }

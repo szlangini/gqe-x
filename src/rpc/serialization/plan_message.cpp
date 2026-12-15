@@ -52,8 +52,15 @@ bool parse_plan_message(google::protobuf::MessageLite& message,
                         std::istream& input,
                         int recursion_limit)
 {
-  google::protobuf::io::IstreamInputStream stream(&input);
-  return parse_with_limit(message, stream, recursion_limit);
+  // An unopened or failed stream reads as empty, which is a valid (empty) proto3 message, and a
+  // read error ends the stream early, which can leave a valid prefix. Accept only a stream that is
+  // readable before the parse and ends at a clean end of file after it.
+  if (!input.good()) { return false; }
+  {
+    google::protobuf::io::IstreamInputStream stream(&input);
+    if (!parse_with_limit(message, stream, recursion_limit)) { return false; }
+  }
+  return input.eof() && !input.bad();
 }
 
 }  // namespace gqe::rpc

@@ -634,7 +634,7 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   std::optional<utility::uuid>* query_id_out)
 {
   if (is_dispatched != nullptr) { *is_dispatched = false; }
-  auto identified_plan       = physical::make_identified_plan(physical_plan);
+  auto identified_plan = physical::make_identified_plan(physical_plan);
   // Sent as bytes: the task manager parses them with `rpc::plan_message_recursion_limit`, while
   // gRPC would parse a message field with protobuf's default bound of 100 (KNOWN-GQE-LIMITS B-24).
   auto const serialized_plan = rpc::serialize_physical_plan(identified_plan).SerializeAsString();
@@ -714,6 +714,8 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 
       rpcs[i].future = std::async(std::launch::async, [&, i]() {
         proto::ExecutePlanRequest request;
+        // Only field 5 is set, so the task managers must come from the same build (see
+        // ExecutePlanRequest.physical_plan_bytes).
         request.set_physical_plan_bytes(serialized_plan);
         *request.mutable_query_id()                = rpc::serialize_uuid(query_id);
         *request.mutable_table_catalog()           = table_catalog;

@@ -31,10 +31,16 @@ namespace gqe::rpc {
  * Protobuf's default bound is 100. A plan nests about two messages per relation plus its
  * expressions, so a left-deep chain of 50 binary relations already exceeds it: the parser turns a
  * 200-input UNION ALL into 199 nested unions (Prod-DS query_union_U200), and 15 LEFT joins with
- * their key projects reach 103 (query_49 with F6). 1000 covers these with margin. The parse and
- * the plan passes after it (deserialization, lowering) recurse once per relation and use at most
- * about 2 KiB of stack per relation (-O3, `-fstack-usage`), so 1000 messages (about 500
- * relations) need about 1 MiB, well below a default thread stack. A deeper plan fails loudly.
+ * their key projects reach 103 (query_49 with F6). 1000 covers these with margin. A deeper message
+ * fails loudly.
+ *
+ * The bound limits the depth of the parsed message only. Passes over the physical plan
+ * (deserialization, lowering) recurse once per relation and use at most about 2 KiB of stack per
+ * relation (-O3, `-fstack-usage`), so a physical plan of 1000 messages (about 500 relations) needs
+ * about 1 MiB, well below a default thread stack. The Substrait parser can build a logical tree
+ * deeper than its message, though: a flat n-input SetRel becomes n - 1 nested unions and an IN
+ * list of n values becomes n - 1 nested ORs, both from a message of constant depth. The bound
+ * does not limit that expanded depth (KNOWN-GQE-LIMITS B-24, class B).
  */
 inline constexpr int plan_message_recursion_limit = 1000;
 
@@ -51,6 +57,9 @@ inline constexpr int plan_message_recursion_limit = 1000;
 
 /**
  * @brief `parse_plan_message` for a stream (a Substrait file).
+ *
+ * @return `false` also if `input` is not readable before the parse, or does not end at a clean
+ * end of file after it (a read error or trailing data).
  */
 [[nodiscard]] bool parse_plan_message(google::protobuf::MessageLite& message,
                                       std::istream& input,

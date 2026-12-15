@@ -79,7 +79,10 @@ message ExecutePlanRequest {
   repeated StorageDescriptor table_catalog      = 3;
   OptimizationParameters optimization_parameters = 4;
   // The serialized PhysicalRelation. The task manager parses it with
-  // gqe::rpc::plan_message_recursion_limit; the node manager always sets it.
+  // gqe::rpc::plan_message_recursion_limit; the node manager always sets it. Compatibility is one
+  // way: a task manager with this field accepts a legacy request in field 1, but a task manager
+  // without it ignores field 5 and rejects the request (missing plan). Node and task managers
+  // must therefore run binaries of the same build.
   bytes                 physical_plan_bytes     = 5;
 }
 
