@@ -26,8 +26,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -135,6 +137,13 @@ state_container union_all_task::initialize(state_container_view inputs,
   // Opt-in evidence: initialization only shares the input states or reads host row counts.
   gqe::utility::evidence_op_inventory(
     0, _output_data_types.empty() ? "count_only_input" : "initialize_host_only");
+  if (_output_data_types.empty()) {
+    gqe::utility::evidence_op_input(
+      "count_only",
+      std::accumulate(row_counts.begin(), row_counts.end(), std::uint64_t{0}, [](auto sum, auto n) {
+        return sum + static_cast<std::uint64_t>(n);
+      }));
+  }
   auto iterator = std::make_unique<union_all_state>(std::move(parts), std::move(row_counts));
   return state_container_builder().add_state(state_kind::task_private{std::move(iterator)}).build();
 }
@@ -155,10 +164,17 @@ std::optional<state_container> union_all_task::next(state_container_view iterato
   if (_output_data_types.empty()) {
     // Opt-in evidence: a host row count, without row data.
     gqe::utility::evidence_op_inventory(0, "count_only_input");
+    gqe::utility::evidence_op_input("count_only",
+                                    static_cast<std::uint64_t>(state.row_counts[source]));
     return make_row_count_container(state.row_counts[source]);
   }
   // Opt-in evidence: the chunk shares the predecessor's column states without device work.
   gqe::utility::evidence_op_inventory(0, "view_only_input");
+  if (gqe::utility::evidence_enabled()) {
+    // `initialize` checked that every part is a plain table.
+    gqe::utility::evidence_op_input(
+      "plain", static_cast<std::uint64_t>(to_table_view(state.parts[source])->num_rows()));
+  }
   // The chunk shares the predecessor's column states; the iterator keeps them alive as well.
   return state.parts[source];
 }
