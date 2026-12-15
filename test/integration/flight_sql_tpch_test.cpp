@@ -877,6 +877,253 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDeepPlans)
 }
 
 /**
+ * F8 r4 (Codex F8 r3): join residuals with casts that the base engine executed keep the base
+ * path. r3 accepted only INT64 and FLOAT64 casts in the join AST, so LEFT, semi/anti and keyless
+ * joins with INTEGER casts failed in QEP lowering, and an inner join moved a TRY_CAST into the
+ * regular evaluator, which wraps (65 / 910 instead of 30 / 175). The AST computes an integer cast
+ * in INT64, as the base did. F8 r5 (Codex F8 r4): the keyless case is an inner join, which QEP
+ * lowers on base and candidate (QEP rejects a keyless LEFT join), and a BOOLEAN cast in a split
+ * residual runs in the regular filter: the AST lowers a cast to BOOLEAN as an INT64 cast, which
+ * compares the keys instead of their truth values (92 / 1090 instead of 8 / 50). The SQL is the
+ * same as in the DuckDB oracle cases that produced the expected tables.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  constexpr std::array<exact_case, 6> cases{{
+    // left_integer_cast_residual: LEFT join, INTEGER casts in the residual
+    {"SELECT a.n_nationkey AS k, b.n_nationkey AS m FROM nation AS a LEFT JOIN nation AS b ON "
+     "a.n_regionkey = b.n_regionkey AND CAST(a.n_nationkey AS INTEGER) > CAST(b.n_nationkey AS "
+     "INTEGER) + 15 ORDER BY k, m",
+     "Results (28 rows):\n"
+     "+----+---+\n"
+     "| k  | m |\n"
+     "+----+---+\n"
+     "| 0  |   |\n"
+     "| 1  |   |\n"
+     "| 2  |   |\n"
+     "| 3  |   |\n"
+     "| 4  |   |\n"
+     "| 5  |   |\n"
+     "| 6  |   |\n"
+     "| 7  |   |\n"
+     "| 8  |   |\n"
+     "| 9  |   |\n"
+     "| 10 |   |\n"
+     "| 11 |   |\n"
+     "| 12 |   |\n"
+     "| 13 |   |\n"
+     "| 14 |   |\n"
+     "| 15 |   |\n"
+     "| 16 | 0 |\n"
+     "| 17 | 1 |\n"
+     "| 18 |   |\n"
+     "| 19 |   |\n"
+     "| 20 | 4 |\n"
+     "| 21 |   |\n"
+     "| 22 | 6 |\n"
+     "| 23 | 6 |\n"
+     "| 23 | 7 |\n"
+     "| 24 | 1 |\n"
+     "| 24 | 2 |\n"
+     "| 24 | 3 |\n"
+     "+----+---+\n"},
+    // semi_anti_integer_cast_residual: semi and anti joins, INTEGER casts in the residual
+    {"SELECT a.n_nationkey AS k FROM nation AS a WHERE EXISTS (SELECT 1 FROM nation AS b WHERE "
+     "b.n_regionkey = a.n_regionkey AND CAST(b.n_nationkey AS INTEGER) > CAST(a.n_nationkey AS "
+     "INTEGER) + 10) AND NOT EXISTS (SELECT 1 FROM nation AS c WHERE c.n_regionkey = "
+     "a.n_regionkey AND CAST(c.n_nationkey AS INTEGER) < CAST(a.n_nationkey AS INTEGER) - 12) "
+     "ORDER BY k",
+     "Results (10 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "| 1 |\n"
+     "| 2 |\n"
+     "| 3 |\n"
+     "| 4 |\n"
+     "| 5 |\n"
+     "| 6 |\n"
+     "| 7 |\n"
+     "| 8 |\n"
+     "| 9 |\n"
+     "+---+\n"},
+    // keyless_inner_integer_cast: a keyless inner join on INTEGER casts
+    {"SELECT r.r_regionkey AS k, count(n.n_nationkey) AS c FROM region AS r JOIN nation AS n "
+     "ON CAST(n.n_nationkey AS INTEGER) < CAST(r.r_regionkey AS INTEGER) GROUP BY "
+     "r.r_regionkey ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+---+\n"
+     "| k | c |\n"
+     "+---+---+\n"
+     "| 1 | 1 |\n"
+     "| 2 | 2 |\n"
+     "| 3 | 3 |\n"
+     "| 4 | 4 |\n"
+     "+---+---+\n"},
+    // inner_try_cast_boundary: TRY_CAST at the INT32 boundary in an AST residual (base: 30 / 175)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+     "a.n_regionkey = b.n_regionkey AND TRY_CAST(a.n_nationkey + 2147483630 AS INTEGER) <= "
+     "CAST(b.n_nationkey + 2147483623 AS INTEGER)",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 30 | 175 |\n"
+     "+----+-----+\n"},
+    // inner_try_cast_boundary_non_ast: the same next to a non-AST conjunct (the split join)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+     "a.n_regionkey = b.n_regionkey AND TRY_CAST(a.n_nationkey + 2147483630 AS INTEGER) <= "
+     "CAST(b.n_nationkey + 2147483623 AS INTEGER) AND substr(a.n_name, 1, 1) <> "
+     "substr(b.n_name, 1, 1)",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 30 | 175 |\n"
+     "+----+-----+\n"},
+    // inner_boolean_cast_non_ast: BOOLEAN casts in a residual with a non-AST conjunct (DuckDB: 8 /
+    // 50)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+     "a.n_regionkey = b.n_regionkey AND CAST(a.n_nationkey AS BOOLEAN) <> CAST(b.n_nationkey AS "
+     "BOOLEAN) AND substr(a.n_name, 1, 1) <> substr(b.n_name, 1, 1)",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| c | s  |\n"
+     "+---+----+\n"
+     "| 8 | 50 |\n"
+     "+---+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief Inner equi-joins whose residual the cuDF join AST cannot evaluate (SUBSTR, IN lists, CASE)
+ * filter the residual after the join (F8). Before F8 QEP lowering rejected them ("mixed join
+ * residual is not supported by the cuDF AST", Prod-DS query_8, query_18 and query_50). A cast the
+ * join AST would widen (to FLOAT32) is filtered after the join too (r2); its case compares operands
+ * from both inputs, so no prefilter can compute it first (r3). The SQL is the same as in
+ * the DuckDB oracle cases that produced the expected tables.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesInnerJoinsWithNonAstResiduals)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  constexpr std::array<exact_case, 7> cases{{
+    // inner_substr_residual
+    {"SELECT n_name, r_name FROM nation JOIN region ON n_regionkey = r_regionkey AND "
+     "substr(n_name, 1, 1) <> substr(r_name, 1, 1) ORDER BY n_name",
+     "Results (23 rows):\n"
+     "+----------------+-------------+\n"
+     "| n_name         | r_name      |\n"
+     "+----------------+-------------+\n"
+     "| BRAZIL         | AMERICA     |\n"
+     "| CANADA         | AMERICA     |\n"
+     "| CHINA          | ASIA        |\n"
+     "| EGYPT          | MIDDLE EAST |\n"
+     "| ETHIOPIA       | AFRICA      |\n"
+     "| FRANCE         | EUROPE      |\n"
+     "| GERMANY        | EUROPE      |\n"
+     "| INDIA          | ASIA        |\n"
+     "| INDONESIA      | ASIA        |\n"
+     "| IRAN           | MIDDLE EAST |\n"
+     "| IRAQ           | MIDDLE EAST |\n"
+     "| JAPAN          | ASIA        |\n"
+     "| JORDAN         | MIDDLE EAST |\n"
+     "| KENYA          | AFRICA      |\n"
+     "| MOROCCO        | AFRICA      |\n"
+     "| MOZAMBIQUE     | AFRICA      |\n"
+     "| PERU           | AMERICA     |\n"
+     "| ROMANIA        | EUROPE      |\n"
+     "| RUSSIA         | EUROPE      |\n"
+     "| SAUDI ARABIA   | MIDDLE EAST |\n"
+     "| UNITED KINGDOM | EUROPE      |\n"
+     "| UNITED STATES  | AMERICA     |\n"
+     "| VIETNAM        | ASIA        |\n"
+     "+----------------+-------------+\n"},
+    // inner_or_in_residual
+    {"SELECT n_name, r_name FROM nation JOIN region ON n_regionkey = r_regionkey AND "
+     "(substr(n_name, 1, 2) IN ('AL', 'AR', 'BR', 'CH') OR r_name = 'ASIA') ORDER BY n_name",
+     "Results (8 rows):\n"
+     "+-----------+---------+\n"
+     "| n_name    | r_name  |\n"
+     "+-----------+---------+\n"
+     "| ALGERIA   | AFRICA  |\n"
+     "| ARGENTINA | AMERICA |\n"
+     "| BRAZIL    | AMERICA |\n"
+     "| CHINA     | ASIA    |\n"
+     "| INDIA     | ASIA    |\n"
+     "| INDONESIA | ASIA    |\n"
+     "| JAPAN     | ASIA    |\n"
+     "| VIETNAM   | ASIA    |\n"
+     "+-----------+---------+\n"},
+    // inner_case_residual
+    {"SELECT n_name, r_name FROM nation JOIN region ON n_regionkey = r_regionkey AND CASE WHEN "
+     "r_regionkey > 0 THEN CAST(n_nationkey AS DOUBLE) / CAST(r_regionkey AS DOUBLE) ELSE NULL "
+     "END > 5 ORDER BY n_name",
+     "Results (8 rows):\n"
+     "+----------------+---------+\n"
+     "| n_name         | r_name  |\n"
+     "+----------------+---------+\n"
+     "| CHINA          | ASIA    |\n"
+     "| JAPAN          | ASIA    |\n"
+     "| PERU           | AMERICA |\n"
+     "| ROMANIA        | EUROPE  |\n"
+     "| RUSSIA         | EUROPE  |\n"
+     "| UNITED KINGDOM | EUROPE  |\n"
+     "| UNITED STATES  | AMERICA |\n"
+     "| VIETNAM        | ASIA    |\n"
+     "+----------------+---------+\n"},
+    // inner_residual_count
+    {"SELECT count(*) AS c, count(DISTINCT c_custkey) AS d FROM orders JOIN customer ON "
+     "o_custkey = c_custkey AND substr(o_orderstatus, 1, 1) <> substr(c_mktsegment, 1, 1)",
+     "Results (1 rows):\n"
+     "+-------+------+\n"
+     "| c     | d    |\n"
+     "+-------+------+\n"
+     "| 13529 | 1000 |\n"
+     "+-------+------+\n"},
+    // inner_residual_empty
+    {"SELECT count(*) AS c FROM orders JOIN customer ON o_custkey = c_custkey AND "
+     "substr(o_orderstatus, 1, 1) <> substr(c_mktsegment, 1, 1) WHERE c_custkey < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // inner_real_cast_residual: the FLOAT32 comparison runs in FLOAT32 (37 rows, sum 657). Its
+    // operands come from both inputs, so DataFusion cannot move it into a prefilter; computed in
+    // FLOAT64 it keeps 46 rows, sum 764 (Codex F8 r2)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+     "a.n_regionkey = b.n_regionkey AND CAST(a.n_nationkey + 67108864 AS REAL) > "
+     "CAST(b.n_nationkey + 67108864 AS REAL) AND substr(a.n_name, 1, 1) <> substr(b.n_name, 1, 1)",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 37 | 657 |\n"
+     "+----+-----+\n"},
+    // inner_double_cast_residual: the same in FLOAT64 (46 rows, sum 764)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+     "a.n_regionkey = b.n_regionkey AND CAST(a.n_nationkey + 67108864 AS DOUBLE) > "
+     "CAST(b.n_nationkey + 67108864 AS DOUBLE) AND substr(a.n_name, 1, 1) <> "
+     "substr(b.n_name, 1, 1)",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 46 | 764 |\n"
+     "+----+-----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * @brief Joins without a join condition (F6): cross joins, `ON TRUE` and uncorrelated scalar
  * subqueries, which DataFusion plans as JoinRels without an expression.
  *

@@ -18,14 +18,21 @@
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/scalar_function.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/read.hpp>
 #include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/optimizer/statistics.hpp>
 #include <gqe/physical/aggregate.hpp>
+#include <gqe/physical/filter.hpp>
 #include <gqe/physical/join.hpp>
+#include <gqe/physical/plan.hpp>
+#include <gqe/qep/physical_qep_transformation.hpp>
+#include <gqe/storage/parquet.hpp>
+#include <gqe/storage/table_provider.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/types.hpp>
 #include <gqe_test/base_fixture.hpp>
@@ -34,7 +41,11 @@
 
 #include <cudf/types.hpp>
 
+#include <exception>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -279,4 +290,312 @@ TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyWindowJoinsNullSafely)
     dynamic_cast<gqe::physical::concatenate_aggregate_relation const*>(children[1]);
   ASSERT_NE(aggregate, nullptr);
   EXPECT_FALSE(aggregate->perfect_hashing());
+}
+
+/**
+ * @brief plan_join over `small_table(k STRING, n INT64)` (10 rows) and
+ * `large_table(k STRING, n INT64)` (1000 rows), the inner-join shapes of Prod-DS query_8,
+ * query_18 and query_50 (F8a), planned for the QEP backend.
+ */
+class PlanJoinStringKeyTest : public gqe::test::BaseFixture {
+ protected:
+  void SetUp() override
+  {
+    gqe::test::BaseFixture::SetUp();
+    catalog = std::make_unique<gqe::catalog>(get_task_manager_ctx());
+    for (auto const& [name, rows] :
+         {std::pair<std::string, int64_t>{"small_table", 10}, {"large_table", 1000}}) {
+      catalog->register_table(name,
+                              {{"k", cudf::data_type(cudf::type_id::STRING)},
+                               {"n", cudf::data_type(cudf::type_id::INT64)}},
+                              gqe::storage_kind::system_memory{},
+                              gqe::partitioning_schema_kind::none{},
+                              std::vector<std::vector<std::string>>{});
+      catalog->statistics(name)->add_rows(rows);
+    }
+  }
+
+  /**
+   * @brief Plan `small_table <join_type> large_table ON condition` (or `large_table <join_type>
+   * small_table` if `small_left` is false) for the QEP backend.
+   */
+  std::shared_ptr<gqe::physical::relation> plan(std::unique_ptr<gqe::expression> condition,
+                                                gqe::join_type_type join_type,
+                                                std::vector<cudf::size_type> projection,
+                                                bool small_left = true)
+  {
+    auto read = [](std::string table) {
+      return std::make_shared<gqe::logical::read_relation>(
+        std::vector<std::shared_ptr<gqe::logical::relation>>{},
+        std::vector<std::string>{"k", "n"},
+        std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
+                                     cudf::data_type(cudf::type_id::INT64)},
+        std::move(table),
+        nullptr);
+    };
+    auto join = std::make_shared<gqe::logical::join_relation>(
+      read(small_left ? "small_table" : "large_table"),
+      read(small_left ? "large_table" : "small_table"),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::move(condition),
+      join_type,
+      std::move(projection));
+    params.execution_backend = gqe::execution_backend_type::qep_task_graph;
+    gqe::physical_plan_builder builder(catalog.get(), &params);
+    return builder.build(join.get());
+  }
+
+  /** @brief `column(left) == column(right)`. */
+  static std::shared_ptr<gqe::expression> equal(cudf::size_type left, cudf::size_type right)
+  {
+    return std::make_shared<gqe::equal_expression>(
+      std::make_shared<gqe::column_reference_expression>(left),
+      std::make_shared<gqe::column_reference_expression>(right));
+  }
+
+  /** @brief `SUBSTR(small.k, 1, 1) <> SUBSTR(large.k, 1, 1)`, which the cuDF AST cannot run. */
+  static std::shared_ptr<gqe::expression> substr_not_equal()
+  {
+    return std::make_shared<gqe::not_equal_expression>(
+      std::make_shared<gqe::substr_expression>(
+        std::make_shared<gqe::column_reference_expression>(0), 0, 1),
+      std::make_shared<gqe::substr_expression>(
+        std::make_shared<gqe::column_reference_expression>(2), 0, 1));
+  }
+
+  std::unique_ptr<gqe::catalog> catalog;
+  gqe::optimization_parameters params = gqe::make_optimization_parameters(true);
+};
+
+/**
+ * An inner equi-join residual that the cuDF AST cannot evaluate becomes a filter above a join on
+ * the equality keys, which emits every input column; the filter applies the join's projection
+ * (before F8: "mixed join residual is not supported by the cuDF AST", Prod-DS query_8).
+ */
+TEST_F(PlanJoinStringKeyTest, NonAstInnerResidualIsFilteredAfterTheJoin)
+{
+  auto const root   = plan(std::make_unique<gqe::logical_and_expression>(
+                           std::make_shared<gqe::logical_and_expression>(
+                             equal(1, 3),
+                             std::make_shared<gqe::greater_expression>(
+                               std::make_shared<gqe::column_reference_expression>(1),
+                               std::make_shared<gqe::column_reference_expression>(3))),
+                           substr_not_equal()),
+                         gqe::join_type_type::inner,
+                           {2, 1});
+  auto const filter = std::dynamic_pointer_cast<gqe::physical::filter_relation>(root);
+  ASSERT_NE(filter, nullptr) << root->to_string();
+  EXPECT_EQ(filter->projection_indices(), (std::vector<cudf::size_type>{2, 1}));
+  EXPECT_EQ(filter->condition_unsafe()->to_string(), substr_not_equal()->to_string());
+  auto const children = filter->children_unsafe();
+  ASSERT_EQ(children.size(), 1u);
+  auto const* join = dynamic_cast<gqe::physical::broadcast_join_relation const*>(children[0]);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->projection_indices(), (std::vector<cudf::size_type>{0, 1, 2, 3}));
+  // The equality key and the AST-supported conjunct stay in the join.
+  auto const kept = std::make_unique<gqe::logical_and_expression>(
+    equal(1, 3),
+    std::make_shared<gqe::greater_expression>(
+      std::make_shared<gqe::column_reference_expression>(1),
+      std::make_shared<gqe::column_reference_expression>(3)));
+  EXPECT_EQ(join->condition()->to_string(), kept->to_string());
+  EXPECT_EQ(root->output_data_types(),
+            (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
+                                          cudf::data_type(cudf::type_id::INT64)}));
+}
+
+/**
+ * Left, semi and anti joins keep their residual: it decides which rows match. The semi/anti joins
+ * have the larger input on the left, a shape the base executed.
+ */
+TEST_F(PlanJoinStringKeyTest, NonInnerJoinsKeepANonAstResidual)
+{
+  for (auto join_type : {gqe::join_type_type::left,
+                         gqe::join_type_type::left_semi,
+                         gqe::join_type_type::left_anti}) {
+    auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(
+      plan(std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+           join_type,
+           {0, 1},
+           /*small_left=*/join_type == gqe::join_type_type::left));
+    ASSERT_NE(join, nullptr);
+    EXPECT_NE(join->condition()->to_string().find("substr"), std::string::npos)
+      << join->condition()->to_string();
+  }
+}
+
+namespace {
+
+/** @brief Resolves every table to an unread Parquet file list (QEP lowering reads no data). */
+class unread_table_provider final : public gqe::storage::table_provider {
+ public:
+  [[nodiscard]] std::shared_ptr<gqe::storage::table> get_table(
+    std::string_view /*table_name*/) const override
+  {
+    return std::make_shared<gqe::storage::parquet_table>(
+      std::vector<std::string>{"unused.parquet"});
+  }
+};
+
+/** @brief `CAST(column(left) AS type) > CAST(column(right) AS type)` (scale 0 if fixed point). */
+std::shared_ptr<gqe::expression> cast_greater(cudf::size_type left,
+                                              cudf::size_type right,
+                                              cudf::type_id type)
+{
+  auto const target = type == cudf::type_id::DECIMAL32 || type == cudf::type_id::DECIMAL64 ||
+                          type == cudf::type_id::DECIMAL128
+                        ? cudf::data_type{type, 0}
+                        : cudf::data_type{type};
+  return std::make_shared<gqe::greater_expression>(
+    std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(left),
+                                           target),
+    std::make_shared<gqe::cast_expression>(
+      std::make_shared<gqe::column_reference_expression>(right), target));
+}
+
+}  // namespace
+
+/**
+ * The join AST computes every floating-point cast in FLOAT64, so in a split join a FLOAT32
+ * comparison next to a non-AST residual moves into the filter above the join with it, where it
+ * runs in FLOAT32; a FLOAT64 comparison stays in the join (Codex F8 r1: 20 rows with REAL, 22 with
+ * DOUBLE). An INTEGER comparison stays in the join too: the AST computes it in INT64 without
+ * wrapping (Codex F8 r3). A BOOLEAN comparison moves into the filter: the AST computes a cast to
+ * BOOL8 as CAST_TO_INT64, which keeps the value instead of its truth value (Codex F8 r4).
+ */
+TEST_F(PlanJoinStringKeyTest, CastsTheAstWouldWidenAreFilteredAfterTheJoin)
+{
+  for (auto type : {cudf::type_id::FLOAT32,
+                    cudf::type_id::BOOL8,
+                    cudf::type_id::FLOAT64,
+                    cudf::type_id::INT32}) {
+    auto const root =
+      plan(std::make_unique<gqe::logical_and_expression>(
+             std::make_shared<gqe::logical_and_expression>(equal(0, 2), cast_greater(1, 3, type)),
+             substr_not_equal()),
+           gqe::join_type_type::inner,
+           {0, 2});
+    auto const filter = std::dynamic_pointer_cast<gqe::physical::filter_relation>(root);
+    ASSERT_NE(filter, nullptr) << root->to_string();
+    auto const* join =
+      dynamic_cast<gqe::physical::broadcast_join_relation const*>(filter->children_unsafe()[0]);
+    ASSERT_NE(join, nullptr);
+    auto const filtered = filter->condition_unsafe()->to_string();
+    auto const joined   = join->condition()->to_string();
+    bool const narrow   = type == cudf::type_id::FLOAT32 || type == cudf::type_id::BOOL8;
+    EXPECT_EQ(filtered.find("cast") != std::string::npos, narrow) << filtered;
+    EXPECT_EQ(joined.find("cast") != std::string::npos, !narrow) << joined;
+  }
+}
+
+/**
+ * In native decimal mode the parser emits fixed-point casts, which the join AST computes as
+ * CAST_TO_FLOAT64 (Codex F8 r2: 56 instead of 92 rows above 2^53). In a split join such a
+ * comparison moves into the filter above the join. A join the base engine executed keeps its
+ * condition, casts included (Codex F8 r3, KNOWN-GQE-LIMITS B-27): no split, no filter.
+ */
+TEST_F(PlanJoinStringKeyTest, FixedPointCastsAreFilteredOnlyInSplitJoins)
+{
+  for (auto type : {cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
+    for (bool const with_substr : {false, true}) {
+      std::unique_ptr<gqe::expression> condition =
+        std::make_unique<gqe::logical_and_expression>(equal(0, 2), cast_greater(1, 3, type));
+      if (with_substr) {
+        condition =
+          std::make_unique<gqe::logical_and_expression>(std::move(condition), substr_not_equal());
+      }
+      auto const root   = plan(std::move(condition), gqe::join_type_type::inner, {0, 2});
+      auto const filter = std::dynamic_pointer_cast<gqe::physical::filter_relation>(root);
+      if (!with_substr) {
+        EXPECT_EQ(filter, nullptr) << root->to_string();
+        auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(root);
+        ASSERT_NE(join, nullptr) << root->to_string();
+        EXPECT_NE(join->condition()->to_string().find("cast"), std::string::npos)
+          << join->condition()->to_string();
+        continue;
+      }
+      ASSERT_NE(filter, nullptr) << root->to_string();
+      auto const* join =
+        dynamic_cast<gqe::physical::broadcast_join_relation const*>(filter->children_unsafe()[0]);
+      ASSERT_NE(join, nullptr);
+      auto const filtered = filter->condition_unsafe()->to_string();
+      EXPECT_NE(filtered.find("cast"), std::string::npos) << filtered;
+      if (join->condition() != nullptr) {
+        EXPECT_EQ(join->condition()->to_string().find("cast"), std::string::npos)
+          << join->condition()->to_string();
+      }
+    }
+  }
+}
+
+/**
+ * Joins whose residual the join AST supports keep their condition whatever the cast (Codex F8 r3:
+ * r3 rejected INTEGER, FLOAT32 and fixed-point casts in LEFT, semi/anti and keyless joins and
+ * moved them out of inner joins): inner, LEFT, semi and anti joins are not split. Only shapes the
+ * base executed (Codex F8 r5): the semi/anti joins have the larger input on the left, so they
+ * build the right input as on the base, and LEFT joins always build the right input.
+ */
+TEST_F(PlanJoinStringKeyTest, JoinsTheBaseExecutedKeepTheirCasts)
+{
+  for (auto join_type : {gqe::join_type_type::inner,
+                         gqe::join_type_type::left,
+                         gqe::join_type_type::left_semi,
+                         gqe::join_type_type::left_anti}) {
+    for (auto type : {cudf::type_id::INT32,
+                      cudf::type_id::INT16,
+                      cudf::type_id::FLOAT32,
+                      cudf::type_id::DECIMAL64}) {
+      bool const semi_anti =
+        join_type == gqe::join_type_type::left_semi || join_type == gqe::join_type_type::left_anti;
+      auto const root =
+        plan(std::make_unique<gqe::logical_and_expression>(equal(0, 2), cast_greater(1, 3, type)),
+             join_type,
+             semi_anti ? std::vector<cudf::size_type>{0, 1} : std::vector<cudf::size_type>{0, 2},
+             /*small_left=*/!semi_anti);
+      auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(root);
+      ASSERT_NE(join, nullptr) << root->to_string();
+      if (semi_anti) { EXPECT_EQ(join->policy(), gqe::physical::broadcast_policy::right); }
+      EXPECT_NE(join->condition()->to_string().find("cast"), std::string::npos)
+        << join->condition()->to_string();
+    }
+  }
+}
+
+/** A split join lowers to QEP: a hash join on the keys, then the filter and its projection. */
+TEST_F(PlanJoinStringKeyTest, SplitJoinsLowerToQep)
+{
+  unread_table_provider const provider;
+  auto const root =
+    plan(std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+         gqe::join_type_type::inner,
+         {2, 1});
+  ASSERT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(root), nullptr);
+  auto const identified = gqe::physical::make_identified_plan(root);
+  EXPECT_NO_THROW(std::ignore =
+                    gqe::qep::physical_qep_transformation(identified, &provider, params));
+}
+
+/**
+ * A count-only join (empty projection) is not split: QEP lowers no filter with an empty
+ * projection, so the join keeps its residual and QEP lowering rejects it loudly, as before F8.
+ */
+TEST_F(PlanJoinStringKeyTest, CountOnlyJoinsAreNotSplit)
+{
+  unread_table_provider const provider;
+  auto const root =
+    plan(std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+         gqe::join_type_type::inner,
+         {});
+  auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(root);
+  ASSERT_NE(join, nullptr) << root->to_string();
+  EXPECT_NE(join->condition()->to_string().find("substr"), std::string::npos);
+  auto const identified = gqe::physical::make_identified_plan(root);
+  try {
+    std::ignore = gqe::qep::physical_qep_transformation(identified, &provider, params);
+    ADD_FAILURE() << "a count-only join with a non-AST residual was lowered";
+  } catch (std::exception const& error) {
+    EXPECT_NE(std::string(error.what()).find("mixed join residual is not supported"),
+              std::string::npos)
+      << error.what();
+  }
 }
