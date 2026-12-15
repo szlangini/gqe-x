@@ -112,6 +112,15 @@ async fn create_context(table_confs: Vec<TableConfig>) -> Result<SessionContext>
     Ok(ctx)
 }
 
+/// Writes the Substrait plan of `sql` to `path`, after the SQL-text checks that every SQL producer
+/// for GQE must apply (`gqe_cli::validate::check_sql_literals`): numeric literals that FLOAT64 does
+/// not hold exactly, and zoned time types, which DataFusion's default session would plan as naive
+/// timestamps.
+async fn write_plan(sql: &str, ctx: &SessionContext, path: &str) -> Result<()> {
+    gqe_cli::validate::check_sql_literals(sql)?;
+    serializer::serialize(sql, ctx, path).await
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
@@ -136,8 +145,8 @@ async fn main() -> Result<()> {
     let path = query_config.output;
     let sql = query_config.sql;
 
-    // Write substrait plan to file
-    serializer::serialize(&sql, &ctx, &path).await?;
+    // Write substrait plan to file. An error fails the producer with a nonzero exit.
+    write_plan(&sql, &ctx, &path).await?;
 
     Ok(())
 }
@@ -190,5 +199,43 @@ mod tests {
             let error = serializer::serialize_bytes(sql, &ctx).await.unwrap_err().to_string();
             assert!(error.contains(message), "{sql}: {error}");
         }
+    }
+
+    /// r10: the producer applies the SQL-text check. DataFusion's default session would plan the
+    /// zoned cast exactly as the naive one; it fails instead, and no plan is written.
+    #[tokio::test]
+    async fn zoned_timestamps_fail() {
+        let ctx = create_context(vec![]).await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let table = MemTable::try_new(schema, vec![vec![]]).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let dir = std::env::temp_dir().join(format!("gqe-producer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, sql) in [
+            "SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMP WITH TIME ZONE)) FROM t",
+            "SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMPTZ)) FROM t",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("zoned{i}.substrait"));
+            let error = write_plan(sql, &ctx, path.to_str().unwrap())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("time zones are not supported"), "{sql}: {error}");
+            assert!(!path.exists(), "{sql}: a plan was written");
+        }
+        // Control: the naive cast is written.
+        let path = dir.join("naive.substrait");
+        write_plan(
+            "SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMP)) FROM t",
+            &ctx,
+            path.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
