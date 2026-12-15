@@ -40,7 +40,6 @@ using int32_column_wrapper  = cudf::test::fixed_width_column_wrapper<int32_t>;
 using int64_column_wrapper  = cudf::test::fixed_width_column_wrapper<int64_t>;
 using string_column_wrapper = cudf::test::strings_column_wrapper;
 
-cudf::data_type int32_type() { return cudf::data_type{cudf::type_id::INT32}; }
 cudf::data_type int64_type() { return cudf::data_type{cudf::type_id::INT64}; }
 cudf::data_type string_type() { return cudf::data_type{cudf::type_id::STRING}; }
 
