@@ -42,6 +42,11 @@ To generate the `Substrait` plan file, run:
 ```
 producer <path_to_config_file>
 ```
+The producer needs the load manifest of the data, as `gqe-cli` does. It reads the file named by `GQEX_LOAD_MANIFEST`, or `load_manifest.json` in the working directory. For Parquet files without a manifest (no loader rule L2 timestamp columns), set `GQEX_NO_LOAD_MANIFEST=1`:
+```
+GQEX_NO_LOAD_MANIFEST=1 producer <path_to_config_file>
+```
+With a manifest, every table of the config must be one of the manifest's tables, and its L2 columns (BIGINT microseconds) are planned as their source timestamps.
 The `.bin` file we just generated can be translated into `GQE` logical plan using the `GQE` consumer.
 
 > **_NOTE:_** You can use the config file `rust/producer/config/tpcds_q3.yaml` as an example. You will need to provide your own `parquet` files for `date_dim`, `item` and `store_sales`. Once all information in the brackets are filled, the file should be ready for `cargo run`.

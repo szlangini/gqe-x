@@ -663,7 +663,7 @@ fn check_timestamp_conversion(
 /// Whether `plan` references a column of a timestamp type that a scanned table has: L2 columns
 /// typed by the manifest. Columns are matched by name, so an unrelated column with the same name
 /// only makes the checks stricter.
-fn references_timestamp_columns(plan: &LogicalPlan) -> Result<bool> {
+pub(crate) fn references_timestamp_columns(plan: &LogicalPlan) -> Result<bool> {
     let mut names = std::collections::HashSet::new();
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
@@ -1406,6 +1406,11 @@ fn bound(plan: &LogicalPlan, column: &datafusion::common::Column, lower: bool) -
             column_of(&projection.expr[index]).and_then(|c| bound(&projection.input, c, lower))
         }
         LogicalPlan::Aggregate(aggregate) => {
+            // GROUPING SETS, CUBE and ROLLUP expand into several key columns and a grouping id,
+            // so output positions do not follow group_expr: no bound is proven through them.
+            if aggregate.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
+                return None;
+            }
             let group_count = aggregate.group_expr.len();
             if index < group_count {
                 return column_of(&aggregate.group_expr[index])
@@ -1928,6 +1933,61 @@ mod tests {
 
     /// The bound proof follows filters through projections, aliases and aggregates, and needs
     /// both bounds.
+    #[test]
+    fn grouping_sets_prove_no_bounds() {
+        // Codex r3 (ClickBench): with GROUPING SETS the output columns are not group_expr's, so
+        // MIN(EventTime) bounded by EventTime filters must not bound ClientEventTime. The outer
+        // query reads m, so the optimizer keeps the MIN.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let ctx = SessionContext::new();
+            crate::functions::register_gqe_functions(&ctx);
+            let naive = DataType::Timestamp(TimeUnit::Microsecond, None);
+            let schema = Schema::new(vec![
+                Field::new("UserID", DataType::Int64, true),
+                Field::new("EventTime", naive.clone(), true),
+                Field::new("ClientEventTime", naive, true),
+            ]);
+            crate::client::register_planning_table(&ctx, "hits".into(), &schema, None).unwrap();
+            let range = r#""EventTime" >= TIMESTAMP '2013-07-01' AND "EventTime" < TIMESTAMP '2013-08-01'"#;
+            let plan = |sql: String| {
+                let ctx = ctx.clone();
+                async move {
+                    crate::validate::gqe_plan(crate::validate::plan_sql(&ctx, &sql).await?)
+                        .map(|_| ())
+                }
+            };
+            for grouping in [
+                r#"GROUPING SETS (("UserID", "ClientEventTime"))"#,
+                r#"ROLLUP ("UserID", "ClientEventTime")"#,
+                r#"CUBE ("UserID", "ClientEventTime")"#,
+            ] {
+                let sql = format!(
+                    r#"SELECT "UserID", time_bucket(INTERVAL '1 hour', "ClientEventTime"), m FROM (SELECT "UserID", "ClientEventTime", MIN("EventTime") AS m FROM hits WHERE {range} GROUP BY {grouping}) AS s"#
+                );
+                let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
+                assert!(error.contains("stays in range"), "{sql}: {error}");
+                // Also a key bounded by the filters: not proven through grouping sets either.
+                let sql = format!(
+                    r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime") FROM (SELECT "UserID", "EventTime" FROM hits WHERE {range} GROUP BY {})"#,
+                    grouping.replace("ClientEventTime", "EventTime")
+                );
+                let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
+                assert!(error.contains("stays in range"), "{sql}: {error}");
+            }
+            // The same query with an ordinary GROUP BY: rejected (ClientEventTime is unbounded),
+            // and accepted for the bounded EventTime.
+            let sql = format!(
+                r#"SELECT "UserID", time_bucket(INTERVAL '1 hour', "ClientEventTime"), m FROM (SELECT "UserID", "ClientEventTime", MIN("EventTime") AS m FROM hits WHERE {range} GROUP BY "UserID", "ClientEventTime") AS s"#
+            );
+            assert!(plan(sql).await.unwrap_err().to_string().contains("stays in range"));
+            let sql = format!(
+                r#"SELECT time_bucket(INTERVAL '1 hour', m) FROM (SELECT "UserID", MIN("EventTime") AS m FROM hits WHERE {range} GROUP BY "UserID") AS s"#
+            );
+            plan(sql).await.unwrap();
+        });
+    }
+
     #[test]
     fn bucket_bounds_come_from_filters() {
         let runtime = tokio::runtime::Runtime::new().unwrap();

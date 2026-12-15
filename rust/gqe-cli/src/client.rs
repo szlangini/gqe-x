@@ -72,7 +72,17 @@ pub async fn run_against(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The binary fails closed: it needs the run's load manifest unless the run opts out.
     let l2_types = crate::l2::L2Types::for_run()?;
-    let result = execute_with_l2(server_url, sql, l2_types.as_ref()).await?;
+    run_against_with_l2(server_url, sql, parquet_output, l2_types.as_ref()).await
+}
+
+/// [`run_against`] with the load manifest's types chosen by the caller (`None`: no L2 columns).
+pub async fn run_against_with_l2(
+    server_url: &str,
+    sql: &str,
+    parquet_output: Option<&str>,
+    l2_types: Option<&crate::l2::L2Types>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = execute_with_l2(server_url, sql, l2_types).await?;
     present_result(&result, parquet_output).await
 }
 

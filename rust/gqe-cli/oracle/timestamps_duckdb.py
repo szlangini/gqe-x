@@ -68,6 +68,18 @@ TZ_IN_RANGE = "tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'"
 # The start of GQE's planning error for each case that it must reject (from lowered_rows: the
 # SQL checks, the coerced-plan checks or the lowering; never Substrait or execution).
 REJECTIONS = {
+    "SELECT k FROM t WHERE ts >= TIMESTAMP(9) '2016-11-02'":
+        "GQE does not convert to nanoseconds (TIMESTAMP(9) '2016-11-02')",
+    "SELECT k FROM t WHERE ts BETWEEN TIMESTAMP(9) '2016-11-02' AND TIMESTAMP '2016-11-03'":
+        "GQE does not convert to nanoseconds (TIMESTAMP(9) '2016-11-02')",
+    "SELECT k FROM t WHERE ts >= TIMESTAMP(7) '2016-11-02'":
+        "GQE does not convert to nanoseconds (TIMESTAMP(7) '2016-11-02')",
+    "SELECT k FROM t WHERE ts >= TIMESTAMP_NS '2016-11-02'":
+        "GQE cannot parse the SQL text",
+    "SELECT k FROM t WHERE ts >= CAST('2016-11-02' AS TIMESTAMP_NS)":
+        "GQE does not convert to nanoseconds (CAST('2016-11-02' AS TIMESTAMP_NS))",
+    "SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' AND DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'":
+        "GQE does not support the interval INTERVAL '1 month'",
     "SELECT k FROM t WHERE tz >= '2022-07-01 00:00:00'":
         "GQE does not compare '2022-07-01 00:00:00' with a TIMESTAMP WITH TIME ZO",
     "SELECT k FROM t WHERE tz BETWEEN '2016-01-01' AND '2022-07-01'":
@@ -476,6 +488,17 @@ reject("SELECT k FROM t WHERE ts >= (SELECT max(CAST('2016-01-01' AS VARCHAR)) F
 # Strings compared with numbers through a scalar subquery or join keys (class B, guarded).
 reject("SELECT k FROM t WHERE (SELECT 5) = '05'")
 reject("SELECT a.k FROM t AS a JOIN (SELECT '05' AS k) AS b USING (k)")
+# Codex r3. Typed nanosecond literals (DuckDB fails converting the column beyond 2262).
+reject("SELECT k FROM t WHERE ts >= TIMESTAMP(9) '2016-11-02'")
+reject("SELECT k FROM t WHERE ts BETWEEN TIMESTAMP(9) '2016-11-02' AND TIMESTAMP '2016-11-03'")
+reject("SELECT k FROM t WHERE ts >= TIMESTAMP(7) '2016-11-02'")
+reject("SELECT k FROM t WHERE ts >= TIMESTAMP_NS '2016-11-02'")
+reject("SELECT k FROM t WHERE ts >= CAST('2016-11-02' AS TIMESTAMP_NS)")
+# Intervals in a plan that reads no L2 column keep DataFusion's (pre-F2) semantics; in a plan
+# that reads one they are checked.
+ok("SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'")
+reject("SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' "
+       "AND DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'")
 # Strings compared with numbers: DataFusion compares text, DuckDB numbers.
 reject("SELECT k FROM t WHERE k IN (SELECT '05')")
 reject("SELECT k FROM t WHERE '05' IN (SELECT k FROM t)")

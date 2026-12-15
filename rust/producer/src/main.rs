@@ -112,8 +112,14 @@ async fn create_context(
         // source timestamps; every table must then be in the manifest.
         if let Some(types) = l2_types {
             let physical = ctx.table(table.name.as_str()).await?.schema().as_arrow().clone();
-            types.check_table(&table.name, &physical)?;
-            let planning = types.planning_schema(&table.name, &physical)?;
+            // As discovery (gqe-cli, batch client): GQE's statistics tables keep their types, a
+            // COPY staging table is not planned, any other table must be the manifest's.
+            let Some(planning) = types.server_table(&table.name, &physical)? else {
+                return datafusion::common::plan_err!(
+                    "{} is a GQE COPY staging table, which is not planned",
+                    table.name
+                );
+            };
             ctx.deregister_table(table.name.as_str())?;
             gqe_cli::client::register_planning_table(
                 &ctx,

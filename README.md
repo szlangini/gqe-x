@@ -102,6 +102,18 @@ EOF
 
 Tables live in GPU memory until the node manager exits, so later queries run without reloading.
 
+#### The load manifest (required by `gqe-cli`)
+
+`gqe-cli` needs the load manifest of the data (`load_manifest.json`, written by the GQE-X loader) before it plans SQL. It reads the file named by `GQEX_LOAD_MANIFEST`, or `load_manifest.json` in the working directory. Without either, it stops with an error. Data that has no manifest, and so no timestamp columns stored as BIGINT microseconds (loader rule L2), opts out with `GQEX_NO_LOAD_MANIFEST=1`. Setting both variables is an error.
+
+With a manifest, `gqe-cli` plans each L2 column as its source `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE`, and lowers it back to BIGINT microseconds for GQE. Every table on the server must be one of the manifest's tables with its columns; tables of the manifest that are not loaded yet are fine. GQE's own tables are checked separately: the statistics tables `_gqe_table_stats` and `_gqe_column_stats`, and the `__pq_<table>_<n>` Parquet staging table that every `COPY` leaves behind. A staging table must belong to a manifest table and is never planned.
+
+```bash
+GQEX_NO_LOAD_MANIFEST=1 ./rust/target/release/gqe-cli --server-url http://127.0.0.1:50051 --sql-file - <<'EOF'
+SELECT region, sum(amount) FROM sales GROUP BY region;
+EOF
+```
+
 #### Creating `EXTERNAL` tables from Parquet files without loading into memory
 If desired (e.g. table size exceeds memory capacity), Parquet file-backed `EXTERNAL` tables can be created without occupying memory.
 

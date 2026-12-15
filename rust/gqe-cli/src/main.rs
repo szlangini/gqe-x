@@ -21,6 +21,11 @@ use clap::{ArgGroup, Parser};
 
 #[derive(Parser)]
 #[command(about = "Flight SQL + Substrait client")]
+#[command(after_help = "Load manifest (required for SQL): set GQEX_LOAD_MANIFEST to the run's \
+load_manifest.json, or put load_manifest.json in the working directory. Loader rule L2 columns \
+(TIMESTAMP and TIMESTAMP WITH TIME ZONE stored as BIGINT microseconds) are planned with their \
+source types, and every server table must be one of the manifest's. For data without such a \
+manifest (no L2 columns), set GQEX_NO_LOAD_MANIFEST=1. Setting both is an error.")]
 #[command(group = ArgGroup::new("input").required(true).multiple(false))]
 struct Args {
     /// Path to a SQL file to execute (use "-" for stdin)

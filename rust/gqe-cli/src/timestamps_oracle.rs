@@ -659,6 +659,25 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     ("SELECT k FROM t WHERE (SELECT 5) = '05'", Err("GQE does not support comparing Int64 with a string: DataFusion would com")),
     // DuckDB ['BIGINT']: ['5']
     ("SELECT a.k FROM t AS a JOIN (SELECT '05' AS k) AS b USING (k)", Err("GQE does not support comparing Int64 with a string: DataFusion would com")),
+    // DuckDB error: Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)
+    ("SELECT k FROM t WHERE ts >= TIMESTAMP(9) '2016-11-02'", Err("GQE does not convert to nanoseconds (TIMESTAMP(9) '2016-11-02')")),
+    // DuckDB error: Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)
+    ("SELECT k FROM t WHERE ts BETWEEN TIMESTAMP(9) '2016-11-02' AND TIMESTAMP '2016-11-03'", Err("GQE does not convert to nanoseconds (TIMESTAMP(9) '2016-11-02')")),
+    // DuckDB error: Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)
+    ("SELECT k FROM t WHERE ts >= TIMESTAMP(7) '2016-11-02'", Err("GQE does not convert to nanoseconds (TIMESTAMP(7) '2016-11-02')")),
+    // DuckDB error: Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)
+    ("SELECT k FROM t WHERE ts >= TIMESTAMP_NS '2016-11-02'", Err("GQE cannot parse the SQL text")),
+    // DuckDB error: Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)
+    ("SELECT k FROM t WHERE ts >= CAST('2016-11-02' AS TIMESTAMP_NS)", Err("GQE does not convert to nanoseconds (CAST('2016-11-02' AS TIMESTAMP_NS))")),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "1", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "28", "3", "4", "5", "6", "7", "8", "9"],
+        divergence: None,
+    })),
+    // DuckDB ['BIGINT']: ['20', '21', '22', '23', '24', '25', '26', '27', '6']
+    ("SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' AND DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'", Err("GQE does not support the interval INTERVAL '1 month'")),
     // DuckDB error: Binder Error: Cannot compare values of type BIGINT and VARCHAR in IN/ANY/ALL clause - an explicit cast is required
     ("SELECT k FROM t WHERE k IN (SELECT '05')", Err("GQE does not support comparing Int64 with a string: DataFusion would com")),
     // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '2', '20', '21', '22', '23', '24', '25', '26', '27', '28', '3', '4', '5', '6', '7', '8', '9']

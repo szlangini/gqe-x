@@ -131,12 +131,24 @@ pub async fn plan_statement(
     statement: &datafusion::sql::sqlparser::ast::Statement,
 ) -> Result<datafusion::prelude::DataFrame> {
     check_statement_literals(std::slice::from_ref(statement))?;
-    let plan = ctx
+    let planned = ctx
         .state()
         .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
             statement.clone(),
         )))
-        .await?;
+        .await;
+    let plan = match planned {
+        Ok(plan) => plan,
+        // An interval that DataFusion cannot read either: GQE's reason first.
+        Err(error) => {
+            check_statement_intervals(std::slice::from_ref(statement))?;
+            return Err(error);
+        }
+    };
+    // Before DataFusion folds any interval (the plan is not optimized yet).
+    if crate::timestamps::references_timestamp_columns(&plan)? {
+        check_statement_intervals(std::slice::from_ref(statement))?;
+    }
     ctx.execute_logical_plan(plan).await
 }
 
@@ -197,6 +209,25 @@ pub fn check_sql_literals(sql: &str) -> Result<()> {
 pub fn check_statement_literals(
     statements: &[datafusion::sql::sqlparser::ast::Statement],
 ) -> Result<()> {
+    check_statement_text(statements, false)
+}
+
+/// The interval checks of the SQL text, for a statement whose plan reads a loader rule L2
+/// timestamp column ([`plan_statement`]): an interval must be INTERVAL '<n> <unit>' or
+/// INTERVAL '<n>' <unit> with an integer n and a unit from microseconds to days, which DataFusion
+/// and DuckDB read alike, and which the lowering turns into microseconds. Other plans keep
+/// DataFusion's interval semantics, as before F2 (KNOWN-GQE-LIMITS).
+pub fn check_statement_intervals(
+    statements: &[datafusion::sql::sqlparser::ast::Statement],
+) -> Result<()> {
+    check_statement_text(statements, true)
+}
+
+/// [`check_statement_literals`] (`intervals` false) or [`check_statement_intervals`] (true).
+fn check_statement_text(
+    statements: &[datafusion::sql::sqlparser::ast::Statement],
+    intervals: bool,
+) -> Result<()> {
     use datafusion::sql::sqlparser::ast::{
         CastFormat, Expr as SqlExpr, Value, visit_expressions,
     };
@@ -210,47 +241,22 @@ pub fn check_statement_literals(
     let found = statements.iter().try_for_each(|statement| {
         visit_expressions(statement, |expr| {
             match expr {
-                SqlExpr::Value(value) => {
-                    if let Value::Number(text, _) = &value.value {
-                        let integer = text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok();
-                        if !integer && !is_exact_sql_number(text) {
-                            return ControlFlow::Break(Rejected::Literal(text.clone()));
-                        }
+                SqlExpr::Interval(interval) if intervals => {
+                    if !is_exact_sql_interval(interval) {
+                        return ControlFlow::Break(Rejected::Interval(expr.to_string()));
                     }
                 }
-                SqlExpr::Cast { data_type, format, expr: inner, .. } => {
-                    // An explicit conversion to nanoseconds: DuckDB fails for values outside
-                    // 1677-2262, while GQE stores (and the lowering compares) microseconds.
-                    if is_nanosecond_sql_type(data_type) {
-                        return ControlFlow::Break(Rejected::Nanoseconds(expr.to_string()));
-                    }
-                    // A string cast to an interval ('15 hour'::INTERVAL) reads like INTERVAL.
+                // A string cast to an interval ('15 hour'::INTERVAL) reads like INTERVAL.
+                SqlExpr::Cast { data_type, expr: inner, .. } if intervals => {
                     if data_type.to_string().to_ascii_uppercase().starts_with("INTERVAL")
                         && !sql_string(inner)
                             .is_some_and(|text| interval_text_micros(text, true).is_some())
                     {
                         return ControlFlow::Break(Rejected::Interval(expr.to_string()));
                     }
-                    if is_zoned_sql_type(data_type) {
-                        return ControlFlow::Break(Rejected::Zoned(data_type.to_string()));
-                    }
-                    if let Some(CastFormat::ValueAtTimeZone(..)) = format {
-                        return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
-                    }
-                }
-                SqlExpr::TypedString(typed) if is_zoned_sql_type(&typed.data_type) => {
-                    return ControlFlow::Break(Rejected::Zoned(typed.data_type.to_string()));
-                }
-                SqlExpr::AtTimeZone { .. } => {
-                    return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
-                }
-                SqlExpr::Interval(interval) => {
-                    if !is_exact_sql_interval(interval) {
-                        return ControlFlow::Break(Rejected::Interval(expr.to_string()));
-                    }
                 }
                 SqlExpr::Function(function)
-                    if function.name.to_string().eq_ignore_ascii_case("time_bucket") =>
+                    if intervals && function.name.to_string().eq_ignore_ascii_case("time_bucket") =>
                 {
                     use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
                     if let FunctionArguments::List(list) = &function.args {
@@ -262,6 +268,38 @@ pub fn check_statement_literals(
                             }
                         }
                     }
+                }
+                _ if intervals => {}
+                SqlExpr::Value(value) => {
+                    if let Value::Number(text, _) = &value.value {
+                        let integer = text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok();
+                        if !integer && !is_exact_sql_number(text) {
+                            return ControlFlow::Break(Rejected::Literal(text.clone()));
+                        }
+                    }
+                }
+                SqlExpr::Cast { data_type, format, .. } => {
+                    // An explicit conversion to nanoseconds: DuckDB fails for values outside
+                    // 1677-2262, while GQE stores (and the lowering compares) microseconds.
+                    if is_nanosecond_sql_type(data_type) {
+                        return ControlFlow::Break(Rejected::Nanoseconds(expr.to_string()));
+                    }
+                    if is_zoned_sql_type(data_type) {
+                        return ControlFlow::Break(Rejected::Zoned(data_type.to_string()));
+                    }
+                    if let Some(CastFormat::ValueAtTimeZone(..)) = format {
+                        return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
+                    }
+                }
+                SqlExpr::TypedString(typed) if is_zoned_sql_type(&typed.data_type) => {
+                    return ControlFlow::Break(Rejected::Zoned(typed.data_type.to_string()));
+                }
+                // TIMESTAMP(9) '2016-11-02': a typed literal converts like a CAST.
+                SqlExpr::TypedString(typed) if is_nanosecond_sql_type(&typed.data_type) => {
+                    return ControlFlow::Break(Rejected::Nanoseconds(expr.to_string()));
+                }
+                SqlExpr::AtTimeZone { .. } => {
+                    return ControlFlow::Break(Rejected::Zoned("AT TIME ZONE".to_string()));
                 }
                 _ => {}
             }

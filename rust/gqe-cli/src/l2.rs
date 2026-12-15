@@ -224,6 +224,15 @@ impl L2Types {
                         );
                     }
                 };
+                // The loader names each column by its lowercased source name (export_gqe_tables:
+                // `"name": name.lower(), "source_name": name`; the campaign verifier checks it), so
+                // a column cannot take another column's source, type or zone.
+                if column_name != source_name.to_lowercase() {
+                    return plan_err!(
+                        "column {name}.{column_name} has source_name {source_name:?}: the loader \
+                         names a column by its lowercased source name"
+                    );
+                }
                 let quoted = format!("\"{}\"", source_name.replace('"', "\"\""));
                 let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
                 match (rule, timestamp) {
@@ -467,6 +476,21 @@ mod tests {
     #[test]
     fn inconsistent_manifests_are_errors() {
         let error = |text: &str| L2Types::from_manifest(text).unwrap_err().to_string();
+        // Codex r3: two columns swapping their sources (with matching exports and zones).
+        let pair = |ts: &str, tz: &str| {
+            format!(
+                r#"{{"format": "gqe-x/load_manifest/3", "tables": [{{"gqe_name": "trades", "columns": [
+                {{"name": "ts", "source_name": "{ts}", "duckdb_type": "{}", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"{ts}\")", "rule": "L2"}},
+                {{"name": "tz", "source_name": "{tz}", "duckdb_type": "{}", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"{tz}\")", "rule": "L2"}}]}}]}}"#,
+                if ts == "ts" { "TIMESTAMP" } else { "TIMESTAMP WITH TIME ZONE" },
+                if tz == "tz" { "TIMESTAMP WITH TIME ZONE" } else { "TIMESTAMP" },
+            )
+        };
+        L2Types::from_manifest(&pair("ts", "tz")).unwrap();
+        L2Types::from_manifest(&pair("TS", "Tz")).unwrap();
+        assert!(error(&pair("tz", "ts")).contains("column trades.ts has source_name \"tz\""), "{}", error(&pair("tz", "ts")));
+        let unlowered = MANIFEST.replace(r#""name": "timestamp""#, r#""name": "Timestamp""#);
+        assert!(error(&unlowered).contains("lowercased source name"), "{}", error(&unlowered));
         let missing = MANIFEST.replace(r#""duckdb_type": "TIMESTAMP WITH TIME ZONE", "#, "");
         assert!(error(&missing).contains("lacks the source type of column cpu.time"));
         let time = MANIFEST.replace(r#""duckdb_type": "TIMESTAMP", "#, r#""duckdb_type": "TIME", "#);
@@ -561,6 +585,14 @@ mod tests {
         assert!(error.contains("__pq_store_sales_0 does not match store_sales"), "{error}");
         let error = types.check_loaded([("__pq_sales_0", &k)]).unwrap_err().to_string();
         assert!(error.contains("stages a COPY into sales, which is not in the load manifest"), "{error}");
+        // Codex r3: a manifest that types a statistics column as L2 is refused, so statistics
+        // tables keep their server types on every path (gqe-cli, batch client, producer).
+        let stats_l2 = r#"{"format": "gqe-x/load_manifest/3", "tables": [{"gqe_name": "_gqe_table_stats", "columns": [
+            {"name": "num_rows", "duckdb_type": "TIMESTAMP", "gqe_type": "BIGINT", "export_expr": "epoch_us(\"num_rows\")", "rule": "L2"}]}]}"#;
+        let error = L2Types::from_manifest(stats_l2).unwrap_err().to_string();
+        assert!(error.contains("_gqe_table_stats, which is a GQE table name"), "{error}");
+        let stats = schema(&[("table_name", DataType::Utf8), ("num_rows", DataType::Int64)]);
+        assert_eq!(types.server_table("_gqe_table_stats", &stats).unwrap().unwrap().as_ref(), &stats);
         // No manifest table may take a GQE table name.
         for name in ["__pq_x_0", "__pq_x", "_gqe_table_stats", "_gqe_column_stats"] {
             let error = L2Types::from_manifest(&manifest.replace("\"store\"", &format!("\"{name}\"")))

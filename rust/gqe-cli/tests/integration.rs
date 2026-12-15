@@ -107,9 +107,17 @@ macro_rules! tpch_test {
 
             let url = format!("http://{addr}");
 
+            // The data's load manifest, if it has one; else explicitly none (the plain TPC-H
+            // tables have no loader rule L2 columns), as GQEX_NO_LOAD_MANIFEST would choose.
+            let manifest = std::path::Path::new(&data_path).join("load_manifest.json");
+            let l2_types = manifest.exists().then(|| {
+                gqe_cli::l2::L2Types::from_manifest(&std::fs::read_to_string(&manifest).unwrap())
+                    .expect("the data's load manifest")
+            });
+
             // Create schema and load data
             let setup_sql = tpch_setup_sql(&data_path);
-            client::execute(&url, &setup_sql)
+            client::execute_with_l2(&url, &setup_sql, l2_types.as_ref())
                 .await
                 .expect("schema/data setup failed");
 
@@ -120,7 +128,7 @@ macro_rules! tpch_test {
             let parquet_path = tmpdir.path().join(format!("q{}.parquet", $query_num));
             let parquet_str = parquet_path.to_str().unwrap();
 
-            client::run_against(&url, &sql, Some(parquet_str))
+            client::run_against_with_l2(&url, &sql, Some(parquet_str), l2_types.as_ref())
                 .await
                 .unwrap_or_else(|e| panic!("Q{} failed: {e}", $query_num));
 
