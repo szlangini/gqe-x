@@ -1307,6 +1307,13 @@ target_link_libraries(substrait_aggregate_test PUBLIC gqe)
 target_link_libraries(substrait_aggregate_test PUBLIC GTest::gtest_main GTest::gmock)
 add_test(NAME substrait_aggregate_test COMMAND substrait_aggregate_test)
 
+add_executable(substrait_join_test logical/substrait_join_test.cpp)
+target_include_directories(substrait_join_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(substrait_join_test PUBLIC gqe)
+target_link_libraries(substrait_join_test PUBLIC GTest::gtest_main GTest::gmock)
+add_test(NAME substrait_join_test COMMAND substrait_join_test)
+
 add_executable(substrait_json_test logical/substrait_json_test.cpp)
 target_include_directories(substrait_json_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -1516,7 +1523,7 @@ target_compile_definitions(flight_sql_tpch_test
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
 # runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
-    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans"
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans:QepFlightSqlTpchTest.ExecutesKeylessJoins:QepFlightSqlTpchTest.RejectsKeylessJoinsOverCountOnlyInputs"
 )
 # The semantics entry must pass exactly the tests of its filter; the count is derived from the
 # filter so that it cannot go stale.

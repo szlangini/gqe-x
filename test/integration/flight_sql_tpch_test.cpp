@@ -874,6 +874,167 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDeepPlans)
   expect_exact_results(cases);
 }
 
+/**
+ * @brief Joins without a join condition (F6): cross joins, `ON TRUE` and uncorrelated scalar
+ * subqueries, which DataFusion plans as JoinRels without an expression.
+ *
+ * The parser executes them as equi-joins on a constant key. The cases cover inner and left joins,
+ * a left join with an empty right input (NULL padding), NULLs in both inputs, chains of joins with
+ * one-row inputs and a CASE over scalar subqueries (the shape of Prod-DS query_49).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesKeylessJoins)
+{
+  constexpr std::array<exact_case, 10> cases{{
+    // cross_scalar_aggregates
+    {"SELECT a.c, b.m, a.c * b.m AS p FROM (SELECT count(*) AS c FROM nation) a, (SELECT "
+     "max(r_regionkey) AS m FROM region) b",
+     "Results (1 rows):\n"
+     "+----+---+-----+\n"
+     "| c  | m | p   |\n"
+     "+----+---+-----+\n"
+     "| 25 | 4 | 100 |\n"
+     "+----+---+-----+\n"},
+    // cross_rows
+    {"SELECT n_nationkey AS n, r_regionkey AS r FROM nation, region WHERE n_nationkey < 3 AND "
+     "r_regionkey < 2 ORDER BY n, r",
+     "Results (6 rows):\n"
+     "+---+---+\n"
+     "| n | r |\n"
+     "+---+---+\n"
+     "| 0 | 0 |\n"
+     "| 0 | 1 |\n"
+     "| 1 | 0 |\n"
+     "| 1 | 1 |\n"
+     "| 2 | 0 |\n"
+     "| 2 | 1 |\n"
+     "+---+---+\n"},
+    // cross_join_keyword
+    {"SELECT n_name, r_name FROM nation CROSS JOIN region WHERE n_nationkey = 1 ORDER BY "
+     "r_name",
+     "Results (5 rows):\n"
+     "+-----------+-------------+\n"
+     "| n_name    | r_name      |\n"
+     "+-----------+-------------+\n"
+     "| ARGENTINA | AFRICA      |\n"
+     "| ARGENTINA | AMERICA     |\n"
+     "| ARGENTINA | ASIA        |\n"
+     "| ARGENTINA | EUROPE      |\n"
+     "| ARGENTINA | MIDDLE EAST |\n"
+     "+-----------+-------------+\n"},
+    // cross_nulls
+    {"SELECT k, v FROM (SELECT CASE WHEN n_nationkey = 0 THEN NULL ELSE n_nationkey END AS k "
+     "FROM nation WHERE n_nationkey < 2) a, (SELECT CASE WHEN r_regionkey = 1 THEN NULL ELSE "
+     "r_name END AS v FROM region WHERE r_regionkey < 2) b ORDER BY k NULLS FIRST, v NULLS "
+     "FIRST",
+     "Results (4 rows):\n"
+     "+---+--------+\n"
+     "| k | v      |\n"
+     "+---+--------+\n"
+     "|   |        |\n"
+     "|   | AFRICA |\n"
+     "| 1 |        |\n"
+     "| 1 | AFRICA |\n"
+     "+---+--------+\n"},
+    // left_on_true
+    {"SELECT n_nationkey AS n, r_regionkey AS r FROM nation LEFT JOIN region ON TRUE WHERE "
+     "n_nationkey < 2 AND (r_regionkey IS NULL OR r_regionkey < 2) ORDER BY n, r",
+     "Results (4 rows):\n"
+     "+---+---+\n"
+     "| n | r |\n"
+     "+---+---+\n"
+     "| 0 | 0 |\n"
+     "| 0 | 1 |\n"
+     "| 1 | 0 |\n"
+     "| 1 | 1 |\n"
+     "+---+---+\n"},
+    // left_on_true_empty_right
+    {"SELECT n_nationkey AS n, e.r FROM nation LEFT JOIN (SELECT r_regionkey AS r FROM region "
+     "WHERE r_regionkey < 0) e ON TRUE WHERE n_nationkey < 3 ORDER BY n",
+     "Results (3 rows):\n"
+     "+---+---+\n"
+     "| n | r |\n"
+     "+---+---+\n"
+     "| 0 |   |\n"
+     "| 1 |   |\n"
+     "| 2 |   |\n"
+     "+---+---+\n"},
+    // inner_on_true
+    {"SELECT n_nationkey AS n, r_regionkey AS r FROM nation JOIN region ON TRUE WHERE "
+     "n_nationkey = 4 ORDER BY r",
+     "Results (5 rows):\n"
+     "+---+---+\n"
+     "| n | r |\n"
+     "+---+---+\n"
+     "| 4 | 0 |\n"
+     "| 4 | 1 |\n"
+     "| 4 | 2 |\n"
+     "| 4 | 3 |\n"
+     "| 4 | 4 |\n"
+     "+---+---+\n"},
+    // scalar_subquery_select
+    {"SELECT (SELECT count(*) FROM nation) AS a, (SELECT max(r_regionkey) FROM region) AS b, "
+     "(SELECT min(o_orderkey) FROM orders) AS c",
+     "Results (1 rows):\n"
+     "+----+---+---+\n"
+     "| a  | b | c |\n"
+     "+----+---+---+\n"
+     "| 25 | 4 | 1 |\n"
+     "+----+---+---+\n"},
+    // scalar_subquery_case
+    {"SELECT CASE WHEN (SELECT count(*) FROM nation WHERE n_regionkey = 1) > 4 THEN (SELECT "
+     "max(n_nationkey) FROM nation) ELSE (SELECT min(n_nationkey) FROM nation) END AS bucket "
+     "FROM region WHERE r_regionkey = 1",
+     "Results (1 rows):\n"
+     "+--------+\n"
+     "| bucket |\n"
+     "+--------+\n"
+     "| 24     |\n"
+     "+--------+\n"},
+    // cross_three_way
+    {"SELECT x.c, y.s, z.m FROM (SELECT count(*) AS c FROM customer) x, (SELECT "
+     "sum(o_shippriority) AS s FROM orders) y, (SELECT max(p_size) AS m FROM part) z",
+     "Results (1 rows):\n"
+     "+------+---+----+\n"
+     "| c    | s | m  |\n"
+     "+------+---+----+\n"
+     "| 1500 | 0 | 50 |\n"
+     "+------+---+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief A keyless join with a count-only input (a scan without columns, as in `count(*) FROM a,
+ * b`) fails instead of returning a result.
+ *
+ * The constant join key is a literal project over the input, and `project_task` accepts only
+ * column-bearing inputs. KNOWN-GQE-LIMITS records the limit and the proposed general fix.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsKeylessJoinsOverCountOnlyInputs)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  constexpr std::array<std::string_view, 4> queries{{
+    // cross_empty_side (DuckDB 1.5.6: 0)
+    "SELECT count(*) AS c FROM nation, (SELECT r_regionkey FROM region WHERE r_regionkey < 0) "
+    "e",
+    // cross_count_star (DuckDB 1.5.6: 125)
+    "SELECT count(*) AS c FROM nation, region",
+    // exists_uncorrelated (DuckDB 1.5.6: 25)
+    "SELECT count(*) AS c FROM nation WHERE EXISTS (SELECT 1 FROM region WHERE r_regionkey = "
+    "2)",
+    // not_exists_uncorrelated (DuckDB 1.5.6: 0)
+    "SELECT count(*) AS c FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE "
+    "r_regionkey = 2)",
+  }};
+  for (auto const sql : queries) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,

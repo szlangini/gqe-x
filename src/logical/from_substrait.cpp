@@ -1398,6 +1398,28 @@ cudf::size_type num_columns_join_result(cudf::size_type num_columns_left,
   }
 }
 
+/**
+ * @brief Append the constant join key of a keyless join to `input`.
+ *
+ * Returns a project that forwards every column of `input` and appends the non-null INT32 literal
+ * 0 as its last column.
+ */
+std::unique_ptr<gqe::logical::relation> append_constant_join_key(
+  std::unique_ptr<gqe::logical::relation> input)
+{
+  auto const num_columns = input->num_columns();
+  std::vector<std::unique_ptr<gqe::expression>> output_expressions;
+  output_expressions.reserve(static_cast<std::size_t>(num_columns) + 1);
+  for (cudf::size_type column = 0; column < num_columns; ++column) {
+    output_expressions.push_back(std::make_unique<gqe::column_reference_expression>(column));
+  }
+  output_expressions.push_back(std::make_unique<gqe::literal_expression<int32_t>>(0));
+  return std::make_unique<gqe::logical::project_relation>(
+    std::move(input),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::move(output_expressions));
+}
+
 }  // namespace
 
 std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_join_relation(
@@ -1433,25 +1455,37 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_join_relati
                                   std::to_string(join_relation.type()));
   }
 
-  // Check that the join relation has either join expression or join filter or both
-  // Note that this check does not apply to cross join, however cross joins are not yet supported
-  // in datafusion-substrait
-  assert(join_relation.has_expression() || join_relation.has_post_join_filter());
   // Parse equi-join expression if exsits
   std::unique_ptr<gqe::expression> join_condition;
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
-  if (join_relation.has_expression()) {
-    join_condition = parse_expression(join_relation.expression(), subquery_relations);
-  } else {
-    join_condition = std::make_unique<gqe::literal_expression<bool>>(true);
-  }
-  // Construct projection indices
-  // TODO: Configure projection indices from parent projection relation. For now,
-  //       we'll return all columns and handle projection in a separate relation.
+  // The Substrait output columns of the join: all columns of both inputs (left only for semi and
+  // anti joins).
   auto const num_output_columns =
     num_columns_join_result(left_relation->num_columns(), right_relation->num_columns(), join_type);
   std::vector<cudf::size_type> projection_indices(num_output_columns);
   std::iota(projection_indices.begin(), projection_indices.end(), 0);
+  if (join_relation.has_expression()) {
+    join_condition = parse_expression(join_relation.expression(), subquery_relations);
+  } else {
+    // A JoinRel without an expression (a cross join, `ON TRUE`, an uncorrelated scalar subquery
+    // or EXISTS) joins every left row with every right row. GQE executes it as an equi-join on a
+    // constant key: each input gets the INT32 literal 0 as an extra last column, the condition is
+    // `left_key = right_key`, and the projection drops both keys. Inner, left, left-semi and
+    // left-anti joins then keep their SQL meaning (a left row of a left join is padded with NULLs
+    // only if the right input is empty; a semi or anti join tests whether it is empty). All keys
+    // of the build input are equal, so the join does output-sized work (KNOWN-GQE-LIMITS).
+    auto const num_left_columns  = left_relation->num_columns();
+    auto const num_right_columns = right_relation->num_columns();
+    left_relation                = append_constant_join_key(std::move(left_relation));
+    right_relation               = append_constant_join_key(std::move(right_relation));
+    join_condition               = std::make_unique<gqe::equal_expression>(
+      std::make_shared<gqe::column_reference_expression>(num_left_columns),
+      std::make_shared<gqe::column_reference_expression>(num_left_columns + 1 + num_right_columns));
+    // Skip the left key in the joined layout `left, left key, right, right key`.
+    for (auto& index : projection_indices) {
+      if (index >= num_left_columns) { ++index; }
+    }
+  }
   // Construct join relation
   auto join = std::make_unique<gqe::logical::join_relation>(std::move(left_relation),
                                                             std::move(right_relation),
