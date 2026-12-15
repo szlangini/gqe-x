@@ -417,6 +417,7 @@ target_link_libraries(qep_merge_sort_task_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_merge_sort_task_test PUBLIC cudf::cudftestutil
                                                       cudf::cudftestutil_impl)
 add_test(NAME qep_merge_sort COMMAND qep_merge_sort_task_test)
+set_tests_properties(qep_merge_sort PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=unset:)
 add_test(NAME qep_merge_sort_evidence COMMAND qep_merge_sort_task_test
          --gtest_filter=*OneNonEmptyChunkIsMarkedACopy:*CopyShortcutKeepsMergeValidation:*AllEmptyChunksSkipTheMerge:*LoneDictionaryChunkIsCopied:*DictionaryChunkBetweenEmptyChunksIsRejected)
 set_tests_properties(qep_merge_sort_evidence PROPERTIES ENVIRONMENT_MODIFICATION
