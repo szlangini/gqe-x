@@ -22,12 +22,19 @@
 #include <gqe/logical/join.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/physical/filter.hpp>
+#include <gqe/expression/cast.hpp>
 #include <gqe/physical/join.hpp>
+#include <gqe/utility/error.hpp>
 
+#include <cudf/utilities/traits.hpp>
+
+#include <algorithm>
 #include <cassert>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 
 namespace gqe {
 
@@ -89,6 +96,41 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
   return result->clone();
 }
 
+/**
+ * @brief Whether `value` contains a cast to an integer type other than INT64 that can change its
+ * input's value: the join AST computes every integer cast in INT64 without wrapping, the regular
+ * evaluator in the target type, which wraps (and TRY_CAST does not return NULL, KNOWN-GQE-LIMITS
+ * B-27). Casts from the same type or from a smaller integer type of a compatible sign are exact.
+ * A type that cannot be determined counts as narrowing.
+ */
+[[nodiscard]] bool has_narrowing_integer_cast(expression const& value,
+                                              std::vector<cudf::data_type> const& column_types)
+{
+  if (value.type() == expression::expression_type::cast) {
+    auto const& cast    = static_cast<cast_expression const&>(value);
+    auto const out      = cast.out_type();
+    auto const children = value.children();
+    if (cudf::is_integral(out) && out.id() != cudf::type_id::BOOL8 &&
+        out.id() != cudf::type_id::INT64) {
+      if (children.size() != 1 || children[0] == nullptr) { return true; }
+      try {
+        auto const in = children[0]->data_type(column_types);
+        bool const exact =
+          in.id() == out.id() || (cudf::is_integral(in) && in.id() != cudf::type_id::BOOL8 &&
+                                  cudf::size_of(in) < cudf::size_of(out) &&
+                                  (cudf::is_unsigned(in) || !cudf::is_unsigned(out)));
+        if (!exact) { return true; }
+      } catch (std::exception const&) {
+        return true;
+      }
+    }
+  }
+  auto const children = value.children();
+  return std::ranges::any_of(children, [&](auto const* child) {
+    return child == nullptr || has_narrowing_integer_cast(*child, column_types);
+  });
+}
+
 /** @brief An inner-join condition split into a join part and a part filtered after the join. */
 struct inner_join_condition_split {
   std::unique_ptr<expression> join_condition;    ///< Equality keys plus AST-supported conjuncts.
@@ -110,14 +152,26 @@ struct inner_join_condition_split {
  * its join unchanged, casts included (Codex F8 r3). In a split join a conjunct with a cast the AST
  * would compute in a wider type with another value (to FLOAT32, to fixed point or to BOOL8,
  * `has_widened_join_predicate_cast`) is filtered after the join too, where the evaluator computes
- * it in its type; integer casts stay in the AST, which computes them in INT64 without wrapping.
+ * it in its type; integer casts stay in the AST, which computes them in INT64 without wrapping. A
+ * conjunct that must move and also contains a narrowing integer cast (an OR of both, Codex F8a r1)
+ * would change that cast's value in the filter, so such a join fails loudly instead.
+ *
+ * Only QEP splits: legacy_task_graph evaluates computed equality operands as join keys and runs
+ * these joins as on 12ccf29; a split would drop such keys and multiply the join output (Codex F8a
+ * r1).
  *
  * @return The split, or `std::nullopt` if the join keeps its condition unchanged.
  */
 [[nodiscard]] std::optional<inner_join_condition_split> split_unsupported_inner_residual(
-  logical::join_relation const& node, cudf::size_type left_num_columns)
+  logical::join_relation const& node,
+  std::vector<logical::relation*> const& children_logical,
+  optimization_parameters const* params)
 {
-  auto const* condition = node.condition();
+  if (params == nullptr || params->execution_backend != execution_backend_type::qep_task_graph) {
+    return std::nullopt;
+  }
+  auto const* condition       = node.condition();
+  auto const left_num_columns = static_cast<cudf::size_type>(children_logical[0]->num_columns());
   // A join with an empty projection is count-only; QEP lowers no filter with an empty projection
   // (its project task needs a column), so such a join keeps its condition and fails loudly in QEP
   // lowering as before.
@@ -144,6 +198,17 @@ struct inner_join_condition_split {
   auto const kept =
     optimizer::utility::analyze_join_condition(join_condition.get(), left_num_columns);
   if (!kept.has_value() || kept->keys.left.empty()) { return std::nullopt; }
+  auto column_types      = children_logical[0]->data_types();
+  auto const right_types = children_logical[1]->data_types();
+  column_types.insert(column_types.end(), right_types.begin(), right_types.end());
+  GQE_EXPECTS(std::ranges::none_of(filter_conjuncts,
+                                   [&](auto const* conjunct) {
+                                     return has_narrowing_integer_cast(*conjunct, column_types);
+                                   }),
+              "GQE does not support an inner join residual that needs a filter after the join and "
+              "contains a cast to an integer type narrower than BIGINT: the join computes the cast "
+              "in BIGINT, the filter would wrap it",
+              std::invalid_argument);
   return inner_join_condition_split{std::move(join_condition), make_conjunction(filter_conjuncts)};
 }
 
@@ -212,7 +277,7 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
    * - the user opt-in is set AND the join condition is equality-only.
    */
   auto const left_num_columns = static_cast<cudf::size_type>(children_logical[0]->num_columns());
-  auto split                  = split_unsupported_inner_residual(node, left_num_columns);
+  auto split                  = split_unsupported_inner_residual(node, children_logical, _params);
   auto const* join_condition  = split ? split->join_condition.get() : node.condition();
 
   bool const is_equality_only = is_equality_only_condition(join_condition);
