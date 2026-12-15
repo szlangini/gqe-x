@@ -27,10 +27,14 @@
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_checks.hpp>
 
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -57,6 +61,47 @@ struct merge_sort_accumulator : public task_private_state {
   assert(private_state != nullptr);
   assert(private_state->data != nullptr);
   return *static_cast<merge_sort_accumulator*>(private_state->data.get());
+}
+
+/**
+ * @brief The input checks of `cudf::merge` (cuDF 26.10.02, cpp/src/merge/merge.cu:610-634), with
+ * its exceptions and messages.
+ *
+ * The evidence path copies a lone non-empty chunk itself instead of calling `cudf::merge`, which
+ * copies it after these checks. Running them first keeps a malformed merge (repeated key columns,
+ * more keys than columns, mismatched orders or types) failing whether evidence is on or off.
+ */
+void check_merge_inputs(std::vector<cudf::table_view> const& tables,
+                        std::vector<cudf::size_type> const& key_cols,
+                        std::vector<cudf::order> const& column_order)
+{
+  if (tables.empty()) { return; }
+  auto const& first_table = tables.front();
+  auto const n_cols       = first_table.num_columns();
+  CUDF_EXPECTS(std::ranges::all_of(
+                 tables, [n_cols](auto const& table) { return n_cols == table.num_columns(); }),
+               "Mismatched number of columns");
+  CUDF_EXPECTS(std::ranges::all_of(
+                 tables,
+                 [&](auto const& table) { return cudf::have_same_types(first_table, table); }),
+               "Mismatched column types");
+  CUDF_EXPECTS(!key_cols.empty(), "Empty key_cols");
+  CUDF_EXPECTS(key_cols.size() <= static_cast<std::size_t>(n_cols), "Too many values in key_cols");
+  CUDF_EXPECTS(key_cols.size() == column_order.size(),
+               "Mismatched size between key_cols and column_order");
+  std::size_t rows = 0;
+  for (auto const& table : tables) {
+    rows += static_cast<std::size_t>(table.num_rows());
+  }
+  CUDF_EXPECTS(rows <= static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+               "Total number of merged rows exceeds row limit");
+}
+
+/** @brief Whether `table` has a dictionary column, whose keys `cudf::merge` matches first. */
+[[nodiscard]] bool has_dictionary_column(cudf::table_view const& table)
+{
+  return std::ranges::any_of(
+    table, [](cudf::column_view const& column) { return cudf::is_dictionary(column.type()); });
 }
 
 }  // namespace
@@ -174,7 +219,10 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   // non-empty table_view, return its copy"); a single chunk is that case too.
   auto const& chunks = accumulator_data.sorted_chunks;
   std::optional<std::size_t> lone_chunk;
-  for (std::size_t index = 0; index < chunks.size(); ++index) {
+  // `cudf::merge` matches dictionary keys across all inputs before it copies, so a dictionary
+  // column keeps the `merge` site.
+  bool const dictionary = !chunks.empty() && has_dictionary_column(chunks.front().view());
+  for (std::size_t index = 0; !dictionary && index < chunks.size(); ++index) {
     if (chunks.size() > 1 && chunks[index].num_rows() == 0) { continue; }
     if (lone_chunk.has_value()) {
       lone_chunk.reset();
@@ -200,7 +248,12 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
 
   // Opt-in evidence: cuDF merges a lone non-empty table by copying it, so the evidence path copies
   // that table column by column with each column's string dispatch mark
-  // (`copy_table_with_evidence`), which yields the same table.
+  // (`copy_table_with_evidence`), which yields the same table. cuDF's input checks run first, so
+  // evidence never changes whether a merge fails (Codex mark-merge r1).
+  bool const evidence_copy = lone_chunk.has_value() && utility::evidence_op_plan_active();
+  if (evidence_copy) {
+    check_merge_inputs(sorted_chunk_views, _key_column_indices, _column_orders);
+  }
   utility::evidence_op_range evidence_merge;
   std::vector<evidence_offsets_adjust> evidence_adjust;
   if (utility::evidence_op_plan_active()) {
@@ -218,7 +271,7 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
     }
   }
   auto merged =
-    lone_chunk.has_value() && !evidence_adjust.empty()
+    evidence_copy && !evidence_adjust.empty()
       ? std::make_unique<cudf::table>(
           copy_table_with_evidence(sorted_chunk_views[*lone_chunk], evidence_adjust, stream, mr))
       : cudf::merge(
