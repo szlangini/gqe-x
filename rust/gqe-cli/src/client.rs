@@ -149,11 +149,20 @@ pub async fn execute(
         SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true");
     let ctx = SessionContext::new_with_config(config);
     crate::functions::register_gqe_functions(&ctx);
+    // Loader rule L2 columns are planned as the timestamps that the SQL compares them with.
+    let l2_types = crate::l2::L2Types::discover()?.map(|(path, types)| {
+        info!("Typing loader rule L2 columns from {}", path.display());
+        types
+    });
     for table_info in &discovered_tables {
+        let schema = match &l2_types {
+            Some(types) => types.planning_schema(&table_info.name, &table_info.schema)?,
+            None => Arc::new(table_info.schema.as_ref().clone()),
+        };
         register_planning_table(
             &ctx,
             TableReference::bare(table_info.name.clone()),
-            &table_info.schema,
+            &schema,
             table_info.row_count,
         )?;
     }

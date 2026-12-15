@@ -1807,6 +1807,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "serde_json",
  "substrait",
  "tempfile",
  "tokio",

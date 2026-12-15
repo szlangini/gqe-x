@@ -19,6 +19,7 @@ pub mod client;
 pub mod distinct;
 pub mod flight_ext;
 pub mod functions;
+pub mod l2;
 pub mod server;
 pub mod substrait_ext;
 pub mod validate;
