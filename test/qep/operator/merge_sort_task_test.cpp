@@ -46,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -642,12 +643,41 @@ TEST_F(QepMergeSortTaskTest, AllEmptyChunksSkipTheMerge)
   }
 }
 
-// Codex mark-merge r3: a lone non-empty chunk with a DICTIONARY32 column is copied after cuDF's
-// input checks, with and without `GQE_EVIDENCE` (ctest runs both), as the base copied a single
-// chunk with evidence on. `cudf::merge` matches dictionary keys first (cuDF 26.10.02
+namespace {
+
+/**
+ * @brief A two-column chunk: an INT64 key and a DICTIONARY32 payload. `kind` 0 is FLOAT64 keys
+ * [NaN] with index [0] (one row), 1 is zero keys with two NULL indices (two rows, built with the
+ * owning factory, which keeps the indices' null mask), 2 is empty (no rows, no children).
+ */
+gqe::qep::state_container make_dictionary_chunk(int kind)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  if (kind == 0) {
+    columns.push_back(int64_column_wrapper({5}).release());
+    cudf::test::fixed_width_column_wrapper<double> keys{std::nan("")};
+    int32_column_wrapper indices{0};
+    columns.push_back(cudf::make_dictionary_column(keys.release(), indices.release()));
+  } else if (kind == 1) {
+    columns.push_back(int64_column_wrapper({5, 6}).release());
+    cudf::test::fixed_width_column_wrapper<double> keys{};
+    int32_column_wrapper indices{{0, 0}, {false, false}};
+    columns.push_back(cudf::make_dictionary_column(keys.release(), indices.release()));
+  } else {
+    columns.push_back(int64_column_wrapper({}).release());
+    columns.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::DICTIONARY32}));
+  }
+  return make_owned_table(std::move(columns));
+}
+
+}  // namespace
+
+// Codex mark-merge r3/r4: a single chunk with a DICTIONARY32 column is copied after cuDF's input
+// checks, with and without `GQE_EVIDENCE` (ctest runs both), as the base copied a single chunk
+// with evidence on. `cudf::merge` matches dictionary keys first (cuDF 26.10.02
 // match_keys.cu:112,140, set_keys.cu:50,188): a NaN key becomes a NULL row, and an all-NULL
 // dictionary without keys is rejected. Payloads: FLOAT64 keys [NaN] with index [0], and zero keys
-// with two NULL indices; the chunk alone and between two empty chunks. With evidence the copy is
+// with two NULL indices. The input is checked first (rows, null count). With evidence the copy is
 // marked like any lone chunk, and its payload is recorded as a loss (nested dictionary payloads
 // are not described), so a verifier keeps it pending.
 TEST_F(QepMergeSortTaskTest, LoneDictionaryChunkIsCopied)
@@ -657,63 +687,75 @@ TEST_F(QepMergeSortTaskTest, LoneDictionaryChunkIsCopied)
   auto const dictionary = cudf::data_type{cudf::type_id::DICTIONARY32};
   gqe::qep::merge_sort_task task{
     {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, {i64, dictionary}};
-  auto const make_chunk = [](bool nan_payload, bool empty) {
-    std::vector<std::unique_ptr<cudf::column>> columns;
-    if (empty) {
-      columns.push_back(int64_column_wrapper({}).release());
-      columns.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::DICTIONARY32}));
-    } else if (nan_payload) {
-      columns.push_back(int64_column_wrapper({5}).release());
-      cudf::test::fixed_width_column_wrapper<double> keys{std::nan("")};
-      int32_column_wrapper indices{0};
-      columns.push_back(cudf::make_dictionary_column(keys, indices));
-    } else {
-      columns.push_back(int64_column_wrapper({5, 6}).release());
-      cudf::test::fixed_width_column_wrapper<double> keys{};
-      int32_column_wrapper indices{{0, 0}, {false, false}};
-      columns.push_back(cudf::make_dictionary_column(keys, indices));
+  for (int const kind : {0, 1}) {
+    SCOPED_TRACE(kind == 0 ? "nan key" : "all null without keys");
+    std::vector<gqe::qep::state_container> chunks;
+    chunks.push_back(make_dictionary_chunk(kind));
+    {
+      auto const input = gqe::qep::to_table_view(chunks.front());
+      ASSERT_TRUE(input.has_value());
+      ASSERT_EQ(input->num_rows(), kind == 0 ? 1 : 2);
+      ASSERT_EQ(input->column(1).size(), kind == 0 ? 1 : 2);
+      ASSERT_EQ(input->column(1).null_count(), kind == 0 ? 0 : 2);
     }
-    return make_owned_table(std::move(columns));
-  };
-  for (bool const nan_payload : {true, false}) {
-    for (bool const between_empty : {false, true}) {
-      SCOPED_TRACE(::testing::Message()
-                   << "nan_payload=" << nan_payload << " between_empty=" << between_empty);
-      std::vector<gqe::qep::state_container> chunks;
-      if (between_empty) { chunks.push_back(make_chunk(nan_payload, true)); }
-      chunks.push_back(make_chunk(nan_payload, false));
-      if (between_empty) { chunks.push_back(make_chunk(nan_payload, true)); }
-      auto const before     = evidence::evidence_counter_snapshot();
-      auto [result, events] = finalize_with_events(task, chunks, ctx_ref, "r8.sort#f");
-      auto const after      = evidence::evidence_counter_snapshot();
-      auto const table      = gqe::qep::to_table_view(result);
-      ASSERT_TRUE(table.has_value());
-      ASSERT_EQ(table->num_columns(), 2);
-      ASSERT_EQ(table->column(1).type(), dictionary);
+    auto const before     = evidence::evidence_counter_snapshot();
+    auto [result, events] = finalize_with_events(task, chunks, ctx_ref, "r8.sort#f");
+    auto const after      = evidence::evidence_counter_snapshot();
+    auto const table      = gqe::qep::to_table_view(result);
+    ASSERT_TRUE(table.has_value());
+    ASSERT_EQ(table->num_columns(), 2);
+    ASSERT_EQ(table->column(1).type(), dictionary);
+    if (kind == 0) {
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int64_column_wrapper({5}));
       auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view{table->column(1)});
-      if (nan_payload) {
-        CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int64_column_wrapper({5}));
-        ASSERT_EQ(decoded->size(), 1);
-        EXPECT_EQ(decoded->null_count(), 0);
-        auto const [values, mask] = cudf::test::to_host<double>(decoded->view());
-        ASSERT_EQ(values.size(), 1u);
-        EXPECT_TRUE(std::isnan(values[0]));
-      } else {
-        CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int64_column_wrapper({5, 6}));
-        EXPECT_EQ(table->column(1).size(), 2);
-        EXPECT_EQ(table->column(1).null_count(), 2);
-      }
-      if (!evidence::evidence_enabled()) {
-        EXPECT_TRUE(events.empty());
-        continue;
-      }
-      // Pending: the copy's dictionary payload is a counted loss.
-      EXPECT_GT(after.lost, before.lost);
-      ASSERT_GE(events.size(), 3u);
-      EXPECT_EQ(events[1].second, "gqe_evidence:op_inventory:r8.sort#f:2");
-      EXPECT_EQ(events[2].second, "gqe_evidence:op_outcome:r8.sort#f:0:merge:single_chunk");
-      EXPECT_TRUE(std::ranges::none_of(
-        events, [](auto const& event) { return event.second == "gqe_op:r8.sort#f:0:merge"; }));
+      ASSERT_EQ(decoded->size(), 1);
+      EXPECT_EQ(decoded->null_count(), 0);
+      auto const [values, mask] = cudf::test::to_host<double>(decoded->view());
+      ASSERT_EQ(values.size(), 1u);
+      EXPECT_TRUE(std::isnan(values[0]));
+    } else {
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), int64_column_wrapper({5, 6}));
+      EXPECT_EQ(table->column(1).size(), 2);
+      EXPECT_EQ(table->column(1).null_count(), 2);
+    }
+    if (!evidence::evidence_enabled()) {
+      EXPECT_TRUE(events.empty());
+      continue;
+    }
+    // Pending: the copy's dictionary payload is a counted loss.
+    EXPECT_GT(after.lost, before.lost);
+    ASSERT_GE(events.size(), 3u);
+    EXPECT_EQ(events[1].second, "gqe_evidence:op_inventory:r8.sort#f:2");
+    EXPECT_EQ(events[2].second, "gqe_evidence:op_outcome:r8.sort#f:0:merge:single_chunk");
+    EXPECT_TRUE(std::ranges::none_of(
+      events, [](auto const& event) { return event.second == "gqe_op:r8.sort#f:0:merge"; }));
+  }
+}
+
+// Codex mark-merge r4: a non-empty dictionary chunk between empty ones is rejected, as by the
+// base's `cudf::merge`. An empty gathered dictionary has no children (cuDF 26.10.02
+// gather.cuh:410), and `cudf::have_same_types` (type_checks.cpp:27-33) matches a childless
+// dictionary only with another empty one, so the input checks fail with "Mismatched column types"
+// before any copy, with and without `GQE_EVIDENCE` (ctest runs both).
+TEST_F(QepMergeSortTaskTest, DictionaryChunkBetweenEmptyChunksIsRejected)
+{
+  auto const i64        = cudf::data_type{cudf::type_id::INT64};
+  auto const dictionary = cudf::data_type{cudf::type_id::DICTIONARY32};
+  gqe::qep::merge_sort_task task{
+    {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, {i64, dictionary}};
+  for (int const kind : {0, 1}) {
+    SCOPED_TRACE(kind);
+    std::vector<gqe::qep::state_container> chunks;
+    chunks.push_back(make_dictionary_chunk(2));
+    chunks.push_back(make_dictionary_chunk(kind));
+    chunks.push_back(make_dictionary_chunk(2));
+    try {
+      std::ignore = finalize_with_events(task, chunks, ctx_ref, "r9.sort#f");
+      ADD_FAILURE() << "finalize did not throw";
+    } catch (cudf::logic_error const& error) {
+      EXPECT_NE(std::string_view{error.what()}.find("Mismatched column types"),
+                std::string_view::npos)
+        << error.what();
     }
   }
 }
