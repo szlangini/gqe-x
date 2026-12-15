@@ -73,6 +73,29 @@ std::optional<std::string> line_after(std::string const& output, std::string_vie
   return std::nullopt;
 }
 
+/** @brief The cells of gqe-cli's printed result table (header first), from the `|` lines. */
+std::vector<std::vector<std::string>> result_table(std::string const& output)
+{
+  std::vector<std::vector<std::string>> rows;
+  std::istringstream lines(output);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (!line.starts_with('|')) { continue; }
+    std::vector<std::string> cells;
+    std::istringstream parts(line.substr(1));
+    std::string cell;
+    while (std::getline(parts, cell, '|')) {
+      auto const first = cell.find_first_not_of(' ');
+      auto const last  = cell.find_last_not_of(' ');
+      cells.push_back(first == std::string::npos ? "" : cell.substr(first, last - first + 1));
+    }
+    rows.push_back(std::move(cells));
+  }
+  return rows;
+}
+
+using table = std::vector<std::vector<std::string>>;
+
 /** @brief One evidence log line of a query: `query=<id> backend=<b>` or `query_end=<id>:<status>:…`. */
 struct query_event {
   bool is_end;
@@ -215,6 +238,13 @@ TEST(QueryIdPairTest, RejectsWrongPairs)
   EXPECT_NE(pair_mismatch({events[0]}, a, qep_backend, "ok"), std::nullopt);
   // A swapped order.
   EXPECT_NE(pair_mismatch({events[1], events[0]}, a, qep_backend, "ok"), std::nullopt);
+
+  // The result table parser (arrow pretty-print, as gqe-cli prints it).
+  auto const printed =
+    "gqe_query_id_metadata: x\nResults (2 rows):\n+-------------+\n| r_name      |\n"
+    "+-------------+\n| AFRICA      |\n| MIDDLE EAST |\n+-------------+\n";
+  EXPECT_EQ(result_table(printed), (table{{"r_name"}, {"AFRICA"}, {"MIDDLE EAST"}}));
+  EXPECT_NE(result_table(printed), (table{{"r_name"}, {"MIDDLE EAST"}, {"AFRICA"}}));
 }
 
 class FlightSqlQueryIdTest : public ::testing::Test {
@@ -246,14 +276,20 @@ class FlightSqlQueryIdTest : public ::testing::Test {
 
   /**
    * @brief Run @p sql alone and check that the evidence after it is exactly one pair with the
-   * reply's id; return the id.
+   * reply's id; return the id. @p expected is the result table of a successful query (header
+   * first); empty for a query that must fail.
    */
-  std::string checked_query_id(std::string_view sql, bool succeeds)
+  std::string checked_query_id(std::string_view sql, table const& expected = {})
   {
     auto const offset        = drained_log_size();
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     std::optional<std::string> id;
+    bool const succeeds = !expected.empty();
     if (succeeds) {
+      // The query's own result: the exact rows, in order (header first).
+      EXPECT_NE(output.find(std::format("Results ({} rows):", expected.size() - 1)), std::string::npos)
+        << output;
+      EXPECT_EQ(result_table(output), expected) << output;
       EXPECT_EQ(exit_code, 0) << sql << " failed. Output:\n" << output;
       auto const metadata = line_after(output, "gqe_query_id_metadata: ");
       EXPECT_TRUE(metadata.has_value()) << "No app_metadata. Output:\n" << output;
@@ -285,8 +321,11 @@ class FlightSqlQueryIdTest : public ::testing::Test {
 
 TEST_F(FlightSqlQueryIdTest, ReplyCarriesTheUuidOfTheQueryMarks)
 {
-  auto const first  = checked_query_id("SELECT count(*) AS n FROM region", true);
-  auto const second = checked_query_id("SELECT r_name FROM region ORDER BY r_name", true);
+  // The fixture's region table (test/resource/gqex_tpch_sf0.01/region) has these 5 rows.
+  auto const first  = checked_query_id("SELECT count(*) AS n FROM region", {{"n"}, {"5"}});
+  auto const second = checked_query_id(
+    "SELECT r_name FROM region ORDER BY r_name",
+    {{"r_name"}, {"AFRICA"}, {"AMERICA"}, {"ASIA"}, {"EUROPE"}, {"MIDDLE EAST"}});
   ASSERT_FALSE(first.empty());
   ASSERT_FALSE(second.empty());
   EXPECT_NE(first, second);
@@ -298,8 +337,7 @@ TEST_F(FlightSqlQueryIdTest, ErrorTrailerCarriesTheUuidOfTheQueryMarks)
   // exists (as in QepFlightSqlTpchTest.RejectsTimestampCastOverflow).
   auto const id = checked_query_id(
     "SELECT max(CAST(CASE WHEN o_orderkey > 0 THEN DATE '2500-01-01' ELSE o_orderdate END "
-    "AS TIMESTAMP)) AS t FROM orders",
-    false);
+    "AS TIMESTAMP)) AS t FROM orders");
   EXPECT_FALSE(id.empty());
 }
 
