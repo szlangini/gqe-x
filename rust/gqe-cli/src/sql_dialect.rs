@@ -36,8 +36,8 @@
 //!
 //! A bare column `interval` (`SELECT interval FROM c`) is rejected: no corpus query needs it.
 //! Statements without a name `interval` (`AS interval` alone, `FROM interval`, `"interval"`) are
-//! as at 3f30fdb. `interval` is never an implicit alias (`SELECT k interval` is a DuckDB syntax
-//! error).
+//! as at 3f30fdb. An ASCII `interval` is never an implicit alias (`SELECT k interval` is a
+//! DuckDB syntax error); `SELECT k ınterval` (U+0131, no keyword to DuckDB) is one, as in DuckDB.
 
 use datafusion::sql::sqlparser::ast::{
     Expr, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, Statement, Visit, Visitor,
@@ -407,10 +407,14 @@ impl Dialect for GqeDialect {
         }
     }
 
-    /// `interval` is no implicit alias (`SELECT k interval` is a DuckDB syntax error, which the
-    /// Generic dialect accepts). Otherwise the Generic dialect's rule.
+    /// An ASCII `interval` (any case) is no implicit alias (`SELECT k interval` is a DuckDB syntax
+    /// error, which the Generic dialect accepts). A non-ASCII spelling such as `ınterval` (U+0131)
+    /// is no keyword to DuckDB, so it stays an implicit alias, as with `AS` (Codex F5a r4).
+    /// Otherwise the Generic dialect's rule.
     fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        if !explicit && *kw == Keyword::INTERVAL {
+        // sqlparser has consumed the alias word before asking.
+        let ascii = matches!(&parser.get_current_token().token, Token::Word(w) if w.value.is_ascii());
+        if !explicit && *kw == Keyword::INTERVAL && ascii {
             return false;
         }
         GenericDialect.is_select_item_alias(explicit, kw, parser)

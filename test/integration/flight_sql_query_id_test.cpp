@@ -223,6 +223,8 @@ TEST(QueryIdPairTest, RejectsWrongPairs)
     a,
     a);
   auto const events = query_events(log);
+  // The cases below index events[0] and events[1] (Codex E1 r3).
+  ASSERT_EQ(events.size(), 2u);
   EXPECT_EQ(pair_mismatch(events, a, qep_backend, "ok"), std::nullopt);
   // Another request's id (swapped or stale), another backend or status.
   EXPECT_NE(pair_mismatch(events, b, qep_backend, "ok"), std::nullopt);

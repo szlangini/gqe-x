@@ -215,8 +215,19 @@ reject("SELECT interval true FROM c", NAME)
 reject("SELECT INTERVAL k HOUR FROM c", NAME)
 reject("SELECT interval N'1 day' FROM c", NAME)
 reject("SELECT interval X'01' FROM c", NAME)
-# `interval` as an implicit alias: a DuckDB syntax error.
-reject("SELECT k interval FROM c", "sql parser error: Expected: end of statement, found: interval")
+# `interval` as an implicit alias: a DuckDB syntax error in ASCII, in any case.
+IMPLICIT = "sql parser error: Expected: end of statement, found: "
+reject("SELECT k interval FROM c", IMPLICIT + "interval")
+reject("SELECT k INTERVAL FROM d ORDER BY k", IMPLICIT + "INTERVAL")
+reject("SELECT k Interval FROM d ORDER BY k", IMPLICIT + "Interval")
+# A non-ASCII spelling is no keyword to DuckDB: an implicit alias as with AS, outside
+# interval-name statements (Codex F5a r4). A name \u0131nterval elsewhere stays rejected (above).
+ok("SELECT k \u0131nterval FROM d ORDER BY k")
+ok("SELECT k AS \u0131nterval FROM d ORDER BY k")
+ok("SELECT k \u0131nterval, s \u0131NTERVAL2 FROM d ORDER BY k")
+# Quoted and other implicit aliases, outside interval-name statements: as at 3f30fdb.
+ok('SELECT k "interval" FROM d ORDER BY k')
+ok('SELECT k "INTERVAL", s x FROM d ORDER BY k')
 # --- INTERVAL literals: parsed as before (DuckDB: before a string, an integer or `(`).
 ok("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL '1 day' = DATE '2016-01-02' ORDER BY k")
 ok("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL 1 DAY = DATE '2016-01-02' ORDER BY k")
@@ -229,6 +240,19 @@ reject("SELECT interval (k) DAY FROM c", "GQE does not support the interval INTE
 # --- Class B, pre-existing (KNOWN-GQE-LIMITS): GQE's result is DuckDB's for the second query.
 # B-11: DuckDB sorts NULLs last for DESC too, DataFusion first.
 diverge("SELECT k FROM c ORDER BY n DESC, k", "SELECT k FROM c ORDER BY n DESC NULLS FIRST, k")
+# B-11 through the alias interval with NULL keys (Codex F5a r4), with explicit NULLS controls
+# (ok cases, which agree).
+diverge("SELECT s AS interval, k FROM d ORDER BY interval DESC, k LIMIT 1",
+        "SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k LIMIT 1")
+diverge("SELECT s AS interval, k FROM d ORDER BY interval DESC, k",
+        "SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k")
+diverge("SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC",
+        "SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC NULLS FIRST")
+ok("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k LIMIT 1")
+ok("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS LAST, k LIMIT 1")
+ok("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS LAST, k")
+ok("SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC NULLS LAST")
+ok("SELECT s AS interval, k FROM d ORDER BY interval ASC, k")
 # B-13: `s ISNULL` / `s NOTNULL` are aliases in the Generic dialect, postfix predicates in DuckDB
 # (Codex r3; also with the alias interval).
 diverge("SELECT k AS n, s ISNULL FROM d ORDER BY n LIMIT 1",
