@@ -85,16 +85,28 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
   conjuncts.push_back(condition);
 }
 
+/**
+ * @brief Clone the conjunction of `conjuncts[begin, end)` (nonempty) as a balanced AND tree, so
+ * that n conjuncts nest ceil(log2(n)) AND levels deep; a left-deep chain of hundreds of conjuncts
+ * would exceed the plan serialization's nesting limit (Codex F8a r4). Two or three conjuncts keep
+ * the left-deep shape.
+ */
+[[nodiscard]] std::shared_ptr<expression> make_balanced_conjunction(
+  std::vector<expression const*> const& conjuncts, std::size_t begin, std::size_t end)
+{
+  assert(begin < end && end <= conjuncts.size());
+  if (end - begin == 1) { return conjuncts[begin]->clone(); }
+  auto const middle = begin + (end - begin + 1) / 2;
+  return std::make_shared<logical_and_expression>(
+    make_balanced_conjunction(conjuncts, begin, middle),
+    make_balanced_conjunction(conjuncts, middle, end));
+}
+
 /** @brief Clone the conjunction of `conjuncts` (which must be nonempty). */
 [[nodiscard]] std::unique_ptr<expression> make_conjunction(
   std::vector<expression const*> const& conjuncts)
 {
-  assert(!conjuncts.empty());
-  std::shared_ptr<expression> result = conjuncts.front()->clone();
-  for (std::size_t i = 1; i < conjuncts.size(); ++i) {
-    result = std::make_shared<logical_and_expression>(std::move(result), conjuncts[i]->clone());
-  }
-  return result->clone();
+  return make_balanced_conjunction(conjuncts, 0, conjuncts.size())->clone();
 }
 
 /**
@@ -171,6 +183,7 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
 struct inner_join_condition_split {
   std::unique_ptr<expression> join_condition;    ///< Equality keys plus AST-supported conjuncts.
   std::unique_ptr<expression> filter_condition;  ///< Conjuncts the join AST cannot evaluate.
+  cudf::size_type joined_width;                  ///< Columns of both inputs, which the join emits.
 };
 
 /**
@@ -196,18 +209,24 @@ struct inner_join_condition_split {
  * these joins as on 12ccf29; a split would drop such keys and multiply the join output (Codex F8a
  * r1).
  *
+ * The inputs' schema is read only once the conjuncts show that a split may be needed (some
+ * conjunct the join AST cannot evaluate), and from the physical inputs: their
+ * `output_data_types` check projection indices against their inputs (physical/filter.cpp,
+ * physical/join.cpp) and read only the first input of a UNION ALL (physical/set.cpp), as QEP
+ * lowering does for every join. The logical `data_types` indexes projections unchecked and visits
+ * both inputs of every UNION ALL, 2^i leaves for a shared chain of i unions (Codex F8a r4).
+ *
  * @return The split, or `std::nullopt` if the join keeps its condition unchanged.
  */
 [[nodiscard]] std::optional<inner_join_condition_split> split_unsupported_inner_residual(
   logical::join_relation const& node,
-  std::vector<logical::relation*> const& children_logical,
+  std::vector<std::shared_ptr<physical::relation>> const& children_physical,
   optimization_parameters const* params)
 {
   if (params == nullptr || params->execution_backend != execution_backend_type::qep_task_graph) {
     return std::nullopt;
   }
-  auto const* condition       = node.condition();
-  auto const left_num_columns = static_cast<cudf::size_type>(children_logical[0]->num_columns());
+  auto const* condition = node.condition();
   // A join with an empty projection is count-only; QEP lowers no filter with an empty projection
   // (its project task needs a column), so such a join keeps its condition and fails loudly in QEP
   // lowering as before.
@@ -215,13 +234,15 @@ struct inner_join_condition_split {
       contains_subquery(condition) || node.projection_indices().empty()) {
     return std::nullopt;
   }
-  auto const analysis = optimizer::utility::analyze_join_condition(condition, left_num_columns);
-  if (!analysis.has_value() || analysis->keys.left.empty() || analysis->residual == nullptr ||
-      gqe::detail::is_join_predicate_supported(*analysis->residual)) {
-    return std::nullopt;
-  }
   std::vector<expression const*> conjuncts;
   collect_conjuncts(condition, conjuncts);
+  // The residual is a conjunction of some of these conjuncts, so if the join AST supports every
+  // conjunct it supports the residual and the join keeps its condition; no schema is read.
+  if (std::ranges::all_of(conjuncts, [](auto const* conjunct) {
+        return gqe::detail::is_join_predicate_supported(*conjunct);
+      })) {
+    return std::nullopt;
+  }
   std::vector<expression const*> join_conjuncts;
   std::vector<expression const*> filter_conjuncts;
   for (auto const* conjunct : conjuncts) {
@@ -230,12 +251,22 @@ struct inner_join_condition_split {
     (in_join ? join_conjuncts : filter_conjuncts).push_back(conjunct);
   }
   if (join_conjuncts.empty() || filter_conjuncts.empty()) { return std::nullopt; }
+  assert(children_physical.size() == 2);
+  auto column_types      = children_physical[0]->output_data_types();
+  auto const right_types = children_physical[1]->output_data_types();
+  // An input without output types (a user-defined relation) gives no width to split against;
+  // such a join keeps its condition as on the base.
+  if (column_types.empty() || right_types.empty()) { return std::nullopt; }
+  auto const left_num_columns = static_cast<cudf::size_type>(column_types.size());
+  auto const analysis = optimizer::utility::analyze_join_condition(condition, left_num_columns);
+  if (!analysis.has_value() || analysis->keys.left.empty() || analysis->residual == nullptr ||
+      gqe::detail::is_join_predicate_supported(*analysis->residual)) {
+    return std::nullopt;
+  }
   auto join_condition = make_conjunction(join_conjuncts);
   auto const kept =
     optimizer::utility::analyze_join_condition(join_condition.get(), left_num_columns);
   if (!kept.has_value() || kept->keys.left.empty()) { return std::nullopt; }
-  auto column_types      = children_logical[0]->data_types();
-  auto const right_types = children_logical[1]->data_types();
   column_types.insert(column_types.end(), right_types.begin(), right_types.end());
   auto const joined_width = static_cast<cudf::size_type>(column_types.size());
   // The split join emits all columns and the filter applies the original projection, which QEP's
@@ -254,7 +285,8 @@ struct inner_join_condition_split {
               "contains a cast to an integer type narrower than BIGINT: the join computes the cast "
               "in BIGINT, the filter would wrap it",
               std::invalid_argument);
-  return inner_join_condition_split{std::move(join_condition), make_conjunction(filter_conjuncts)};
+  return inner_join_condition_split{
+    std::move(join_condition), make_conjunction(filter_conjuncts), joined_width};
 }
 
 }  // namespace
@@ -321,9 +353,8 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
    * - mark-join is in use, OR
    * - the user opt-in is set AND the join condition is equality-only.
    */
-  auto const left_num_columns = static_cast<cudf::size_type>(children_logical[0]->num_columns());
-  auto split                  = split_unsupported_inner_residual(node, children_logical, _params);
-  auto const* join_condition  = split ? split->join_condition.get() : node.condition();
+  auto split                 = split_unsupported_inner_residual(node, children_physical, _params);
+  auto const* join_condition = split ? split->join_condition.get() : node.condition();
 
   bool const is_equality_only = is_equality_only_condition(join_condition);
   bool const use_hash_map_cache =
@@ -353,8 +384,7 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
   // coordinates and applies the original projection.
   std::vector<cudf::size_type> join_projection = node.projection_indices();
   if (split) {
-    join_projection.resize(
-      static_cast<std::size_t>(left_num_columns + children_logical[1]->num_columns()));
+    join_projection.resize(static_cast<std::size_t>(split->joined_width));
     std::iota(join_projection.begin(), join_projection.end(), cudf::size_type{0});
   }
   auto join =
