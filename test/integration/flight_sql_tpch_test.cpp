@@ -1042,7 +1042,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesKeylessJoins)
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesKeylessExistsJoins)
 {
-  constexpr std::array<exact_case, 6> cases{{
+  constexpr std::array<exact_case, 13> cases{{
     // exists_nonempty
     {"SELECT c_nationkey AS k, count(c_custkey) AS c, max(c_custkey) AS m FROM customer WHERE "
      "EXISTS (SELECT 1 FROM region WHERE r_regionkey = 2) AND c_nationkey < 4 GROUP BY "
@@ -1113,6 +1113,85 @@ TEST_F(QepFlightSqlTpchTest, ExecutesKeylessExistsJoins)
      "| 4  | 4  | MACHINERY  |\n"
      "| 5  | 3  | HOUSEHOLD  |\n"
      "+----+----+------------+\n"},
+    // exists_left_smaller: 14994 matching right rows; the left input (nation) is smaller than the
+    // right (orders), so the join broadcasts the left side and uses the mark join.
+    {"SELECT n_nationkey AS k, n_name FROM nation WHERE EXISTS (SELECT 1 FROM orders WHERE "
+     "o_totalprice > 1000) AND n_regionkey = 3 ORDER BY k",
+     "Results (5 rows):\n"
+     "+----+----------------+\n"
+     "| k  | n_name         |\n"
+     "+----+----------------+\n"
+     "| 6  | FRANCE         |\n"
+     "| 7  | GERMANY        |\n"
+     "| 19 | ROMANIA        |\n"
+     "| 22 | RUSSIA         |\n"
+     "| 23 | UNITED KINGDOM |\n"
+     "+----+----------------+\n"},
+    // not_exists_left_smaller_nonempty (mark join)
+    {"SELECT count(n_nationkey) AS c, max(n_name) AS m FROM nation WHERE NOT EXISTS (SELECT 1 "
+     "FROM orders WHERE o_totalprice > 1000)",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| c | m |\n"
+     "+---+---+\n"
+     "| 0 |   |\n"
+     "+---+---+\n"},
+    // not_exists_left_smaller_empty (mark join, empty right side)
+    {"SELECT n_regionkey AS r, count(n_nationkey) AS c, min(n_name) AS m FROM nation WHERE NOT "
+     "EXISTS (SELECT 1 FROM orders WHERE o_totalprice < 0) GROUP BY n_regionkey ORDER BY r",
+     "Results (5 rows):\n"
+     "+---+---+-----------+\n"
+     "| r | c | m         |\n"
+     "+---+---+-----------+\n"
+     "| 0 | 5 | ALGERIA   |\n"
+     "| 1 | 5 | ARGENTINA |\n"
+     "| 2 | 5 | CHINA     |\n"
+     "| 3 | 5 | FRANCE    |\n"
+     "| 4 | 5 | EGYPT     |\n"
+     "+---+---+-----------+\n"},
+    // exists_left_smaller_empty (mark join, empty right side)
+    {"SELECT count(n_nationkey) AS c, max(n_name) AS m FROM nation WHERE EXISTS (SELECT 1 FROM "
+     "orders WHERE o_totalprice < 0)",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| c | m |\n"
+     "+---+---+\n"
+     "| 0 |   |\n"
+     "+---+---+\n"},
+    // exists_several_right_rows: 5 matching right rows, broadcast right
+    {"SELECT c_nationkey AS k, count(c_custkey) AS c, sum(c_custkey) AS s FROM customer WHERE "
+     "EXISTS (SELECT 1 FROM nation WHERE n_regionkey = 1) AND c_nationkey < 3 GROUP BY "
+     "c_nationkey ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+----+-------+\n"
+     "| k | c  | s     |\n"
+     "+---+----+-------+\n"
+     "| 0 | 61 | 47169 |\n"
+     "| 1 | 59 | 39392 |\n"
+     "| 2 | 68 | 45234 |\n"
+     "+---+----+-------+\n"},
+    // not_exists_several_right_rows
+    {"SELECT count(c_custkey) AS c, max(c_name) AS m FROM customer WHERE NOT EXISTS (SELECT 1 "
+     "FROM nation WHERE n_regionkey = 1)",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| c | m |\n"
+     "+---+---+\n"
+     "| 0 |   |\n"
+     "+---+---+\n"},
+    // exists_strings_left_smaller: 337 matching right rows (mark join)
+    {"SELECT r_regionkey AS k, r_name FROM region WHERE EXISTS (SELECT c_name FROM customer "
+     "WHERE c_mktsegment = 'BUILDING') ORDER BY k",
+     "Results (5 rows):\n"
+     "+---+-------------+\n"
+     "| k | r_name      |\n"
+     "+---+-------------+\n"
+     "| 0 | AFRICA      |\n"
+     "| 1 | AMERICA     |\n"
+     "| 2 | ASIA        |\n"
+     "| 3 | EUROPE      |\n"
+     "| 4 | MIDDLE EAST |\n"
+     "+---+-------------+\n"},
   }};
   expect_exact_results(cases);
 }

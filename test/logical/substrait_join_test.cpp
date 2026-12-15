@@ -29,6 +29,10 @@
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/project.hpp>
 #include <gqe/logical/read.hpp>
+#include <gqe/optimizer/physical_transformation.hpp>
+#include <gqe/optimizer/statistics.hpp>
+#include <gqe/physical/join.hpp>
+#include <gqe/physical/project.hpp>
 #include <gqe/storage/compression.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/utility/tpch.hpp>
@@ -36,7 +40,9 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -160,6 +166,25 @@ void expect_constant_key_join(gqe::logical::relation const* relation,
   EXPECT_EQ(join->data_types(), expected_types);
 }
 
+/**
+ * @brief A keyless JoinRel of type `type` with `region` (`r_regionkey, r_name`) on the left and
+ * `nation` (`n_name`) on the right, as for `FROM region WHERE [NOT] EXISTS (... FROM nation)`.
+ */
+std::string region_nation_join_plan(std::string const& type)
+{
+  std::string const region_read = R"({"read": {"baseSchema": {
+        "names": ["r_regionkey", "r_name", "r_comment"],
+        "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"string": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"string": {"nullability": "NULLABILITY_NULLABLE"}}]}},
+      "namedTable": {"names": ["region"]},
+      "projection": {"select": {"structItems": [{}, {"field": 1}]}}}})";
+  return R"({"relations": [{"root": {"input": {"join": {"left": )" + region_read +
+         R"(, "right": )" + right_read + R"(, "type": ")" + type +
+         R"("}}, "names": ["k", "name"]}}]})";
+}
+
 }  // namespace
 
 class SubstraitJoinTest : public gqe::test::BaseFixture {
@@ -267,4 +292,59 @@ TEST_F(SubstraitJoinTest, JoinWithAnExpressionIsUnchanged)
   for (auto* child : join->children_unsafe()) {
     EXPECT_NE(dynamic_cast<gqe::logical::read_relation const*>(child), nullptr);
   }
+}
+
+namespace {
+
+/**
+ * @brief Plan the keyless semi and anti joins of `region_nation_join_plan` with `region_rows` and
+ * `nation_rows` as table statistics, and check the broadcast side and the mark join.
+ */
+void expect_keyless_semi_anti_policy(gqe::catalog& catalog,
+                                     gqe::optimization_parameters const& opms,
+                                     int region_rows,
+                                     int nation_rows,
+                                     bool is_broadcast_left)
+{
+  catalog.statistics("region")->add_rows(region_rows);
+  catalog.statistics("nation")->add_rows(nation_rows);
+  auto params               = opms;
+  params.join_use_mark_join = true;
+  for (auto const& [type, join_type] :
+       {std::pair{"JOIN_TYPE_LEFT_SEMI", gqe::join_type_type::left_semi},
+        std::pair{"JOIN_TYPE_LEFT_ANTI", gqe::join_type_type::left_anti}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const parsed = parser.from_json(region_nation_join_plan(type));
+    ASSERT_EQ(parsed.size(), 1u);
+    gqe::physical_plan_builder builder(&catalog, &params);
+    auto const physical = builder.build(parsed[0].relation.get());
+    auto const join =
+      std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(physical);
+    ASSERT_NE(join, nullptr) << type;
+    EXPECT_EQ(join->join_type(), join_type);
+    EXPECT_EQ(join->policy(),
+              is_broadcast_left ? gqe::physical::broadcast_policy::left
+                                : gqe::physical::broadcast_policy::right)
+      << type;
+    EXPECT_EQ(join->use_mark_join(), is_broadcast_left) << type;
+    for (auto const* child : join->children_unsafe()) {
+      EXPECT_NE(dynamic_cast<gqe::physical::project_relation const*>(child), nullptr)
+        << type << ": each input carries the constant key";
+    }
+  }
+}
+
+}  // namespace
+
+// The constant-key EXISTS join reaches the mark join: with the left input smaller than the right,
+// plan_join broadcasts the left side and selects the mark join for semi and anti joins.
+TEST_F(SubstraitJoinTest, KeylessSemiAndAntiJoinsUseTheMarkJoinWhenTheLeftIsSmaller)
+{
+  expect_keyless_semi_anti_policy(catalog, opms, 5, 25, /*is_broadcast_left=*/true);
+}
+
+// With the sizes swapped they broadcast the right side, without the mark join.
+TEST_F(SubstraitJoinTest, KeylessSemiAndAntiJoinsBroadcastTheRightWhenItIsSmaller)
+{
+  expect_keyless_semi_anti_policy(catalog, opms, 25, 5, /*is_broadcast_left=*/false);
 }
