@@ -70,7 +70,9 @@ const FLOAT64_EXACT_DIGITS: i16 = 15;
 
 /// Parses `sql` (all statements) as `SessionContext::sql` of a session with `options` would: in
 /// its SQL dialect (`datafusion.sql_parser.dialect`, Generic by default) and with its recursion
-/// limit. A text that does not parse is an error.
+/// limit. A text that does not parse is an error, and so is a text with a carriage return that
+/// ends no CRLF line, a number that runs into a word or contains underscores, or text after the
+/// statements (such as a stray END).
 ///
 /// Every SQL check of this module runs on the parsed statements, so a client must plan exactly
 /// those statements ([`plan_statement`]), never their text again: a planner that parses the text
@@ -80,16 +82,46 @@ pub fn parse_sql(
     sql: &str,
 ) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
     use datafusion::sql::sqlparser::dialect::dialect_from_str;
-    use datafusion::sql::sqlparser::parser::Parser;
+    use datafusion::sql::sqlparser::parser::{Parser, ParserError};
+    use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
     let name = options.sql_parser.dialect;
     let dialect = dialect_from_str(name).ok_or_else(|| {
         datafusion::common::plan_datafusion_err!("GQE cannot parse SQL in the dialect {name}")
     })?;
-    Parser::new(dialect.as_ref())
+    // A bare CR ends a `--` comment for some readers (DuckDB) but not for the tokenizer, which
+    // would swallow the rest of the line into the comment.
+    let bytes = sql.as_bytes();
+    if (0..bytes.len()).any(|i| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
+        return plan_err!("GQE does not parse SQL with a carriage return that ends no CRLF line");
+    }
+    let cannot_parse =
+        |e: ParserError| datafusion::common::plan_datafusion_err!("GQE cannot parse the SQL text: {e}");
+    let tokens = Tokenizer::new(dialect.as_ref(), sql)
+        .tokenize_with_location()
+        .map_err(|e| cannot_parse(e.into()))?;
+    // A number glued to a word is not one literal: `10_000` reads as `10 AS _000`.
+    for pair in tokens.windows(2) {
+        if let [TokenWithSpan { token: Token::Number(number, _), .. }, TokenWithSpan { token: next, .. }] =
+            pair
+        {
+            if number.contains('_') || matches!(next, Token::Word(_)) {
+                return plan_err!(
+                    "GQE does not support the numeric literal {number}{next}: a number must not \
+                     run into a word or contain underscores"
+                );
+            }
+        }
+    }
+    let mut parser = Parser::new(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit)
-        .try_with_sql(sql)
-        .and_then(|mut parser| parser.parse_statements())
-        .map_err(|e| datafusion::common::plan_datafusion_err!("GQE cannot parse the SQL text: {e}"))
+        .with_tokens_with_locations(tokens);
+    let statements = parser.parse_statements().map_err(cannot_parse)?;
+    // `parse_statements` stops at a stray END; the whole text must be statements.
+    let rest = parser.peek_token();
+    if rest.token != Token::EOF {
+        return plan_err!("GQE cannot parse the SQL text: unexpected {rest} after the statements");
+    }
+    Ok(statements)
 }
 
 /// Checks `statement` ([`check_statement_literals`]) and plans that same AST with `ctx`, as

@@ -1478,6 +1478,43 @@ mod tests {
         });
     }
 
+    /// r12: texts whose tokens the parser would read differently from DuckDB, or not entirely.
+    #[test]
+    fn ambiguous_sql_texts_are_rejected() {
+        use crate::validate::{check_sql_literals, parse_sql, plan_sql};
+        let options = datafusion::common::config::ConfigOptions::default();
+        for (sql, message) in [
+            // A bare CR: the tokenizer continues the `--` comment through the next line.
+            ("SELECT 1 -- c\rFROM t WHERE x = 2", "carriage return"),
+            // parse_statements stops at a stray END and ignores the rest.
+            ("SELECT max(x) FROM t WHERE x = 2020 END; SELECT 1", "unexpected END"),
+            // `10_000` reads as `10 AS _000`.
+            ("SELECT 10_000", "numeric literal 10_000"),
+            ("SELECT count(*) FROM t WHERE x < 1_0", "numeric literal 1_0"),
+            ("SELECT 2abc", "numeric literal 2abc"),
+        ] {
+            let error = parse_sql(&options, sql).unwrap_err().to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+            assert!(check_sql_literals(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT 1 -- c\r\nFROM t WHERE x = 2",
+            "SELECT 10 AS _000, 1e10, 1.5, x10 FROM t",
+            "SELECT '10_000', \"a_1\" FROM t",
+            "SELECT CASE WHEN x = 1 THEN 2 END FROM t; SELECT 1",
+        ] {
+            assert!(parse_sql(&options, sql).is_ok(), "{sql}");
+        }
+        // The producer's path (plan_sql) and the clients' (parse_sql) share the checks.
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            assert!(gqe.sql("SELECT 10_000").await.is_ok());
+            let error = plan_sql(&gqe, "SELECT 10_000").await.unwrap_err().to_string();
+            assert!(error.contains("numeric literal 10_000"), "{error}");
+        });
+    }
+
     /// r9 A2: DataFusion's default session has no time zone, so it plans a zoned cast as the naive
     /// one. DuckDB 1.5.6 returns `TIMESTAMP WITH TIME ZONE`, an hour apart from the naive value
     /// for July 2020 in Europe/London.
