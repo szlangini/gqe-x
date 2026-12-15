@@ -19,10 +19,11 @@
 #include "../utility.hpp"
 
 #include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/cast.hpp>
+#include <gqe/expression/utility.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/physical/filter.hpp>
-#include <gqe/expression/cast.hpp>
 #include <gqe/physical/join.hpp>
 #include <gqe/utility/error.hpp>
 
@@ -101,7 +102,8 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
  * input's value: the join AST computes every integer cast in INT64 without wrapping, the regular
  * evaluator in the target type, which wraps (and TRY_CAST does not return NULL, KNOWN-GQE-LIMITS
  * B-27). Casts from the same type or from a smaller integer type of a compatible sign are exact.
- * A type that cannot be determined counts as narrowing.
+ * A type that cannot be determined counts as narrowing. The caller validates every column reference
+ * in `value` against `column_types` first.
  */
 [[nodiscard]] bool has_narrowing_integer_cast(expression const& value,
                                               std::vector<cudf::data_type> const& column_types)
@@ -201,6 +203,10 @@ struct inner_join_condition_split {
   auto column_types      = children_logical[0]->data_types();
   auto const right_types = children_logical[1]->data_types();
   column_types.insert(column_types.end(), right_types.begin(), right_types.end());
+  // Column references read their type by unchecked index, so every moved reference is validated
+  // against the joined width before any type is inferred (Codex F8a r2); std::out_of_range if not.
+  gqe::validate_column_references(gqe::collect_column_references(filter_conjuncts),
+                                  static_cast<cudf::size_type>(column_types.size()));
   GQE_EXPECTS(std::ranges::none_of(filter_conjuncts,
                                    [&](auto const* conjunct) {
                                      return has_narrowing_integer_cast(*conjunct, column_types);
