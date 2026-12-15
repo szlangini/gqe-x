@@ -558,7 +558,8 @@ class TaskManagerServiceDeepPlanTest : public ::testing::Test {
 
   void TearDown() override
   {
-    server->Shutdown();
+    // SetUp asserts that the server started; a failed start must not crash here as well.
+    if (server != nullptr) { server->Shutdown(); }
     owner.stop();
   }
 
