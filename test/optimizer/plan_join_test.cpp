@@ -20,6 +20,8 @@
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/if_then_else.hpp>
+#include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/read.hpp>
@@ -41,8 +43,10 @@
 
 #include <cudf/types.hpp>
 
+#include <cstdint>
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -605,8 +609,9 @@ TEST_F(PlanJoinStringKeyTest, CountOnlyJoinsAreNotSplit)
 /**
  * Codex F8a r1: legacy_task_graph evaluates computed equality operands as join keys, so its plan
  * stays as on 12ccf29: `a.n = b.n AND SUBSTR(a.k) = SUBSTR(b.k) AND a.n <= b.n` keeps the substring
- * equality in the join (for 70,000 rows with one `n` and unique substrings, dropping it would grow
- * the join from 70,000 to 2,450,035,000 rows). QEP splits it into a filter after the join.
+ * equality in the join. For 70,000 rows per side with one `n` and unique substrings the inequality
+ * is redundant, so dropping the substring key would grow the join from 70,000 rows to 70,000^2 =
+ * 4,900,000,000 pairs (Codex F8a r2). QEP splits it into a filter after the join.
  */
 TEST_F(PlanJoinStringKeyTest, LegacyJoinsKeepComputedKeys)
 {
@@ -678,4 +683,105 @@ TEST_F(PlanJoinStringKeyTest, MixedCastConjunctsAreRefusedAfterTheJoin)
                            gqe::execution_backend_type::legacy_task_graph);
   ASSERT_NE(std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(legacy), nullptr)
     << legacy->to_string();
+}
+
+/**
+ * Codex F8a r2: the narrowing-cast guard infers the input type of a moved cast, and a column
+ * reference reads its type by unchecked index. A moved conjunct referencing a column outside the
+ * joined width (here 9 of 4) is rejected with std::out_of_range before any type is inferred, also
+ * beneath an OR and a CASE.
+ */
+TEST_F(PlanJoinStringKeyTest, MovedCastsWithInvalidColumnReferencesAreRejected)
+{
+  auto const bad_cast = [] {
+    return std::make_shared<gqe::cast_expression>(
+      std::make_shared<gqe::column_reference_expression>(9), cudf::data_type{cudf::type_id::INT32});
+  };
+  auto const moved = [&](bool in_case) -> std::shared_ptr<gqe::expression> {
+    std::shared_ptr<gqe::expression> value = bad_cast();
+    if (in_case) {
+      value = std::make_shared<gqe::if_then_else_expression>(
+        cast_greater(1, 3, cudf::type_id::FLOAT32), value, bad_cast());
+    }
+    return std::make_shared<gqe::logical_or_expression>(
+      std::make_shared<gqe::less_equal_expression>(
+        value,
+        std::make_shared<gqe::cast_expression>(
+          std::make_shared<gqe::column_reference_expression>(3),
+          cudf::data_type{cudf::type_id::INT32})),
+      cast_greater(1, 3, cudf::type_id::FLOAT32));
+  };
+  for (bool const in_case : {false, true}) {
+    auto condition = std::make_unique<gqe::logical_and_expression>(
+      std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+      moved(in_case));
+    try {
+      std::ignore = plan(std::move(condition), gqe::join_type_type::inner, {0, 2});
+      ADD_FAILURE() << "a moved conjunct with an invalid column reference was planned, in_case="
+                    << in_case;
+    } catch (std::out_of_range const& error) {
+      EXPECT_NE(std::string_view{error.what()}.find("logical column index 9 is out of range for "
+                                                    "4 columns"),
+                std::string_view::npos)
+        << error.what();
+    }
+  }
+}
+
+/**
+ * Codex F8a r2: casts that cannot change their input (to the same type, or from a narrower integer
+ * of a compatible sign) are not narrowing, so a moved conjunct holding them is still split after
+ * the join, also beneath a nested OR and a CASE. A CASE branch with a narrowing cast is refused.
+ */
+TEST_F(PlanJoinStringKeyTest, ExactIntegerCastsAreMovedAfterTheJoin)
+{
+  auto const to = [](std::shared_ptr<gqe::expression> value, cudf::type_id type) {
+    return std::make_shared<gqe::cast_expression>(std::move(value), cudf::data_type{type});
+  };
+  auto const condition = [&](std::shared_ptr<gqe::expression> exact) {
+    return std::make_unique<gqe::logical_and_expression>(
+      std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+      std::make_shared<gqe::logical_or_expression>(
+        std::make_shared<gqe::logical_or_expression>(
+          std::make_shared<gqe::less_equal_expression>(
+            exact, to(std::make_shared<gqe::literal_expression<int32_t>>(7), cudf::type_id::INT32)),
+          cast_greater(1, 3, cudf::type_id::FLOAT32)),
+        cast_greater(3, 1, cudf::type_id::FLOAT32)));
+  };
+  auto const int16_value = [] { return std::make_shared<gqe::literal_expression<int16_t>>(5); };
+  auto const uint8_value = [] { return std::make_shared<gqe::literal_expression<uint8_t>>(5); };
+  std::vector<std::shared_ptr<gqe::expression>> const exact{
+    // identity cast
+    to(std::make_shared<gqe::literal_expression<int32_t>>(5), cudf::type_id::INT32),
+    // signed widening
+    to(int16_value(), cudf::type_id::INT32),
+    // unsigned to wider signed
+    to(uint8_value(), cudf::type_id::INT16),
+    // CASE with exact casts in both branches
+    std::make_shared<gqe::if_then_else_expression>(
+      cast_greater(1, 3, cudf::type_id::FLOAT32),
+      to(int16_value(), cudf::type_id::INT32),
+      to(std::make_shared<gqe::literal_expression<int32_t>>(5), cudf::type_id::INT32)),
+  };
+  for (auto const& value : exact) {
+    auto const planned = plan(condition(value), gqe::join_type_type::inner, {0, 2});
+    auto const filter  = std::dynamic_pointer_cast<gqe::physical::filter_relation>(planned);
+    ASSERT_NE(filter, nullptr) << value->to_string() << "\n" << planned->to_string();
+    EXPECT_NE(filter->condition_unsafe()->to_string().find("substr"), std::string::npos)
+      << filter->condition_unsafe()->to_string();
+  }
+  auto const narrowing = std::make_shared<gqe::if_then_else_expression>(
+    cast_greater(1, 3, cudf::type_id::FLOAT32),
+    to(int16_value(), cudf::type_id::INT32),
+    to(std::make_shared<gqe::column_reference_expression>(1), cudf::type_id::INT32));
+  try {
+    std::ignore = plan(condition(narrowing), gqe::join_type_type::inner, {0, 2});
+    ADD_FAILURE() << "a CASE branch with a narrowing cast was moved after the join";
+  } catch (std::invalid_argument const& error) {
+    EXPECT_NE(
+      std::string_view{error.what()}.find("contains a cast to an integer type narrower than "
+                                          "BIGINT"),
+      std::string_view::npos)
+      << error.what();
+  }
 }
