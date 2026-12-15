@@ -2551,18 +2551,53 @@ TEST(PhysicalQepTransformationTest, TopKSharedByTwoUnionsIsGatheredOnce)
   EXPECT_NO_THROW(std::ignore = lower_and_normalize(&outer, &provider));
 }
 
+/**
+ * @brief A read relation that counts its type lookups and fails fast past `limit`.
+ *
+ * Every recursive `output_data_types` evaluation of a plan above it ends here, so the count
+ * bounds the schema work, and an exponential traversal throws instead of hanging the test.
+ */
+class counting_read_relation final : public physical::read_relation {
+ public:
+  explicit counting_read_relation(std::size_t limit)
+    : physical::read_relation({}, {"col_0"}, "t", nullptr, {int64_type()}), _limit(limit)
+  {
+  }
+
+  [[nodiscard]] std::vector<cudf::data_type> output_data_types() const override
+  {
+    if (++_lookups > _limit) {
+      throw std::runtime_error("counting_read_relation: type lookups exceed the linear bound");
+    }
+    return physical::read_relation::output_data_types();
+  }
+
+  [[nodiscard]] std::size_t lookups() const noexcept { return _lookups; }
+
+ private:
+  std::size_t _limit;
+  mutable std::size_t _lookups = 0;
+};
+
 TEST(PhysicalQepTransformationTest, SharedNestedUnionAllStaysOneTaskPerLevel)
 {
-  // U0 = read, Ui = UNION ALL(Ui-1, Ui-1). Expanding shared unions would give 2^40 inputs.
+  // U0 = read, Ui = UNION ALL(Ui-1, Ui-1), under a FETCH whose lowering looks up the union's
+  // types. Expanding shared unions, or deriving types along every path, would take 2^40 steps;
+  // the counting leaf throws past a linear bound (two passes) instead.
   constexpr std::size_t depth = 40;
+  constexpr std::size_t bound = 10 * depth;
   auto const provider         = make_provider_with_parquet_table("t");
-  std::vector<std::shared_ptr<physical::relation>> levels{make_read("t", 1, nullptr)};
+  auto leaf                   = std::make_shared<counting_read_relation>(2 * bound);
+  std::vector<std::shared_ptr<physical::relation>> levels{leaf};
   for (std::size_t level = 1; level <= depth; ++level) {
     levels.push_back(std::make_shared<physical::union_all_relation>(levels.back(), levels.back()));
   }
+  physical::fetch_relation fetch{levels.back(), /*offset=*/0, /*count=*/5};
 
-  auto lowered     = make_physical_qep_transformation(levels.back().get(), &provider);
-  auto const& plan = lowered.plan;
+  auto lowered                = make_physical_qep_transformation(&fetch, &provider);
+  auto const& plan            = lowered.plan;
+  auto const lowering_lookups = leaf->lookups();
+  EXPECT_LE(lowering_lookups, bound);
 
   auto const unions = tasks_of_type<qep::union_all_task>(plan);
   ASSERT_EQ(unions.size(), depth);
@@ -2573,7 +2608,12 @@ TEST(PhysicalQepTransformationTest, SharedNestedUnionAllStaysOneTaskPerLevel)
     EXPECT_EQ(union_task->emission_order(), (std::vector<std::size_t>{0, 0}));
   }
   EXPECT_EQ(tasks_of_type<storage::oneshot_parquet_read_task>(plan).size(), 1);
-  EXPECT_NO_THROW(std::ignore = lower_and_normalize(levels.back().get(), &provider));
+  EXPECT_EQ(lowered.output_data_types.at(single_task_of_type<qep::fetch_task>(plan)),
+            std::vector<cudf::data_type>{int64_type()});
+
+  // Lowering and normalizing again stays within the same per-pass bound.
+  EXPECT_NO_THROW(std::ignore = lower_and_normalize(&fetch, &provider));
+  EXPECT_LE(leaf->lookups() - lowering_lookups, bound);
 }
 
 TEST(PhysicalQepTransformationTest, UnsharedNestedUnionAllIsFlattenedAroundASharedOne)

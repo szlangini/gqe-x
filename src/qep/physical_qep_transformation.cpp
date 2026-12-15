@@ -1316,19 +1316,21 @@ class qep_lowering_visitor : public physical::relation_visitor {
   {
     std::vector<physical::relation*> inputs;
     collect_union_all_inputs(rel, inputs);
-    // `union_all_relation::output_data_types` only asserts equal input types (debug builds), so
-    // the union's types are its first input's, and every input is checked against them below.
-    auto const output_data_types = inputs.front()->output_data_types();
 
+    // Each input is lowered through the relation cache first, and its lowered types are checked
+    // against the first input's. The physical relations' `output_data_types` is not called here:
+    // on a shared subplan it re-derives the types of every path.
+    std::optional<std::vector<cudf::data_type>> output_data_types;
     std::vector<task*> predecessors;
     std::vector<std::size_t> emission_order;
     std::unordered_map<task*, std::size_t> predecessor_index;
     emission_order.reserve(inputs.size());
     for (auto* input : inputs) {
-      GQE_EXPECTS(input->output_data_types() == output_data_types,
+      auto lowered = lower(input);
+      if (!output_data_types.has_value()) { output_data_types = lowered.output_data_types; }
+      GQE_EXPECTS(lowered.output_data_types == *output_data_types,
                   "physical_qep_transformation: UNION ALL inputs must have the column types of "
                   "the union output");
-      auto lowered     = lower(input);
       auto const found = predecessor_index.find(lowered.terminal);
       if (found != predecessor_index.end()) {
         emission_order.push_back(found->second);
@@ -1344,12 +1346,12 @@ class qep_lowering_visitor : public physical::relation_visitor {
     }
 
     auto union_task = std::make_unique<union_all_task>(
-      predecessors.size(), std::move(emission_order), output_data_types);
-    auto* union_ptr = add_task(std::move(union_task), rel, output_data_types, lowering_role::read);
+      predecessors.size(), std::move(emission_order), *output_data_types);
+    auto* union_ptr = add_task(std::move(union_task), rel, *output_data_types, lowering_role::read);
     for (auto* predecessor : predecessors) {
       _qep_builder->add_successor(predecessor, union_ptr);
     }
-    _result = {union_ptr, output_data_types};
+    _result = {union_ptr, std::move(*output_data_types)};
   }
   void visit(physical::user_defined_relation*) override { throw_unsupported("user_defined"); }
   void visit(physical::window_relation*) override { throw_unsupported("window"); }

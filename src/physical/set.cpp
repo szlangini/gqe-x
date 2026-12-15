@@ -27,12 +27,10 @@ std::vector<cudf::data_type> union_all_relation::output_data_types() const
   auto const child_relations = children_unsafe();
   assert(child_relations.size() == 2);
 
-  auto const left_types                   = child_relations[0]->output_data_types();
-  [[maybe_unused]] auto const right_types = child_relations[1]->output_data_types();
-
-  assert(left_types == right_types);
-
-  return left_types;
+  // The union's types are its left input's. Evaluating the right input as well would visit a
+  // shared union chain `Ui = UNION ALL(Ui-1, Ui-1)` 2^i times; one child keeps the lookup linear
+  // in the chain depth. The QEP lowering checks every input's lowered types against these.
+  return child_relations[0]->output_data_types();
 }
 
 std::string union_all_relation::to_string() const
