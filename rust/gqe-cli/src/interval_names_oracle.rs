@@ -20,191 +20,238 @@ pub(crate) const D_ROWS: &[(i64, Option<&str>)] = &[
 /// The rows of "interval"(x).
 pub(crate) const INTERVAL_ROWS: &[i64] = &[42, 7];
 
-/// (SQL, DuckDB's rows in its order, or sorted without ORDER BY; or the text of GQE's planning
-/// error).
-pub(crate) const CASES: &[(&str, Result<&[&str], &str>)] = &[
+/// (SQL, Ok((DuckDB's result types as Arrow types, its rows in its order, or sorted without
+/// ORDER BY)), or Err(the text of GQE's planning error)).
+pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
     // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT interval FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
+    ("SELECT interval FROM c ORDER BY k", Ok((&["Int64"], &["30", "20", "10", "10", "NULL"]))),
     // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT INTERVAL FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
+    ("SELECT INTERVAL FROM c ORDER BY k", Ok((&["Int64"], &["30", "20", "10", "10", "NULL"]))),
     // DuckDB: ['30|1', '20|2', '10|3', '10|4', 'NULL|5']
-    ("SELECT Interval, k FROM c ORDER BY k", Ok(&["30|1", "20|2", "10|3", "10|4", "NULL|5"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT \"interval\" FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT c.interval FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT (interval) FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['31', '21', '11', '11', 'NULL']
-    ("SELECT interval + 1 FROM c ORDER BY k", Ok(&["31", "21", "11", "11", "NULL"])),
-    // DuckDB: ['29', '19', '9', '9', 'NULL']
-    ("SELECT interval - 1 FROM c ORDER BY k", Ok(&["29", "19", "9", "9", "NULL"])),
-    // DuckDB: ['29', '19', '9', '9', 'NULL']
-    ("SELECT interval -1 FROM c ORDER BY k", Ok(&["29", "19", "9", "9", "NULL"])),
-    // DuckDB: ['60|2', '40|6', '20|3', '20|3', 'NULL|NULL']
-    ("SELECT interval * 2, interval % 7 FROM c ORDER BY k", Ok(&["60|2", "40|6", "20|3", "20|3", "NULL|NULL"])),
-    // DuckDB: ['-30', '-20', '-10', '-10', 'NULL']
-    ("SELECT -interval FROM c ORDER BY k", Ok(&["-30", "-20", "-10", "-10", "NULL"])),
-    // DuckDB: ['false|false|true', 'false|false|true', 'true|true|false', 'true|true|false', 'NULL|NULL|NULL']
-    ("SELECT interval = 10, interval < 20, interval <> 10 FROM c ORDER BY k", Ok(&["false|false|true", "false|false|true", "true|true|false", "true|true|false", "NULL|NULL|NULL"])),
-    // DuckDB: ['false|true', 'false|true', 'false|true', 'false|true', 'true|false']
-    ("SELECT interval IS NULL, interval IS NOT NULL FROM c ORDER BY k", Ok(&["false|true", "false|true", "false|true", "false|true", "true|false"])),
-    // DuckDB: ['false', 'true', 'false', 'false', 'NULL']
-    ("SELECT interval BETWEEN 15 AND 25 FROM c ORDER BY k", Ok(&["false", "true", "false", "false", "NULL"])),
-    // DuckDB: ['true|true', 'false|true', 'true|false', 'true|false', 'NULL|NULL']
-    ("SELECT interval IN (10, 30), interval NOT IN (10) FROM c ORDER BY k", Ok(&["true|true", "false|true", "true|false", "true|false", "NULL|NULL"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT CAST(interval AS VARCHAR) FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT interval::VARCHAR FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT interval AS x FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT interval x FROM c ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['0', '20', '10', '10', 'NULL']
-    ("SELECT CASE WHEN k > 1 THEN interval ELSE 0 END FROM c ORDER BY k", Ok(&["0", "20", "10", "10", "NULL"])),
-    // DuckDB: ['NULL', 'NULL', '1', '1', 'NULL']
-    ("SELECT CASE interval WHEN 10 THEN 1 END FROM c ORDER BY k", Ok(&["NULL", "NULL", "1", "1", "NULL"])),
-    // DuckDB: ['30', '20']
-    ("SELECT interval FROM c WHERE interval > 15 ORDER BY k", Ok(&["30", "20"])),
-    // DuckDB: ['20']
-    ("SELECT interval FROM c WHERE k > 1 AND interval > 15 ORDER BY k", Ok(&["20"])),
-    // DuckDB: ['1', '1', '1', '2']
-    ("SELECT count(*) FROM c GROUP BY interval ORDER BY 1", Ok(&["1", "1", "1", "2"])),
-    // DuckDB: ['10|1', '10|1', '20|1', '30|1', 'NULL|1']
-    ("SELECT interval, count(*) FROM c GROUP BY interval, s ORDER BY interval, s", Ok(&["10|1", "10|1", "20|1", "30|1", "NULL|1"])),
-    // DuckDB: ['30|1']
-    ("SELECT max(interval), min(k) FROM c", Ok(&["30|1"])),
-    // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k FROM c ORDER BY interval, k", Ok(&["3", "4", "2", "1", "5"])),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k FROM c ORDER BY interval DESC NULLS LAST, k", Ok(&["1", "2", "3", "4", "5"])),
-    // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k FROM c ORDER BY interval + 0, k", Ok(&["3", "4", "2", "1", "5"])),
-    // DuckDB: ['10', '9', '3', '7', '15']
-    ("SELECT sum(k) OVER (ORDER BY interval, k) FROM c ORDER BY k", Ok(&["10", "9", "3", "7", "15"])),
-    // DuckDB: ['7', '42']
-    ("SELECT x FROM interval ORDER BY x", Ok(&["7", "42"])),
-    // DuckDB: ['7', '42']
-    ("SELECT interval.x FROM interval ORDER BY 1", Ok(&["7", "42"])),
-    // DuckDB: ['7', '42']
-    ("SELECT i.x FROM interval AS i ORDER BY 1", Ok(&["7", "42"])),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT interval.k FROM c AS interval ORDER BY 1", Ok(&["1", "2", "3", "4", "5"])),
-    // DuckDB: ['0|2', '1|2']
-    ("SELECT k % 2 AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval", Ok(&["0|2", "1|2"])),
-    // DuckDB: ['0|b|1', '0|NULL|1', '1|a|2']
-    ("SELECT k % 2 AS interval, s, count(*) AS m FROM d GROUP BY interval, s ORDER BY interval, s", Ok(&["0|b|1", "0|NULL|1", "1|a|2"])),
-    // DuckDB: ['1|2', '0|2']
-    ("SELECT k % 2 AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC", Ok(&["1|2", "0|2"])),
-    // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS interval FROM d ORDER BY interval + 0", Ok(&["1", "2", "3", "4"])),
-    // DuckDB: ['7', '42']
-    ("SELECT x AS interval FROM interval ORDER BY interval", Ok(&["7", "42"])),
-    // DuckDB: ['7', '42']
-    ("SELECT x AS interval FROM interval GROUP BY x ORDER BY interval", Ok(&["7", "42"])),
-    // DuckDB: ['30', '20', '10', '10', 'NULL']
-    ("SELECT interval FROM c AS interval ORDER BY k", Ok(&["30", "20", "10", "10", "NULL"])),
-    // DuckDB: ['1', '2', '3', '4']
-    ("WITH w AS (SELECT k AS interval FROM d) SELECT interval FROM w ORDER BY interval", Ok(&["1", "2", "3", "4"])),
-    // DuckDB: ['1|2', '2|4', '3|6', '4|8']
-    ("SELECT k, interval FROM (SELECT k, k * 2 AS interval FROM d) AS q ORDER BY interval", Ok(&["1|2", "2|4", "3|6", "4|8"])),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k AS interval FROM c ORDER BY interval", Ok(&["1", "2", "3", "4", "5"])),
-    // DuckDB: ['5', '4', '3', '2', '1']
-    ("SELECT k AS interval FROM c ORDER BY interval DESC", Ok(&["5", "4", "3", "2", "1"])),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k AS interval FROM c ORDER BY (interval)", Ok(&["1", "2", "3", "4", "5"])),
-    // DuckDB: ['10', '20', '30', '40', '50']
-    ("SELECT k * 10 AS interval FROM c ORDER BY interval", Ok(&["10", "20", "30", "40", "50"])),
-    // DuckDB: ['1|a', '2|b', '3|c', '4|d', '5|NULL']
-    ("SELECT max(k) AS interval, s FROM c GROUP BY s ORDER BY interval", Ok(&["1|a", "2|b", "3|c", "4|d", "5|NULL"])),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k AS n FROM c ORDER BY n", Ok(&["1", "2", "3", "4", "5"])),
-    // DuckDB: ['5', '4', '3', '2', '1']
-    ("SELECT k AS n FROM c ORDER BY n DESC", Ok(&["5", "4", "3", "2", "1"])),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k AS interval FROM c GROUP BY interval, k ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
-    // DuckDB: ['1', '2', '4', '5']
-    ("SELECT max(k) AS interval FROM c GROUP BY interval ORDER BY 1", Ok(&["1", "2", "4", "5"])),
-    // DuckDB: ['1', '2', '4', '5']
-    ("SELECT max(k) AS n FROM c GROUP BY n + 0 ORDER BY 1", Ok(&["1", "2", "4", "5"])),
-    // DuckDB: ['1', '2']
-    ("SELECT k AS interval FROM c WHERE interval > 15 ORDER BY k", Ok(&["1", "2"])),
-    // DuckDB: ['1', '2']
-    ("SELECT k AS n FROM c WHERE n > 15 ORDER BY k", Ok(&["1", "2"])),
-    // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k AS interval FROM c ORDER BY interval + 0", Err("is both a SELECT alias and an input column")),
-    // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k AS interval FROM c ORDER BY -interval", Err("is both a SELECT alias and an input column")),
-    // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k AS n FROM c ORDER BY n + 0, k", Err("is both a SELECT alias and an input column")),
-    // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k AS n FROM c ORDER BY abs(n)", Err("is both a SELECT alias and an input column")),
+    ("SELECT Interval, k FROM c ORDER BY k", Ok((&["Int64", "Int64"], &["30|1", "20|2", "10|3", "10|4", "NULL|5"]))),
     // DuckDB: ['1|30', '2|20', '3|10', '4|10', '5|NULL']
-    ("SELECT k AS n, n AS k FROM c ORDER BY k + 0", Err("is both a SELECT alias and an input column")),
+    ("SELECT k, interval FROM c ORDER BY k", Ok((&["Int64", "Int64"], &["1|30", "2|20", "3|10", "4|10", "5|NULL"]))),
+    // DuckDB: ['30', '20', '10', '10', 'NULL']
+    ("SELECT c.interval FROM c ORDER BY k", Ok((&["Int64"], &["30", "20", "10", "10", "NULL"]))),
+    // DuckDB: ['10', '10', 'NULL']
+    ("SELECT interval FROM c WHERE k > 2 ORDER BY k", Ok((&["Int64"], &["10", "10", "NULL"]))),
+    // DuckDB: ['1', '1', '1', '2']
+    ("SELECT count(*) FROM c GROUP BY interval ORDER BY 1", Ok((&["Int64"], &["1", "1", "1", "2"]))),
+    // DuckDB: ['10|2', '20|1', '30|1', 'NULL|1']
+    ("SELECT interval, count(*) FROM c GROUP BY interval ORDER BY interval", Ok((&["Int64", "Int64"], &["10|2", "20|1", "30|1", "NULL|1"]))),
+    // DuckDB: ['10|c|1', '10|d|1', '20|b|1', '30|a|1', 'NULL|NULL|1']
+    ("SELECT interval, s, count(*) FROM c GROUP BY interval, s ORDER BY interval, s", Ok((&["Int64", "Utf8", "Int64"], &["10|c|1", "10|d|1", "20|b|1", "30|a|1", "NULL|NULL|1"]))),
     // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT DISTINCT k AS n FROM c ORDER BY n + 0", Err("is both a SELECT alias and an input column")),
+    ("SELECT k FROM c ORDER BY interval, k", Ok((&["Int64"], &["3", "4", "2", "1", "5"]))),
     // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k AS n FROM (SELECT * FROM c) AS x ORDER BY n + 0", Err("is both a SELECT alias and an input column")),
+    ("SELECT k FROM c ORDER BY interval ASC, k", Ok((&["Int64"], &["3", "4", "2", "1", "5"]))),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k AS n FROM c ORDER BY CASE WHEN n > 15 THEN 0 ELSE 1 END, k", Err("is both a SELECT alias and an input column")),
-    // DuckDB: ['2', '3', '4', '5']
-    ("SELECT k AS interval FROM c GROUP BY k HAVING interval > 1 ORDER BY k", Err("Column in HAVING must be in GROUP BY")),
-    // DuckDB: ['2', '3', '4', '5']
-    ("SELECT max(k) AS n FROM c GROUP BY s HAVING n > 1 ORDER BY 1", Err("Column in HAVING must be in GROUP BY")),
-    // DuckDB: Binder Error: column "k" must appear in the GROUP BY clause or must be part of an aggregate function.
-    ("SELECT k AS interval FROM c GROUP BY interval", Err("must be in GROUP BY")),
-    // DuckDB: Binder Error: Referenced column "interval" not found in FROM clause!
-    ("SELECT k FROM d GROUP BY k, interval", Err("interval")),
-    // DuckDB: Binder Error: column "x" must appear in the GROUP BY clause or must be part of an aggregate function.
-    ("SELECT x AS interval FROM interval GROUP BY interval ORDER BY interval", Err("a table of the FROM clause has the same name")),
-    // DuckDB: Binder Error: column "k" must appear in the GROUP BY clause or must be part of an aggregate function.
-    ("SELECT k AS d FROM d GROUP BY d", Err("a table of the FROM clause has the same name")),
-    // DuckDB: Binder Error: No function matches the given name and argument types '+(STRUCT(k BIGINT, s VARCHAR), INTEGER_LITERAL)'. You might need to add explicit type casts.
-    ("SELECT k AS d FROM d ORDER BY d + 0", Err("a table of the FROM clause has the same name")),
-    // DuckDB: Binder Error: column "k" must appear in the GROUP BY clause or must be part of an aggregate function.
-    ("SELECT k AS e FROM d AS e GROUP BY e", Err("a table of the FROM clause has the same name")),
+    ("SELECT k FROM c ORDER BY interval DESC NULLS LAST, k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
+    // DuckDB: ['5', '3', '4', '2', '1']
+    ("SELECT k FROM c ORDER BY interval ASC NULLS FIRST, k", Ok((&["Int64"], &["5", "3", "4", "2", "1"]))),
+    // DuckDB: ['5']
+    ("SELECT k FROM c ORDER BY interval NULLS FIRST, k LIMIT 1", Ok((&["Int64"], &["5"]))),
+    // DuckDB: ['3', '4']
+    ("SELECT x FROM (SELECT k AS x FROM c ORDER BY interval, k LIMIT 2) AS q ORDER BY x", Ok((&["Int64"], &["3", "4"]))),
+    // DuckDB: ['1', '2', '3', '4', '10', '10', '20', '30', 'NULL']
+    ("SELECT interval FROM c UNION ALL SELECT k FROM d ORDER BY 1", Ok((&["Int64"], &["1", "2", "3", "4", "10", "10", "20", "30", "NULL"]))),
+    // DuckDB: ['30', '20', '10', '10', 'NULL']
+    ("SELECT \"interval\" FROM c ORDER BY k", Ok((&["Int64"], &["30", "20", "10", "10", "NULL"]))),
+    // DuckDB: ['31|60', '21|40']
+    ("SELECT \"interval\" + 1, \"interval\" * 2 FROM c WHERE \"interval\" > 15 ORDER BY k", Ok((&["Int64", "Int64"], &["31|60", "21|40"]))),
+    // DuckDB: ['60', '40', '20', '20', 'NULL']
+    ("SELECT c.\"interval\" * 2 FROM c ORDER BY k", Ok((&["Int64"], &["60", "40", "20", "20", "NULL"]))),
+    // DuckDB: ['20', '20', '40', '60', 'NULL']
+    ("SELECT c.interval * 2 FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['30']
+    ("SELECT max(c.interval) FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['3', '4', '2', '1', '5']
+    ("SELECT k FROM c ORDER BY c.interval, k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '1', '1', '2']
+    ("SELECT count(*) FROM c GROUP BY c.interval", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['3', '4', '2', '1', '5']
+    ("SELECT k FROM c ORDER BY \"interval\" + 0, k", Ok((&["Int64"], &["3", "4", "2", "1", "5"]))),
+    // DuckDB: ['7', '42']
+    ("SELECT x FROM interval ORDER BY x", Ok((&["Int64"], &["7", "42"]))),
+    // DuckDB: ['7', '42']
+    ("SELECT interval.x FROM interval ORDER BY 1", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['7', '42']
+    ("SELECT \"interval\".x FROM interval ORDER BY 1", Ok((&["Int64"], &["7", "42"]))),
+    // DuckDB: ['7', '42']
+    ("SELECT i.x FROM interval AS i ORDER BY 1", Ok((&["Int64"], &["7", "42"]))),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT interval.k FROM c AS interval ORDER BY 1", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['30', '20', '10', '10', 'NULL']
+    ("SELECT interval FROM c AS interval ORDER BY k", Ok((&["Int64"], &["30", "20", "10", "10", "NULL"]))),
+    // DuckDB: ['0|2', '1|2']
+    ("SELECT k % 2 AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval", Ok((&["Int64", "Int64"], &["0|2", "1|2"]))),
+    // DuckDB: ['0|b|1', '0|NULL|1', '1|a|2']
+    ("SELECT k % 2 AS interval, s, count(*) AS m FROM d GROUP BY interval, s ORDER BY interval, s", Ok((&["Int64", "Utf8", "Int64"], &["0|b|1", "0|NULL|1", "1|a|2"]))),
+    // DuckDB: ['1|2', '0|2']
+    ("SELECT k % 2 AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC", Ok((&["Int64", "Int64"], &["1|2", "0|2"]))),
+    // DuckDB: ['4', '3', '2', '1']
+    ("SELECT k AS interval FROM d ORDER BY interval DESC", Ok((&["Int64"], &["4", "3", "2", "1"]))),
     // DuckDB: ['1', '2', '3', '4']
-    ("SELECT k AS d FROM d ORDER BY d", Ok(&["1", "2", "3", "4"])),
+    ("SELECT k AS \"interval\" FROM d ORDER BY interval", Ok((&["Int64"], &["1", "2", "3", "4"]))),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS \"INTERVAL\" FROM d ORDER BY 1", Ok((&["Int64"], &["1", "2", "3", "4"]))),
+    // DuckDB: ['1', '2', '3', '4']
+    ("WITH w AS (SELECT k AS interval FROM d) SELECT interval FROM w ORDER BY interval", Ok((&["Int64"], &["1", "2", "3", "4"]))),
+    // DuckDB: ['1|2', '2|4', '3|6', '4|8']
+    ("SELECT k, interval FROM (SELECT k, k * 2 AS interval FROM d) AS q ORDER BY interval", Ok((&["Int64", "Int64"], &["1|2", "2|4", "3|6", "4|8"]))),
+    // DuckDB: ['10', '20', '30', 'NULL']
+    ("SELECT n AS n FROM c AS n GROUP BY n ORDER BY n", Ok((&["Int64"], &["10", "20", "30", "NULL"]))),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL '1 day' = DATE '2016-01-02' ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
+    ("SELECT k AS interval FROM c ORDER BY interval", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL 1 DAY = DATE '2016-01-02' ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
+    ("SELECT k AS interval FROM c GROUP BY interval, k ORDER BY k", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['1']
+    ("SELECT k AS \"INTERVAL\" FROM c ORDER BY interval, k LIMIT 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL '1' DAY = DATE '2016-01-02' ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
+    ("SELECT k AS \"Interval\" FROM c ORDER BY 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['1|a', '2|b', '3|c', '4|d', '5|NULL']
+    ("SELECT max(k) AS interval, s FROM c GROUP BY s ORDER BY interval", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['7', '42']
+    ("SELECT x AS interval FROM interval ORDER BY interval", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: Binder Error: column "x" must appear in the GROUP BY clause or must be part of an aggregate function.
+    ("SELECT x AS interval FROM interval GROUP BY interval ORDER BY interval", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS interval FROM d AS interval ORDER BY 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS interval FROM d AS \"INTERVAL\" ORDER BY 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS interval FROM d JOIN c USING (k) ORDER BY 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k FROM c WHERE DATE '2016-01-01' + interval '1 day' > DATE '2016-01-01' ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
+    ("SELECT k AS interval FROM (SELECT * FROM c) AS q ORDER BY 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT q.k AS interval FROM (SELECT k, n AS interval FROM c) AS q ORDER BY 1", Err("GQE does not plan a SELECT alias interval where a column, table or table alias named interval")),
+    // DuckDB: ['2', '3', '4', '5']
+    ("SELECT k AS interval FROM c GROUP BY k HAVING interval > 1 ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['false|true', 'false|true', 'false|true', 'false|true', 'true|false']
+    ("SELECT interval ISNULL, interval NOTNULL FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['false', 'false', 'false', 'false', 'true']
+    ("SELECT interval IS NULL FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['31', '21', '11', '11', 'NULL']
+    ("SELECT interval + 1 FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['29', '19', '9', '9', 'NULL']
+    ("SELECT interval - 1 FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['29', '19', '9', '9', 'NULL']
+    ("SELECT interval -1 FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['20', '20', '40', '60', 'NULL']
+    ("SELECT interval * 2 FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['-10', '-10', '-20', '-30', 'NULL']
+    ("SELECT -interval FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['10', '10', '20', '30', 'NULL']
+    ("SELECT +interval FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1']
+    ("SELECT k AS interval FROM d ORDER BY +interval, k LIMIT 1", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['3']
+    ("SELECT k AS interval FROM c ORDER BY +interval, k LIMIT 1", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['3']
+    ("SELECT min(k) AS interval FROM c GROUP BY interval * 2 ORDER BY interval * 2 LIMIT 1", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '2', '3', '4']
+    ("SELECT k AS interval FROM d ORDER BY interval + 0", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['10', '10', '20', '30', 'NULL']
+    ("SELECT (interval) FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['30']
+    ("SELECT max(interval) FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['0', '10', '10', '20', '30']
+    ("SELECT coalesce(interval, 0) FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['10', '10', '20', '30', 'NULL']
+    ("SELECT interval::VARCHAR FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['10', '10', '20', '30', 'NULL']
+    ("SELECT CAST(interval AS VARCHAR) FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['NULL', 'false', 'false', 'true', 'true']
+    ("SELECT interval = 10 FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['NULL', 'false', 'false', 'false', 'true']
+    ("SELECT interval BETWEEN 15 AND 25 FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['NULL', 'false', 'true', 'true', 'true']
+    ("SELECT interval IN (10, 30) FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '1', 'NULL', 'NULL', 'NULL']
+    ("SELECT CASE interval WHEN 10 THEN 1 END FROM c", Err("Expected: end of statement, found: interval")),
+    // DuckDB: ['0', '10', '10', '20', 'NULL']
+    ("SELECT CASE WHEN k > 1 THEN interval ELSE 0 END FROM c", Err("Expected: end of statement, found: k")),
+    // DuckDB: ['30', '20', '10', '10', 'NULL']
+    ("SELECT interval AS x FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['30', '20', '10', '10', 'NULL']
+    ("SELECT interval x FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '2']
+    ("SELECT k FROM c WHERE interval > 15", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '2']
+    ("SELECT k FROM c GROUP BY k HAVING max(interval) > 15", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '1', '1', '2']
+    ("SELECT count(*) FROM c GROUP BY interval * 2", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '1', '1', '2']
+    ("SELECT count(*) FROM c GROUP BY (interval)", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['3', '4', '2', '1', '5']
+    ("SELECT k FROM c ORDER BY interval + 0, k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['3', '4', '2', '1', '5']
+    ("SELECT k FROM c ORDER BY (interval), k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT k FROM c ORDER BY -interval, k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['10', '9', '3', '7', '15']
+    ("SELECT sum(k) OVER (ORDER BY interval, k) FROM c ORDER BY k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: ['1', '2', '3', '4', '5', 'NULL', 'NULL', 'NULL', 'NULL', 'NULL']
+    ("SELECT k FROM c GROUP BY ROLLUP (interval, k)", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Binder Error: collations are only supported for type varchar
+    ("SELECT k FROM c ORDER BY interval COLLATE nocase, k", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "hour"
-    ("SELECT interval hour FROM c", Err("DuckDB rejects INTERVAL before a unit")),
+    ("SELECT interval hour FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "HOURS"
-    ("SELECT interval HOURS FROM c", Err("DuckDB rejects INTERVAL before a unit")),
+    ("SELECT interval HOURS FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "quarters"
+    ("SELECT interval quarters FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "centuries"
+    ("SELECT interval centuries FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "millennia"
+    ("SELECT interval millennia FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "decades"
+    ("SELECT interval decades FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "decades"
+    ("SELECT interval + 1 decades FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "hour"
-    ("SELECT k FROM c ORDER BY interval hour", Err("DuckDB rejects INTERVAL before a unit")),
+    ("SELECT k FROM c ORDER BY interval hour", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "1.5"
-    ("SELECT interval 1.5 HOUR FROM c", Err("non-integer number")),
+    ("SELECT interval 1.5 HOUR FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "HOUR"
-    ("SELECT interval -1 HOUR FROM c", Err("signed number and a unit after INTERVAL")),
+    ("SELECT interval -1 HOUR FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "HOUR"
-    ("SELECT interval +1 HOUR FROM c", Err("signed number and a unit after INTERVAL")),
+    ("SELECT interval +1 HOUR FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "NULL"
-    ("SELECT interval NULL FROM c", Err("before NULL, TRUE or FALSE")),
+    ("SELECT interval NULL FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "true"
-    ("SELECT interval true FROM c", Err("before NULL, TRUE or FALSE")),
+    ("SELECT interval true FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "HOUR"
-    ("SELECT INTERVAL k HOUR FROM c", Err("GQE cannot parse the SQL text")),
+    ("SELECT INTERVAL k HOUR FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "N"
+    ("SELECT interval N'1 day' FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
+    // DuckDB: Parser Error: syntax error at or near "X'01'"
+    ("SELECT interval X'01' FROM c", Err("outside an interval literal, GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item")),
     // DuckDB: Parser Error: syntax error at or near "interval"
-    ("SELECT k interval FROM c", Err("GQE cannot parse the SQL text")),
-    // DuckDB: Parser Error: syntax error at or near "hour"
-    ("SELECT k hour FROM c", Err("GQE cannot parse the SQL text")),
-    // DuckDB: Parser Error: syntax error at or near "hour"
-    ("SELECT interval - 1 hour FROM c", Err("GQE cannot parse the SQL text")),
+    ("SELECT k interval FROM c", Err("sql parser error: Expected: end of statement, found: interval")),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k x FROM c ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
+    ("SELECT k x FROM c ORDER BY k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
     // DuckDB: ['1', '2', '3', '4', '5']
-    ("SELECT k epoch FROM c ORDER BY k", Ok(&["1", "2", "3", "4", "5"])),
+    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL '1 day' = DATE '2016-01-02' ORDER BY k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL 1 DAY = DATE '2016-01-02' ORDER BY k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL '1' DAY = DATE '2016-01-02' ORDER BY k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT k FROM c WHERE DATE '2016-01-01' + interval '1 day' > DATE '2016-01-01' ORDER BY k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL (1) DAY = DATE '2016-01-02'", Err("it accepts only INTERVAL '<n> <unit>' and INTERVAL '<n>' <unit> with an integer n")),
     // DuckDB: Conversion Error: Unimplemented type for cast (BIGINT -> INTERVAL) when casting from source column k
-    ("SELECT interval(k) FROM c", Err("")),
+    ("SELECT interval(k) FROM c", Err("GQE does not support the interval INTERVAL (k): it accepts only INTERVAL '<n> <unit>' and INTERVAL '<n>' <unit> with an integer n")),
     // DuckDB: ['1 day, 0:00:00', '2 days, 0:00:00', '3 days, 0:00:00', '4 days, 0:00:00', '5 days, 0:00:00']
-    ("SELECT interval (k) DAY FROM c", Err("")),
+    ("SELECT interval (k) DAY FROM c", Err("GQE does not support the interval INTERVAL (k) DAY: it accepts only INTERVAL '<n> <unit>' and INTERVAL '<n>' <unit> with an integer n")),
+];
+
+/// Known class B divergences: (SQL, DuckDB's rows, DuckDB's rows of the query that GQE
+/// answers instead).
+pub(crate) const DIVERGENCES: &[(&str, &[&str], &[&str])] = &[
+    // GQE answers SELECT k FROM c ORDER BY interval DESC NULLS FIRST, k LIMIT 1
+    ("SELECT k FROM c ORDER BY interval DESC, k LIMIT 1", &["1"], &["5"]),
+    // GQE answers SELECT k FROM c ORDER BY n DESC NULLS FIRST, k
+    ("SELECT k FROM c ORDER BY n DESC, k", &["1", "2", "3", "4", "5"], &["5", "1", "2", "3", "4"]),
 ];

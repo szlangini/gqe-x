@@ -130,6 +130,8 @@ pub fn parse_sql(
     if rest.token != Token::EOF {
         return plan_err!("GQE cannot parse the SQL text: unexpected {rest} after the statements");
     }
+    crate::sql_dialect::check_interval_names(&statements)
+        .map_err(|e| datafusion::common::plan_datafusion_err!("GQE cannot parse the SQL text: {e}"))?;
     Ok(statements)
 }
 
@@ -154,7 +156,7 @@ pub async fn plan_statement(
             return Err(error);
         }
     };
-    check_order_by_aliases(&plan)?;
+    check_interval_binding(&plan)?;
     // Before DataFusion folds any interval (the plan is not optimized yet).
     if crate::timestamps::references_timestamp_columns(&plan)? {
         check_statement_intervals(std::slice::from_ref(statement))?;
@@ -162,75 +164,54 @@ pub async fn plan_statement(
     ctx.execute_logical_plan(plan).await
 }
 
-/// Rejects an ORDER BY expression (not a bare name) that names a SELECT alias which is also an
-/// input column. DuckDB 1.5.6 reads such a name as the input column (`SELECT k AS n FROM c ORDER
-/// BY n + 0` sorts by `c.n`), DataFusion as the alias (`c.k`). A bare `ORDER BY n` (also `(n)`)
-/// is the alias in both; GROUP BY and WHERE read the input column in both; HAVING with such a
-/// name fails in DataFusion.
-///
-/// In DataFusion's plan, a sort expression refers to a SELECT alias by its unqualified name over
-/// the Projection that defines it; input columns keep their qualifier.
-fn check_order_by_aliases(plan: &LogicalPlan) -> Result<()> {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    /// Aliases of the Projections under `plan` (through DISTINCT, UNION and LIMIT) whose name is
-    /// also an input column of that Projection, and which alias another expression.
-    fn shadowing(plan: &LogicalPlan, names: &mut std::collections::HashSet<String>) {
+/// Rejects a SELECT whose alias `interval` (any case, quoted or not) meets an input column or
+/// a table or table alias named `interval` (any case) in the scope of that SELECT. DuckDB folds
+/// the case of quoted names too, and resolves an alias against an input column differently from
+/// DataFusion in some clauses (ORDER BY expressions, HAVING); without such a conflict both bind
+/// `interval` to the alias. The scope is every relation below the Projection down to the tables
+/// and derived tables of its FROM clause (their columns and names), which over-approximates it.
+fn check_interval_binding(plan: &LogicalPlan) -> Result<()> {
+    fn named(name: &str) -> bool {
+        name.eq_ignore_ascii_case("interval")
+    }
+    fn schema_conflict(schema: &DFSchema) -> bool {
+        schema
+            .iter()
+            .any(|(qualifier, field)| named(field.name()) || qualifier.is_some_and(|q| named(q.table())))
+    }
+    fn scope_conflict(plan: &LogicalPlan) -> bool {
         match plan {
-            LogicalPlan::Projection(projection) => {
-                let input = projection.input.schema();
-                for expr in &projection.expr {
-                    if let Expr::Alias(alias) = expr {
-                        let same = matches!(alias.expr.as_ref(), Expr::Column(c) if c.name == alias.name);
-                        if !same && input.fields().iter().any(|f| f.name() == &alias.name) {
-                            names.insert(alias.name.clone());
-                        }
-                    }
-                }
+            LogicalPlan::TableScan(scan) => {
+                named(scan.table_name.table()) || schema_conflict(scan.projected_schema.as_ref())
             }
-            LogicalPlan::Distinct(_)
-            | LogicalPlan::Union(_)
-            | LogicalPlan::Limit(_)
-            | LogicalPlan::Aggregate(_) => {
-                for input in plan.inputs() {
-                    shadowing(input, names);
-                }
+            LogicalPlan::SubqueryAlias(alias) => {
+                named(alias.alias.table()) || schema_conflict(alias.schema.as_ref())
             }
-            _ => {}
+            _ => schema_conflict(plan.schema()) || plan.inputs().into_iter().any(scope_conflict),
         }
     }
-    let mut found = None;
+    let mut found = false;
     plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Sort(sort) = node {
-            let mut names = std::collections::HashSet::new();
-            shadowing(&sort.input, &mut names);
-            for item in &sort.expr {
-                if matches!(item.expr.clone().unalias(), Expr::Column(_)) {
-                    continue;
-                }
-                item.expr.apply(|e| {
-                    if let Expr::Column(c) = e {
-                        if c.relation.is_none() && names.contains(&c.name) {
-                            found = Some((c.name.clone(), item.expr.to_string()));
-                            return Ok(TreeNodeRecursion::Stop);
-                        }
-                    }
-                    Ok(TreeNodeRecursion::Continue)
-                })?;
-                if found.is_some() {
-                    return Ok(TreeNodeRecursion::Stop);
-                }
+        if let LogicalPlan::Projection(projection) = node {
+            let alias = projection
+                .expr
+                .iter()
+                .any(|e| matches!(e, Expr::Alias(alias) if named(&alias.name)));
+            if alias && scope_conflict(&projection.input) {
+                found = true;
+                return Ok(TreeNodeRecursion::Stop);
             }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    match found {
-        Some((name, expr)) => plan_err!(
-            "GQE does not plan ORDER BY {expr}: {name} is both a SELECT alias and an input column, \
-             and DuckDB reads it as the input column inside an ORDER BY expression while \
-             DataFusion reads the alias"
-        ),
-        None => Ok(()),
+    if found {
+        return plan_err!(
+            "GQE does not plan a SELECT alias interval where a column, table or table alias \
+             named interval (in any case) is also in scope: DuckDB and DataFusion may bind \
+             interval differently"
+        );
     }
+    Ok(())
 }
 
 /// Parses the single statement `sql` as `ctx.sql` would ([`parse_sql`]), checks it and plans that
@@ -290,119 +271,7 @@ pub fn check_sql_literals(sql: &str) -> Result<()> {
 pub fn check_statement_literals(
     statements: &[datafusion::sql::sqlparser::ast::Statement],
 ) -> Result<()> {
-    check_statement_text(statements, false)?;
-    check_aliases_named_like_tables(statements)
-}
-
-/// Rejects a SELECT alias named like a table (or table alias) of its FROM clause when GROUP BY,
-/// or an ORDER BY expression, names it. DuckDB 1.5.6 binds an unqualified name to an input
-/// column first, then to the whole row of a table of that name, and only then to a SELECT alias
-/// (bare ORDER BY and HAVING names take the alias first): `SELECT x AS interval FROM interval
-/// GROUP BY interval` groups by the row of `interval` (and fails), while DataFusion groups by the
-/// alias.
-fn check_aliases_named_like_tables(
-    statements: &[datafusion::sql::sqlparser::ast::Statement],
-) -> Result<()> {
-    use datafusion::sql::sqlparser::ast::{
-        Expr as SqlExpr, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, TableFactor,
-        Visit, Visitor,
-    };
-    fn key(ident: &Ident) -> String {
-        match ident.quote_style {
-            None => ident.value.to_lowercase(),
-            Some(_) => ident.value.clone(),
-        }
-    }
-    fn names(expr: &SqlExpr, conflicts: &std::collections::HashSet<String>) -> Option<String> {
-        let mut found = None;
-        let _ = datafusion::sql::sqlparser::ast::visit_expressions(expr, |e| {
-            if let SqlExpr::Identifier(ident) = e {
-                if conflicts.contains(&key(ident)) {
-                    found = Some(ident.value.clone());
-                    return std::ops::ControlFlow::Break(());
-                }
-            }
-            std::ops::ControlFlow::Continue(())
-        });
-        found
-    }
-    struct Check(Option<String>);
-    impl Visitor for Check {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
-            let SetExpr::Select(select) = query.body.as_ref() else {
-                return std::ops::ControlFlow::Continue(());
-            };
-            let mut tables = std::collections::HashSet::new();
-            let mut factor = |f: &TableFactor| match f {
-                TableFactor::Table { name, alias, .. } => {
-                    if let Some(alias) = alias {
-                        tables.insert(key(&alias.name));
-                    } else if let Some(last) = name.0.last().and_then(|p| p.as_ident()) {
-                        tables.insert(key(last));
-                    }
-                }
-                TableFactor::Derived { alias: Some(alias), .. } => {
-                    tables.insert(key(&alias.name));
-                }
-                _ => {}
-            };
-            for from in &select.from {
-                factor(&from.relation);
-                for join in &from.joins {
-                    factor(&join.relation);
-                }
-            }
-            let conflicts: std::collections::HashSet<String> = select
-                .projection
-                .iter()
-                .filter_map(|item| match item {
-                    SelectItem::ExprWithAlias { alias, .. } => Some(key(alias)),
-                    _ => None,
-                })
-                .filter(|alias| tables.contains(alias))
-                .collect();
-            if conflicts.is_empty() {
-                return std::ops::ControlFlow::Continue(());
-            }
-            if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
-                if let Some(name) = exprs.iter().find_map(|e| names(e, &conflicts)) {
-                    self.0 = Some(name);
-                    return std::ops::ControlFlow::Break(());
-                }
-            }
-            if let Some(order_by) = &query.order_by {
-                if let OrderByKind::Expressions(items) = &order_by.kind {
-                    for item in items {
-                        let mut e = &item.expr;
-                        while let SqlExpr::Nested(inner) = e {
-                            e = inner;
-                        }
-                        if matches!(e, SqlExpr::Identifier(_)) {
-                            continue;
-                        }
-                        if let Some(name) = names(e, &conflicts) {
-                            self.0 = Some(name);
-                            return std::ops::ControlFlow::Break(());
-                        }
-                    }
-                }
-            }
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-    let mut check = Check(None);
-    for statement in statements {
-        let _ = statement.visit(&mut check);
-        if let Some(name) = check.0 {
-            return plan_err!(
-                "GQE does not plan the SELECT alias {name} in GROUP BY or an ORDER BY expression: \
-                 a table of the FROM clause has the same name, and DuckDB reads {name} there as \
-                 that table's row while DataFusion reads the alias"
-            );
-        }
-    }
-    Ok(())
+    check_statement_text(statements, false)
 }
 
 /// The interval checks of the SQL text, for a statement whose plan reads a loader rule L2

@@ -1,135 +1,207 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
+// Copyright 2026 NVIDIA Corporation
 //
-//   http://www.apache.org/licenses/LICENSE-2.0
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-
-//! The SQL dialect in which GQE plans: DataFusion's Generic dialect, except that `INTERVAL` is
-//! read as a name where DuckDB 1.5.6 reads it as one.
+//! The SQL dialect in which GQE plans: DataFusion's Generic dialect, except that an unquoted
+//! `interval` may name a column or alias in a few positions, where DuckDB 1.5.6 reads it the same
+//! way.
 //!
-//! DuckDB parses with PostgreSQL's grammar, in which INTERVAL is a column-name keyword: a column,
-//! table or alias may be called `interval`. Where an expression starts (`c_expr`), INTERVAL begins
-//! an interval literal only before a string constant (`'…'`, `E'…'`, `$$…$$`), an integer
-//! constant or `(`; before any other token it is a column reference. Checked with DuckDB 1.5.6:
-//! `SELECT interval + 1`, `interval - 1`, `interval, k`, `GROUP BY interval, s`,
-//! `ORDER BY interval DESC` and `interval::VARCHAR` read the column; `INTERVAL '1 hour'`,
-//! `INTERVAL 1 HOUR` and `INTERVAL (k) DAY` are literals; `INTERVAL 1.5 HOUR` and `INTERVAL -1 HOUR`
-//! are syntax errors.
+//! DuckDB parses with PostgreSQL's grammar, in which INTERVAL is a column-name keyword: where an
+//! expression starts, INTERVAL begins an interval literal only before a string constant, an
+//! integer or `(`, and is a column reference before any other token. sqlparser's Generic dialect
+//! always starts a literal: `GROUP BY interval, s` does not parse, `interval + 1` is the literal
+//! `INTERVAL +1` and `ORDER BY interval DESC` the literal `INTERVAL DESC`.
 //!
-//! sqlparser's Generic dialect reserves INTERVAL for literals instead: `GROUP BY interval, s` does
-//! not parse, and `interval + 1` / `interval - 1` parse as the literals `INTERVAL +1` and
-//! `INTERVAL -1`. [`GqeDialect`] is the Generic dialect (every method that `GenericDialect`
-//! overrides in sqlparser 0.59.0, forwarded) with DuckDB's rule in [`Dialect::parse_prefix`], which
-//! the parser calls exactly where an expression starts. Type names (`CAST(x AS INTERVAL)`) and
-//! identifiers elsewhere (`AS interval`, `FROM interval`) do not go through it.
+//! GQE reads only what it needs for `SELECT time_bucket(…) AS interval … GROUP BY interval ORDER
+//! BY interval` (Trading), and rejects the rest:
+//! * literals: as sqlparser parses them, before a string constant (`'…'`, `E'…'`, `$$…$$`), an
+//!   integer or `(`;
+//! * a name: the whole of a SELECT item (`SELECT interval, k`), of a GROUP BY item, or of an ORDER
+//!   BY item (with ASC/DESC and NULLS FIRST/LAST). The parser reads INTERVAL as a name only
+//!   before a token that can end such an item ([`ends_item`]); [`check_interval_names`] then
+//!   rejects every name `interval` in any other position of the parsed statement (operands,
+//!   function arguments, `(interval)`, `interval AS x`, window ORDER BY, …);
+//! * everything else is a planning error: INTERVAL before an operator, ISNULL, a sign, a word
+//!   (a unit, an implicit alias), a non-integer number or another kind of string. DuckDB reads
+//!   some of these (`interval + 1` is the column plus 1) and rejects others (`INTERVAL -1 HOUR`).
+//!
+//! `AS interval` (an alias), `FROM interval` and `"interval"` were names before and are unchanged.
+//! `interval` is never an implicit alias (`SELECT k interval` is a DuckDB syntax error). Which
+//! input a name `interval` binds to is checked by `validate::check_interval_binding`.
 
-use datafusion::sql::sqlparser::ast::{Expr, Ident};
+use datafusion::sql::sqlparser::ast::{
+    Expr, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, Statement, Visit, Visitor,
+    visit_expressions,
+};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::Token;
+use std::ops::ControlFlow;
 
-/// DataFusion's Generic dialect with DuckDB's reading of `INTERVAL` (see the module docs).
+/// DataFusion's Generic dialect with `interval` as a name in a few positions (see the module docs).
 #[derive(Debug, Default)]
 pub struct GqeDialect;
 
-/// How DuckDB 1.5.6 reads INTERVAL where an expression starts, by the token after it.
+/// The reading of an unquoted INTERVAL where an expression starts, by the token after it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum IntervalWord {
-    /// The start of an interval literal (sqlparser parses it).
+    /// The start of an interval literal (sqlparser parses it, as before).
     Literal,
-    /// A column (or alias) named `interval`.
+    /// A name, if [`check_interval_names`] finds it in an allowed position.
     Name,
-    /// A form that DuckDB rejects or that GQE cannot read as DuckDB does.
-    Rejected(&'static str),
+    /// Rejected while parsing.
+    Rejected,
 }
 
-/// DuckDB's reading of INTERVAL followed by the tokens `next`, `after` and `third`.
-pub(crate) fn interval_word(next: &Token, after: &Token, third: &Token) -> IntervalWord {
-    use IntervalWord::*;
-    match next {
-        Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_) => {
-            Literal
-        }
-        Token::LParen => Literal,
-        Token::Number(n, _) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Literal,
-        Token::Number(..) => Rejected("DuckDB does not read INTERVAL before a non-integer number"),
-        // Other string constants (N'…', X'…', B'…', …): not DuckDB's interval syntax.
-        Token::NationalStringLiteral(_)
-        | Token::HexStringLiteral(_)
-        | Token::SingleQuotedByteStringLiteral(_)
-        | Token::DoubleQuotedByteStringLiteral(_)
-        | Token::SingleQuotedRawStringLiteral(_)
-        | Token::DoubleQuotedRawStringLiteral(_)
-        | Token::TripleSingleQuotedString(_)
-        | Token::TripleDoubleQuotedString(_)
-        | Token::UnicodeStringLiteral(_) => {
-            Rejected("DuckDB does not read INTERVAL before this kind of string")
-        }
-        // `INTERVAL -1 HOUR`: DuckDB rejects it (a sign does not start an interval literal, and a
-        // unit is no bare alias); `interval - 1` is the column minus 1 in DuckDB and here.
-        Token::Minus | Token::Plus
-            if matches!(after, Token::Number(..))
-                && matches!(third, Token::Word(w) if is_unit(w.keyword) && w.quote_style.is_none()) =>
-        {
-            Rejected("DuckDB rejects a signed number and a unit after INTERVAL")
-        }
-        // `interval hour`: DuckDB rejects a unit as a bare alias; sqlparser would accept it.
-        Token::Word(w) if is_unit(w.keyword) && w.quote_style.is_none() => {
-            Rejected("DuckDB rejects INTERVAL before a unit without a literal")
-        }
-        // `interval NULL`, `interval TRUE`, placeholders: DuckDB syntax errors.
-        Token::Word(w)
-            if matches!(w.keyword, Keyword::NULL | Keyword::TRUE | Keyword::FALSE)
-                && w.quote_style.is_none() =>
-        {
-            Rejected("DuckDB rejects INTERVAL before NULL, TRUE or FALSE")
-        }
-        Token::Placeholder(_) => Rejected("DuckDB rejects INTERVAL before a parameter"),
-        _ => Name,
+/// Whether `token` can end a whole SELECT, GROUP BY or ORDER BY item.
+pub(crate) fn ends_item(token: &Token) -> bool {
+    match token {
+        Token::Comma | Token::RParen | Token::SemiColon | Token::EOF => true,
+        Token::Word(w) if w.quote_style.is_none() => matches!(
+            w.keyword,
+            Keyword::FROM
+                | Keyword::ASC
+                | Keyword::DESC
+                | Keyword::NULLS
+                | Keyword::HAVING
+                | Keyword::ORDER
+                | Keyword::LIMIT
+                | Keyword::OFFSET
+                | Keyword::FETCH
+                | Keyword::QUALIFY
+                | Keyword::WINDOW
+                | Keyword::UNION
+                | Keyword::EXCEPT
+                | Keyword::INTERSECT
+        ),
+        _ => false,
     }
 }
 
-/// The units after which DuckDB rejects a bare alias (`SELECT k hour` is a syntax error).
-fn is_unit(keyword: Keyword) -> bool {
-    matches!(
-        keyword,
-        Keyword::YEAR
-            | Keyword::YEARS
-            | Keyword::MONTH
-            | Keyword::MONTHS
-            | Keyword::WEEK
-            | Keyword::WEEKS
-            | Keyword::DAY
-            | Keyword::DAYS
-            | Keyword::HOUR
-            | Keyword::HOURS
-            | Keyword::MINUTE
-            | Keyword::MINUTES
-            | Keyword::SECOND
-            | Keyword::SECONDS
-            | Keyword::MILLISECOND
-            | Keyword::MILLISECONDS
-            | Keyword::MICROSECOND
-            | Keyword::MICROSECONDS
-            | Keyword::QUARTER
-            | Keyword::DECADE
-            | Keyword::CENTURY
-            | Keyword::MILLENNIUM
-            | Keyword::TO
+/// The reading of INTERVAL followed by `next`.
+pub(crate) fn interval_word(next: &Token) -> IntervalWord {
+    match next {
+        Token::SingleQuotedString(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::DollarQuotedString(_)
+        | Token::LParen => IntervalWord::Literal,
+        Token::Number(n, _) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            IntervalWord::Literal
+        }
+        token if ends_item(token) => IntervalWord::Name,
+        _ => IntervalWord::Rejected,
+    }
+}
+
+/// The error for a name `interval` that GQE does not read.
+fn rejected(what: &str) -> String {
+    format!(
+        "GQE does not read INTERVAL {what}: outside an interval literal, GQE reads interval only as \
+         a whole SELECT, GROUP BY or ORDER BY item"
     )
+}
+
+/// Rejects every unquoted name `interval` (only [`GqeDialect`] produces one) that is not the
+/// whole of a SELECT item, a GROUP BY item or a query's ORDER BY item.
+pub fn check_interval_names(statements: &[Statement]) -> Result<(), String> {
+    fn is_interval(ident: &Ident) -> bool {
+        ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("interval")
+    }
+    /// `interval` or a qualified `t.interval` (sqlparser reads the part after the period with
+    /// `parse_prefix` too).
+    fn is_name(expr: &Expr) -> bool {
+        match expr {
+            Expr::Identifier(ident) => is_interval(ident),
+            Expr::CompoundIdentifier(parts) => parts.last().is_some_and(is_interval),
+            _ => false,
+        }
+    }
+    /// The addresses of the allowed names.
+    struct Allowed(Vec<*const Expr>);
+    impl Allowed {
+        /// A whole GROUP BY or ORDER BY item: only the bare name.
+        fn add(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Identifier(ident) if is_interval(ident)) {
+                self.0.push(expr as *const Expr);
+            }
+        }
+        /// A whole SELECT item: `interval` or `t.interval`.
+        fn add_select_item(&mut self, expr: &Expr) {
+            if is_name(expr) {
+                self.0.push(expr as *const Expr);
+            }
+        }
+        fn set_expr(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        if let SelectItem::UnnamedExpr(expr) = item {
+                            self.add_select_item(expr);
+                        }
+                    }
+                    if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+                        for expr in exprs {
+                            self.add(expr);
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.set_expr(left);
+                    self.set_expr(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Allowed {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.set_expr(&query.body);
+            if let Some(order_by) = &query.order_by {
+                if let OrderByKind::Expressions(items) = &order_by.kind {
+                    for item in items {
+                        self.add(&item.expr);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut allowed = Allowed(vec![]);
+    for statement in statements {
+        let _ = statement.visit(&mut allowed);
+    }
+    let mut bad = None;
+    for statement in statements {
+        let _ = visit_expressions(statement, |expr| {
+            if is_name(expr) && !allowed.0.contains(&(expr as *const Expr)) {
+                bad = Some(match expr {
+                    Expr::Identifier(ident) => ident.span.start.to_string(),
+                    Expr::CompoundIdentifier(parts) => {
+                        parts.last().map(|p| p.span.start.to_string()).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                });
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(at) = bad {
+            return Err(rejected(&format!("inside an expression or a SELECT item with AS ({at})")));
+        }
+    }
+    Ok(())
 }
 
 impl Dialect for GqeDialect {
@@ -148,29 +220,23 @@ impl Dialect for GqeDialect {
         }
         let (word, span) = (word.clone(), token.span);
         let next = parser.peek_nth_token_ref(1).token.clone();
-        let after = parser.peek_nth_token_ref(2).token.clone();
-        let third = parser.peek_nth_token_ref(3).token.clone();
-        match interval_word(&next, &after, &third) {
+        match interval_word(&next) {
             IntervalWord::Literal => None,
             IntervalWord::Name => {
                 parser.advance_token();
-                Some(Ok(Expr::Identifier(Ident {
-                    value: word.value,
-                    quote_style: None,
-                    span,
-                })))
+                Some(Ok(Expr::Identifier(Ident { value: word.value, quote_style: None, span })))
             }
-            IntervalWord::Rejected(why) => Some(Err(ParserError::ParserError(format!(
-                "GQE does not read {} {next}: {why} (at {})",
-                word.value, span.start
-            )))),
+            IntervalWord::Rejected => Some(Err(ParserError::ParserError(rejected(&format!(
+                "before {next} ({})",
+                span.start
+            ))))),
         }
     }
 
-    /// DuckDB accepts neither INTERVAL nor a unit (`SELECT k hour`) as an alias without AS;
-    /// sqlparser's Generic dialect accepts both. Otherwise the Generic dialect's rule.
+    /// `interval` is no implicit alias (`SELECT k interval` is a DuckDB syntax error, which the
+    /// Generic dialect accepts). Otherwise the Generic dialect's rule.
     fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        if !explicit && (*kw == Keyword::INTERVAL || is_unit(*kw)) {
+        if !explicit && *kw == Keyword::INTERVAL {
             return false;
         }
         GenericDialect.is_select_item_alias(explicit, kw, parser)
@@ -421,13 +487,16 @@ mod tests {
 
     /// Plans `sql` as GQE does (checks, DataFusion, lowering), sends it through Substrait and runs
     /// it on the same rows.
-    async fn rows(sql: &str) -> datafusion::common::Result<Vec<String>> {
+    async fn rows(sql: &str) -> datafusion::common::Result<(Vec<String>, Vec<String>)> {
         let planning = planning_context();
         let plan = crate::validate::gqe_plan(crate::validate::plan_sql(&planning, sql).await?)?;
         let substrait = to_substrait_plan(&plan, &planning.state())?;
         let data = data_context();
         let plan = from_substrait_plan(&data.state(), &substrait).await?;
-        let batches = data.execute_logical_plan(plan).await?.collect().await?;
+        let frame = data.execute_logical_plan(plan).await?;
+        let types: Vec<String> =
+            frame.schema().fields().iter().map(|f| f.data_type().to_string()).collect();
+        let batches = frame.collect().await?;
         let mut out = vec![];
         for batch in &batches {
             for row in 0..batch.num_rows() {
@@ -439,7 +508,7 @@ mod tests {
                 out.push(values.join("|"));
             }
         }
-        Ok(out)
+        Ok((types, out))
     }
 
     /// The DuckDB 1.5.6 oracle (oracle/interval_names_duckdb.py): `interval` as a column, table
@@ -452,12 +521,14 @@ mod tests {
             let mut failures = vec![];
             for (sql, expected) in CASES {
                 match (expected, rows(sql).await) {
-                    (Ok(expected), Ok(mut got)) => {
+                    (Ok((types, expected)), Ok((got_types, mut got))) => {
                         if !sql.to_uppercase().contains("ORDER BY") {
                             got.sort();
                         }
-                        if got != *expected {
-                            failures.push(format!("{sql}\n  GQE    {got:?}\n  DuckDB {expected:?}"));
+                        if got != *expected || got_types != *types {
+                            failures.push(format!(
+                                "{sql}\n  GQE    {got_types:?} {got:?}\n  DuckDB {types:?} {expected:?}"
+                            ));
                         }
                     }
                     (Ok(_), Err(error)) => failures.push(format!("{sql}\n  error: {error}")),
@@ -477,8 +548,22 @@ mod tests {
                     }
                 }
             }
+            // Known class B divergences: GQE plans them and returns the rows of the stated query.
+            for (sql, duckdb, gqe) in DIVERGENCES {
+                match rows(sql).await {
+                    Ok((_, got)) if got == *gqe && got != *duckdb => {}
+                    result => failures.push(format!("{sql} (class B)\n  GQE {result:?}\n  expected {gqe:?}")),
+                }
+            }
             assert!(failures.is_empty(), "{} of {} cases:\n{}", failures.len(), CASES.len(), failures.join("\n"));
         });
+    }
+
+    fn assert_parse_error(sql: &str) {
+        let error = crate::validate::parse_sql(&datafusion::common::config::ConfigOptions::default(), sql)
+            .expect_err(sql)
+            .to_string();
+        assert!(error.contains("GQE reads interval only as a whole SELECT, GROUP BY or ORDER BY item"), "{sql}: {error}");
     }
 
     fn parse(sql: &str) -> Vec<Statement> {
@@ -491,27 +576,48 @@ mod tests {
     #[test]
     fn interval_is_a_name_where_duckdb_reads_one() {
         let generic = |sql: &str| SqlParser::parse_sql(&GenericDialect, sql);
-        // Before: `interval + 1` was the literal `INTERVAL +1`; now the column plus 1.
-        for (sql, before, after) in [
-            ("SELECT interval + 1 FROM c", "SELECT INTERVAL +1 FROM c", "SELECT interval + 1 FROM c"),
-            ("SELECT interval - 1 FROM c", "SELECT INTERVAL -1 FROM c", "SELECT interval - 1 FROM c"),
-            ("SELECT interval x FROM c", "SELECT INTERVAL x FROM c", "SELECT interval AS x FROM c"),
-            // Before: the literal INTERVAL with value `DESC` (a column named desc), sorted ascending.
-            ("SELECT k FROM c ORDER BY interval DESC", "SELECT k FROM c ORDER BY INTERVAL DESC", "SELECT k FROM c ORDER BY interval DESC"),
+        // Before: silently a literal (`INTERVAL +1`, `INTERVAL x`, `INTERVAL DESC` sorted
+        // ascending); DuckDB reads the column. Now rejected while parsing.
+        for (sql, before) in [
+            ("SELECT interval + 1 FROM c", "SELECT INTERVAL +1 FROM c"),
+            ("SELECT interval - 1 FROM c", "SELECT INTERVAL -1 FROM c"),
+            ("SELECT interval x FROM c", "SELECT INTERVAL x FROM c"),
         ] {
             assert_eq!(generic(sql).unwrap()[0].to_string(), before, "{sql}");
-            assert_eq!(parse(sql)[0].to_string(), after, "{sql}");
+            assert_parse_error(sql);
         }
-        // Before: a parse error; now a name.
+        // Before: the literal INTERVAL with value `DESC` (a column named desc), sorted ascending;
+        // now the column `interval`, descending.
+        let sql = "SELECT k FROM c ORDER BY interval DESC";
+        assert_eq!(generic(sql).unwrap()[0].to_string(), "SELECT k FROM c ORDER BY INTERVAL DESC");
+        assert_eq!(parse(sql)[0].to_string(), sql);
+        // Before: a parse error; now a name in the allowed positions.
         for sql in [
             "SELECT k AS interval FROM d GROUP BY interval, s ORDER BY interval, s",
             "SELECT interval, k FROM c",
-            "SELECT interval::VARCHAR FROM c",
-            "SELECT max(interval) FROM c",
-            "SELECT interval.x FROM interval",
+            "SELECT x FROM (SELECT interval FROM c GROUP BY interval) AS q",
         ] {
             assert!(generic(sql).is_err(), "{sql}");
             assert_eq!(parse(sql)[0].to_string(), sql);
+        }
+        // Rejected: names outside the allowed positions, also where INTERVAL ends an item.
+        for sql in [
+            "SELECT interval::VARCHAR FROM c",
+            "SELECT max(interval) FROM c",
+            "SELECT coalesce(k, interval) FROM c",
+            "SELECT +interval FROM c",
+            "SELECT k FROM c ORDER BY +interval",
+            "SELECT k FROM c ORDER BY (interval)",
+            "SELECT interval AS x FROM c",
+            "SELECT k FROM c WHERE k IN (interval)",
+            "SELECT sum(k) OVER (ORDER BY interval) FROM c",
+            "SELECT interval ISNULL FROM c",
+            "SELECT interval quarters FROM c",
+            "SELECT max(c.interval) FROM c",
+            "SELECT k FROM c ORDER BY c.interval",
+            "SELECT interval.x FROM interval",
+        ] {
+            assert_parse_error(sql);
         }
         // Unchanged: literals and type names.
         for sql in [
