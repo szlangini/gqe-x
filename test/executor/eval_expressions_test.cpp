@@ -1788,6 +1788,54 @@ TEST_P(EvalExpressionsTest, ScalarFunctionSubstr)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
 }
 
+// SQL `||`: a NULL argument makes the row NULL (DuckDB: NULL || x = NULL); a literal argument is
+// filled to a column; multibyte UTF-8 is concatenated bytewise.
+TEST_P(EvalExpressionsTest, ScalarFunctionStrConcat)
+{
+  auto c_0   = cudf::test::strings_column_wrapper({"ab", "", "x", "\xc3\xa4"}, {1, 0, 1, 1});
+  auto c_1   = cudf::test::strings_column_wrapper({"c", "d", "", "\xe2\x82\xac"}, {1, 1, 0, 1});
+  auto table = cudf::table_view{{c_0, c_1}};
+
+  auto concat_expr =
+    gqe::str_concat_expression({std::make_shared<gqe::column_reference_expression>(0),
+                                std::make_shared<gqe::literal_expression<std::string>>("-"),
+                                std::make_shared<gqe::column_reference_expression>(1)});
+  std::vector<gqe::expression const*> expressions = {&concat_expr};
+
+  auto expected =
+    cudf::test::strings_column_wrapper({"ab-c", "", "", "\xc3\xa4-\xe2\x82\xac"}, {1, 0, 0, 1});
+  auto evaluated =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
+}
+
+// octet_length counts bytes (DuckDB strlen), character_length UTF-8 code points (DuckDB length):
+// U+00E4 U+00F6 U+20AC U+1D11E have 11 bytes and 4 characters, 'e' + U+0301 has 3 bytes and 2
+// characters.
+TEST_P(EvalExpressionsTest, ScalarFunctionStringLengths)
+{
+  auto c_0 = cudf::test::strings_column_wrapper(
+    {"a", "\xc3\xa4\xc3\xb6\xe2\x82\xac\xf0\x9d\x84\x9e", "", "", "e\xcc\x81"}, {1, 1, 0, 1, 1});
+  auto table = cudf::table_view{{c_0}};
+
+  auto bytes_expr =
+    gqe::string_length_expression(gqe::scalar_function_expression::function_kind::octet_length,
+                                  std::make_shared<gqe::column_reference_expression>(0));
+  auto chars_expr =
+    gqe::string_length_expression(gqe::scalar_function_expression::function_kind::character_length,
+                                  std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> expressions = {&bytes_expr, &chars_expr};
+
+  auto expected_bytes = column_wrapper<int32_t>({1, 11, 0, 0, 3}, {1, 1, 0, 1, 1});
+  auto expected_chars = column_wrapper<int32_t>({1, 4, 0, 0, 2}, {1, 1, 0, 1, 1});
+  auto evaluated =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_bytes, evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_chars, evaluated.evaluated_result[1]);
+}
+
 TEST_P(EvalExpressionsTest, ScalarFunctionDatepart)
 {
   auto t1 = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>(0);

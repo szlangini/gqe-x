@@ -509,8 +509,7 @@ std::unique_ptr<gqe::expression> parse_unsigned_literal(
 {
   switch (literal.literal_type_case()) {
     case substrait::Expression_Literal::LiteralTypeCase::kI8:
-      return std::make_unique<gqe::literal_expression<int32_t>>(
-        static_cast<uint8_t>(literal.i8()));
+      return std::make_unique<gqe::literal_expression<int32_t>>(static_cast<uint8_t>(literal.i8()));
     case substrait::Expression_Literal::LiteralTypeCase::kI16:
       return std::make_unique<gqe::literal_expression<int32_t>>(
         static_cast<uint16_t>(literal.i16()));
@@ -642,8 +641,7 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression
       // functor for all type_ids, and literal_expression<T>(T{}, true) doesn't compile for
       // non-literal types like string_view.
       switch (type.id()) {
-        case cudf::type_id::INT8:
-          return std::make_unique<gqe::literal_expression<int8_t>>(0, true);
+        case cudf::type_id::INT8: return std::make_unique<gqe::literal_expression<int8_t>>(0, true);
         case cudf::type_id::INT32:
           return std::make_unique<gqe::literal_expression<int32_t>>(0, true);
         case cudf::type_id::INT64:
@@ -728,9 +726,7 @@ T try_get_literal_value(std::shared_ptr<gqe::expression> expr)
     switch (data_type.id()) {
       case cudf::type_id::INT8: value = literal_value_as<T, int8_t>(expr.get()); break;
       case cudf::type_id::INT32: value = literal_value_as<T, int32_t>(expr.get()); break;
-      case cudf::type_id::INT64:
-        value = literal_value_as<T, int64_t>(expr.get());
-        break;
+      case cudf::type_id::INT64: value = literal_value_as<T, int64_t>(expr.get()); break;
       default: break;
     }
   } else if constexpr (std::is_convertible_v<T, std::string>) {
@@ -755,7 +751,14 @@ name_to_fkind_map() noexcept
     {"ilike", gqe::scalar_function_expression::function_kind::like},
     {"like", gqe::scalar_function_expression::function_kind::like},
     {"round", gqe::scalar_function_expression::function_kind::round},
-    {"substring", gqe::scalar_function_expression::function_kind::substr}};
+    {"substring", gqe::scalar_function_expression::function_kind::substr},
+    // SQL `||` over strings. DataFusion's `concat()` (NULL arguments skipped) is `concat` and stays
+    // unsupported.
+    {"str_concat", gqe::scalar_function_expression::function_kind::str_concat},
+    // Bytes: `octet_length`, and DuckDB's `strlen` through the gqe-cli alias.
+    {"octet_length", gqe::scalar_function_expression::function_kind::octet_length},
+    // UTF-8 characters (code points): `character_length`, `char_length` and `length`.
+    {"character_length", gqe::scalar_function_expression::function_kind::character_length}};
   return map;
 }
 
@@ -862,6 +865,22 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         return std::make_unique<gqe::round_expression>(
           std::move(input), static_cast<cudf::size_type>(decimal_places));
       }
+      case gqe::scalar_function_expression::function_kind::str_concat: {
+        GQE_EXPECTS(
+          nargs >= 2,
+          "str_concat() expects at least 2 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        return std::make_unique<gqe::str_concat_expression>(std::move(parsed_arguments));
+      }
+      case gqe::scalar_function_expression::function_kind::octet_length:
+      case gqe::scalar_function_expression::function_kind::character_length: {
+        GQE_EXPECTS(
+          nargs == 1,
+          function_name + "() expects 1 argument. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        return std::make_unique<gqe::string_length_expression>(fn_kind,
+                                                               std::move(parsed_arguments[0]));
+      }
       case gqe::scalar_function_expression::function_kind::substr: {
         GQE_EXPECTS(nargs == 3,
                     "substr() expects 3 arguments. Got " + std::to_string(nargs) + " arguments",
@@ -878,8 +897,8 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
                       std::to_string(start) + " and " + std::to_string(length),
                     std::invalid_argument);
         constexpr std::int64_t max_position = std::numeric_limits<cudf::size_type>::max();
-        auto const begin = std::min(start - 1, max_position);
-        auto const count = std::min(length, max_position - begin);
+        auto const begin                    = std::min(start - 1, max_position);
+        auto const count                    = std::min(length, max_position - begin);
         return std::make_unique<gqe::substr_expression>(std::move(input),
                                                         static_cast<cudf::size_type>(begin),
                                                         static_cast<cudf::size_type>(count));
@@ -977,7 +996,21 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_scalar_function_ex
     arg_expressions.push_back(scalar_function_expression.arguments().Get(arg_idx).value());
   }
   // Parse scalar function with extracted function name and arguments
-  return _parse_scalar_function_expression(function_name, arg_expressions, subquery_relations);
+  auto parsed =
+    _parse_scalar_function_expression(function_name, arg_expressions, subquery_relations);
+  // The string lengths are INT32 (cuDF's size type), DataFusion's type over Utf8. Over LargeUtf8
+  // DataFusion declares INT64, which the plan's later expressions expect.
+  if (function_name == "octet_length" || function_name == "character_length") {
+    auto const& output_type = scalar_function_expression.output_type();
+    if (output_type.has_i64()) {
+      parsed = std::make_unique<gqe::cast_expression>(std::move(parsed),
+                                                      cudf::data_type(cudf::type_id::INT64));
+    } else if (!output_type.has_i32() && output_type.kind_case() != substrait::Type::KIND_NOT_SET) {
+      throw std::invalid_argument("SubstraitParser: " + function_name +
+                                  " with an output type other than i32 or i64 is not supported");
+    }
+  }
+  return parsed;
 }
 
 std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_subquery_expression(

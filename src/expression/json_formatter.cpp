@@ -201,10 +201,23 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
       add_key_value_pair("start", std::to_string(substr_expression->start()));
       add_key_value_pair("length", std::to_string(substr_expression->length()));
     } break;
+    case gqe::scalar_function_expression::function_kind::str_concat:
+      add_expression_type_key_value_pair("str_concat_expression");
+      break;
+    case gqe::scalar_function_expression::function_kind::octet_length:
+      add_expression_type_key_value_pair("octet_length_expression");
+      break;
+    case gqe::scalar_function_expression::function_kind::character_length:
+      add_expression_type_key_value_pair("character_length_expression");
+      break;
     default: expression_visitor::visit(expression);
   }
-  const auto child = expression->children()[0];
-  add_key_value_pair("child", [&] { child->accept(*this); });
+  const auto children = expression->children();
+  add_key_value_pair("child", [&] { children[0]->accept(*this); });
+  // Further arguments (str_concat) follow as child1, child2, ...
+  for (std::size_t i = 1; i < children.size(); ++i) {
+    add_key_value_pair("child" + std::to_string(i), [&] { children[i]->accept(*this); });
+  }
   close();
 }
 

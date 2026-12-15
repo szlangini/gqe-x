@@ -28,8 +28,8 @@
 #include <gqe/expression/unary_op.hpp>
 #include <gqe/memory_resource/system_memory_resource.hpp>
 #include <gqe/utility/cuda.hpp>
-#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/cudf_to_arrow.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/serialization.hpp>
 
 #include <cudf/aggregation.hpp>
@@ -394,6 +394,12 @@ void gqe::zone_map_expression_transformer::visit(const scalar_function_expressio
         expression,
         arrow::compute::call("utf8_slice_codeunits", {*child_transformed}, std::move(options)));
     } break;
+    case gqe::scalar_function_expression::function_kind::str_concat:
+    case gqe::scalar_function_expression::function_kind::octet_length:
+    case gqe::scalar_function_expression::function_kind::character_length:
+      // Not used for pruning.
+      _transformation_map.emplace(expression, std::nullopt);
+      break;
     default:
       // round and datepart: the partition bounds are not mapped through them, so the comparison is
       // ignored like LIKE instead of failing the query.

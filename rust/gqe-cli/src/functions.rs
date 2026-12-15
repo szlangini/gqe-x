@@ -34,6 +34,13 @@
 //! the `MIN` accumulators for the same reason. The function does not forward
 //! the `MIN` statistics, ordering and monotonicity hooks, so the optimizer
 //! cannot treat it as an ordered aggregate.
+//!
+//! # `STRLEN`
+//!
+//! `STRLEN(s)` is the number of bytes of `s` (DuckDB, ClickBench). DataFusion
+//! has the same function as `octet_length`; [`register_gqe_functions`] adds
+//! `strlen` as an alias of it, so the plan carries the Substrait function
+//! `octet_length`.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -44,7 +51,8 @@ use datafusion::functions_aggregate::min_max::Min;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ReversedUDAF, Signature,
+    Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ReversedUDAF, ScalarUDF,
+    Signature,
 };
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
@@ -122,6 +130,14 @@ pub fn any_value_udaf() -> AggregateUDF {
     AggregateUDF::new_from_impl(AnyValue::new())
 }
 
+/// Returns DataFusion's `octet_length` with the additional name `strlen`.
+pub fn strlen_udf() -> ScalarUDF {
+    datafusion::functions::string::octet_length()
+        .as_ref()
+        .clone()
+        .with_aliases(["strlen"])
+}
+
 /// Registers the GQE planning extensions with a planning context.
 ///
 /// These are the functions that DataFusion lacks, the optimizer rule
@@ -132,6 +148,7 @@ pub fn any_value_udaf() -> AggregateUDF {
 pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udaf(any_value_udaf());
     ctx.register_udf(crate::timestamps::time_bucket_udf());
+    ctx.register_udf(strlen_udf());
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {
@@ -153,7 +170,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{Int32Array, StringArray};
+    use datafusion::arrow::array::{Int32Array, Int64Array, StringArray};
+    use datafusion::arrow::compute::{cast, concat_batches};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
@@ -241,5 +259,39 @@ mod tests {
             ctx.execute_logical_plan(consumed).await.unwrap().collect().await.unwrap()
         });
         check(&batches);
+    }
+
+    #[test]
+    fn strlen_counts_bytes_and_reaches_substrait_as_octet_length() {
+        let ctx = context();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let query = "SELECT g, strlen(s) AS bytes, character_length(s) AS chars FROM \
+                     (SELECT g, CASE WHEN g = 3 THEN s || '\u{e4}\u{20ac}' ELSE s END AS s FROM t) \
+                     AS u ORDER BY g, s";
+        runtime.block_on(async {
+            let logical = ctx.sql(query).await.unwrap().into_optimized_plan().unwrap();
+            let plan = to_substrait_plan(&logical, &ctx.state()).unwrap();
+            let names: Vec<String> = plan
+                .extensions
+                .iter()
+                .filter_map(|e| match e.mapping_type.as_ref() {
+                    Some(MappingType::ExtensionFunction(f)) => Some(f.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            // GQE's Substrait consumer matches these names (from_substrait.cpp).
+            assert!(names.iter().any(|n| n == "octet_length"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "strlen"), "{names:?}");
+            let batches = ctx.sql(query).await.unwrap().collect().await.unwrap();
+            let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let as_i64 = |index: usize| -> Vec<Option<i64>> {
+                let column = cast(batch.column(index), &DataType::Int64).unwrap();
+                column.as_any().downcast_ref::<Int64Array>().unwrap().iter().collect()
+            };
+            let (bytes, chars) = (as_i64(1), as_i64(2));
+            // Rows in order: (1, 'a'), (1, 'b'), (1, NULL), (2, NULL), (3, 'c' + U+00E4 U+20AC).
+            assert_eq!(bytes, [Some(1), Some(1), None, None, Some(6)]);
+            assert_eq!(chars, [Some(1), Some(1), None, None, Some(3)]);
+        });
     }
 }

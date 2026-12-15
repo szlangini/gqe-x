@@ -76,7 +76,7 @@ message IfThenElseExpr {
   Expression else_expr = 3;
 }
 
-// Scalar functions: datepart, like, substr, round.
+// Scalar functions: datepart, like, substr, round, str_concat, octet_length, character_length.
 message ScalarFunctionExpr {
   int32 function_kind = 1;  // scalar_function_expression::function_kind
 

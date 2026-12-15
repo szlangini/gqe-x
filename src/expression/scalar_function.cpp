@@ -107,3 +107,19 @@ bool gqe::substr_expression::operator==(const expression& other) const
   // Recuresively compare children
   return utility::compare_pointer_vectors(this->children(), other_substr_expr.children());
 }
+
+bool gqe::str_concat_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_function = dynamic_cast<const scalar_function_expression*>(&other);
+  if (other_function == nullptr || other_function->fn_kind() != fn_kind()) { return false; }
+  return utility::compare_pointer_vectors(this->children(), other.children());
+}
+
+bool gqe::string_length_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_function = dynamic_cast<const scalar_function_expression*>(&other);
+  if (other_function == nullptr || other_function->fn_kind() != fn_kind()) { return false; }
+  return utility::compare_pointer_vectors(this->children(), other.children());
+}

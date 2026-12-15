@@ -34,6 +34,8 @@
 #include <cudf/reduction.hpp>
 #include <cudf/round.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/attributes.hpp>
+#include <cudf/strings/combine.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/transform.hpp>
@@ -637,9 +639,9 @@ void check_timestamp_cast_range(cudf::column_view const& input,
   if (!from || !to || *from <= *to || input.size() == input.null_count()) { return; }
   auto const factor = *from / *to;
   // The ticks of TIMESTAMP_DAYS are INT32, those of the other timestamps INT64.
-  bool const days    = input.type().id() == cudf::type_id::TIMESTAMP_DAYS;
-  auto const ticks   = cudf::bit_cast(
-    input, cudf::data_type{days ? cudf::type_id::INT32 : cudf::type_id::INT64});
+  bool const days = input.type().id() == cudf::type_id::TIMESTAMP_DAYS;
+  auto const ticks =
+    cudf::bit_cast(input, cudf::data_type{days ? cudf::type_id::INT32 : cudf::type_id::INT64});
   auto const extrema = cudf::minmax(ticks, stream, mr);
   auto const value   = [&](cudf::scalar const& scalar) -> std::int64_t {
     if (days) {
@@ -1210,6 +1212,43 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                                               output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::str_concat: {
+              std::vector<cudf::column_view> arguments;
+              for (auto const* child : children) {
+                auto const* argument = dynamic_cast<gqe::column_reference_expression const*>(child);
+                GQE_EXPECTS(argument != nullptr,
+                            "Input of `cudf::strings::concatenate` must be a column reference but "
+                            "is " +
+                              child->to_string(),
+                            std::logic_error);
+                arguments.push_back(table.column(argument->column_idx()));
+              }
+              // Without a NULL replacement, a row with any NULL argument is NULL (SQL `||`).
+              utility::evidence_expr_dispatch("concatenate");
+              append_result(cudf::strings::concatenate(cudf::table_view{arguments},
+                                                       cudf::string_scalar("", true, _stream),
+                                                       cudf::string_scalar("", false, _stream),
+                                                       cudf::strings::separator_on_nulls::YES,
+                                                       _stream,
+                                                       output_mr));
+              break;
+            }
+            case gqe::scalar_function_expression::function_kind::octet_length: {
+              utility::evidence_expr_dispatch("count_bytes");
+              append_result(cudf::strings::count_bytes(
+                cudf::strings_column_view{table.column(col_ref->column_idx())},
+                _stream,
+                output_mr));
+              break;
+            }
+            case gqe::scalar_function_expression::function_kind::character_length: {
+              utility::evidence_expr_dispatch("count_characters");
+              append_result(cudf::strings::count_characters(
+                cudf::strings_column_view{table.column(col_ref->column_idx())},
+                _stream,
+                output_mr));
+              break;
+            }
             default:
               throw std::logic_error("Unable to evaluate `scalar_function_expression` " +
                                      expression->to_string());
@@ -1302,6 +1341,15 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               break;
             case gqe::scalar_function_expression::function_kind::round:
               plan.insert(plan.end(), round_dispatches.begin(), round_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::str_concat:
+              plan.push_back("concatenate");
+              break;
+            case gqe::scalar_function_expression::function_kind::octet_length:
+              plan.push_back("count_bytes");
+              break;
+            case gqe::scalar_function_expression::function_kind::character_length:
+              plan.push_back("count_characters");
               break;
             default: plan.push_back("unsupported"); break;
           }
@@ -1781,16 +1829,23 @@ void expression_evaluator::visit(scalar_function_expression const* expression)
   auto [context, is_new] = this->emplace_context(expression, expression->clone());
 
   if (is_new) {
-    auto const& child = expression->_children[0];
-    child->accept(*this);
-    auto& child_context = this->find_context(child.get());
-    context.child_contexts.emplace_back(&child_context);
-    auto const child_column_idx = dispatch_task(child_context);
-    context.gqe_expression->_children[0] =
-      std::make_shared<column_reference_expression>(child_column_idx);
-    std::vector<cudf::data_type> single_child_types(child_column_idx + 1);
-    single_child_types[child_column_idx] = child_context.data_type();
-    context.result_data_type             = context.gqe_expression->data_type(single_child_types);
+    // Every argument becomes a column (a literal argument is filled to one), which the fallback
+    // path reads by column reference.
+    std::vector<cudf::data_type> child_types;
+    for (std::size_t child_id = 0; child_id < expression->_children.size(); ++child_id) {
+      auto const& child = expression->_children[child_id];
+      child->accept(*this);
+      auto& child_context = this->find_context(child.get());
+      context.child_contexts.emplace_back(&child_context);
+      auto const child_column_idx = dispatch_task(child_context);
+      context.gqe_expression->_children[child_id] =
+        std::make_shared<column_reference_expression>(child_column_idx);
+      if (child_types.size() <= static_cast<std::size_t>(child_column_idx)) {
+        child_types.resize(child_column_idx + 1);
+      }
+      child_types[child_column_idx] = child_context.data_type();
+    }
+    context.result_data_type = context.gqe_expression->data_type(child_types);
 
     // scalar function expressions are always evaluated in the fallback path
     dispatch_task(context);

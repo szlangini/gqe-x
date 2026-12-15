@@ -1,0 +1,144 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Unit tests for the Substrait string functions of F4'b: `str_concat` (SQL `||`), `octet_length`
+// (DuckDB `strlen` through the gqe-cli alias) and `character_length`.
+
+#include <gqe/catalog.hpp>
+#include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/expression/cast.hpp>
+#include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/literal.hpp>
+#include <gqe/expression/scalar_function.hpp>
+#include <gqe/logical/from_substrait.hpp>
+#include <gqe/logical/project.hpp>
+#include <gqe/task_manager_context.hpp>
+
+#include <gtest/gtest.h>
+
+#include <cudf/types.hpp>
+
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+/**
+ * @brief A plan `SELECT <name>(s, args...) FROM t` in Substrait JSON, `t(s STRING)`.
+ *
+ * @param name Substrait function name
+ * @param arguments JSON of the arguments after the column `s`
+ * @param output_type JSON of the declared output type
+ */
+std::string plan_json(std::string const& name,
+                      std::string const& arguments,
+                      std::string const& output_type)
+{
+  std::string const column =
+    R"({"value":{"selection":{"directReference":{"structField":{"field":0}},"rootReference":{}}}})";
+  return R"({"extensions":[{"extensionFunction":{"functionAnchor":1,"name":")" + name +
+         R"("}}],"relations":[{"root":{"input":{"project":{"input":{"read":{"baseSchema":)" +
+         R"({"names":["s"]},"namedTable":{"names":["t"]}}},"expressions":[{"scalarFunction":)" +
+         R"({"functionReference":1,"arguments":[)" + column + arguments + R"(],"outputType":)" +
+         output_type + R"(}}]}},"names":["v"]}}]})";
+}
+
+class SubstraitStringFunctionTest : public ::testing::Test {
+ protected:
+  SubstraitStringFunctionTest()
+  {
+    catalog.register_table("t",
+                           {{"s", cudf::data_type(cudf::type_id::STRING)}},
+                           gqe::storage_kind::system_memory{},
+                           gqe::partitioning_schema_kind::none{});
+  }
+
+  /** @brief The single output expression of the parsed plan. */
+  [[nodiscard]] std::string parse(std::string const& json)
+  {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries = parser.from_json(json);
+    EXPECT_EQ(queries.size(), 1u);
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries.at(0).relation.get());
+    EXPECT_NE(project, nullptr);
+    types = project->data_types();
+    return project->output_expressions_unsafe().at(0)->to_string();
+  }
+
+  gqe::optimization_parameters const opms = gqe::make_optimization_parameters(true);
+  gqe::task_manager_context task_manager_ctx;
+  gqe::catalog catalog{&task_manager_ctx};
+  std::vector<cudf::data_type> types;
+};
+
+}  // namespace
+
+/** `s || 'x' || s`: one str_concat over all arguments, typed STRING. */
+TEST_F(SubstraitStringFunctionTest, StrConcatTakesAllArguments)
+{
+  auto const parsed =
+    parse(plan_json("str_concat",
+                    R"(,{"value":{"literal":{"string":"x"}}},{"value":{"selection":)"
+                    R"({"directReference":{"structField":{"field":0}},"rootReference":{}}}})",
+                    R"({"string":{}})"));
+  gqe::str_concat_expression const expected(
+    {std::make_shared<gqe::column_reference_expression>(0),
+     std::make_shared<gqe::literal_expression<std::string>>("x"),
+     std::make_shared<gqe::column_reference_expression>(0)});
+  EXPECT_EQ(parsed, expected.to_string());
+  EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING)}));
+}
+
+/** The lengths are INT32 over Utf8 (DataFusion's i32), and cast to INT64 when the plan says i64. */
+TEST_F(SubstraitStringFunctionTest, LengthsKeepThePlannedType)
+{
+  auto const input = std::make_shared<gqe::column_reference_expression>(0);
+  for (auto kind : {gqe::scalar_function_expression::function_kind::octet_length,
+                    gqe::scalar_function_expression::function_kind::character_length}) {
+    std::string const name = kind == gqe::scalar_function_expression::function_kind::octet_length
+                               ? "octet_length"
+                               : "character_length";
+    gqe::string_length_expression const length(kind, input);
+    EXPECT_EQ(parse(plan_json(name, "", R"({"i32":{}})")), length.to_string());
+    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT32)}));
+
+    gqe::cast_expression const widened(std::make_shared<gqe::string_length_expression>(length),
+                                       cudf::data_type(cudf::type_id::INT64));
+    EXPECT_EQ(parse(plan_json(name, "", R"({"i64":{}})")), widened.to_string());
+    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
+  }
+}
+
+/**
+ * DataFusion's `concat()` skips NULL arguments, unlike `||`; it is not parsed as str_concat and
+ * fails loudly. A length without its argument is malformed.
+ */
+TEST_F(SubstraitStringFunctionTest, OtherShapesFailLoudly)
+{
+  EXPECT_THROW(std::ignore = parse(plan_json(
+                 "concat", R"(,{"value":{"literal":{"string":"x"}}})", R"({"string":{}})")),
+               std::invalid_argument);
+  EXPECT_THROW(std::ignore = parse(plan_json("str_concat", "", R"({"string":{}})")),
+               std::invalid_argument);
+  EXPECT_THROW(std::ignore = parse(plan_json(
+                 "octet_length", R"(,{"value":{"literal":{"string":"x"}}})", R"({"i32":{}})")),
+               std::invalid_argument);
+}

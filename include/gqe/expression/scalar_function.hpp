@@ -24,7 +24,11 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cassert>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace gqe {
 
@@ -52,7 +56,13 @@ class scalar_function_expression : public expression {
     // character at the `start` index to `start+length-1`
     substr,
     // round(input, decimal_places): rounds the input to the specified number of decimal places
-    round
+    round,
+    // str_concat(a, b, ...): concatenation of the strings, NULL if any argument is NULL (SQL `||`)
+    str_concat,
+    // octet_length(input): the number of bytes of each string (DuckDB `strlen`)
+    octet_length,
+    // character_length(input): the number of UTF-8 characters (code points) of each string
+    character_length
   };
 
   /**
@@ -315,6 +325,113 @@ class substr_expression : public scalar_function_expression {
  private:
   cudf::size_type _start;
   cudf::size_type _length;
+};
+
+/**
+ * @brief SQL string concatenation `a || b || ...`: NULL if any argument is NULL.
+ *
+ * DataFusion plans `||` over strings as the Substrait function `str_concat`. The `concat()`
+ * function, which skips NULL arguments, is a different function and not parsed into this
+ * expression.
+ */
+class str_concat_expression : public scalar_function_expression {
+ public:
+  /**
+   * @brief Construct a new string concatenation expression
+   *
+   * @param arguments At least two string expressions
+   */
+  explicit str_concat_expression(std::vector<std::shared_ptr<expression>> arguments)
+    : scalar_function_expression(function_kind::str_concat, std::move(arguments))
+  {
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::STRING);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    std::string result     = "str_concat(";
+    auto const child_exprs = children();
+    for (std::size_t i = 0; i < child_exprs.size(); ++i) {
+      if (i > 0) { result += ", "; }
+      result += child_exprs[i]->to_string();
+    }
+    return result + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<str_concat_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+};
+
+/**
+ * @brief The length of each string in bytes (`octet_length`, DuckDB `strlen`) or in UTF-8
+ * characters, i.e. code points (`character_length`, `length`). NULL for a NULL string.
+ */
+class string_length_expression : public scalar_function_expression {
+ public:
+  /**
+   * @brief Construct a new string length expression
+   *
+   * @param fn_kind `function_kind::octet_length` or `function_kind::character_length`
+   * @param input String expression
+   */
+  string_length_expression(function_kind fn_kind, std::shared_ptr<expression> input)
+    : scalar_function_expression(fn_kind, {std::move(input)})
+  {
+    if (fn_kind != function_kind::octet_length && fn_kind != function_kind::character_length) {
+      throw std::invalid_argument("string_length_expression: not a string length function kind");
+    }
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   *
+   * cuDF counts in `size_type` (INT32), the type DataFusion gives both functions over Utf8.
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::INT32);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    auto const child_exprs = children();
+    assert(child_exprs.size() == 1);
+    return std::string(fn_kind() == function_kind::octet_length ? "octet_length("
+                                                                : "character_length(") +
+           child_exprs[0]->to_string() + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<string_length_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
 };
 
 }  // namespace gqe

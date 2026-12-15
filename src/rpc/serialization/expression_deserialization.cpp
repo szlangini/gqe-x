@@ -233,6 +233,23 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         case scalar_function_expression::function_kind::substr:
           return std::make_unique<substr_expression>(
             deserialize_unary_argument(), msg.start(), msg.length());
+        case scalar_function_expression::function_kind::str_concat: {
+          GQE_EXPECTS(msg.arguments_size() >= 2,
+                      "str_concat expects at least two arguments, got " +
+                        std::to_string(msg.arguments_size()),
+                      std::invalid_argument);
+          std::vector<std::shared_ptr<expression>> arguments;
+          for (auto const& argument : msg.arguments()) {
+            arguments.push_back(deserialize_expression_shared(argument));
+            GQE_EXPECTS(arguments.back() != nullptr,
+                        "str_concat requires valid argument expressions",
+                        std::invalid_argument);
+          }
+          return std::make_unique<str_concat_expression>(std::move(arguments));
+        }
+        case scalar_function_expression::function_kind::octet_length:
+        case scalar_function_expression::function_kind::character_length:
+          return std::make_unique<string_length_expression>(fn_kind, deserialize_unary_argument());
         default:
           throw std::logic_error("Unknown scalar function kind: " +
                                  std::to_string(msg.function_kind()));

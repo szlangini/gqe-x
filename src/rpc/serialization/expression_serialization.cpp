@@ -207,6 +207,11 @@ class serialize_expression_visitor : public expression_visitor {
         msg->set_length(ss->length());
         break;
       }
+      case scalar_function_expression::function_kind::str_concat:
+      case scalar_function_expression::function_kind::octet_length:
+      case scalar_function_expression::function_kind::character_length:
+        // No parameters besides the arguments.
+        break;
     }
   }
 

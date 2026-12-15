@@ -17,6 +17,7 @@
 
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/expression/scalar_function.hpp>
 #include <gqe/expression/unary_op.hpp>
 #include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/bounded_hash_aggregate.hpp>
@@ -39,6 +40,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace gqe::rpc {
@@ -309,6 +311,32 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripAbs)
   EXPECT_EQ(abs->unary_operator(), cudf::unary_operator::ABS);
   EXPECT_EQ(p->output_data_types(),
             (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
+}
+
+// F4'b: str_concat keeps all its arguments, the lengths keep their kind.
+TEST(PhysicalPlanSerdesTest, Project_RoundTripStringFunctions)
+{
+  using kind        = scalar_function_expression::function_kind;
+  auto const column = std::make_shared<column_reference_expression>(0);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(
+    std::make_unique<str_concat_expression>(std::vector<std::shared_ptr<expression>>{
+      column, std::make_shared<literal_expression<std::string>>("x"), column}));
+  outputs.push_back(std::make_unique<string_length_expression>(kind::octet_length, column));
+  outputs.push_back(std::make_unique<string_length_expression>(kind::character_length, column));
+  std::vector<std::string> const expected{
+    outputs[0]->to_string(), outputs[1]->to_string(), outputs[2]->to_string()};
+  auto original = std::make_shared<physical::project_relation>(
+    make_read(), std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 3u);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(restored_outputs[i]->to_string(), expected[i]);
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]);
+  }
 }
 
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)
