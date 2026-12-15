@@ -46,8 +46,6 @@ use datafusion::sql::sqlparser::ast::{
     Expr as SqlExpr, FileFormat, HiveIOFormat, ObjectType, Set, SqlOption,
     Statement as SqlStatement, TableConstraint, Value, ValueWithSpan,
 };
-use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
-use datafusion::sql::sqlparser::parser::Parser;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use futures::TryStreamExt;
 use log::info;
@@ -162,7 +160,9 @@ pub async fn execute(
 
     // 4. Parse SQL into individual statements and execute
     // Some TPC-H queries (e.g. Q15) contain multiple statements (CREATE VIEW, SELECT, DROP VIEW)
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)?;
+    // Parsed as `ctx.sql` would parse (the session's dialect). The checks run on these
+    // statements, and each one is planned from its own AST, never from its text again.
+    let statements = crate::validate::parse_sql(ctx.state().config().options(), sql)?;
     crate::validate::check_statement_literals(&statements)?;
     let mut last_result = ExecuteResult::Query(vec![]);
 
@@ -189,21 +189,27 @@ pub async fn execute(
                 let table_ref =
                     object_name_to_table_reference(create.name.clone(), normalize_idents)?;
                 let table_name = table_ref.to_string();
-                // ctx.sql is used only to derive the Arrow schema from the declared
+                // DataFusion plans the statement only to derive the Arrow schema from the declared
                 // columns and register the table locally for planning. Strip the WITH
                 // clause and any EXTERNAL/STORED AS/LOCATION clauses so DataFusion sees a
                 // plain CREATE TABLE. (These clauses may not even be supported by DataFusion's planner, which rejects CREATE TABLE WITH (...)
                 // outright with NotImplemented, for example.)
-                let sql_for_datafusion = {
+                let statement_for_datafusion = {
                     let mut c = create.clone();
                     c.table_options = CreateTableOptions::None;
                     c.external = false;
                     c.file_format = None;
                     c.location = None;
-                    c.hive_formats = None;
-                    SqlStatement::CreateTable(c).to_string()
+                    // No Hive clauses, as the parser leaves a plain CREATE TABLE.
+                    c.hive_formats = Some(datafusion::sql::sqlparser::ast::HiveFormat {
+                        row_format: None,
+                        serde_properties: None,
+                        storage: None,
+                        location: None,
+                    });
+                    SqlStatement::CreateTable(c)
                 };
-                ctx.sql(&sql_for_datafusion).await?;
+                crate::validate::plan_statement(&ctx, &statement_for_datafusion).await?;
                 let schema: SchemaRef =
                     Arc::new(ctx.table(table_ref.clone()).await?.schema().as_arrow().clone());
 
@@ -361,7 +367,7 @@ pub async fn execute(
             _ => {
                 let sql_text = stmt.to_string();
                 info!("Planning SQL: {}", &sql_text[..sql_text.len().min(80)]);
-                let df = ctx.sql(&sql_text).await?;
+                let df = crate::validate::plan_statement(&ctx, &stmt).await?;
                 let plan = df.into_optimized_plan()?;
 
                 let substrait_plan = to_substrait_plan(&plan, &ctx.state())?;

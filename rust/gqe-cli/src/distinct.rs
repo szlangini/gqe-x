@@ -1432,6 +1432,52 @@ mod tests {
         }
     }
 
+    /// r11: gqe-cli's `execute`, the batch client and the producer parse with
+    /// `validate::parse_sql` in the dialect of their planning session, and plan each checked AST
+    /// with `validate::plan_statement`. A text that does not parse is an error, never a pass, and
+    /// the planned statement is the checked AST, not its text parsed again.
+    #[test]
+    fn checked_statements_are_the_planned_statements() {
+        use crate::validate::{check_sql_literals, parse_sql, plan_sql, plan_statement};
+        use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
+        // The reproducer: FROM-first syntax, which DataFusion's Generic dialect parses.
+        let zoned = "FROM t SELECT max(CAST(y AS TIMESTAMP WITH TIME ZONE))";
+        let error = check_sql_literals(zoned).unwrap_err().to_string();
+        assert!(error.contains("time zones are not supported"), "{error}");
+        assert!(check_sql_literals("SELECT (").is_err());
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            // The session's own planner accepts the text (and plans a naive timestamp).
+            assert!(gqe.sql(zoned).await.is_ok());
+            let error = plan_sql(&gqe, zoned).await.unwrap_err().to_string();
+            assert!(error.contains("time zones are not supported"), "{error}");
+            assert!(plan_sql(&gqe, "FROM t SELECT max(CAST(y AS TIMESTAMP))").await.is_ok());
+            // The parsing dialect is the session's planning dialect.
+            let state = gqe.state();
+            assert_eq!(state.config().options().sql_parser.dialect.to_string(), "generic");
+            let mut postgres = state.config().options().as_ref().clone();
+            postgres.sql_parser.dialect = "PostgreSQL".parse().unwrap();
+            let error = parse_sql(&postgres, zoned).unwrap_err().to_string();
+            assert!(error.contains("GQE cannot parse the SQL text"), "{error}");
+            // The planned AST is the parsed one: an alias changed in the AST is the planned name.
+            let options = state.config().options();
+            let mut statements = parse_sql(options, "SELECT x AS a FROM t").unwrap();
+            let Statement::Query(query) = &mut statements[0] else { panic!() };
+            let SetExpr::Select(select) = query.body.as_mut() else { panic!() };
+            let SelectItem::ExprWithAlias { alias, .. } = &mut select.projection[0] else {
+                panic!()
+            };
+            alias.value = "b".to_string();
+            let df = plan_statement(&gqe, &statements[0]).await.unwrap();
+            assert_eq!(df.schema().field(0).name(), "b");
+            // plan_statement checks the statement it plans.
+            let statements = parse_sql(options, "SELECT max(CAST(y AS TIMESTAMPTZ)) FROM t").unwrap();
+            let error = plan_statement(&gqe, &statements[0]).await.unwrap_err().to_string();
+            assert!(error.contains("time zones are not supported"), "{error}");
+        });
+    }
+
     /// r9 A2: DataFusion's default session has no time zone, so it plans a zoned cast as the naive
     /// one. DuckDB 1.5.6 returns `TIMESTAMP WITH TIME ZONE`, an hour apart from the naive value
     /// for July 2020 in Europe/London.

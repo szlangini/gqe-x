@@ -68,20 +68,84 @@ use crate::distinct::{
 /// 15 significant digits are two different FLOAT64 values, and each prints back as itself.
 const FLOAT64_EXACT_DIGITS: i16 = 15;
 
-/// Rejects a non-integer numeric literal of `sql` with more significant digits than FLOAT64 holds.
+/// Parses `sql` (all statements) as `SessionContext::sql` of a session with `options` would: in
+/// its SQL dialect (`datafusion.sql_parser.dialect`, Generic by default) and with its recursion
+/// limit. A text that does not parse is an error.
+///
+/// Every SQL check of this module runs on the parsed statements, so a client must plan exactly
+/// those statements ([`plan_statement`]), never their text again: a planner that parses the text
+/// itself, in another dialect or after printing, would plan an AST that no check saw.
+pub fn parse_sql(
+    options: &datafusion::common::config::ConfigOptions,
+    sql: &str,
+) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
+    use datafusion::sql::sqlparser::dialect::dialect_from_str;
+    use datafusion::sql::sqlparser::parser::Parser;
+    let name = options.sql_parser.dialect;
+    let dialect = dialect_from_str(name).ok_or_else(|| {
+        datafusion::common::plan_datafusion_err!("GQE cannot parse SQL in the dialect {name}")
+    })?;
+    Parser::new(dialect.as_ref())
+        .with_recursion_limit(options.sql_parser.recursion_limit)
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_statements())
+        .map_err(|e| datafusion::common::plan_datafusion_err!("GQE cannot parse the SQL text: {e}"))
+}
+
+/// Checks `statement` ([`check_statement_literals`]) and plans that same AST with `ctx`, as
+/// `SessionContext::sql` would plan its text: DDL such as CREATE VIEW takes effect in `ctx`.
+pub async fn plan_statement(
+    ctx: &datafusion::prelude::SessionContext,
+    statement: &datafusion::sql::sqlparser::ast::Statement,
+) -> Result<datafusion::prelude::DataFrame> {
+    check_statement_literals(std::slice::from_ref(statement))?;
+    let plan = ctx
+        .state()
+        .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
+            statement.clone(),
+        )))
+        .await?;
+    ctx.execute_logical_plan(plan).await
+}
+
+/// Parses the single statement `sql` as `ctx.sql` would ([`parse_sql`]), checks it and plans that
+/// same AST ([`plan_statement`]). For SQL producers (`rust/producer`). A text that does not parse,
+/// or that is not exactly one statement, is an error.
+pub async fn plan_sql(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> Result<datafusion::prelude::DataFrame> {
+    let statements = parse_sql(ctx.state().config().options(), sql)?;
+    match statements.as_slice() {
+        [statement] => plan_statement(ctx, statement).await,
+        _ => plan_err!("GQE plans exactly one SQL statement, not {}", statements.len()),
+    }
+}
+
+/// The encoded Substrait plan of `sql`: `datafusion_substrait::serializer::serialize_bytes`, with
+/// the statement parsed, checked and planned by [`plan_sql`].
+pub async fn sql_to_substrait_bytes(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> Result<Vec<u8>> {
+    use prost::Message;
+    let plan = plan_sql(ctx, sql).await?.into_optimized_plan()?;
+    let proto = datafusion_substrait::logical_plan::producer::to_substrait_plan(&plan, &ctx.state())?;
+    Ok(proto.encode_to_vec())
+}
+
+/// Rejects a non-integer numeric literal of `sql` with more significant digits than FLOAT64 holds,
+/// and a zoned time type (see [`check_statement_literals`]). `sql` is parsed by [`parse_sql`] with
+/// the default session options; a text that does not parse is an error.
 ///
 /// DataFusion reads such a literal as a DOUBLE before any plan exists (`0.25000000000000001` is
 /// 0.25, `9007199254740993.0` is 9007199254740992), while DuckDB reads it as an exact DECIMAL. The
-/// plan cannot show the difference, so every client that plans SQL for GQE must check its text:
-/// `gqe_cli::client::execute` does. Integer literals are exact (BIGINT or UBIGINT) and pass.
+/// plan cannot show the difference, so every client that plans SQL for GQE must check the
+/// statements that it plans: [`plan_statement`] and [`plan_sql`] do. Integer literals are exact
+/// (BIGINT or UBIGINT) and pass.
 pub fn check_sql_literals(sql: &str) -> Result<()> {
-    use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
-    use datafusion::sql::sqlparser::parser::Parser;
-    // A text that does not parse fails in the planner with its own error.
-    match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => check_statement_literals(&statements),
-        Err(_) => Ok(()),
-    }
+    let options = datafusion::common::config::ConfigOptions::default();
+    check_statement_literals(&parse_sql(&options, sql)?)
 }
 
 /// [`check_sql_literals`] of parsed statements. It also rejects a zoned time type (`TIMESTAMP WITH

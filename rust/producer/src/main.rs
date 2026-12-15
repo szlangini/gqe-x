@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use datafusion_substrait::serializer;
-
 use datafusion::error::Result;
 use datafusion::prelude::*;
 
@@ -112,13 +110,19 @@ async fn create_context(table_confs: Vec<TableConfig>) -> Result<SessionContext>
     Ok(ctx)
 }
 
-/// Writes the Substrait plan of `sql` to `path`, after the SQL-text checks that every SQL producer
-/// for GQE must apply (`gqe_cli::validate::check_sql_literals`): numeric literals that FLOAT64 does
-/// not hold exactly, and zoned time types, which DataFusion's default session would plan as naive
-/// timestamps.
+/// Writes the Substrait plan of `sql` to `path` (a new file). The statement is parsed once, in the
+/// session's dialect, and the SQL checks that every SQL producer for GQE must apply run on that
+/// same AST before it is planned (`gqe_cli::validate::plan_sql`): numeric literals that FLOAT64
+/// does not hold exactly, and zoned time types, which DataFusion's default session would plan as
+/// naive timestamps. A text that does not parse is an error.
 async fn write_plan(sql: &str, ctx: &SessionContext, path: &str) -> Result<()> {
-    gqe_cli::validate::check_sql_literals(sql)?;
-    serializer::serialize(sql, ctx, path).await
+    let bytes = gqe_cli::validate::sql_to_substrait_bytes(ctx, sql).await?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))?;
+    Ok(())
 }
 
 #[tokio::main]
@@ -179,7 +183,7 @@ mod tests {
         .unwrap();
         let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
         ctx.register_table("t", Arc::new(table)).unwrap();
-        assert!(serializer::serialize_bytes("SELECT sum(x) OVER (PARTITION BY k) FROM t", &ctx)
+        assert!(gqe_cli::validate::sql_to_substrait_bytes(&ctx, "SELECT sum(x) OVER (PARTITION BY k) FROM t")
             .await
             .is_ok());
         for (sql, message) in [
@@ -196,7 +200,7 @@ mod tests {
                 "GQE does not support sum with ORDER BY",
             ),
         ] {
-            let error = serializer::serialize_bytes(sql, &ctx).await.unwrap_err().to_string();
+            let error = gqe_cli::validate::sql_to_substrait_bytes(&ctx, sql).await.unwrap_err().to_string();
             assert!(error.contains(message), "{sql}: {error}");
         }
     }
@@ -214,6 +218,8 @@ mod tests {
         for (i, sql) in [
             "SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMP WITH TIME ZONE)) FROM t",
             "SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMPTZ)) FROM t",
+            // r11: FROM-first syntax, which the producer's Generic dialect parses.
+            "FROM t SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMP WITH TIME ZONE))",
         ]
         .into_iter()
         .enumerate()
@@ -236,6 +242,47 @@ mod tests {
         .await
         .unwrap();
         assert!(path.exists());
+        let path = dir.join("naive-from-first.substrait");
+        write_plan(
+            "FROM t SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMP))",
+            &ctx,
+            path.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(path.exists());
+        // A text that does not parse fails; nothing is written.
+        let path = dir.join("unparsable.substrait");
+        assert!(write_plan("SELECT (", &ctx, path.to_str().unwrap()).await.is_err());
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// r11: the producer checks the AST that it plans, parsed in the dialect of its session
+    /// (DataFusion's Generic dialect, as `SessionContext::sql` would use).
+    #[tokio::test]
+    async fn checks_use_the_planning_dialect() {
+        let ctx = create_context(vec![]).await.unwrap();
+        let dialect = ctx.state().config().options().sql_parser.dialect;
+        assert_eq!(dialect.to_string(), "generic");
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()))
+            .unwrap();
+        let zoned = "FROM t SELECT max(CAST('2020-07-01 12:00:00' AS TIMESTAMP WITH TIME ZONE))";
+        // The planner itself accepts the text and plans the cast as a naive timestamp.
+        assert!(ctx.sql(zoned).await.is_ok());
+        let error = gqe_cli::validate::sql_to_substrait_bytes(&ctx, zoned)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("time zones are not supported"), "{error}");
+        // With another session dialect, the producer parses in that dialect.
+        ctx.state_ref().write().config_mut().options_mut().sql_parser.dialect =
+            "PostgreSQL".parse().unwrap();
+        let error = gqe_cli::validate::sql_to_substrait_bytes(&ctx, zoned)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("GQE cannot parse the SQL text"), "{error}");
     }
 }
