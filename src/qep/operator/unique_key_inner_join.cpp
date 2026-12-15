@@ -386,9 +386,13 @@ std::optional<state_container> unique_key_inner_join_probe_task::next(
     join = local_join.get();
   }
 
-  // The join returns [probe, build] positions in compacted key coordinates.
+  // The join returns [probe, build] positions in compacted key coordinates. With an empty build or
+  // probe, `unique_key_join::inner_join` returns empty match vectors before any kernel.
   utility::evidence_op_range evidence_probe;
-  if (utility::evidence_op_plan_active()) { evidence_probe.open("hash_probe"); }
+  if (utility::evidence_op_plan_active()) {
+    evidence_probe.open("hash_probe",
+                        build.build_keys().num_rows() == 0 || probe_keys.num_rows() == 0);
+  }
   auto [probe_matches, build_matches] =
     join->inner_join(probe_keys, cudf::column_view{}, stream, mr);
   evidence_probe.close();
