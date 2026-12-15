@@ -55,6 +55,25 @@ pub fn is_system_table(table: &str) -> bool {
     GQE_SYSTEM_TABLES.contains(&table)
 }
 
+/// The prefix of the parquet staging tables that GQE registers for every COPY and never removes
+/// (`src/logical/from_substrait.cpp`, Write relation:
+/// `std::format("__pq_{}_{}", cmd.table_name, temp_table_counter.fetch_add(1))`, a process-wide
+/// `std::atomic<uint64_t>` counter). Discovery lists them with the user's tables.
+pub const COPY_STAGING_PREFIX: &str = "__pq_";
+
+/// The destination table of a COPY staging table `__pq_<table>_<n>`: `<table>` if the name has
+/// exactly that form, with `<n>` a decimal u64 as `std::format` writes it (no sign, no leading
+/// zero). The counter is the last `_` field, so `<table>` may itself contain `_`.
+pub fn copy_staging_target(table: &str) -> Option<&str> {
+    let rest = table.strip_prefix(COPY_STAGING_PREFIX)?;
+    let (target, n) = rest.rsplit_once('_')?;
+    let canonical = !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && (n == "0" || !n.starts_with('0'))
+        && n.parse::<u64>().is_ok();
+    (canonical && !target.is_empty()).then_some(target)
+}
+
 /// The time zone of a column whose source is `TIMESTAMP WITH TIME ZONE`: the loader stores its
 /// instant as microseconds since 1970-01-01 UTC.
 pub const UTC: &str = "UTC";
@@ -152,6 +171,10 @@ impl L2Types {
             };
             if types.columns.contains_key(name) {
                 return plan_err!("the load manifest lists table {name} twice");
+            }
+            // GQE's own names: its statistics tables and COPY's staging tables.
+            if is_system_table(name) || name.starts_with(COPY_STAGING_PREFIX) {
+                return plan_err!("the load manifest names table {name}, which is a GQE table name");
             }
             let mut names = vec![];
             for column in columns {
@@ -267,7 +290,7 @@ impl L2Types {
     }
 
     /// Checks that each table on the server (name, schema) is one of the manifest's tables, with
-    /// its columns ([`L2Types::check_table`]), except GQE's own [`GQE_SYSTEM_TABLES`]. Manifest tables that are not on the server yet are
+    /// its columns, or one of GQE's own tables ([`L2Types::server_table`]). Manifest tables that are not on the server yet are
     /// fine: the harness loads one table at a time and counts its rows before loading the next,
     /// and `strict_run.verify_load` checks completeness after loading (a missing table also fails
     /// planning).
@@ -276,11 +299,40 @@ impl L2Types {
         server: impl IntoIterator<Item = (&'a str, &'a Schema)>,
     ) -> Result<()> {
         for (table, schema) in server {
-            if !is_system_table(table) {
-                self.check_table(table, schema)?;
-            }
+            self.server_table(table, schema)?;
         }
         Ok(())
+    }
+
+    /// Checks a table that the server lists against the manifest and returns its planning
+    /// schema, or `None` for a table that is not planned:
+    /// - GQE's [`GQE_SYSTEM_TABLES`] keep their server types (planned as at f151f8f);
+    /// - a manifest table must have the manifest's columns ([`L2Types::check_table`]);
+    /// - a COPY staging table `__pq_<table>_<n>` ([`copy_staging_target`]) must stage a manifest
+    ///   table, with that table's columns (COPY sends the destination's columns); it is not
+    ///   planned (`None`);
+    /// - any other table is an error.
+    pub fn server_table(&self, table: &str, schema: &Schema) -> Result<Option<SchemaRef>> {
+        if is_system_table(table) {
+            return Ok(Some(Arc::new(schema.clone())));
+        }
+        if self.columns.contains_key(table) {
+            self.check_table(table, schema)?;
+            return self.planning_schema(table, schema).map(Some);
+        }
+        if let Some(target) = copy_staging_target(table) {
+            if !self.columns.contains_key(target) {
+                return plan_err!(
+                    "the loaded table {table} stages a COPY into {target}, which is not in the load \
+                     manifest"
+                );
+            }
+            return match self.check_table(target, schema) {
+                Ok(()) => Ok(None),
+                Err(error) => plan_err!("the COPY staging table {table} does not match {target}: {error}"),
+            };
+        }
+        plan_err!("the loaded table {table} is not in the load manifest")
     }
 
     /// Checks that the loaded table `table` is in the manifest with the manifest's columns, and
@@ -488,6 +540,37 @@ mod tests {
     }
 
     #[test]
+    fn copy_staging_names_parse_as_gqe_formats_them() {
+        // std::format("__pq_{}_{}", table, counter): the counter is the last `_` field.
+        assert_eq!(copy_staging_target("__pq_customer_0"), Some("customer"));
+        assert_eq!(copy_staging_target("__pq_store_sales_12"), Some("store_sales"));
+        assert_eq!(copy_staging_target("__pq_a_1_2"), Some("a_1"));
+        assert_eq!(copy_staging_target("__pq_x_18446744073709551615"), Some("x"));
+        for name in ["__pq_x", "__pq__0", "__pq_x_", "__pq_x_01", "__pq_x_+1", "__pq_x_1a", "pq_x_0", "x"] {
+            assert_eq!(copy_staging_target(name), None, "{name}");
+        }
+        // Table names with `_`: each staging table maps to its own table.
+        let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [
+            {"gqe_name": "store_sales", "columns": [{"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}]},
+            {"gqe_name": "store", "columns": [{"name": "s", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}]}]}"#;
+        let types = L2Types::from_manifest(manifest).unwrap();
+        let k = schema(&[("k", DataType::Int32)]);
+        let s = schema(&[("s", DataType::Int32)]);
+        types.check_loaded([("__pq_store_sales_0", &k), ("__pq_store_1", &s), ("store_sales", &k)]).unwrap();
+        let error = types.check_loaded([("__pq_store_sales_0", &s)]).unwrap_err().to_string();
+        assert!(error.contains("__pq_store_sales_0 does not match store_sales"), "{error}");
+        let error = types.check_loaded([("__pq_sales_0", &k)]).unwrap_err().to_string();
+        assert!(error.contains("stages a COPY into sales, which is not in the load manifest"), "{error}");
+        // No manifest table may take a GQE table name.
+        for name in ["__pq_x_0", "__pq_x", "_gqe_table_stats", "_gqe_column_stats"] {
+            let error = L2Types::from_manifest(&manifest.replace("\"store\"", &format!("\"{name}\"")))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("which is a GQE table name"), "{name}: {error}");
+        }
+    }
+
+    #[test]
     fn loaded_tables_must_match_the_manifest() {
         let types = L2Types::from_manifest(MANIFEST).unwrap();
         let cpu = schema(&[("time", DataType::Int64), ("tags_id", DataType::Int32)]);
@@ -502,6 +585,17 @@ mod tests {
         types.check_loaded([("_gqe_column_stats", &stats), ("_gqe_table_stats", &stats), ("cpu", &cpu)]).unwrap();
         assert!(error(vec![("_gqe_foo", &stats), ("cpu", &cpu)]).contains("_gqe_foo is not in the load manifest"));
         assert!(error(vec![("_GQE_COLUMN_STATS", &stats)]).contains("not in the load manifest"));
+        // build-030: COPY leaves a parquet staging table `__pq_<table>_<n>` with the
+        // destination's columns.
+        types.check_loaded([("__pq_cpu_0", &cpu), ("cpu", &cpu), ("__pq_cpu_17", &cpu)]).unwrap();
+        assert_eq!(types.server_table("__pq_cpu_0", &cpu).unwrap(), None, "staging is not planned");
+        assert!(types.server_table("cpu", &cpu).unwrap().is_some());
+        assert!(types.server_table("_gqe_table_stats", &stats).unwrap().is_some());
+        assert!(error(vec![("__pq_tags_0", &cpu)]).contains("stages a COPY into tags, which is not in the load manifest"));
+        assert!(error(vec![("__pq_cpu_0", &stats)]).contains("the COPY staging table __pq_cpu_0 does not match cpu"));
+        for name in ["__pq_cpu", "__pq_cpu_", "__pq_cpu_01", "__pq_cpu_x", "__pq_cpu_-1", "__pq__0", "__pq_cpu_18446744073709551616", "_pq_cpu_0", "__PQ_cpu_0"] {
+            assert!(error(vec![(name, &cpu)]).contains(&format!("{name} is not in the load manifest")), "{name}");
+        }
         let tags = schema(&[("id", DataType::Int32)]);
         assert!(error(vec![("cpu", &cpu), ("books", &books), ("tags", &tags)]).contains("tags is not in the load manifest"));
         let renamed = schema(&[("time", DataType::Int64), ("tag", DataType::Int32)]);

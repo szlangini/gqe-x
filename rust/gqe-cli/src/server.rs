@@ -199,6 +199,22 @@ async fn handle_write_rel(
     // already-normalized identifier is not re-parsed (see handle_ddl_rel).
     let table_ref = datafusion::common::TableReference::bare(decoded.table_name.clone());
     let _ = ctx.deregister_table(table_ref.clone());
+    // As GQE (src/logical/from_substrait.cpp, Write): every COPY first registers a parquet
+    // staging table `__pq_<table>_<n>` (process-wide counter), which stays in the catalog and in
+    // GetTables.
+    static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staging = format!(
+        "__pq_{}_{}",
+        decoded.table_name,
+        STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    ctx.register_parquet(
+        datafusion::common::TableReference::bare(staging.clone()),
+        &decoded.file_path,
+        ParquetReadOptions::default(),
+    )
+    .await
+    .map_err(|e| status!(format!("Failed to register parquet for '{staging}'"), e))?;
     let opts = ParquetReadOptions::default();
     ctx.register_parquet(table_ref, &decoded.file_path, opts)
         .await
@@ -489,10 +505,54 @@ impl ProstMessageExt for FetchResults {
     }
 }
 
+/// GQE's statistics tables, which every GQE server registers at startup
+/// (src/node_manager/stats_tables.cpp `register_stats_tables`, same names and columns).
+fn register_stats_tables(ctx: &SessionContext) -> datafusion::common::Result<()> {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    let compression = |prefix: &str| {
+        [
+            "num_compressed_row_groups",
+            "compressed_size",
+            "uncompressed_size",
+            "primary_compressed_size",
+            "secondary_compressed_size",
+            "num_primary_compressed_row_groups",
+            "num_secondary_compressed_row_groups",
+        ]
+        .map(|c| Field::new(format!("{prefix}{c}"), DataType::Int64, true))
+    };
+    let field = |name: &str, t: DataType| Field::new(name, t, true);
+    let table_stats = vec![
+        field("table_name", DataType::Utf8),
+        field("num_rows", DataType::Int64),
+        field("num_row_groups", DataType::Int64),
+        field("num_columns", DataType::Int64),
+        field("compressed_size", DataType::Int64),
+        field("uncompressed_size", DataType::Int64),
+        field("primary_compressed_size", DataType::Int64),
+        field("secondary_compressed_size", DataType::Int64),
+    ];
+    let mut column_stats = vec![
+        field("table_name", DataType::Utf8),
+        field("column_id", DataType::Int64),
+        field("column_name", DataType::Utf8),
+        field("column_type", DataType::Utf8),
+    ];
+    for prefix in ["", "offsets_", "chars_"] {
+        column_stats.extend(compression(prefix));
+    }
+    for (name, fields) in [("_gqe_table_stats", table_stats), ("_gqe_column_stats", column_stats)] {
+        let table = MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]])?;
+        ctx.register_table(datafusion::common::TableReference::bare(name), Arc::new(table))?;
+    }
+    Ok(())
+}
+
 pub async fn serve(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     let session_config = SessionConfig::from_env()?.with_information_schema(true);
     let ctx = Arc::new(SessionContext::new_with_config(session_config));
     crate::functions::register_gqe_functions(&ctx);
+    register_stats_tables(&ctx)?;
     let service = SubstraitFlightSqlService {
         ctx,
         results: Default::default(),

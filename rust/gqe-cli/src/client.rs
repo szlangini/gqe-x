@@ -588,13 +588,13 @@ fn register_table_schemas(
     row_count: Option<usize>,
 ) -> datafusion::common::Result<()> {
     // With a manifest, every table must be one of its tables, with its columns.
+    // GQE's own tables (statistics, COPY staging) are checked by `L2Types::server_table`.
+    // With a manifest, COPY staging tables are checked but not planned.
     let planning = match l2_types {
-        // GQE's own statistics tables keep their server types, as without a manifest.
-        Some(_) if crate::l2::is_system_table(table.table()) => Arc::new(schema.clone()),
-        Some(types) => {
-            types.check_table(table.table(), schema)?;
-            types.planning_schema(table.table(), schema)?
-        }
+        Some(types) => match types.server_table(table.table(), schema)? {
+            Some(planning) => planning,
+            None => return Ok(()),
+        },
         None => Arc::new(schema.clone()),
     };
     register_planning_table(ctx, table.clone(), &planning, row_count)?;
