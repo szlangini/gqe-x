@@ -670,6 +670,7 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     }
     if pass == Pass::Optimized {
         check_keyless_over_empty(plan)?;
+        check_string_casts(plan, pass)?;
     }
     if pass == Pass::Coerced {
         crate::timestamps::check_coerced_timestamps(plan)?;
@@ -678,6 +679,8 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
             check_string_cast_operand(operand, schema)
         })?;
         check_string_case_and_subquery_comparisons(plan)?;
+        // After the other checks of the coerced plan, whose reasons come first.
+        check_string_casts(plan, pass)?;
     }
     Ok(())
 }
@@ -1058,6 +1061,67 @@ fn check_decimal_cast(
             "GQE does not support a cast from {from} to {to}: GQE neither rounds to the scale of \
              the DECIMAL nor checks its precision"
         )
+    }
+}
+
+/// [`check_string_target_cast`] of every cast in `plan` (with subqueries).
+fn check_string_casts(plan: &LogicalPlan, pass: Pass) -> Result<()> {
+    let allowed_casts = HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        let inputs = node.inputs();
+        let schema: &DFSchema = match inputs.as_slice() {
+            [input] => input.schema(),
+            _ => node.schema(),
+        };
+        let context = Context { schema, input: None, pass, allowed_casts: &allowed_casts };
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                match e {
+                    Expr::Cast(c) => check_string_target_cast(&c.expr, &c.data_type, &context)?,
+                    Expr::TryCast(c) => check_string_target_cast(&c.expr, &c.data_type, &context)?,
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(())
+}
+
+/// Rejects a cast to a string of anything but a signed integer or a string (F14), in the coerced
+/// plan: there every cast is present, also an implicit one (a UNION of VARCHAR and DOUBLE, a
+/// concatenation with a DATE), and no literal is folded yet, and timestamps are not yet lowered to
+/// integers. GQE casts a signed integer with cuDF's `from_integers`, whose text is DuckDB's, and
+/// copies a string; the text of a float, DECIMAL, date, timestamp, boolean or unsigned integer
+/// could differ from DuckDB's (and DataFusion would fold a literal with its own text).
+///
+/// A timestamp is left to the timestamp checks of the coerced plan (`crate::timestamps`, which
+/// refuse converting a loader-rule timestamp to a string with their own reason) and refused here in
+/// the optimized plan, where only a timestamp that was not lowered keeps its type. A NULL is a
+/// string NULL.
+fn check_string_target_cast(inner: &Expr, to: &DataType, context: &Context) -> Result<()> {
+    if !is_string_type(to) {
+        return Ok(());
+    }
+    let from = inner.get_type(context.schema);
+    let timestamp = matches!(from, Ok(DataType::Timestamp(..)));
+    match context.pass {
+        Pass::Coerced if !timestamp => {}
+        Pass::Optimized if timestamp => {}
+        _ => return Ok(()),
+    }
+    match from {
+        Ok(
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Null,
+        ) => Ok(()),
+        Ok(from) if is_string_type(&from) => Ok(()),
+        from => {
+            let from = from.map_or("a value of unknown type".to_string(), |t| t.to_string());
+            plan_err!(
+                "GQE casts to a string only signed integers and strings, not {from} \
+                 (CAST({inner} AS {to})): the text of other types could differ from SQL's"
+            )
+        }
     }
 }
 

@@ -37,6 +37,7 @@
 #include <cudf/strings/attributes.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/contains.hpp>
+#include <cudf/strings/convert/convert_integers.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
@@ -414,6 +415,21 @@ class binary_op_data_conditioner {
 namespace gqe {
 
 namespace {
+
+/**
+ * @brief Whether a cast of `type` to STRING is cuDF's `from_integers` (F14): the signed integer
+ * types, whose decimal text with a leading '-' is DuckDB's text of an INTEGER/BIGINT.
+ */
+[[nodiscard]] bool is_signed_integer_for_string_cast(cudf::data_type type) noexcept
+{
+  switch (type.id()) {
+    case cudf::type_id::INT8:
+    case cudf::type_id::INT16:
+    case cudf::type_id::INT32:
+    case cudf::type_id::INT64: return true;
+    default: return false;
+  }
+}
 
 // ----- Evidence helpers -----
 
@@ -1132,14 +1148,32 @@ expression_evaluator::evaluate(bool use_like_shift_and,
             child_ref != nullptr,
             "Input of `cudf::cast` must be a column reference but is " + children[0]->to_string());
           auto const out_type = dynamic_cast<gqe::cast_expression*>(expression)->out_type();
+          auto const& input   = table.column(child_ref->column_idx());
+
+          // F14: a cast to STRING (cuDF's `cast` takes fixed-width targets only).
+          if (out_type.id() == cudf::type_id::STRING) {
+            if (input.type().id() == cudf::type_id::STRING) {
+              // A STRING to STRING cast copies the column.
+              utility::evidence_expr_dispatch("cast_copy");
+              append_result(std::make_unique<cudf::column>(input, _stream, output_mr));
+              break;
+            }
+            if (is_signed_integer_for_string_cast(input.type())) {
+              // Decimal digits with a leading '-', as DuckDB casts INTEGER/BIGINT to VARCHAR.
+              utility::evidence_expr_dispatch("cast_to_string");
+              append_result(cudf::strings::from_integers(input, _stream, output_mr));
+              break;
+            }
+            throw std::invalid_argument(
+              "GQE casts to STRING only signed integers and strings, not type id " +
+              std::to_string(static_cast<int>(input.type().id())) +
+              ": the text of other types could differ from SQL's");
+          }
 
           // A same-type cast copies the column instead of converting it.
-          utility::evidence_expr_dispatch(
-            table.column(child_ref->column_idx()).type() == out_type ? "cast_copy" : "cast");
-          check_timestamp_cast_range(
-            table.column(child_ref->column_idx()), out_type, _stream, _temporary_mr);
-          append_result(
-            cudf::cast(table.column(child_ref->column_idx()), out_type, _stream, output_mr));
+          utility::evidence_expr_dispatch(input.type() == out_type ? "cast_copy" : "cast");
+          check_timestamp_cast_range(input, out_type, _stream, _temporary_mr);
+          append_result(cudf::cast(input, out_type, _stream, output_mr));
           break;
         }
         case gqe::expression::expression_type::scalar_function: {
@@ -1331,10 +1365,13 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               static_cast<std::size_t>(child_ref->column_idx()) >= _column_types.size()) {
             plan.push_back("cast_any");
           } else {
-            plan.push_back(_column_types[static_cast<std::size_t>(child_ref->column_idx())] ==
-                               out_type
-                             ? "cast_copy"
-                             : "cast");
+            auto const in_type = _column_types[static_cast<std::size_t>(child_ref->column_idx())];
+            if (out_type.id() == cudf::type_id::STRING &&
+                is_signed_integer_for_string_cast(in_type)) {
+              plan.push_back("cast_to_string");
+            } else {
+              plan.push_back(in_type == out_type ? "cast_copy" : "cast");
+            }
           }
           break;
         }
