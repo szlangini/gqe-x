@@ -825,13 +825,6 @@ const CASES: &[(&str, &str, Expect)] = &[
          d_year+d_week_seq ELSE NULL::INTEGER END,d_date_sk",
         Fails(SORT),
     ),
-    // Control: an INT32 NULL beside an INT32 column.
-    (
-        "framework r5 major",
-        "SELECT d_date_sk FROM date_dim ORDER BY CASE WHEN d_day_name='Sunday' THEN d_year ELSE \
-         NULL END,d_date_sk",
-        Plans,
-    ),
     // Minor: a manifest entry without a GQE type.
     (
         "framework r4 minor",
@@ -1463,4 +1456,15 @@ fn typed_nulls_decide_the_class() {
         plan(&ctx, control, &Policy::ALL).unwrap(),
         plan(&ctx, control, &[]).unwrap()
     );
+}
+
+/// Codex framework r5: the control of the analyzer-NULL cases, an INT32 NULL beside an INT32
+/// column, is accepted (the sort key is materialized, so the plan differs from the base).
+#[test]
+fn analyzer_nulls_of_the_same_integer_type_are_accepted() {
+    let ctx = context();
+    let sql = "SELECT d_date_sk FROM date_dim ORDER BY CASE WHEN d_day_name='Sunday' THEN d_year \
+               ELSE NULL END,d_date_sk";
+    let active = plan(&ctx, sql, &Policy::ALL).unwrap();
+    assert_ne!(active, plan(&ctx, sql, &[]).unwrap());
 }

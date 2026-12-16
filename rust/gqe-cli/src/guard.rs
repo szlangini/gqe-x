@@ -65,7 +65,7 @@ use std::fmt::Write as _;
 
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinType, Result, ScalarValue, plan_err};
+use datafusion::common::{Column, DFSchema, JoinType, Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::{BinaryExpr, Case, Expr, LogicalPlan, Operator};
 
@@ -815,6 +815,8 @@ struct Tracer {
     columns: HashMap<(ColumnKey, Phase), Result<Value, String>>,
     /// The key checks of aggregate and DISTINCT nodes.
     nodes: HashMap<(*const LogicalPlan, Phase), Result<(), String>>,
+    /// The field indexes of each schema by field name, built once per schema.
+    names: HashMap<*const DFSchema, HashMap<String, Vec<usize>>>,
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -960,6 +962,49 @@ impl Tracer {
         result
     }
 
+    /// Charges `work` units to the budget.
+    fn charge(&mut self, work: usize) -> Result<(), String> {
+        self.inspected += work;
+        self.visits += work;
+        if self.visits > MAX_VISITS {
+            self.exhausted = true;
+            return Err("a query too large to verify".into());
+        }
+        Ok(())
+    }
+
+    /// The index of `column` in `schema`, as `DFSchema::index_of_column` finds it (the first
+    /// field of its name whose qualifier matches), without scanning the schema per lookup
+    /// (Codex framework r5): the fields are indexed by name once per schema, and a lookup charges
+    /// the fields of its name.
+    fn index_of_column(
+        &mut self,
+        schema: &DFSchema,
+        column: &Column,
+    ) -> Result<Option<usize>, String> {
+        let key = schema as *const DFSchema;
+        if !self.names.contains_key(&key) {
+            self.charge(schema.fields().len())?;
+            let mut names: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, field) in schema.fields().iter().enumerate() {
+                names.entry(field.name().clone()).or_default().push(i);
+            }
+            self.names.insert(key, names);
+        }
+        let candidates = self.names[&key]
+            .get(&column.name)
+            .cloned()
+            .unwrap_or_default();
+        self.charge(candidates.len())?;
+        Ok(candidates.into_iter().find(|i| {
+            match (column.relation.as_ref(), schema.qualified_field(*i).0) {
+                (Some(q), Some(field_q)) => q.resolved_eq(field_q),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        }))
+    }
+
     /// The check of a node's keys (`check`), once per node and phase.
     fn node_keys(
         &mut self,
@@ -1031,12 +1076,9 @@ impl Tracer {
         match e {
             Expr::Alias(alias) => self.value(&alias.expr, plan, phase, depth + 1),
             Expr::Column(column) => {
-                // DFSchema::index_of_column scans the fields.
-                self.inspected += plan.schema().fields().len();
-                let index = plan
-                    .schema()
-                    .index_of_column(column)
-                    .map_err(|_| why!("the untraceable column {}", show(column)))?;
+                let index = self
+                    .index_of_column(plan.schema(), column)?
+                    .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
                 self.column(plan, index, phase, depth + 1)
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
@@ -1183,14 +1225,21 @@ impl Tracer {
         depth: usize,
     ) -> Result<Value, String> {
         let mut value: Option<Value> = None;
-        // The engine types of the integer literals.
+        // The engine types of the integer literals and of the analyzer's integer NULLs.
         let mut literals: Vec<u8> = vec![];
         for alternative in alternatives {
             self.visit(depth + 1)?;
             let v = match null_type(alternative) {
                 Some(None) => continue,
-                // The analyzer's typed NULLs follow the other alternatives.
-                Some(Some(_)) if phase == Phase::Coerced => continue,
+                // The analyzer's typed NULLs follow the other alternatives; an integer NULL must
+                // have their engine type, like a literal (Codex framework r5: an INT32 NULL beside
+                // an INT64 sum).
+                Some(Some(t)) if phase == Phase::Coerced => {
+                    if integer_type(&t) != 0 {
+                        literals.push(integer_type(&t));
+                    }
+                    continue;
+                }
                 // A NULL cast written in the SQL is a written cast: its type is the
                 // alternative's class (Codex framework r4: COALESCE(d, NULL::DOUBLE) is a DOUBLE).
                 Some(Some(t)) => match t {
