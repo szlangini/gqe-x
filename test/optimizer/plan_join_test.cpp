@@ -706,7 +706,7 @@ TEST_F(PlanJoinStringKeyTest, MixedCastConjunctsAreRefusedAfterTheJoin)
     } catch (std::invalid_argument const& error) {
       EXPECT_NE(std::string_view{error.what()}.find(
                   "GQE does not support an inner join residual that needs a filter after the "
-                  "join and contains a cast to an integer type narrower than BIGINT"),
+                  "join and contains a cast to an integer type that can change its value"),
                 std::string_view::npos)
         << error.what();
     }
@@ -831,10 +831,9 @@ TEST_F(PlanJoinStringKeyTest, ExactIntegerCastsAreMovedAfterTheJoin)
     std::ignore = plan(condition(narrowing), gqe::join_type_type::inner, {0, 2});
     ADD_FAILURE() << "a CASE branch with a narrowing cast was moved after the join";
   } catch (std::invalid_argument const& error) {
-    EXPECT_NE(
-      std::string_view{error.what()}.find("contains a cast to an integer type narrower than "
-                                          "BIGINT"),
-      std::string_view::npos)
+    EXPECT_NE(std::string_view{error.what()}.find("contains a cast to an integer type that can "
+                                                  "change its value"),
+              std::string_view::npos)
       << error.what();
   }
 }
@@ -865,10 +864,9 @@ TEST_F(PlanJoinStringKeyTest, MixedTypeCaseUnderAMovedCastIsRefused)
     std::ignore = plan(std::move(condition), gqe::join_type_type::inner, {0, 2});
     ADD_FAILURE() << "a cast over a mixed-type CASE was moved after the join";
   } catch (std::invalid_argument const& error) {
-    EXPECT_NE(
-      std::string_view{error.what()}.find("contains a cast to an integer type narrower than "
-                                          "BIGINT"),
-      std::string_view::npos)
+    EXPECT_NE(std::string_view{error.what()}.find("contains a cast to an integer type that can "
+                                                  "change its value"),
+              std::string_view::npos)
       << error.what();
   }
 }
@@ -995,10 +993,16 @@ TEST_F(PlanJoinStringKeyTest, SharedUnionInputsKeepSchemaLookupsLinear)
                                      backend))
       << "split=" << split << " backend=" << gqe::to_string(backend);
     EXPECT_LE(leaf->lookups(), bound);
-    // Codex F8a r6: each union, the leaf and the right input are derived once by a split join.
-    EXPECT_LE(derivations, depth + 2) << "split=" << split;
     bool const is_split =
       std::dynamic_pointer_cast<gqe::physical::filter_relation>(root) != nullptr;
+    // Codex F8a r6, r7: each union, the leaf and the right input are derived once by a split join;
+    // an unsplit or legacy join derives none.
+    if (split && backend == gqe::execution_backend_type::qep_task_graph) {
+      EXPECT_LE(derivations, depth + 2);
+      EXPECT_GE(derivations, depth);
+    } else {
+      EXPECT_EQ(derivations, 0U) << "split=" << split << " backend=" << gqe::to_string(backend);
+    }
     // Never print the shared graph: its text expands every shared input (Codex F8a r5).
     EXPECT_EQ(is_split, split && backend == gqe::execution_backend_type::qep_task_graph)
       << "backend=" << gqe::to_string(backend) << " depth=" << depth
@@ -1307,7 +1311,7 @@ TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseNarrowingCastsKeptInTheJoin)
     } catch (std::invalid_argument const& error) {
       EXPECT_NE(std::string_view{error.what()}.find(
                   "GQE does not support an inner join residual that needs a filter after the "
-                  "join and contains a cast to an integer type narrower than BIGINT"),
+                  "join and contains a cast to an integer type that can change its value"),
                 std::string_view::npos)
         << error.what();
     }
@@ -1359,4 +1363,139 @@ TEST_F(PlanJoinStringKeyTest, JoinsOverOrderedWindowsAreNotSplit)
   ASSERT_NE(join, nullptr) << "root type=" << static_cast<int>(root->type());
   ASSERT_NE(join->condition(), nullptr);
   EXPECT_EQ(join->condition()->to_string(), expected);
+}
+
+namespace {
+
+/** @brief `plan` refuses `condition` with an `std::invalid_argument` holding `message`. */
+template <typename Plan>
+void expect_refused(Plan&& plan,
+                    std::unique_ptr<gqe::expression> condition,
+                    std::string_view message)
+{
+  auto const text = condition->to_string();
+  try {
+    std::ignore = plan(std::move(condition));
+    ADD_FAILURE() << "a split join was planned: " << text;
+  } catch (std::invalid_argument const& error) {
+    EXPECT_NE(std::string_view{error.what()}.find(message), std::string_view::npos) << text << "\n"
+                                                                                    << error.what();
+  }
+}
+
+}  // namespace
+
+/**
+ * Codex F8a r7: the join AST computes every integer cast in INT64 and the filter after the join in
+ * the target type, which truncates a fractional value; BIGINT targets are no exception
+ * (CAST((CAST(a.n_nationkey AS DOUBLE) - CAST(b.n_nationkey AS DOUBLE)) * 0.75 AS BIGINT) > 0 on
+ * nation: DuckDB 1.5.6 (46, 764), truncation (41, 714)). A split join with a cast to BIGINT of a
+ * DOUBLE value in either part is refused; the same cast of a BIGINT column is exact and splits,
+ * and the same residual without the non-AST conjunct is not split and keeps its cast.
+ */
+TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseInexactBigintCasts)
+{
+  auto const to = [](std::shared_ptr<gqe::expression> value, cudf::type_id type) {
+    return std::make_shared<gqe::cast_expression>(std::move(value), cudf::data_type{type});
+  };
+  auto const column = [](cudf::size_type index) {
+    return std::make_shared<gqe::column_reference_expression>(index);
+  };
+  // CAST(CAST(n AS DOUBLE) AS BIGINT) > large.n: an AST conjunct, kept in the join.
+  auto const kept = [&](bool exact) -> std::shared_ptr<gqe::expression> {
+    auto const value =
+      exact ? std::shared_ptr<gqe::expression>(column(1)) : to(column(1), cudf::type_id::FLOAT64);
+    return std::make_shared<gqe::greater_expression>(to(value, cudf::type_id::INT64), column(3));
+  };
+  auto const planner = [&](std::unique_ptr<gqe::expression> condition) {
+    return plan(std::move(condition), gqe::join_type_type::inner, {0, 2});
+  };
+  auto const message = "contains a cast to an integer type that can change its value";
+  // Kept in the join's AST.
+  expect_refused(
+    planner,
+    std::make_unique<gqe::logical_and_expression>(
+      std::make_shared<gqe::logical_and_expression>(equal(0, 2), kept(false)), substr_not_equal()),
+    message);
+  // Moved after the join (in an OR with the substring comparison).
+  expect_refused(
+    planner,
+    std::make_unique<gqe::logical_and_expression>(
+      equal(0, 2), std::make_shared<gqe::logical_or_expression>(kept(false), substr_not_equal())),
+    message);
+  auto const exact = planner(std::make_unique<gqe::logical_and_expression>(
+    std::make_shared<gqe::logical_and_expression>(equal(0, 2), kept(true)), substr_not_equal()));
+  ASSERT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(exact), nullptr)
+    << exact->to_string();
+  auto const unsplit =
+    planner(std::make_unique<gqe::logical_and_expression>(equal(0, 2), kept(false)));
+  auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(unsplit);
+  ASSERT_NE(join, nullptr) << unsplit->to_string();
+  EXPECT_EQ(join->condition()->to_string(),
+            gqe::logical_and_expression(equal(0, 2), kept(false)).to_string());
+}
+
+/**
+ * Codex F8a r7: gqe divides integers in INT64 with truncation, DuckDB's `/` does not
+ * (a.n_nationkey / 2 > b.n_nationkey on nation: DuckDB 1.5.6 (27, 463), gqe (26, 460)). A split
+ * join with an integer division in either part (kept in the join, or moved after it inside a CASE)
+ * is refused; a division of DOUBLE casts (Prod-DS query_50) splits, and an unsplit join keeps its
+ * integer division as on the base.
+ */
+TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseIntegerDivision)
+{
+  auto const column = [](cudf::size_type index) {
+    return std::make_shared<gqe::column_reference_expression>(index);
+  };
+  auto const to_double = [](std::shared_ptr<gqe::expression> value) {
+    return std::make_shared<gqe::cast_expression>(std::move(value),
+                                                  cudf::data_type{cudf::type_id::FLOAT64});
+  };
+  // small.n / 2 > large.n, or the same with DOUBLE operands.
+  auto const halved = [&](bool as_double) -> std::shared_ptr<gqe::expression> {
+    std::shared_ptr<gqe::expression> numerator = column(1);
+    std::shared_ptr<gqe::expression> two   = std::make_shared<gqe::literal_expression<int64_t>>(2);
+    std::shared_ptr<gqe::expression> other = column(3);
+    if (as_double) {
+      numerator = to_double(numerator);
+      two       = to_double(two);
+      other     = to_double(other);
+    }
+    return std::make_shared<gqe::greater_expression>(
+      std::make_shared<gqe::divide_expression>(numerator, two), other);
+  };
+  // CASE WHEN small.n > large.n THEN halved ELSE FALSE END: not an AST conjunct, so it moves.
+  auto const in_case = [&](bool as_double) -> std::shared_ptr<gqe::expression> {
+    return std::make_shared<gqe::if_then_else_expression>(
+      std::make_shared<gqe::greater_expression>(column(1), column(3)),
+      halved(as_double),
+      std::make_shared<gqe::literal_expression<bool>>(false));
+  };
+  auto const planner = [&](std::unique_ptr<gqe::expression> condition) {
+    return plan(std::move(condition), gqe::join_type_type::inner, {0, 2});
+  };
+  auto const message = "contains a division of operands that are not DOUBLE";
+  expect_refused(planner,
+                 std::make_unique<gqe::logical_and_expression>(
+                   std::make_shared<gqe::logical_and_expression>(equal(0, 2), halved(false)),
+                   substr_not_equal()),
+                 message);
+  expect_refused(
+    planner, std::make_unique<gqe::logical_and_expression>(equal(0, 2), in_case(false)), message);
+  for (auto const& condition :
+       {std::make_shared<gqe::logical_and_expression>(
+          std::make_shared<gqe::logical_and_expression>(equal(0, 2), halved(true)),
+          substr_not_equal()),
+        std::make_shared<gqe::logical_and_expression>(equal(0, 2), in_case(true))}) {
+    auto const planned = planner(condition->clone());
+    ASSERT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(planned), nullptr)
+      << condition->to_string() << "\n"
+      << planned->to_string();
+  }
+  auto const unsplit =
+    planner(std::make_unique<gqe::logical_and_expression>(equal(0, 2), halved(false)));
+  auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(unsplit);
+  ASSERT_NE(join, nullptr) << unsplit->to_string();
+  EXPECT_EQ(join->condition()->to_string(),
+            gqe::logical_and_expression(equal(0, 2), halved(false)).to_string());
 }

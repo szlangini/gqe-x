@@ -1082,9 +1082,10 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
-    EXPECT_NE(output.find("GQE does not support an inner join residual that needs a filter after "
-                          "the join and contains a cast to an integer type narrower than BIGINT"),
-              std::string::npos)
+    EXPECT_NE(
+      output.find("GQE does not support an inner join residual that needs a filter after "
+                  "the join and contains a cast to an integer type that can change its value"),
+      std::string::npos)
       << sql << "\nOutput:\n"
       << output;
   }
@@ -1121,6 +1122,57 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
   }};
   ASSERT_NO_FATAL_FAILURE(
     expect_exact_results(legacy, gqe::execution_backend_type::legacy_task_graph));
+}
+
+// Codex F8a r7: a split join computes an integer cast in INT64 in its AST and in the target type
+// after the join, which truncates a fractional DOUBLE and loses TRY_CAST's NULL on overflow, for
+// BIGINT targets too; and gqe divides integers in INT64 with truncation, DuckDB's `/` does not.
+// On the equal-region, unequal-prefix nation self-join DuckDB 1.5.6 returns (46, 764) for the
+// fractional BIGINT cast (truncated: (41, 714)), (92, 1090) for the overflowing TRY_CAST, and
+// (27, 463) for the integer division, plain or inside a CASE (truncated: (26, 460)). QEP refuses
+// these split joins; an explicit DOUBLE division (inner_case_residual, Prod-DS query_50) runs.
+TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refused_case {
+    std::string_view sql;
+    std::string_view message;
+  };
+  constexpr std::string_view cast_message =
+    "GQE does not support an inner join residual that needs a filter after the join and contains "
+    "a cast to an integer type that can change its value";
+  constexpr std::string_view division_message =
+    "GQE does not support an inner join residual that needs a filter after the join and contains "
+    "a division of operands that are not DOUBLE";
+  constexpr std::array<refused_case, 4> refused{{
+    // fractional_bigint_cast_non_ast (DuckDB 1.5.6: 46 / 764)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+     "CAST((CAST(a.n_nationkey AS DOUBLE) - CAST(b.n_nationkey AS DOUBLE)) * 0.75 AS BIGINT) > 0",
+     cast_message},
+    // overflowing_bigint_try_cast_non_ast (DuckDB 1.5.6: 92 / 1090)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+     "TRY_CAST((CAST(a.n_nationkey AS DOUBLE) + CAST(b.n_nationkey AS DOUBLE)) * 1e10 * 1e9 AS "
+     "BIGINT) IS NULL",
+     cast_message},
+    // integer_division_non_ast (DuckDB 1.5.6: 27 / 463)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+     "a.n_nationkey / 2 > b.n_nationkey",
+     division_message},
+    // integer_division_case_non_ast (DuckDB 1.5.6: 27 / 463)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND CASE WHEN "
+     "a.n_nationkey > b.n_nationkey THEN a.n_nationkey / 2 > b.n_nationkey ELSE FALSE END",
+     division_message},
+  }};
+  for (auto const& [sql, message] : refused) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
 }
 
 /**
