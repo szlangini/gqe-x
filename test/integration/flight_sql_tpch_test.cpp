@@ -790,7 +790,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
 
 /**
  * F13: GROUPING() as in DuckDB 1.5.6 (BIGINT; GROUPING(a, b) has a as the most significant bit, set
- * when a is outside the grouping set) in SELECT, HAVING and ORDER BY over ROLLUP, CUBE and explicit
+ * when a is outside the grouping set) in SELECT and ORDER BY over ROLLUP, CUBE and explicit
  * grouping sets, and the Prod-DS query_16 shape (ROLLUP over a join with AVG, COUNT(DISTINCT) and
  * MAX). gqe-cli gives every branch of the grouping-set expansion its GROUPING() values as literals,
  * so GQE evaluates no grouping id and no bit operations. The expected tables come from the DuckDB
@@ -822,19 +822,25 @@ TEST_F(QepFlightSqlTpchTest, ExecutesGroupingFunction)
      "| MIDDLE EAST |           | 0  | 1 | 2     | 1 |\n"
      "|             |           | 1  | 3 | 3     | 8 |\n"
      "+-------------+-----------+----+---+-------+---+\n"},
-    // grouping_cube_having: HAVING GROUPING(...) = 1 keeps the sets without n_regionkey
+    // grouping_cube_select: CUBE with GROUPING() of both keys in reverse order
     {"SELECT n_regionkey, half, grouping(half, n_regionkey) AS g, sum(n_nationkey) AS s FROM "
      "(SELECT n_regionkey, CASE WHEN n_nationkey < 10 THEN 'lo' ELSE 'hi' END AS half, "
-     "n_nationkey FROM nation) AS x GROUP BY CUBE(n_regionkey, half) HAVING "
-     "grouping(n_regionkey) = 1 ORDER BY g, n_regionkey, half",
-     "Results (3 rows):\n"
-     "+-------------+------+---+-----+\n"
-     "| n_regionkey | half | g | s   |\n"
-     "+-------------+------+---+-----+\n"
-     "|             | hi   | 1 | 255 |\n"
-     "|             | lo   | 1 | 45  |\n"
-     "|             |      | 3 | 300 |\n"
-     "+-------------+------+---+-----+\n"},
+     "n_nationkey FROM nation WHERE n_regionkey < 2) AS x GROUP BY CUBE(n_regionkey, half) "
+     "ORDER BY g, n_regionkey, half",
+     "Results (9 rows):\n"
+     "+-------------+------+---+----+\n"
+     "| n_regionkey | half | g | s  |\n"
+     "+-------------+------+---+----+\n"
+     "| 0           | hi   | 0 | 45 |\n"
+     "| 0           | lo   | 0 | 5  |\n"
+     "| 1           | hi   | 0 | 41 |\n"
+     "| 1           | lo   | 0 | 6  |\n"
+     "|             | hi   | 1 | 86 |\n"
+     "|             | lo   | 1 | 11 |\n"
+     "| 0           |      | 2 | 50 |\n"
+     "| 1           |      | 2 | 47 |\n"
+     "|             |      | 3 | 97 |\n"
+     "+-------------+------+---+----+\n"},
     // grouping_sets_order_by: ORDER BY GROUPING(...) DESC over explicit sets with ()
     {"SELECT n_regionkey, n_name, sum(n_nationkey) AS s FROM nation WHERE n_nationkey < 6 "
      "GROUP BY GROUPING SETS ((n_regionkey), (n_regionkey, n_name), ()) ORDER BY "
@@ -1143,9 +1149,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesGroupingSets)
  */
 TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
 {
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 9> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 10> cases{{
     // Codex F12 r2: a key that the optimizer folds to a constant, a BOOLEAN key (no NULL
-    // literal), a HAVING predicate that DataFusion moves below the aggregate of ().
+    // literal), a HAVING (refused over several sets, F13 r8).
     {"SELECT n_regionkey, count(*) AS c FROM nation WHERE n_nationkey < 0 GROUP BY GROUPING SETS "
      "((n_regionkey), (CASE WHEN FALSE THEN n_nationkey ELSE 1 END))",
      "GQE supports only columns as grouping keys of grouping sets"},
@@ -1161,7 +1167,11 @@ TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
      "GQE has no NULL literal of type Boolean"},
     {"SELECT n_regionkey, count(*) AS c FROM nation GROUP BY ROLLUP(n_regionkey) HAVING "
      "n_regionkey IS NOT NULL",
-     "over an input that the optimizer proved empty"},
+     "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets"},
+    // F13 r8: a window function below the expansion (the branches could see different rows).
+    {"SELECT s, count(*) AS c FROM (SELECT n_name AS s, row_number() OVER () AS rn FROM nation) "
+     "AS x WHERE rn = 1 GROUP BY ROLLUP(s)",
+     "window function"},
     {"SELECT n_regionkey, count(*) AS c FROM nation WHERE n_nationkey < 0 GROUP BY GROUPING SETS "
      "((n_regionkey), ('x'))",
      "GQE does not support grouping by constants only"},

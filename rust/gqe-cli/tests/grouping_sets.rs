@@ -338,13 +338,6 @@ const GROUPING_CASES: &[(&str, bool, &[&str])] = &[
             "NULL|b|1|30",
         ],
     ),
-    // HAVING that keeps the grand total; a HAVING that drops it is refused
-    // (unsupported_grouping_functions_are_refused).
-    (
-        "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 1",
-        false,
-        &["NULL|100"],
-    ),
     (
         "SELECT k, s, sum(v) AS sv FROM t GROUP BY ROLLUP(k, s) \
          ORDER BY grouping(k, s) DESC, k NULLS FIRST, s NULLS FIRST, sv",
@@ -463,16 +456,25 @@ async fn unsupported_grouping_functions_are_refused() {
             "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
             "the empty grouping set ()",
         ),
-        // A HAVING on GROUPING() that drops the row of (): DataFusion moves the false predicate
-        // below the aggregate without keys (F12 r3, KNOWN-GQE-LIMITS B-31); DuckDB 1.5.6 returns
-        // 1|30, 2|40, NULL|30 and 1|NULL|30, 2|NULL|40, NULL|NULL|30.
+        // F13 r8 (Codex F12 r7): every HAVING over several sets is refused. DataFusion moves a
+        // predicate that is constant per branch below the aggregate (KNOWN-GQE-LIMITS B-31), also
+        // one that the optimizer does not prove false (coalesce(k, 0) = grouping(k)).
+        (
+            "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 1",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
+        ),
         (
             "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 0",
-            "over an input that the optimizer proved empty",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
         ),
         (
             "SELECT k, s, sum(v) AS sv FROM t GROUP BY ROLLUP(k, s) HAVING grouping(k, s) = 1",
-            "over an input that the optimizer proved empty",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
+        ),
+        (
+            "SELECT k, grouping(k) AS g, sum(v) AS sv FROM t GROUP BY ROLLUP(k) \
+             HAVING coalesce(k, 0) = grouping(k)",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
         ),
         // A GROUPING() that is not a measure of an aggregate.
         ("SELECT grouping(k) OVER () AS g FROM t", "GROUPING()"),
@@ -735,15 +737,30 @@ async fn unsupported_grouping_sets_are_refused() {
              GROUP BY ROLLUP(h)",
             "GQE has no NULL literal of type Int16",
         ),
-        // Codex F12 r2 B: DataFusion moves a HAVING predicate that is constant on the empty set
-        // below its aggregate without keys, which then aggregates a proven-empty input.
+        // Codex F12 r2 B / F13 r8: HAVING over several sets is refused (DataFusion moves a
+        // predicate that is constant on the empty set below its aggregate without keys).
         (
             "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING k IS NOT NULL",
-            "over an input that the optimizer proved empty",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
         ),
         (
             "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING k = 2",
-            "over an input that the optimizer proved empty",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
+        ),
+        // F13 r8 (Codex F12 r7): a window function below the expansion; each branch would
+        // number the rows again.
+        (
+            "SELECT s, sum(v) AS sv FROM (SELECT s, v, row_number() OVER () AS rn FROM t) AS x \
+             WHERE rn = 1 GROUP BY ROLLUP(s)",
+            "window function",
+        ),
+        // F13 r8 (Codex F12 r7): the DISTINCT rewrite after the expansion copies the 64 branches
+        // again (two DISTINCT aggregates over a join with them); the final plan is bounded.
+        (
+            "SELECT count(DISTINCT t.s) AS ds, count(DISTINCT t.v) AS dv FROM t JOIN \
+             (SELECT x.k FROM t AS x, t AS y, t AS z \
+             GROUP BY x.k, CUBE(x.s, x.v, y.k, y.s, y.v, z.k)) AS u ON u.k = t.k",
+            "GQE expands at most",
         ),
     ];
     for (sql, message) in cases {
