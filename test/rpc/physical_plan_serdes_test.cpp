@@ -46,13 +46,14 @@
 namespace gqe::rpc {
 namespace {
 
-std::shared_ptr<physical::read_relation> make_read(int num_columns = 1)
+std::shared_ptr<physical::read_relation> make_read(int num_columns           = 1,
+                                                   cudf::type_id column_type = cudf::type_id::INT64)
 {
   std::vector<std::string> column_names;
   std::vector<cudf::data_type> data_types;
   for (int i = 0; i < num_columns; ++i) {
     column_names.push_back("col" + std::to_string(i));
-    data_types.emplace_back(cudf::type_id::INT64);
+    data_types.emplace_back(column_type);
   }
   return std::make_shared<physical::read_relation>(
     std::vector<std::shared_ptr<physical::relation>>{},
@@ -313,7 +314,8 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripAbs)
             (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
 }
 
-// F4'b: str_concat keeps all its arguments, the lengths keep their kind.
+// F4'b: str_concat keeps all its arguments, the lengths keep their kind, over a STRING column
+// (Codex F4'b r1 #4), with the output types STRING, INT64, INT64 before and after the round trip.
 TEST(PhysicalPlanSerdesTest, Project_RoundTripStringFunctions)
 {
   using kind        = scalar_function_expression::function_kind;
@@ -326,11 +328,18 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripStringFunctions)
   outputs.push_back(std::make_unique<string_length_expression>(kind::character_length, column));
   std::vector<std::string> const expected{
     outputs[0]->to_string(), outputs[1]->to_string(), outputs[2]->to_string()};
-  auto original = std::make_shared<physical::project_relation>(
-    make_read(), std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(1, cudf::type_id::STRING),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::STRING),
+                                                    cudf::data_type(cudf::type_id::INT64),
+                                                    cudf::data_type(cudf::type_id::INT64)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
   auto restored = deserialize_physical_plan(serialize_plan(original));
   auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
   ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
   auto const restored_outputs = p->output_expressions_unsafe();
   ASSERT_EQ(restored_outputs.size(), 3u);
   for (std::size_t i = 0; i < 3; ++i) {

@@ -40,6 +40,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
@@ -1810,6 +1811,56 @@ TEST_P(EvalExpressionsTest, ScalarFunctionStrConcat)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
 }
 
+// Codex F4'b r1 #2: with an explicit stream and result resource, `||` over valid empty strings on
+// both sides, an all-NULL row, a repeated operand and a nested concatenation; the result is
+// allocated from the result resource, its validity mask is checked apart from the values, and zero
+// rows give an empty STRING column. The temporary separator and NULL scalars use the same
+// (temporary = result) resource; this test does not tell their resource apart.
+TEST_P(EvalExpressionsTest, ScalarFunctionStrConcatWithResultResource)
+{
+  auto c_0   = cudf::test::strings_column_wrapper({"", "a", "", "b"}, {1, 1, 0, 1});
+  auto c_1   = cudf::test::strings_column_wrapper({"", "", "", "c"}, {1, 1, 0, 1});
+  auto table = cudf::table_view{{c_0, c_1}};
+
+  auto const col_0 = std::make_shared<gqe::column_reference_expression>(0);
+  auto const col_1 = std::make_shared<gqe::column_reference_expression>(1);
+  auto repeated    = gqe::str_concat_expression({col_0, col_1, col_0});
+  auto nested =
+    gqe::str_concat_expression({std::make_shared<gqe::str_concat_expression>(
+                                  std::vector<std::shared_ptr<gqe::expression>>{col_1, col_0}),
+                                col_1});
+  std::vector<gqe::expression const*> expressions = {&repeated, &nested};
+
+  rmm::cuda_stream stream;
+  rmm::mr::tracking_resource_adaptor result_mr{cudf::get_current_device_resource_ref()};
+  auto evaluated = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(table), expressions, stream, result_mr);
+  stream.synchronize();
+
+  auto expected_repeated = cudf::test::strings_column_wrapper({"", "aa", "", "bcb"}, {1, 1, 0, 1});
+  auto expected_nested   = cudf::test::strings_column_wrapper({"", "a", "", "cbc"}, {1, 1, 0, 1});
+  ASSERT_EQ(evaluated.evaluated_result.size(), 2u);
+  for (auto const& [result, expected] :
+       {std::pair{evaluated.evaluated_result[0], cudf::column_view{expected_repeated}},
+        std::pair{evaluated.evaluated_result[1], cudf::column_view{expected_nested}}}) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result);
+    ASSERT_EQ(result.null_count(), 1);
+    auto const validity = cudf::is_valid(result);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<bool>({true, true, false, true}), *validity);
+  }
+  EXPECT_TRUE(result_mr.get_outstanding_allocations().contains(
+    const_cast<void*>(evaluated.evaluated_result[0].head())));
+
+  auto e_0   = cudf::test::strings_column_wrapper(std::initializer_list<std::string>{});
+  auto e_1   = cudf::test::strings_column_wrapper(std::initializer_list<std::string>{});
+  auto empty = cudf::table_view{{e_0, e_1}};
+  std::vector<gqe::expression const*> repeated_only = {&repeated};
+  auto evaluated_empty                              = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(empty), repeated_only);
+  EXPECT_EQ(evaluated_empty.evaluated_result.front().size(), 0);
+  EXPECT_EQ(evaluated_empty.evaluated_result.front().type().id(), cudf::type_id::STRING);
+}
+
 // octet_length counts bytes (DuckDB strlen), character_length UTF-8 code points (DuckDB length):
 // U+00E4 U+00F6 U+20AC U+1D11E have 11 bytes and 4 characters, 'e' + U+0301 has 3 bytes and 2
 // characters.
@@ -1827,11 +1878,16 @@ TEST_P(EvalExpressionsTest, ScalarFunctionStringLengths)
                                   std::make_shared<gqe::column_reference_expression>(0));
   std::vector<gqe::expression const*> expressions = {&bytes_expr, &chars_expr};
 
-  auto expected_bytes = column_wrapper<int32_t>({1, 11, 0, 0, 3}, {1, 1, 0, 1, 1});
-  auto expected_chars = column_wrapper<int32_t>({1, 4, 0, 0, 2}, {1, 1, 0, 1, 1});
+  // BIGINT as in DuckDB (Codex F4'b r1 #1): the INT32 counts of cuDF are cast to INT64.
+  auto expected_bytes = column_wrapper<int64_t>({1, 11, 0, 0, 3}, {1, 1, 0, 1, 1});
+  auto expected_chars = column_wrapper<int64_t>({1, 4, 0, 0, 2}, {1, 1, 0, 1, 1});
   auto evaluated =
     gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
 
+  EXPECT_EQ(bytes_expr.data_type({cudf::data_type(cudf::type_id::STRING)}).id(),
+            cudf::type_id::INT64);
+  EXPECT_EQ(chars_expr.data_type({cudf::data_type(cudf::type_id::STRING)}).id(),
+            cudf::type_id::INT64);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_bytes, evaluated.evaluated_result[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_chars, evaluated.evaluated_result[1]);
 }

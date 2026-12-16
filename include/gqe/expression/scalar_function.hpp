@@ -339,10 +339,12 @@ class str_concat_expression : public scalar_function_expression {
   /**
    * @brief Construct a new string concatenation expression
    *
-   * @param arguments At least two string expressions
+   * @param arguments At least two string expressions, none of them null
+   *
+   * @throw std::invalid_argument if there are fewer than two arguments or one is null
    */
   explicit str_concat_expression(std::vector<std::shared_ptr<expression>> arguments)
-    : scalar_function_expression(function_kind::str_concat, std::move(arguments))
+    : scalar_function_expression(function_kind::str_concat, checked_arguments(std::move(arguments)))
   {
   }
 
@@ -378,6 +380,22 @@ class str_concat_expression : public scalar_function_expression {
   }
 
   bool operator==(const expression& other) const override;
+
+ private:
+  static std::vector<std::shared_ptr<expression>> checked_arguments(
+    std::vector<std::shared_ptr<expression>> arguments)
+  {
+    if (arguments.size() < 2) {
+      throw std::invalid_argument("str_concat_expression: expects at least 2 arguments, got " +
+                                  std::to_string(arguments.size()));
+    }
+    for (auto const& argument : arguments) {
+      if (argument == nullptr) {
+        throw std::invalid_argument("str_concat_expression: null argument");
+      }
+    }
+    return arguments;
+  }
 };
 
 /**
@@ -403,12 +421,13 @@ class string_length_expression : public scalar_function_expression {
   /**
    * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
    *
-   * cuDF counts in `size_type` (INT32), the type DataFusion gives both functions over Utf8.
+   * BIGINT (INT64) as in DuckDB and in gqe-cli's planning (`BigintLength`, functions.rs). cuDF
+   * counts in `size_type` (INT32); the evaluation casts the count to INT64.
    */
   [[nodiscard]] cudf::data_type data_type(
     std::vector<cudf::data_type> const& column_types) const final
   {
-    return cudf::data_type(cudf::type_id::INT32);
+    return cudf::data_type(cudf::type_id::INT64);
   }
 
   /**

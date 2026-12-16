@@ -40,7 +40,8 @@
 //! `STRLEN(s)` is the number of bytes of `s` (DuckDB, ClickBench). DataFusion
 //! has the same function as `octet_length`; [`register_gqe_functions`] adds
 //! `strlen` as an alias of it, so the plan carries the Substrait function
-//! `octet_length`.
+//! `octet_length`. It and `character_length` (`length`, `char_length`) return
+//! BIGINT as in DuckDB, not DataFusion's INT32 ([`BigintLength`]).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -51,8 +52,8 @@ use datafusion::functions_aggregate::min_max::Min;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ReversedUDAF, ScalarUDF,
-    Signature,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, GroupsAccumulator, ReversedUDAF,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
@@ -130,12 +131,60 @@ pub fn any_value_udaf() -> AggregateUDF {
     AggregateUDF::new_from_impl(AnyValue::new())
 }
 
-/// Returns DataFusion's `octet_length` with the additional name `strlen`.
+/// A DataFusion string length function (`octet_length`, `character_length`) that returns BIGINT,
+/// as DuckDB's `strlen`, `octet_length`, `length` and `character_length` do. DataFusion returns
+/// INT32 over Utf8 and Utf8View; this wrapper keeps the name, aliases and signature of `inner` and
+/// casts its result to Int64, so planning and GQE (whose string length expression is INT64) agree.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct BigintLength {
+    inner: ScalarUDF,
+    aliases: Vec<String>,
+}
+
+impl BigintLength {
+    pub fn new(inner: ScalarUDF, extra_aliases: &[&str]) -> Self {
+        let mut aliases = inner.aliases().to_vec();
+        aliases.extend(extra_aliases.iter().map(|alias| alias.to_string()));
+        Self { inner, aliases }
+    }
+}
+
+impl ScalarUDFImpl for BigintLength {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        self.inner.invoke_with_args(args)?.cast_to(&DataType::Int64, None)
+    }
+}
+
+/// Returns `octet_length` with the additional name `strlen`, as BIGINT ([`BigintLength`]).
 pub fn strlen_udf() -> ScalarUDF {
-    datafusion::functions::string::octet_length()
-        .as_ref()
-        .clone()
-        .with_aliases(["strlen"])
+    let inner = datafusion::functions::string::octet_length().as_ref().clone();
+    ScalarUDF::new_from_impl(BigintLength::new(inner, &["strlen"]))
+}
+
+/// Returns `character_length` (also `length` and `char_length`) as BIGINT ([`BigintLength`]).
+pub fn character_length_udf() -> ScalarUDF {
+    let inner = datafusion::functions::unicode::character_length().as_ref().clone();
+    ScalarUDF::new_from_impl(BigintLength::new(inner, &[]))
 }
 
 /// Registers the GQE planning extensions with a planning context.
@@ -149,6 +198,7 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udaf(any_value_udaf());
     ctx.register_udf(crate::timestamps::time_bucket_udf());
     ctx.register_udf(strlen_udf());
+    ctx.register_udf(character_length_udf());
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {
@@ -171,7 +221,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Int32Array, Int64Array, StringArray};
-    use datafusion::arrow::compute::{cast, concat_batches};
+    use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
@@ -282,16 +332,75 @@ mod tests {
             // GQE's Substrait consumer matches these names (from_substrait.cpp).
             assert!(names.iter().any(|n| n == "octet_length"), "{names:?}");
             assert!(!names.iter().any(|n| n == "strlen"), "{names:?}");
-            let batches = ctx.sql(query).await.unwrap().collect().await.unwrap();
-            let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
-            let as_i64 = |index: usize| -> Vec<Option<i64>> {
-                let column = cast(batch.column(index), &DataType::Int64).unwrap();
-                column.as_any().downcast_ref::<Int64Array>().unwrap().iter().collect()
-            };
-            let (bytes, chars) = (as_i64(1), as_i64(2));
-            // Rows in order: (1, 'a'), (1, 'b'), (1, NULL), (2, NULL), (3, 'c' + U+00E4 U+20AC).
-            assert_eq!(bytes, [Some(1), Some(1), None, None, Some(6)]);
-            assert_eq!(chars, [Some(1), Some(1), None, None, Some(3)]);
+            // Executed as planned and after a Substrait round trip (the producer leaves the
+            // output type unset, so the consumer derives it from the registered function).
+            let consumed = from_substrait_plan(&ctx.state(), &plan).await.unwrap();
+            for batches in [
+                ctx.sql(query).await.unwrap().collect().await.unwrap(),
+                ctx.execute_logical_plan(consumed).await.unwrap().collect().await.unwrap(),
+            ] {
+                let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+                // BIGINT as in DuckDB, without a cast in the test.
+                let as_i64 = |index: usize| -> Vec<Option<i64>> {
+                    assert_eq!(batch.schema().field(index).data_type(), &DataType::Int64);
+                    let column = batch.column(index).as_any().downcast_ref::<Int64Array>();
+                    column.unwrap().iter().collect()
+                };
+                let (bytes, chars) = (as_i64(1), as_i64(2));
+                // Rows in order: (1, 'a'), (1, 'b'), (1, NULL), (2, NULL), (3, 'c' + U+00E4 U+20AC).
+                assert_eq!(bytes, [Some(1), Some(1), None, None, Some(6)]);
+                assert_eq!(chars, [Some(1), Some(1), None, None, Some(3)]);
+            }
+        });
+    }
+
+    /// Codex F4'b r1 #1: every name of the length functions is BIGINT over Utf8, LargeUtf8 and
+    /// Utf8View, also for NULL and empty strings, so a product of two lengths of a 50,000-byte
+    /// string is DuckDB's 2500000000 and does not overflow INT32.
+    #[test]
+    fn string_lengths_are_bigint() {
+        let ctx = context();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for cast_to in ["VARCHAR", "STRING", "TEXT"] {
+                for function in
+                    ["strlen", "octet_length", "length", "char_length", "character_length"]
+                {
+                    for (argument, expected) in [
+                        ("''", Some(0)),
+                        ("NULL", None),
+                        // Two characters, three bytes.
+                        (
+                            "'\u{e4}x'",
+                            Some(if function.ends_with("length") && function != "octet_length" {
+                                2
+                            } else {
+                                3
+                            }),
+                        ),
+                    ] {
+                        let query =
+                            format!("SELECT {function}(CAST({argument} AS {cast_to})) AS n");
+                        let batches = ctx.sql(&query).await.unwrap().collect().await.unwrap();
+                        let column = batches[0].column(0);
+                        assert_eq!(column.data_type(), &DataType::Int64, "{query}");
+                        let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                        assert_eq!(column.iter().next().unwrap(), expected, "{query}");
+                    }
+                }
+            }
+            for source in ["s", "arrow_cast(s, 'LargeUtf8')", "arrow_cast(s, 'Utf8View')"] {
+                let query = format!(
+                    "SELECT length({source}) * strlen({source}) AS n, \
+                     arrow_typeof(character_length({source})) AS t \
+                     FROM (SELECT repeat('x', 50000) AS s) AS r"
+                );
+                let batches = ctx.sql(&query).await.unwrap().collect().await.unwrap();
+                let n = batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(n.value(0), 2_500_000_000, "{query}");
+                let t = batches[0].column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                assert_eq!(t.value(0), "Int64", "{query}");
+            }
         });
     }
 }

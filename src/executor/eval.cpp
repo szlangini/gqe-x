@@ -1225,28 +1225,35 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               }
               // Without a NULL replacement, a row with any NULL argument is NULL (SQL `||`).
               utility::evidence_expr_dispatch("concatenate");
-              append_result(cudf::strings::concatenate(cudf::table_view{arguments},
-                                                       cudf::string_scalar("", true, _stream),
-                                                       cudf::string_scalar("", false, _stream),
-                                                       cudf::strings::separator_on_nulls::YES,
-                                                       _stream,
-                                                       output_mr));
+              append_result(
+                cudf::strings::concatenate(cudf::table_view{arguments},
+                                           cudf::string_scalar("", true, _stream, _temporary_mr),
+                                           cudf::string_scalar("", false, _stream, _temporary_mr),
+                                           cudf::strings::separator_on_nulls::YES,
+                                           _stream,
+                                           output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::octet_length: {
               utility::evidence_expr_dispatch("count_bytes");
-              append_result(cudf::strings::count_bytes(
+              // cuDF counts in INT32; the expression is INT64 (BIGINT, DuckDB).
+              auto const count = cudf::strings::count_bytes(
                 cudf::strings_column_view{table.column(col_ref->column_idx())},
                 _stream,
-                output_mr));
+                _temporary_mr);
+              append_result(cudf::cast(
+                count->view(), cudf::data_type(cudf::type_id::INT64), _stream, output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::character_length: {
               utility::evidence_expr_dispatch("count_characters");
-              append_result(cudf::strings::count_characters(
+              // cuDF counts in INT32; the expression is INT64 (BIGINT, DuckDB).
+              auto const count = cudf::strings::count_characters(
                 cudf::strings_column_view{table.column(col_ref->column_idx())},
                 _stream,
-                output_mr));
+                _temporary_mr);
+              append_result(cudf::cast(
+                count->view(), cudf::data_type(cudf::type_id::INT64), _stream, output_mr));
               break;
             }
             default:

@@ -20,7 +20,6 @@
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
-#include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
@@ -45,7 +44,7 @@ namespace {
  *
  * @param name Substrait function name
  * @param arguments JSON of the arguments after the column `s`
- * @param output_type JSON of the declared output type
+ * @param output_type JSON of the declared output type, or empty for none (DataFusion's producer)
  */
 std::string plan_json(std::string const& name,
                       std::string const& arguments,
@@ -56,8 +55,9 @@ std::string plan_json(std::string const& name,
   return R"({"extensions":[{"extensionFunction":{"functionAnchor":1,"name":")" + name +
          R"("}}],"relations":[{"root":{"input":{"project":{"input":{"read":{"baseSchema":)" +
          R"({"names":["s"]},"namedTable":{"names":["t"]}}},"expressions":[{"scalarFunction":)" +
-         R"({"functionReference":1,"arguments":[)" + column + arguments + R"(],"outputType":)" +
-         output_type + R"(}}]}},"names":["v"]}}]})";
+         R"({"functionReference":1,"arguments":[)" + column + arguments + R"(])" +
+         (output_type.empty() ? "" : R"(,"outputType":)" + output_type) +
+         R"(}}]}},"names":["v"]}}]})";
 }
 
 class SubstraitStringFunctionTest : public ::testing::Test {
@@ -107,8 +107,11 @@ TEST_F(SubstraitStringFunctionTest, StrConcatTakesAllArguments)
   EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING)}));
 }
 
-/** The lengths are INT32 over Utf8 (DataFusion's i32), and cast to INT64 when the plan says i64. */
-TEST_F(SubstraitStringFunctionTest, LengthsKeepThePlannedType)
+/**
+ * The lengths are BIGINT (INT64) as in DuckDB: without an output type (DataFusion's producer) and
+ * with i64 (Codex F4'b r1 #1). A plan that declares another type, such as i32, is refused.
+ */
+TEST_F(SubstraitStringFunctionTest, LengthsAreBigint)
 {
   auto const input = std::make_shared<gqe::column_reference_expression>(0);
   for (auto kind : {gqe::scalar_function_expression::function_kind::octet_length,
@@ -117,14 +120,28 @@ TEST_F(SubstraitStringFunctionTest, LengthsKeepThePlannedType)
                                ? "octet_length"
                                : "character_length";
     gqe::string_length_expression const length(kind, input);
-    EXPECT_EQ(parse(plan_json(name, "", R"({"i32":{}})")), length.to_string());
-    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT32)}));
-
-    gqe::cast_expression const widened(std::make_shared<gqe::string_length_expression>(length),
-                                       cudf::data_type(cudf::type_id::INT64));
-    EXPECT_EQ(parse(plan_json(name, "", R"({"i64":{}})")), widened.to_string());
-    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
+    for (std::string const output_type : {"", R"({"i64":{}})"}) {
+      types.clear();
+      EXPECT_EQ(parse(plan_json(name, "", output_type)), length.to_string()) << output_type;
+      EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}))
+        << output_type;
+    }
+    EXPECT_THROW(std::ignore = parse(plan_json(name, "", R"({"i32":{}})")), std::invalid_argument);
   }
+}
+
+/** Codex F4'b r1 #3: str_concat has at least two arguments, none of them null. */
+TEST(StrConcatExpressionTest, ConstructorRejectsFewerThanTwoOrNullArguments)
+{
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  using arguments   = std::vector<std::shared_ptr<gqe::expression>>;
+  EXPECT_THROW(gqe::str_concat_expression(arguments{}), std::invalid_argument);
+  EXPECT_THROW(gqe::str_concat_expression(arguments{column}), std::invalid_argument);
+  EXPECT_THROW(gqe::str_concat_expression(arguments{column, nullptr}), std::invalid_argument);
+  EXPECT_THROW(gqe::str_concat_expression(arguments{nullptr, column, column}),
+               std::invalid_argument);
+  gqe::str_concat_expression const two(arguments{column, column});
+  EXPECT_EQ(two.children().size(), 2u);
 }
 
 /**

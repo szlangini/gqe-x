@@ -998,16 +998,14 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_scalar_function_ex
   // Parse scalar function with extracted function name and arguments
   auto parsed =
     _parse_scalar_function_expression(function_name, arg_expressions, subquery_relations);
-  // The string lengths are INT32 (cuDF's size type), DataFusion's type over Utf8. Over LargeUtf8
-  // DataFusion declares INT64, which the plan's later expressions expect.
+  // The string lengths are BIGINT (INT64) as in DuckDB; gqe-cli plans them as Int64
+  // (`BigintLength`), and DataFusion's producer leaves the output type unset. A plan that declares
+  // another output type does not match the expression's INT64.
   if (function_name == "octet_length" || function_name == "character_length") {
     auto const& output_type = scalar_function_expression.output_type();
-    if (output_type.has_i64()) {
-      parsed = std::make_unique<gqe::cast_expression>(std::move(parsed),
-                                                      cudf::data_type(cudf::type_id::INT64));
-    } else if (!output_type.has_i32() && output_type.kind_case() != substrait::Type::KIND_NOT_SET) {
+    if (!output_type.has_i64() && output_type.kind_case() != substrait::Type::KIND_NOT_SET) {
       throw std::invalid_argument("SubstraitParser: " + function_name +
-                                  " with an output type other than i32 or i64 is not supported");
+                                  " with an output type other than i64 is not supported");
     }
   }
   return parsed;
