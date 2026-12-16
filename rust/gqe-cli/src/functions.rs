@@ -220,7 +220,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{Int32Array, Int64Array, StringArray};
+    use datafusion::arrow::array::{
+        Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
+    };
     use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -403,4 +405,65 @@ mod tests {
             }
         });
     }
+
+    /// Codex F4'b r3: every length name over explicit Utf8, LargeUtf8 and Utf8View columns with
+    /// NULL, empty, multibyte, combining-character and embedded-NUL values is BIGINT with DuckDB's
+    /// values (bytes / characters): NULL, 0 / 0, 'ä€x' 6 / 3, 'e' + U+0301 3 / 2, 'a' NUL 'b' 3 / 3.
+    #[test]
+    fn string_lengths_over_every_string_representation() {
+        let values = [None, Some(""), Some("\u{e4}\u{20ac}x"), Some("e\u{301}"), Some("a\0b")];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s_utf8", DataType::Utf8, true),
+            Field::new("s_large", DataType::LargeUtf8, true),
+            Field::new("s_view", DataType::Utf8View, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(values.to_vec())),
+                Arc::new(LargeStringArray::from(values.to_vec())),
+                Arc::new(StringViewArray::from(values.to_vec())),
+            ],
+        )
+        .unwrap();
+        let ctx = SessionContext::new();
+        register_gqe_functions(&ctx);
+        ctx.register_table("u", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()))
+            .unwrap();
+        let bytes = [None, Some(0), Some(6), Some(3), Some(3)];
+        let chars = [None, Some(0), Some(3), Some(2), Some(3)];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for column in ["s_utf8", "s_large", "s_view"] {
+                for (function, expected) in [
+                    ("strlen", bytes),
+                    ("octet_length", bytes),
+                    ("length", chars),
+                    ("char_length", chars),
+                    ("character_length", chars),
+                ] {
+                    let query = format!(
+                        "SELECT {function}({column}) AS n, arrow_typeof({column}) AS t FROM u"
+                    );
+                    let batches = ctx.sql(&query).await.unwrap().collect().await.unwrap();
+                    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+                    assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64, "{query}");
+                    let n = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let got: Vec<Option<i64>> = n.iter().collect();
+                    assert_eq!(got, expected, "{query}");
+                    // The validity mask apart from the values.
+                    let valid: Vec<bool> = (0..n.len()).map(|i| n.is_valid(i)).collect();
+                    assert_eq!(valid, [false, true, true, true, true], "{query}");
+                    let t = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                    let representation = match column {
+                        "s_utf8" => "Utf8",
+                        "s_large" => "LargeUtf8",
+                        _ => "Utf8View",
+                    };
+                    assert_eq!(t.value(0), representation, "{query}");
+                }
+            }
+        });
+    }
+
 }

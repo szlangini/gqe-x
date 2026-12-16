@@ -46,18 +46,34 @@ namespace {
  * @param arguments JSON of the arguments after the column `s`
  * @param output_type JSON of the declared output type, or empty for none (DataFusion's producer)
  */
+/**
+ * @brief A plan `SELECT <name>(arguments) FROM t` in Substrait JSON, `t(s STRING)`.
+ *
+ * @param name Substrait function name
+ * @param arguments JSON of all arguments (possibly none)
+ * @param output_type JSON of the declared output type, or empty for none (DataFusion's producer)
+ */
+std::string plan_json_with_arguments(std::string const& name,
+                                     std::string const& arguments,
+                                     std::string const& output_type)
+{
+  return R"({"extensions":[{"extensionFunction":{"functionAnchor":1,"name":")" + name +
+         R"("}}],"relations":[{"root":{"input":{"project":{"input":{"read":{"baseSchema":)" +
+         R"({"names":["s"]},"namedTable":{"names":["t"]}}},"expressions":[{"scalarFunction":)" +
+         R"({"functionReference":1,"arguments":[)" + arguments + R"(])" +
+         (output_type.empty() ? "" : R"(,"outputType":)" + output_type) +
+         R"(}}]}},"names":["v"]}}]})";
+}
+
+/** @brief The column `s` as a Substrait function argument. */
+std::string const column_argument =
+  R"({"value":{"selection":{"directReference":{"structField":{"field":0}},"rootReference":{}}}})";
+
 std::string plan_json(std::string const& name,
                       std::string const& arguments,
                       std::string const& output_type)
 {
-  std::string const column =
-    R"({"value":{"selection":{"directReference":{"structField":{"field":0}},"rootReference":{}}}})";
-  return R"({"extensions":[{"extensionFunction":{"functionAnchor":1,"name":")" + name +
-         R"("}}],"relations":[{"root":{"input":{"project":{"input":{"read":{"baseSchema":)" +
-         R"({"names":["s"]},"namedTable":{"names":["t"]}}},"expressions":[{"scalarFunction":)" +
-         R"({"functionReference":1,"arguments":[)" + column + arguments + R"(])" +
-         (output_type.empty() ? "" : R"(,"outputType":)" + output_type) +
-         R"(}}]}},"names":["v"]}}]})";
+  return plan_json_with_arguments(name, column_argument + arguments, output_type);
 }
 
 class SubstraitStringFunctionTest : public ::testing::Test {
@@ -197,4 +213,26 @@ TEST_F(SubstraitStringFunctionTest, OtherShapesFailLoudly)
   EXPECT_THROW(std::ignore = parse(plan_json(
                  "octet_length", R"(,{"value":{"literal":{"string":"x"}}})", R"({"i32":{}})")),
                std::invalid_argument);
+}
+
+/**
+ * Codex F4'b r3: a length takes exactly one argument, refused for zero and two arguments with a
+ * valid (signed i64) or unset output type, so the output-type guard cannot hide the arity check.
+ */
+TEST_F(SubstraitStringFunctionTest, LengthArityIsCheckedWithValidOutputTypes)
+{
+  std::string const literal = R"({"value":{"literal":{"string":"x"}}})";
+  for (std::string const name : {"octet_length", "character_length"}) {
+    for (std::string const output_type : {"", R"({"i64":{}})"}) {
+      EXPECT_THROW(std::ignore = parse(plan_json_with_arguments(name, "", output_type)),
+                   std::invalid_argument)
+        << name << " without arguments " << output_type;
+      EXPECT_THROW(std::ignore = parse(
+                     plan_json_with_arguments(name, column_argument + "," + literal, output_type)),
+                   std::invalid_argument)
+        << name << " with two arguments " << output_type;
+      // The same declaration with one argument parses.
+      std::ignore = parse(plan_json_with_arguments(name, column_argument, output_type));
+    }
+  }
 }
