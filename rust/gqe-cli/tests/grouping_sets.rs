@@ -503,10 +503,6 @@ async fn grouping_without_expansion_keeps_the_base_shape() {
             vec!["1|2", "2|1", "NULL|1"],
         ),
         (
-            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k ORDER BY abs(k)",
-            vec!["1|0|2", "2|0|1", "NULL|0|1"],
-        ),
-        (
             "SELECT k + 1 AS k1, grouping(k + 1) AS g, count(*) AS c FROM t GROUP BY k + 1",
             vec!["2|0|2", "3|0|1", "NULL|0|1"],
         ),
@@ -523,7 +519,11 @@ async fn grouping_without_expansion_keeps_the_base_shape() {
         let ctx = context();
         let plan =
             gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        assert!(!has_grouping_sets(&plan), "{sql}:\n{plan}");
+        // (has_grouping_sets also flags a column named __grouping_id: the user column.)
+        assert!(
+            sql.contains("__grouping_id") || !has_grouping_sets(&plan),
+            "{sql}:\n{plan}"
+        );
         let batches = ctx
             .execute_logical_plan(plan)
             .await
@@ -533,6 +533,18 @@ async fn grouping_without_expansion_keeps_the_base_shape() {
             .unwrap();
         assert_eq!(rows(&batches), expected, "{sql}");
     }
+    // A computed sort key: the same outcome as without GROUPING() (the test table has no load
+    // manifest, so the guard refuses the computed sort key in both, as in the base).
+    let with = "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k ORDER BY abs(k)";
+    let without = "SELECT k, count(*) AS c FROM t GROUP BY k ORDER BY abs(k)";
+    let outcome = |sql: &'static str| async move {
+        let ctx = context();
+        match plan_sql(&ctx, sql).await.and_then(gqe_plan) {
+            Ok(_) => "planned".to_string(),
+            Err(error) => error.to_string(),
+        }
+    };
+    assert_eq!(outcome(with).await, outcome(without).await);
 }
 
 /// Codex F12 r2 #3: a mixed CUBE with exactly 64 sets plans.
