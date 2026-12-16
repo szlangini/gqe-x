@@ -54,8 +54,8 @@
 //!   sets in one `GROUP BY` on the SQL text ([`check_written_set_count`]), before DataFusion
 //!   enumerates the sets of a mixed `GROUP BY s, CUBE(...)` (Codex F12 r2 #3). A single explicit
 //!   set is no expansion and counts nothing (F13 r9);
-//! - a filter without columns in the final plan of a query that expands, which DataFusion leaves
-//!   when it pushes a filter on padded keys or GROUPING() into a branch (F13 r9).
+//! - a filter conjunct without columns in the final plan of a query that expands, which DataFusion
+//!   leaves when it pushes a filter on padded keys or GROUPING() into a branch (F13 r9, r10).
 //!
 //! `GROUPING()` (F13) is a literal per branch, as in DuckDB 1.5.6: BIGINT, and `GROUPING(a, b)`
 //! has `a` as the most significant bit, set when `a` is outside the grouping set. The analyzer
@@ -368,11 +368,20 @@ pub fn check_expanded_plan(before: &LogicalPlan, optimized: &LogicalPlan) -> Res
     // filters out). A filter without columns is refused in the final plan of such a query.
     let mut constant = None;
     optimized.apply_with_subqueries(|node| {
-        if let LogicalPlan::Filter(filter) = node {
-            if filter.predicate.column_refs().is_empty() {
-                constant = Some(filter.predicate.clone());
-                return Ok(TreeNodeRecursion::Stop);
-            }
+        // Each conjunct (F13 r10, Codex F12 r9): DataFusion joins the pushed constant with a
+        // filter of the branch's input (`v > 0 AND <constant>`), also in a scan's filters.
+        let predicates: Vec<&Expr> = match node {
+            LogicalPlan::Filter(filter) => vec![&filter.predicate],
+            LogicalPlan::TableScan(scan) => scan.filters.iter().collect(),
+            _ => vec![],
+        };
+        let found = predicates
+            .into_iter()
+            .flat_map(|p| datafusion::logical_expr::utils::split_conjunction(p))
+            .find(|conjunct| conjunct.column_refs().is_empty());
+        if let Some(conjunct) = found {
+            constant = Some(conjunct.clone());
+            return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
