@@ -91,12 +91,15 @@ class physical_plan_builder {
   /**
    * @brief The checked output schema of `relation`, derived without `output_data_types`.
    *
-   * Every projection index and column reference of every nested filter, join, project,
-   * aggregate, window, sort and top-k is checked against its input width (`0 <= i < width`,
-   * `std::out_of_range` otherwise) before a type is read by index. Each relation is derived once
-   * per build (memoized by relation), so shared inputs stay linear. A relation type whose schema
-   * is not derived here (user-defined, write, bounded hash aggregate, shuffle join) gives
-   * `std::nullopt`. Used only by joins that split their condition (`plan_join`, F8a).
+   * Derived relations: read, filter, project, broadcast and shuffle joins (inner, full, left,
+   * single, left semi and anti), concatenate aggregate (key types only; value types are unknown),
+   * concatenate sort, top-k, fetch and UNION ALL. Every projection index, column reference and
+   * key index of these is checked against its input width (`0 <= i < width`, `std::out_of_range`
+   * otherwise) before a type is read by index. Each relation is derived once per build (memoized
+   * by relation, counted by `checked_output_derivations`), so shared inputs stay linear. Any other
+   * relation (window and generated identifier, Codex F8a r6; user-defined, write, bounded hash
+   * aggregate) and any relation above one gives `std::nullopt`: its join is not split. Used only
+   * by joins that split their condition (`plan_join`, F8a).
    */
   std::optional<checked_types> checked_output_types(
     std::shared_ptr<physical::relation> const& relation);

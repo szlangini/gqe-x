@@ -157,22 +157,22 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
 }
 
 /**
- * @brief Whether `value` contains a cast to an integer type other than INT64 that can change its
- * input's value: the join AST computes every integer cast in INT64 without wrapping, the regular
- * evaluator in the target type, which wraps (and TRY_CAST does not return NULL, KNOWN-GQE-LIMITS
- * B-27). Casts from the same type or from a smaller integer type of a compatible sign are exact.
- * An input type `known_type` cannot determine (for example arithmetic, which gqe types as INT64,
- * FLOAT64 or DECIMAL, or a CASE with differently typed branches) counts as narrowing.
+ * @brief Whether `value` contains a cast to an integer type that can change its input's value: the
+ * join AST computes every integer cast in INT64 without wrapping or rounding, the regular evaluator
+ * in the target type, which wraps narrowing casts and truncates fractional values; a TRY_CAST loses
+ * its NULL on overflow in both (KNOWN-GQE-LIMITS B-27, Codex F8a r7). Only a cast from the same
+ * type or from a smaller integer type of a compatible sign is exact, for BIGINT targets too. An
+ * input type that `known_type` cannot determine (for example arithmetic, an aggregate result, or a
+ * CASE with differently typed branches) counts as inexact.
  */
-[[nodiscard]] bool has_narrowing_integer_cast(expression const& value,
-                                              column_types_type const& column_types)
+[[nodiscard]] bool has_inexact_integer_cast(expression const& value,
+                                            column_types_type const& column_types)
 {
   if (value.type() == expression::expression_type::cast) {
     auto const& cast    = static_cast<cast_expression const&>(value);
     auto const out      = cast.out_type();
     auto const children = value.children();
-    if (cudf::is_integral(out) && out.id() != cudf::type_id::BOOL8 &&
-        out.id() != cudf::type_id::INT64) {
+    if (cudf::is_integral(out) && out.id() != cudf::type_id::BOOL8) {
       if (children.size() != 1 || children[0] == nullptr) { return true; }
       auto const in = known_type(*children[0], column_types);
       if (!in.has_value()) { return true; }
@@ -185,7 +185,35 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
   }
   auto const children = value.children();
   return std::ranges::any_of(children, [&](auto const* child) {
-    return child == nullptr || has_narrowing_integer_cast(*child, column_types);
+    return child == nullptr || has_inexact_integer_cast(*child, column_types);
+  });
+}
+
+/**
+ * @brief Whether `value` contains a division that is not a FLOAT64 division of FLOAT64 operands:
+ * gqe divides integers in INT64 with C++ semantics (binary_op.cpp, eval.cpp), which DuckDB's `/`
+ * does not (Codex F8a r7: (26, 460) instead of (27, 463) on nation). A division whose operand types
+ * `known_type` cannot determine counts as integer division. Prod-DS query_50 divides explicit
+ * DOUBLE casts.
+ */
+[[nodiscard]] bool has_integer_division(expression const& value,
+                                        column_types_type const& column_types)
+{
+  if (value.type() == expression::expression_type::binary_op &&
+      static_cast<binary_op_expression const&>(value).binary_operator() ==
+        cudf::binary_operator::DIV) {
+    auto const children = value.children();
+    if (children.size() != 2 || std::ranges::any_of(children, [&](auto const* operand) {
+          if (operand == nullptr) { return true; }
+          auto const type = known_type(*operand, column_types);
+          return !type.has_value() || type->id() != cudf::type_id::FLOAT64;
+        })) {
+      return true;
+    }
+  }
+  auto const children = value.children();
+  return std::ranges::any_of(children, [&](auto const* child) {
+    return child == nullptr || has_integer_division(*child, column_types);
   });
 }
 
@@ -214,8 +242,10 @@ struct inner_join_condition_split {
  * it in its type; integer casts stay in the AST, which computes them in INT64 without wrapping. A
  * conjunct that must move and also contains a narrowing integer cast (an OR of both, Codex F8a r1)
  * would change that cast's value in the filter, and a narrowing cast that stays in the join's AST
- * is computed in INT64 (Codex F8a r6), so a split join with a narrowing cast in either part fails
- * loudly instead.
+ * is computed in INT64 (Codex F8a r6), so a split join with an inexact integer cast in either part
+ * (any integer target, BIGINT included, from anything but a narrower integer, Codex F8a r7) fails
+ * loudly instead, as does a split join with a division that is not of FLOAT64 operands (integer
+ * division, Codex F8a r7).
  *
  * Only QEP splits: legacy_task_graph evaluates computed equality operands as join keys and runs
  * these joins as on 12ccf29; a split would drop such keys and multiply the join output (Codex F8a
@@ -294,16 +324,26 @@ template <typename InputTypes>
   // Column references read their type by unchecked index, so every reference is validated against
   // the joined width before any type is inferred (Codex F8a r2); std::out_of_range if not.
   gqe::validate_column_references(gqe::collect_column_references(conjuncts), joined_width);
-  // Both parts are checked (Codex F8a r6): the filter would wrap a narrowing cast, and the join's
-  // AST computes one in INT64 (a TRY_CAST loses its NULL on overflow, KNOWN-GQE-LIMITS B-27). The
-  // join was not executable before the split, so refusing it changes no executed join.
+  // Both parts are checked (Codex F8a r6): the filter would wrap or truncate an inexact integer
+  // cast, and the join's AST computes it in INT64 (a TRY_CAST loses its NULL on overflow,
+  // KNOWN-GQE-LIMITS B-27); both divide integers in INT64 (Codex F8a r7). The join was not
+  // executable before the split, so refusing it changes no executed join.
   GQE_EXPECTS(std::ranges::none_of(conjuncts,
                                    [&](auto const* conjunct) {
-                                     return has_narrowing_integer_cast(*conjunct, column_types);
+                                     return has_inexact_integer_cast(*conjunct, column_types);
                                    }),
               "GQE does not support an inner join residual that needs a filter after the join and "
-              "contains a cast to an integer type narrower than BIGINT: the join computes the cast "
-              "in BIGINT (no NULL for TRY_CAST), the filter would wrap it",
+              "contains a cast to an integer type that can change its value: only casts from a "
+              "narrower integer type are exact (the join computes integer casts in BIGINT, without "
+              "NULL for TRY_CAST, the filter would wrap or truncate them)",
+              std::invalid_argument);
+  GQE_EXPECTS(std::ranges::none_of(conjuncts,
+                                   [&](auto const* conjunct) {
+                                     return has_integer_division(*conjunct, column_types);
+                                   }),
+              "GQE does not support an inner join residual that needs a filter after the join and "
+              "contains a division of operands that are not DOUBLE: gqe divides integers in "
+              "BIGINT with truncation",
               std::invalid_argument);
   return inner_join_condition_split{
     std::move(join_condition), make_conjunction(filter_conjuncts), joined_width};
@@ -563,7 +603,7 @@ physical_plan_builder::derive_checked_output_types(
       for (auto const* key : keys) {
         types.push_back(known_type(*key, *in));
       }
-      // Aggregate result types are not derived here; the guard treats unknown as narrowing.
+      // Aggregate result types are not derived here; the guards treat unknown types as inexact.
       types.resize(keys.size() + values.size(), std::nullopt);
       return types;
     }
