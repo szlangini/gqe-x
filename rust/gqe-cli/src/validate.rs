@@ -662,6 +662,7 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     })?;
     if pass == Pass::Written {
         check_constant_grouping(plan)?;
+        check_grouping_set_columns(plan)?;
     }
     if pass == Pass::Optimized {
         check_keyless_over_empty(plan)?;
@@ -807,6 +808,35 @@ fn check_constant_grouping(plan: &LogicalPlan) -> Result<()> {
                     "GQE does not support grouping by constants only: DataFusion drops the keys, \
                      so an empty input returns one row where SQL returns none"
                 );
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+/// Refuses a grouping key of an aggregate over grouping sets that is not a bare column on the
+/// written plan (F12 r4, Codex F12 r3): no expression, cast, literal or ordinal (an ordinal inside
+/// `GROUPING SETS` stays a literal in DataFusion). The expansion pads a key outside a set with a
+/// NULL of DataFusion's type, which for a computed key may differ from GQE's type of the key
+/// (`k + v`: Int32 here, INT64 in GQE); [`crate::grouping_sets`] checks the optimized plan again.
+fn check_grouping_set_columns(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(a) = node {
+            if a.group_expr.iter().any(|key| matches!(key, Expr::GroupingSet(_))) {
+                let bare = a.group_expr.iter().all(|key| match key {
+                    Expr::GroupingSet(set) => {
+                        set.distinct_expr().iter().all(|k| matches!(k, Expr::Column(_)))
+                    }
+                    key => matches!(key, Expr::Column(_)),
+                });
+                if !bare {
+                    return plan_err!(
+                        "GQE supports only columns as grouping keys of grouping sets: the \
+                         expansion pads a key outside a set with a NULL of the key's type, which \
+                         for a computed key may differ from GQE's type"
+                    );
+                }
             }
         }
         Ok(TreeNodeRecursion::Continue)

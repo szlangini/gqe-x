@@ -158,29 +158,93 @@ pub fn check_written_set_count(statement: &Statement) -> Result<()> {
     Ok(())
 }
 
-/// Whether a NULL of `data_type` has a GQE literal (from_substrait.cpp, the NULL literal of a
-/// key outside a grouping set). The timestamps are Int64 for GQE (`lower_timestamps`).
+/// Whether a key outside a grouping set may be padded with a NULL of `data_type`: a closed list of
+/// the types whose NULL literal GQE's Substrait consumer reads with the same cuDF type as a column
+/// of that type (Codex F12 r3, F12 r4). From `src/logical/from_substrait.cpp`: the producer's
+/// Substrait type maps to cuDF in `substrait_to_cudf_type` (i8 INT8, i32 INT32, i64 INT64, fp32
+/// FLOAT32, fp64 FLOAT64, string of any container variation STRING, date TIMESTAMP_DAYS: lines
+/// 411-419); the typed-NULL switch builds a literal of exactly these (lines 644-656), and only an
+/// integer type variation is refused (lines 534-542, 632). Not listed, so refused: BOOLEAN and
+/// SMALLINT (no literal), timestamps (not lowered to Int64 when no L2 column is read), DECIMAL (the
+/// literal is DECIMAL64 in `substrait_to_cudf_type_for_expression`, line 397, while a column's
+/// width depends on its precision) and every other type.
 fn has_null_literal(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Int8
             | DataType::Int32
             | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
             | DataType::Float32
             | DataType::Float64
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
             | DataType::Date32
-            | DataType::Decimal32(..)
-            | DataType::Decimal64(..)
-            | DataType::Decimal128(..)
-            | DataType::Timestamp(..)
     )
+}
+
+/// Whether the output column `index` of `plan` has the same type in GQE as in DataFusion's
+/// schema: a column read from a table, passed through unchanged, a string (one GQE type), or a
+/// `CASE` whose results are such columns or NULL (its type is its results' type). A column
+/// computed otherwise below the aggregate (`k + v`: Int32 here, INT64 in GQE) is not, so a NULL of
+/// its DataFusion type could differ from GQE's branches (Codex F12 r3 #3).
+fn typed_like_datafusion(plan: &LogicalPlan, index: usize) -> bool {
+    if matches!(
+        plan.schema().field(index).data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        return true;
+    }
+    fn expr_ok(expr: &Expr, input: &LogicalPlan) -> bool {
+        match expr {
+            Expr::Alias(alias) => expr_ok(&alias.expr, input),
+            Expr::Column(column) => input
+                .schema()
+                .index_of_column(column)
+                .is_ok_and(|index| typed_like_datafusion(input, index)),
+            Expr::Literal(value, _) => value.is_null(),
+            Expr::Case(case) => {
+                case.when_then_expr.iter().all(|(_, then)| expr_ok(then, input))
+                    && case.else_expr.as_ref().is_none_or(|e| expr_ok(e, input))
+            }
+            _ => false,
+        }
+    }
+    match plan {
+        LogicalPlan::TableScan(_) => true,
+        LogicalPlan::Projection(projection) => expr_ok(&projection.expr[index], &projection.input),
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Repartition(_) => typed_like_datafusion(plan.inputs()[0], index),
+        LogicalPlan::Union(union) => {
+            union.inputs.iter().all(|input| typed_like_datafusion(input, index))
+        }
+        LogicalPlan::Join(join) => {
+            use datafusion::logical_expr::JoinType;
+            let left = join.left.schema().fields().len();
+            match join.join_type {
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                    if index < left {
+                        typed_like_datafusion(&join.left, index)
+                    } else {
+                        typed_like_datafusion(&join.right, index - left)
+                    }
+                }
+                JoinType::LeftSemi | JoinType::LeftAnti => typed_like_datafusion(&join.left, index),
+                JoinType::RightSemi | JoinType::RightAnti => {
+                    typed_like_datafusion(&join.right, index)
+                }
+                _ => false,
+            }
+        }
+        LogicalPlan::Aggregate(aggregate) => match aggregate.group_expr.get(index) {
+            Some(key @ Expr::Column(_)) => expr_ok(key, &aggregate.input),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Whether the grouping key `key` of the optimized plan is a constant: no column, no subquery and
@@ -321,13 +385,39 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
              row where SQL returns none"
         );
     }
-    if let Some(field) =
-        schema.fields()[..distinct.len()].iter().find(|field| !has_null_literal(field.data_type()))
-    {
-        if sets.iter().any(|keys| keys.len() < distinct.len()) {
+    // F12 r4: the keys are columns, each at most once per set, and every key outside a set has a
+    // NULL that GQE reads with the type of its branches.
+    if !distinct.iter().all(|key| matches!(key, Expr::Column(_))) {
+        return plan_err!(
+            "GQE supports only columns as grouping keys of grouping sets: the expansion pads a \
+             key outside a set with a NULL of the key's type, which for a computed key may differ \
+             from GQE's type"
+        );
+    }
+    if sets.iter().any(|keys| keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key))) {
+        return plan_err!("GQE does not support a grouping set with the same grouping key twice");
+    }
+    for (index, key) in distinct.iter().enumerate() {
+        if sets.iter().all(|keys| keys.contains(key)) {
+            continue;
+        }
+        let field = schema.field(index);
+        if !has_null_literal(field.data_type()) {
             return plan_err!(
                 "GQE has no NULL literal of type {} for the grouping key {} outside a grouping set",
                 field.data_type(),
+                field.name()
+            );
+        }
+        let Expr::Column(column) = key else { unreachable!("the keys are columns") };
+        let input = &aggregate.input;
+        let typed =
+            input.schema().index_of_column(column).is_ok_and(|i| typed_like_datafusion(input, i));
+        if !typed {
+            return plan_err!(
+                "GQE does not support the grouping key {} outside a grouping set: it is computed \
+                 below the aggregate, and GQE may compute it with another type than the NULL that \
+                 pads it",
                 field.name()
             );
         }
