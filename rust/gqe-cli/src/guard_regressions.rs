@@ -25,7 +25,7 @@ use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 
-use crate::guard::{Policy, SOURCE_TYPE_KEY, with_policies};
+use crate::guard::{GQE_TYPE_KEY, LOAD_RULE_KEY, Policy, SOURCE_TYPE_KEY, with_policies};
 
 /// The TPC-H fixture tables (`gqex_tpch_sf0.01_ddl.json`, the columns used), the Prod-DS tables
 /// of query_84 (the columns used) and the tables of the synthetic cases.
@@ -77,6 +77,24 @@ fn source_type(t: &DataType) -> String {
 
 /// A column as the planner sees it with `types`, with its manifest source type if `manifest`.
 fn field(name: &str, source: &str, planned: DataType, types: Types, manifest: bool) -> Field {
+    // The loader's rule and GQE type for each source type (the campaign's manifests).
+    let (rule, gqe) = match source {
+        s if s.starts_with("DECIMAL") || s == "HUGEINT" => ("L1", "DOUBLE"),
+        "TIMESTAMP" => ("L2", "BIGINT"),
+        "REAL" => ("none", "FLOAT"),
+        s => ("none", s),
+    };
+    manifest_field(name, (source, rule, gqe), planned, types, manifest)
+}
+
+/// A column with the manifest entry `(source, rule, gqe)` if `manifest`.
+fn manifest_field(
+    name: &str,
+    (source, rule, gqe): (&str, &str, &str),
+    planned: DataType,
+    types: Types,
+    manifest: bool,
+) -> Field {
     let stored = matches!(planned, DataType::Float64 | DataType::Decimal128(..));
     let planned = match (types, stored) {
         (Types::Server, true) => DataType::Decimal128(15, 2),
@@ -85,10 +103,11 @@ fn field(name: &str, source: &str, planned: DataType, types: Types, manifest: bo
     };
     let field = Field::new(name, planned, true);
     match manifest {
-        true => field.with_metadata(HashMap::from([(
-            SOURCE_TYPE_KEY.to_string(),
-            source.to_string(),
-        )])),
+        true => field.with_metadata(HashMap::from([
+            (SOURCE_TYPE_KEY.to_string(), source.to_string()),
+            (LOAD_RULE_KEY.to_string(), rule.to_string()),
+            (GQE_TYPE_KEY.to_string(), gqe.to_string()),
+        ])),
         false => field,
     }
 }
@@ -172,6 +191,48 @@ fn context_with(types: Types, manifest: bool) -> SessionContext {
             field("d", "DATE", DataType::Date32, types, manifest),
         ],
     );
+    // Codex framework r3: manifest entries that do not establish a stored DECIMAL or an integer.
+    register(
+        &ctx,
+        "bad",
+        vec![
+            manifest_field(
+                "s200",
+                ("DECIMAL(7,200)", "L1", "DOUBLE"),
+                DataType::Float64,
+                types,
+                manifest,
+            ),
+            manifest_field(
+                "sfoo",
+                ("DECIMAL(7,foo)", "L1", "DOUBLE"),
+                DataType::Float64,
+                types,
+                manifest,
+            ),
+            manifest_field(
+                "l3",
+                ("DECIMAL(7,2)", "L3", "DOUBLE"),
+                DataType::Float64,
+                types,
+                manifest,
+            ),
+            manifest_field(
+                "narrow",
+                ("BIGINT", "none", "BIGINT"),
+                DataType::Int32,
+                types,
+                manifest,
+            ),
+            manifest_field(
+                "id",
+                ("BIGINT", "none", "BIGINT"),
+                DataType::Int64,
+                types,
+                manifest,
+            ),
+        ],
+    );
     register(
         &ctx,
         "hits",
@@ -248,9 +309,10 @@ const PLACES: &str = "GQE supports round only with literal integer places";
 const WINDOW_KEY: &str = "GQE does not support a window partition key outside the verified grammar";
 const WINDOW_ARG: &str = "as a window function over a value outside the verified grammar";
 const TOO_LARGE: &str = "too large to verify";
+const MANIFEST: &str = "GQE verifies new shapes only over load-manifest tables";
 
 /// The reasons of the policies.
-const REASONS: [&str; 6] = [SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG];
+const REASONS: [&str; 7] = [SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG, MANIFEST];
 
 /// SNB bi-2's sort key (counts of a CASE over a TIMESTAMP and a DATE plus whole days).
 const BI_2: &str = "SELECT id, count(CASE WHEN ts < '2010-06-08 00:00:00'::DATE + INTERVAL '100 \
@@ -531,13 +593,184 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r2 #6",
         "SELECT id FROM t, (SELECT MIN(a) AS m FROM (SELECT 0.285 AS a UNION ALL SELECT 0.29)) q \
          ORDER BY m * id - 0.285 * id, id LIMIT 1",
-        Fails(SORT),
+        Fails(MANIFEST),
     ),
     // #10: places through casts.
     (
         "framework r2 #10",
         "SELECT ROUND(x, 2::BOOLEAN::INTEGER) FROM t",
         Fails(PLACES),
+    ),
+    // ---------------------------------------------------------------- framework r3
+    // #1: a fractional month reaches the plan as whole days; intervals are checked on the SQL.
+    (
+        "framework r3 #1",
+        "SELECT id FROM ev ORDER BY CASE WHEN d < DATE '2010-01-01' + INTERVAL '0.5' MONTH THEN \
+         id ELSE NULL END + id, id LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r3 #1",
+        "SELECT id FROM ev ORDER BY CASE WHEN d < DATE '2010-01-01' + INTERVAL '15 days' THEN id \
+         ELSE NULL END + id, id LIMIT 1",
+        Plans,
+    ),
+    (
+        "framework r3 #1",
+        "SELECT id FROM ev ORDER BY CASE WHEN d < DATE '2010-01-01' + INTERVAL 15 DAY THEN id \
+         ELSE NULL END + id, id LIMIT 1",
+        Plans,
+    ),
+    // #2: GROUP BY and PARTITION BY keys belong to the lineage.
+    (
+        "framework r3 #2",
+        "SELECT id FROM (SELECT id, SUM(rk) OVER (PARTITION BY grp) s FROM (SELECT id,rk,id/2 grp \
+         FROM t)) ORDER BY s+id,id LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r3 #2",
+        "SELECT ROUND(CAST(c AS DOUBLE),0) FROM (SELECT id/2 AS g, COUNT(*) AS c FROM t GROUP BY \
+         id/2) q",
+        Fails(ROUND),
+    ),
+    (
+        "framework r3 #2",
+        "SELECT rk FROM (SELECT rk, COUNT(*) AS c FROM t GROUP BY rk) q ORDER BY c + rk, rk",
+        Plans,
+    ),
+    // #3: integer multiplication leaves INT64 (DuckDB computes HUGEINT); + and - stay (class B).
+    (
+        "framework r3 #3",
+        "SELECT rk FROM t GROUP BY rk ORDER BY SUM(id)*SUM(id),rk LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r3 #3",
+        "SELECT rk FROM t GROUP BY rk ORDER BY SUM(id)+SUM(id),rk LIMIT 1",
+        Plans,
+    ),
+    // #4: AVG of a stored DECIMAL is a DOUBLE; it is not summed or rounded.
+    (
+        "framework r3 #4",
+        "SELECT ROUND(CAST(SUM(z) AS DOUBLE),3) FROM (SELECT g, AVG(e7) AS z FROM l1 GROUP BY g) q",
+        Fails(ROUND),
+    ),
+    (
+        "framework r3 #4",
+        "SELECT g, ROUND(AVG(d7), 2) FROM l1 GROUP BY g",
+        Fails(ROUND),
+    ),
+    (
+        "framework r3 #4",
+        "SELECT MAX(z) OVER (PARTITION BY g) FROM (SELECT g, AVG(e7) AS z FROM l1 GROUP BY g) q",
+        Fails(WINDOW_ARG),
+    ),
+    // #5: COUNT(*) over a relation without the manifest.
+    (
+        "framework r3 #5",
+        "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),2) FROM (VALUES (1), (2)) v(x)",
+        Fails(MANIFEST),
+    ),
+    (
+        "framework r3 #5",
+        "SELECT ROUND(CAST(c AS DOUBLE),2) FROM (SELECT COUNT(*) AS c FROM t) q, (SELECT 1 AS one) \
+         o",
+        Fails(MANIFEST),
+    ),
+    // #6 (an exhausted budget without a surviving new shape), #7 (charged walks) and #8 (the
+    // renderer): tracing_is_memoized_and_bounded.
+    // #9: stored-DECIMAL provenance through COUNT and CASE predicates.
+    (
+        "framework r3 #9",
+        "SELECT c_custkey FROM customer GROUP BY c_custkey ORDER BY COUNT(c_acctbal) + c_custkey",
+        Fails(SORT),
+    ),
+    (
+        "framework r3 #9",
+        "SELECT a.c_custkey FROM customer a FULL JOIN customer b ON CASE WHEN a.c_acctbal IS NULL \
+         THEN a.c_custkey ELSE a.c_nationkey END = b.c_custkey",
+        Fails(FULL),
+    ),
+    (
+        "framework r3 #9",
+        "SELECT MAX(c_custkey) OVER (PARTITION BY CASE WHEN c_acctbal IS NULL THEN 1 ELSE 0 END) \
+         FROM customer",
+        Fails(WINDOW_KEY),
+    ),
+    // #10: the manifest entry establishes the class.
+    (
+        "framework r3 #10",
+        "SELECT ROUND(CAST(s200 AS DOUBLE),2) FROM bad",
+        Fails(ROUND),
+    ),
+    (
+        "framework r3 #10",
+        "SELECT ROUND(CAST(sfoo AS DOUBLE),2) FROM bad",
+        Fails(ROUND),
+    ),
+    (
+        "framework r3 #10",
+        "SELECT ROUND(CAST(l3 AS DOUBLE),2) FROM bad",
+        Fails(ROUND),
+    ),
+    (
+        "framework r3 #10",
+        "SELECT id FROM bad ORDER BY narrow + id",
+        Fails(SORT),
+    ),
+    // Adversarial r4: a DISTINCT over a stored DECIMAL decides the multiplicity of a count.
+    (
+        "framework r4",
+        "SELECT c_custkey FROM (SELECT c_custkey, COUNT(*) AS c FROM (SELECT DISTINCT c_custkey, \
+         c_acctbal FROM customer) u GROUP BY c_custkey) q ORDER BY c + c_custkey, c_custkey",
+        Fails(SORT),
+    ),
+    (
+        "framework r4",
+        "SELECT rk FROM (SELECT rk, COUNT(*) AS c FROM (SELECT DISTINCT rk, id FROM t) u GROUP BY \
+         rk) q ORDER BY c + rk, rk",
+        Plans,
+    ),
+    // Adversarial r4: the analyzer's widening of an INTEGER to BIGINT is an implicit coercion.
+    (
+        "framework r4",
+        "SELECT g FROM (SELECT g, COUNT(*) AS c FROM l1 GROUP BY g) q ORDER BY c + g, g",
+        Fails(SORT),
+    ),
+    // Adversarial r4: a DOUBLE MIN, a key over an AVG, a literal in integer arithmetic.
+    (
+        "framework r4",
+        "SELECT ROUND(MIN(dbl), 1) FROM l1",
+        Fails(ROUND),
+    ),
+    (
+        "framework r4",
+        "SELECT MIN(g) OVER (PARTITION BY z) FROM (SELECT g, AVG(e7) AS z FROM l1 GROUP BY g) q",
+        Fails(WINDOW_KEY),
+    ),
+    (
+        "framework r4",
+        "SELECT id FROM t ORDER BY id + 1",
+        Fails(SORT),
+    ),
+    // Adversarial r4: a bounded frame without an order depends on the order of the rows.
+    (
+        "framework r4",
+        "SELECT MIN(c_custkey) OVER (PARTITION BY c_nationkey ROWS BETWEEN 1 PRECEDING AND \
+         CURRENT ROW) FROM customer",
+        Fails(WINDOW_ARG),
+    ),
+    // Adversarial r4: no DOUBLE sort keys (NaN, -0.0) and no MIN/MAX windows of DOUBLE values.
+    (
+        "framework r4",
+        "SELECT id FROM t ORDER BY CAST(id AS DOUBLE) / CAST(rk AS DOUBLE), id",
+        Fails(SORT),
+    ),
+    (
+        "framework r4",
+        "SELECT MIN(x) OVER (PARTITION BY id) FROM t",
+        Fails(WINDOW_ARG),
     ),
     // ---------------------------------------------------------------- F13 (round)
     (
@@ -651,7 +884,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r1 #7",
         "SELECT MAX(CAST(dbl AS DOUBLE)) OVER (PARTITION BY g) FROM l1",
-        Plans,
+        Fails(WINDOW_ARG),
     ),
     // DECIMAL precisions 15 (held exactly by FLOAT64) and 16.
     (
@@ -928,8 +1161,9 @@ fn tracing_is_memoized_and_bounded() {
             .to_string();
             assert!(error.contains(SORT), "{error}");
             let bounded = |error: &str| {
+                // The reason (600 characters) and DataFusion's and the planner's prefixes.
                 assert!(
-                    error.len() < 2048,
+                    error.len() < 800,
                     "an unbounded diagnostic of {} bytes: {}",
                     error.len(),
                     &error[..error.len().min(400)]
@@ -989,8 +1223,89 @@ fn tracing_is_memoized_and_bounded() {
             .unwrap_err()
             .to_string();
             bounded(&error);
+            // Codex framework r3 #6: a budget exhausted by an unused IN list, without a
+            // surviving new shape, plans as on the base.
+            let list = (0..51_000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let unused = format!("SELECT id FROM (SELECT id, id IN ({list}) AS unused FROM t) q");
+            assert_eq!(
+                plan(&ctx, &unused, &Policy::ALL).unwrap(),
+                plan(&ctx, &unused, &[]).unwrap()
+            );
+            // Codex framework r3 #7: alternatives and plan depth are charged.
+            let alternatives = (0..40_000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let error = plan(
+                &ctx,
+                &format!("SELECT ROUND(CAST(COALESCE(id,{alternatives}) AS DOUBLE),2) FROM t"),
+                &Policy::ALL,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(TOO_LARGE),
+                "{}",
+                &error[..error.len().min(400)]
+            );
+            bounded(&error);
+            // 275 nested subquery aliases, as a chain of CTEs (the SQL parser limits nesting).
+            let ctes = (1..275)
+                .map(|i| format!("a{i} AS (SELECT x FROM a{} q{i})", i - 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let nested = format!("WITH a0 AS (SELECT x FROM t), {ctes} SELECT x FROM a274");
+            let error = plan(
+                &ctx,
+                &format!("SELECT ROUND(x, 2) FROM ({nested}) q"),
+                &Policy::ALL,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("nested too deeply") || error.contains(TOO_LARGE),
+                "{}",
+                &error[..error.len().min(400)]
+            );
+            bounded(&error);
+            // Codex framework r3 #8: a rejected wide call renders a bounded reason.
+            let error = plan(
+                &ctx,
+                &format!(
+                    "SELECT ROUND(SQRT(COALESCE(x,{})),2) FROM t",
+                    "1.5,".repeat(3_000) + "1.5"
+                ),
+                &Policy::ALL,
+            )
+            .unwrap_err()
+            .to_string();
+            bounded(&error);
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Codex framework r3 #5: without the manifest every policy is off, whatever the tracer reaches
+/// (COUNT(*) reads no column), and every surviving new shape fails.
+#[test]
+fn without_the_manifest_every_policy_is_off() {
+    let ctx = context_with(Types::Server, false);
+    for sql in [
+        "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),2) FROM t",
+        "SELECT a.c FROM (SELECT rk, COUNT(*) AS c FROM t GROUP BY rk) a FULL JOIN (SELECT rk, \
+         COUNT(*) AS c FROM t GROUP BY rk) b ON a.c = b.c",
+        "SELECT MAX(c) OVER (PARTITION BY z) FROM (SELECT rk, COUNT(*) AS c, COUNT(*) AS z FROM t \
+         GROUP BY rk) q",
+        "SELECT rk FROM (SELECT rk, COUNT(*) AS c FROM t GROUP BY rk) q ORDER BY c + rk, rk",
+    ] {
+        let error = plan(&ctx, sql, &Policy::ALL).unwrap_err().to_string();
+        assert!(error.contains(MANIFEST), "{sql}: {error}");
+        // With the manifest each plans.
+        let base = plan(&context(), sql, &[]).unwrap();
+        assert_eq!(plan(&context(), sql, &Policy::ALL).unwrap(), base, "{sql}");
+    }
 }
