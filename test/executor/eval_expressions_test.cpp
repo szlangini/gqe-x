@@ -20,6 +20,7 @@
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/utility/error.hpp>
@@ -247,6 +248,103 @@ TEST_P(EvalExpressionsTest, RoundOfANonDoubleFailsLoudly)
   EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                  optimization_params, gqe::expression_input(table), expressions),
                std::logic_error);
+}
+
+// `abs` takes its type from its input's context, not from the logical column index: with the
+// binding {3, 0}, `_column_types` has two entries, so column 3 is no index into it, and column 0 is
+// the physical DOUBLE column (Codex F4'a r1).
+TEST_P(EvalExpressionsTest, AbsResolvesItsTypeThroughALogicalBinding)
+{
+  auto logical_3 = column_wrapper<double>{-1.5, 2.0, -0.0};
+  auto logical_0 = column_wrapper<int32_t>({-7, 0, 9}, {true, false, true});
+  auto table     = cudf::table_view{{logical_3, logical_0}};
+  std::vector<cudf::size_type> const physical_to_logical{3, 0};
+  gqe::expression_binding const binding(physical_to_logical);
+  gqe::expression_input const input(table, binding, table.num_rows());
+
+  auto abs_double = gqe::abs_expression(std::make_shared<gqe::column_reference_expression>(3));
+  auto abs_int    = gqe::abs_expression(std::make_shared<gqe::column_reference_expression>(0));
+  auto nested     = gqe::add_expression(
+    std::make_shared<gqe::abs_expression>(std::make_shared<gqe::column_reference_expression>(0)),
+    std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> const expressions{&abs_double, &abs_int, &nested};
+  auto evaluated = gqe::evaluate_expressions(optimization_params, input, expressions);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<double>{1.5, 2.0, 0.0},
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int32_t>({7, 0, 9}, {true, false, true}),
+                                 evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0, 18}, {true, false, true}),
+                                 evaluated.evaluated_result[2]);
+}
+
+// `abs` of the smallest signed integer has no result in its type: cuDF's ABS would return the input
+// unchanged, DuckDB raises "Overflow on abs(...)". GQE throws, also inside a larger expression.
+TEST_P(EvalExpressionsTest, AbsOfTheSmallestIntegerOverflows)
+{
+  constexpr auto int64_min = std::numeric_limits<int64_t>::min();
+  constexpr auto int32_min = std::numeric_limits<int32_t>::min();
+  auto int64_values        = column_wrapper<int64_t>{int64_t{-1}, int64_min, int64_t{5}};
+  auto int32_values        = column_wrapper<int32_t>{int32_min, int32_t{2}};
+  for (cudf::column_view const& column :
+       {cudf::column_view{int64_values}, cudf::column_view{int32_values}}) {
+    auto table = cudf::table_view{{column}};
+    auto abs   = gqe::abs_expression(std::make_shared<gqe::column_reference_expression>(0));
+    std::shared_ptr<gqe::expression> const zero =
+      column.type().id() == cudf::type_id::INT64
+        ? std::shared_ptr<gqe::expression>(std::make_shared<gqe::literal_expression<int64_t>>(0))
+        : std::make_shared<gqe::literal_expression<int32_t>>(0);
+    auto filter = gqe::greater_expression(
+      std::make_shared<gqe::abs_expression>(std::make_shared<gqe::column_reference_expression>(0)),
+      zero);
+    for (gqe::expression const* expression : {static_cast<gqe::expression const*>(&abs),
+                                              static_cast<gqe::expression const*>(&filter)}) {
+      std::vector<gqe::expression const*> const expressions{expression};
+      EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                     optimization_params, gqe::expression_input(table), expressions),
+                   std::overflow_error)
+        << expression->to_string();
+    }
+  }
+}
+
+// Class B (KNOWN-GQE-LIMITS B-25): the evaluator checks `abs` over every row of its operand. An
+// unselected CASE branch is evaluated eagerly, so `CASE WHEN x < -9223372036854775807 THEN 0 ELSE
+// ABS(x) END` raises the overflow for x = INT64_MIN, where DuckDB returns 0. The error is loud; the
+// test pins that it never becomes a wrong value.
+TEST_P(EvalExpressionsTest, AbsInAnUnselectedCaseBranchFailsLoudly)
+{
+  constexpr auto int64_min = std::numeric_limits<int64_t>::min();
+  auto values              = column_wrapper<int64_t>{int64_min, int64_t{-4}};
+  auto table               = cudf::table_view{{values}};
+  auto const x             = std::make_shared<gqe::column_reference_expression>(0);
+  auto const guarded       = gqe::if_then_else_expression(
+    std::make_shared<gqe::less_expression>(
+      x, std::make_shared<gqe::literal_expression<int64_t>>(int64_min + 1)),
+    std::make_shared<gqe::literal_expression<int64_t>>(0),
+    std::make_shared<gqe::abs_expression>(x));
+  std::vector<gqe::expression const*> const expressions{&guarded};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 optimization_params, gqe::expression_input(table), expressions),
+               std::overflow_error);
+}
+
+// The boundary next to the smallest value, and the smallest value under a NULL, do not overflow.
+TEST_P(EvalExpressionsTest, AbsNextToTheSmallestIntegerAndUnderNullsSucceeds)
+{
+  constexpr auto int64_min = std::numeric_limits<int64_t>::min();
+  constexpr auto int64_max = std::numeric_limits<int64_t>::max();
+  auto values =
+    column_wrapper<int64_t>({int64_min + 1, int64_min, int64_t{-3}}, {true, false, true});
+  auto table = cudf::table_view{{values}};
+  auto abs   = gqe::abs_expression(std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> const expressions{&abs};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>({int64_max, int64_t{0}, int64_t{3}}, {true, false, true}),
+    evaluated.evaluated_result[0]);
 }
 
 TEST_P(EvalExpressionsTest, EvaluatedAndOwnedResultsArePositional)

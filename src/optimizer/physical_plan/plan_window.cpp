@@ -22,7 +22,11 @@
 #include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/gen_ident_col.hpp>
 #include <gqe/physical/join.hpp>
+#include <gqe/physical/project.hpp>
 #include <gqe/physical/window.hpp>
+#include <gqe/utility/error.hpp>
+
+#include <cudf/utilities/traits.hpp>
 
 #include <numeric>
 #include <stdexcept>
@@ -56,41 +60,115 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
 
   // Convert to aggregate + join
   if (partition_by.size() > 0 && order_by.size() == 0) {
-    std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<expression>>> values;
-    for (auto const& argument : arguments)
-      values.emplace_back(aggr_func, argument->clone());
-    if (values.size() > 1) {
+    // The QEP aggregates have no MEAN, so an AVG window aggregates SUM and COUNT_VALID of its
+    // argument and divides them after the join, like the logical `mean_decomposition` rule does
+    // for an AVG aggregate. DataFusion casts an integer AVG argument to Float64, and GQE stores
+    // DECIMAL as FLOAT64, so the division is a floating-point one; an all-NULL partition has a
+    // NULL sum, so its AVG is NULL.
+    bool const is_mean = aggr_func == cudf::aggregation::MEAN;
+    if (arguments.size() > 1) {
       throw std::runtime_error("Logical window relation can have at most one argument.");
     }
 
-    std::vector<std::unique_ptr<expression>> aggregate_key_cols;
+    // QEP aggregates read bare column references as keys and measures, and the join reads its
+    // keys the same way (physical_qep_transformation.cpp), but a window's partition keys and
+    // argument can be computed, e.g. the `CAST(x AS Float64)` DataFusion puts around an integer
+    // AVG argument. A project below the aggregate and the join materializes each computed operand
+    // as a column after the input columns; the join drops these columns again.
+    auto const num_input_cols = children_logical[0]->num_columns();
+    std::vector<std::unique_ptr<expression>> materialized;
+    auto const as_column = [&](expression const* operand) -> std::unique_ptr<expression> {
+      if (operand->type() == expression::expression_type::column_reference) {
+        return operand->clone();
+      }
+      materialized.push_back(operand->clone());
+      return std::make_unique<column_reference_expression>(
+        num_input_cols + static_cast<cudf::size_type>(materialized.size()) - 1);
+    };
+    std::vector<std::unique_ptr<expression>> key_columns;
     for (auto const& partition_expr : partition_by) {
-      aggregate_key_cols.push_back(partition_expr->clone());
+      key_columns.push_back(as_column(partition_expr));
+    }
+    std::vector<std::unique_ptr<expression>> argument_columns;
+    for (auto const& argument : arguments) {
+      argument_columns.push_back(as_column(argument));
+    }
+    auto const num_left_cols = num_input_cols + static_cast<cudf::size_type>(materialized.size());
+    auto input               = std::move(children_physical[0]);
+    if (!materialized.empty()) {
+      std::vector<std::unique_ptr<expression>> project_expressions;
+      for (cudf::size_type column = 0; column < num_input_cols; ++column) {
+        project_expressions.push_back(std::make_unique<column_reference_expression>(column));
+      }
+      for (auto& operand : materialized) {
+        project_expressions.push_back(std::move(operand));
+      }
+      // The computed operands are the only ones that can reference the window's subqueries.
+      input = std::make_shared<physical::project_relation>(std::move(input),
+                                                           std::move(subqueries_physical),
+                                                           std::move(project_expressions),
+                                                           use_like_shift_and);
+      subqueries_physical.clear();
     }
 
-    auto const num_input_cols = children_logical[0]->num_columns();
+    std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<expression>>> values;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+      if (is_mean) {
+        auto const input_types = children_logical[0]->data_types();
+        GQE_EXPECTS(cudf::is_floating_point(arguments[i]->data_type(input_types)),
+                    "plan_window: an AVG window needs a floating-point argument",
+                    std::invalid_argument);
+        // DataFusion casts an integer AVG argument to FLOAT64. That is exact for integers of up to
+        // 32 bits but rounds 64-bit integers above 2^53, so SUM / COUNT of the cast values can
+        // differ from the exact average (DuckDB averages 9007199254740993 and -9007199254740992 to
+        // 0.5, the cast values to 0.0). The corpus averages DOUBLE values only; reject the rest.
+        // This sees only an immediate cast, written or implicit (`AVG(CAST(big AS DOUBLE))` is
+        // rejected too). gqe-cli accepts these windows only under the guard framework's
+        // WindowArgument and WindowKey policies (rust/gqe-cli/src/guard.rs,
+        // experiment/design/NUMERIC-DOMAIN-POLICY.md): AVG of stored DECIMALs, MIN/MAX of integers
+        // or stored DECIMALs, grammar keys as partition keys.
+        if (arguments[i]->type() == expression::expression_type::cast) {
+          auto const operand_type = arguments[i]->children()[0]->data_type(input_types);
+          GQE_EXPECTS(
+            operand_type.id() != cudf::type_id::INT64 && operand_type.id() != cudf::type_id::UINT64,
+            "plan_window: an AVG window over a 64-bit integer is not supported (its "
+            "FLOAT64 cast is not exact above 2^53)",
+            std::invalid_argument);
+        }
+        values.emplace_back(cudf::aggregation::SUM, argument_columns[i]->clone());
+        values.emplace_back(cudf::aggregation::COUNT_VALID, argument_columns[i]->clone());
+      } else {
+        values.emplace_back(aggr_func, argument_columns[i]->clone());
+      }
+    }
+
+    std::vector<std::unique_ptr<expression>> aggregate_key_cols;
+    for (auto const& key : key_columns) {
+      aggregate_key_cols.push_back(key->clone());
+    }
 
     // Initialize join condition. The partition keys join null-safely: rows whose key is NULL form
     // one partition, and the aggregate has a NULL-key group for them.
     std::unique_ptr<expression> join_condition = std::make_unique<nulls_equal_expression>(
-      partition_by[0]->clone(), std::make_shared<column_reference_expression>(num_input_cols));
+      std::shared_ptr<expression>(key_columns[0]->clone()),
+      std::make_shared<column_reference_expression>(num_left_cols));
 
     // If there's more than one join condition
     for (std::size_t partition_idx = 1; partition_idx < partition_by.size(); ++partition_idx) {
       join_condition = std::make_unique<logical_and_expression>(
         std::shared_ptr<expression>(std::move(join_condition)),
         std::make_shared<nulls_equal_expression>(
-          partition_by[partition_idx]->clone(),
-          std::make_shared<column_reference_expression>(num_input_cols + partition_idx)));
+          std::shared_ptr<expression>(key_columns[partition_idx]->clone()),
+          std::make_shared<column_reference_expression>(num_left_cols + partition_idx)));
     }
 
-    // In this case, no indices need to be dropped
+    // Keep the input columns, dropping the materialized operands, then the aggregated argument
+    // column that follows the key columns of the aggregate (for AVG: its sum and its count).
     std::vector<cudf::size_type> join_indices(num_input_cols);
     std::iota(join_indices.begin(), join_indices.end(), 0);
-
-    // include all the original columns plus the aggregated argument col that is appended
-    // to the end of the key columns in the broadcast join
-    join_indices.push_back(num_input_cols + partition_by.size());
+    auto const first_value = num_left_cols + static_cast<cudf::size_type>(partition_by.size());
+    join_indices.push_back(first_value);
+    if (is_mean) { join_indices.push_back(first_value + 1); }
 
     // Perfect hashing is off for both relations. The perfect-hash aggregate rejects NULL keys,
     // nullable values and string keys, which partition keys can have, and no optimizer rule has
@@ -98,7 +176,7 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
     // QEP generation requires a unique-key policy other than `none` and, for null-safe keys, plain
     // equality (physical_qep_transformation.cpp); it is passed as off to say so.
     auto aggregate_relation =
-      std::make_shared<physical::concatenate_aggregate_relation>(children_physical[0],
+      std::make_shared<physical::concatenate_aggregate_relation>(input,
                                                                  std::move(subqueries_physical),
                                                                  std::move(aggregate_key_cols),
                                                                  std::move(values),
@@ -107,8 +185,8 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
                                                                  use_like_shift_and);
 
     // both hash map cache and mark join are disabled for this inner join case
-    return std::make_shared<physical::broadcast_join_relation>(
-      std::move(children_physical[0]),
+    auto join = std::make_shared<physical::broadcast_join_relation>(
+      std::move(input),
       std::move(aggregate_relation),
       std::vector<std::shared_ptr<physical::relation>>(),
       join_type_type::inner,
@@ -121,6 +199,22 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
       nullptr,
       /*use_hash_map_cache=*/false,
       /*use_mark_join=*/false,
+      use_like_shift_and);
+    if (!is_mean) { return join; }
+
+    // AVG = sum / count over the joined `input columns, sum, count`.
+    std::vector<std::unique_ptr<expression>> output_expressions;
+    output_expressions.reserve(static_cast<std::size_t>(num_input_cols) + 1);
+    for (cudf::size_type column = 0; column < num_input_cols; ++column) {
+      output_expressions.push_back(std::make_unique<column_reference_expression>(column));
+    }
+    output_expressions.push_back(std::make_unique<divide_expression>(
+      std::make_shared<column_reference_expression>(num_input_cols),
+      std::make_shared<column_reference_expression>(num_input_cols + 1)));
+    return std::make_shared<physical::project_relation>(
+      std::move(join),
+      std::vector<std::shared_ptr<physical::relation>>{},
+      std::move(output_expressions),
       use_like_shift_and);
   }
   // Use physical window relation

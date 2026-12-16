@@ -95,4 +95,48 @@ class not_expression : public unary_op_expression {
   }
 };
 
+/**
+ * @brief SQL `abs(x)`: the absolute value of a numeric `x`, of the type of `x`; NULL stays NULL.
+ *
+ * cuDF's `ABS` (unary operation and AST operator) does not check overflow: the absolute value of
+ * the smallest value of a signed integer type wraps to that value, where DuckDB and DataFusion
+ * raise an error. GQE raises one too: the expression evaluator runs a signed integer or
+ * fixed-point `abs` as `cudf::unary_operation` after checking the input's minimum, and join
+ * predicates exclude `abs` (the optimizer moves a one-sided `abs` into a project).
+ */
+class abs_expression : public unary_op_expression {
+ public:
+  abs_expression(std::shared_ptr<expression> input)
+    : unary_op_expression(cudf::unary_operator::ABS, std::move(input))
+  {
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return children()[0]->data_type(column_types);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    auto child_exprs = children();
+    assert(child_exprs.size() == 1);
+    return "abs(" + child_exprs[0]->to_string() + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<abs_expression>(*this);
+  }
+};
+
 }  // namespace gqe

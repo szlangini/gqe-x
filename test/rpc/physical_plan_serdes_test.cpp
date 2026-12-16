@@ -15,7 +15,9 @@
  * limitations under the License.
  */
 
+#include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/expression/unary_op.hpp>
 #include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/bounded_hash_aggregate.hpp>
 #include <gqe/physical/filter.hpp>
@@ -286,6 +288,27 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripUseLikeShiftAnd_True)
   auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
   ASSERT_NE(p, nullptr);
   EXPECT_TRUE(p->use_like_shift_and());
+}
+
+// The task managers receive plans serialized: `abs` must come back as an `abs_expression` of its
+// input's type, not fail as an unknown unary operator.
+TEST(PhysicalPlanSerdesTest, Project_RoundTripAbs)
+{
+  std::vector<std::unique_ptr<expression>> output_expressions;
+  output_expressions.push_back(
+    std::make_unique<abs_expression>(std::make_shared<column_reference_expression>(0)));
+  auto original = std::make_shared<physical::project_relation>(
+    make_read(), std::vector<std::shared_ptr<physical::relation>>{}, std::move(output_expressions));
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  auto const expressions = p->output_expressions_unsafe();
+  ASSERT_EQ(expressions.size(), 1u);
+  auto const* abs = dynamic_cast<abs_expression const*>(expressions[0]);
+  ASSERT_NE(abs, nullptr);
+  EXPECT_EQ(abs->unary_operator(), cudf::unary_operator::ABS);
+  EXPECT_EQ(p->output_data_types(),
+            (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
 }
 
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)

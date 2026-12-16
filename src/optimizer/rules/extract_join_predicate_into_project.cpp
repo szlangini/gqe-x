@@ -63,6 +63,14 @@ bool contains_ast_unsupported_expr(gqe::expression const* expr,
     if (cudf::is_fixed_point(cast_expr->out_type())) { return true; }
   }
 
+  // Join predicates exclude `abs` (`is_join_predicate_supported`): the AST `ABS` does not check
+  // overflow. A project evaluates it with the check.
+  if (expr->type() == expr_type::unary_op &&
+      static_cast<gqe::unary_op_expression const*>(expr)->unary_operator() ==
+        cudf::unary_operator::ABS) {
+    return true;
+  }
+
   bool is_decimal64_arith = false;
   if (expr->type() == expr_type::binary_op) {
     auto const* bop = static_cast<gqe::binary_op_expression const*>(expr);

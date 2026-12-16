@@ -896,6 +896,8 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         return std::make_unique<gqe::not_expression>(std::move(input));
       else if (function_name == "is_null")
         return std::make_unique<gqe::is_null_expression>(std::move(input));
+      else if (function_name == "abs")
+        return std::make_unique<gqe::abs_expression>(std::move(input));
       else if (function_name == "is_not_null")
         return std::make_unique<gqe::not_expression>(
           std::move(std::make_unique<gqe::is_null_expression>(std::move(input))));
@@ -1098,6 +1100,25 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_window_func
         "SubstraitParser cannot parse window function \"sum\" with DISTINCT");
     }
     aggr_func = cudf::aggregation::Kind::SUM;
+    arguments.push_back(
+      parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
+  } else if (function_name == "avg" || function_name == "min" || function_name == "max") {
+    // Like `sum`. A window with a partition and no ORDER BY becomes an aggregate joined back on
+    // the partition keys (plan_window.cpp); an ordered or frame-only window fails there or in the
+    // QEP lowering. `AVG(DISTINCT x) OVER (...)` is rejected: the window relation has no distinct
+    // mode. MIN and MAX ignore duplicates, so DISTINCT does not change them.
+    if (nargs != 1) {
+      throw std::invalid_argument("SubstraitParser: window function \"" + function_name +
+                                  "\" takes one argument");
+    }
+    if (function_name == "avg" && window_function_expression.invocation() ==
+                                    substrait::AggregateFunction::AGGREGATION_INVOCATION_DISTINCT) {
+      throw std::invalid_argument(
+        "SubstraitParser cannot parse window function \"avg\" with DISTINCT");
+    }
+    aggr_func = function_name == "avg"   ? cudf::aggregation::Kind::MEAN
+                : function_name == "min" ? cudf::aggregation::Kind::MIN
+                                         : cudf::aggregation::Kind::MAX;
     arguments.push_back(
       parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
   } else {

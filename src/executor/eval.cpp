@@ -506,6 +506,7 @@ void mark_expression_outcome_in_range(std::optional<std::uint64_t> const& ordina
       {cudf::binary_operator::LESS_EQUAL, cudf::ast::ast_operator::LESS_EQUAL},
       {cudf::binary_operator::GREATER_EQUAL, cudf::ast::ast_operator::GREATER_EQUAL},
       {cudf::binary_operator::NULL_EQUALS, cudf::ast::ast_operator::NULL_EQUAL},
+      {cudf::unary_operator::ABS, cudf::ast::ast_operator::ABS},
       {cudf::unary_operator::NOT,
        cudf::ast::ast_operator::NOT}};  ///> Emum mapper between cudf::{unary|binary}_op and
                                         /// cudf::ast::ast_operator.
@@ -656,6 +657,85 @@ void check_timestamp_cast_range(cudf::column_view const& input,
         " ticks since 1970-01-01 is outside the range of the target type (1677-09-21 to "
         "2262-04-11 for nanoseconds)");
     }
+  }
+}
+
+/**
+ * @brief Whether `abs` of a value of `type` can overflow: the smallest value of a signed integer,
+ * and the smallest representation of a fixed-point type, have no positive counterpart.
+ */
+[[nodiscard]] bool abs_can_overflow(cudf::data_type type) noexcept
+{
+  switch (type.id()) {
+    case cudf::type_id::INT8:
+    case cudf::type_id::INT16:
+    case cudf::type_id::INT32:
+    case cudf::type_id::INT64:
+    case cudf::type_id::DECIMAL32:
+    case cudf::type_id::DECIMAL64:
+    case cudf::type_id::DECIMAL128: return true;
+    default: return false;
+  }
+}
+
+/** @brief Whether the scalar `minimum` of type `Scalar` holds the smallest value of `Rep`. */
+template <typename Scalar, typename Rep>
+[[nodiscard]] bool holds_smallest(cudf::scalar const& minimum, cuda::stream_ref stream)
+{
+  return static_cast<Scalar const&>(minimum).value(stream) == std::numeric_limits<Rep>::min();
+}
+
+/**
+ * @brief Throws if `abs` of `input` overflows.
+ *
+ * cuDF's `ABS` (unary operation and AST operator) does not check overflow: the absolute value of
+ * the smallest signed integer wraps to itself, where DuckDB raises "Overflow on abs(...)". GQE
+ * fails too. The check reduces the input's minimum on the device.
+ *
+ * @throws std::overflow_error If `input` holds the smallest value of its type.
+ */
+void check_abs_range(cudf::column_view const& input,
+                     cuda::stream_ref stream,
+                     rmm::device_async_resource_ref mr)
+{
+  if (!abs_can_overflow(input.type()) || input.size() == input.null_count()) { return; }
+  auto const minimum = cudf::minmax(input, stream, mr).first;
+  bool overflows     = false;
+  switch (input.type().id()) {
+    case cudf::type_id::INT8:
+      overflows = holds_smallest<cudf::numeric_scalar<std::int8_t>, std::int8_t>(*minimum, stream);
+      break;
+    case cudf::type_id::INT16:
+      overflows =
+        holds_smallest<cudf::numeric_scalar<std::int16_t>, std::int16_t>(*minimum, stream);
+      break;
+    case cudf::type_id::INT32:
+      overflows =
+        holds_smallest<cudf::numeric_scalar<std::int32_t>, std::int32_t>(*minimum, stream);
+      break;
+    case cudf::type_id::INT64:
+      overflows =
+        holds_smallest<cudf::numeric_scalar<std::int64_t>, std::int64_t>(*minimum, stream);
+      break;
+    case cudf::type_id::DECIMAL32:
+      overflows = holds_smallest<cudf::fixed_point_scalar<numeric::decimal32>, std::int32_t>(
+        *minimum, stream);
+      break;
+    case cudf::type_id::DECIMAL64:
+      overflows = holds_smallest<cudf::fixed_point_scalar<numeric::decimal64>, std::int64_t>(
+        *minimum, stream);
+      break;
+    case cudf::type_id::DECIMAL128:
+      overflows =
+        holds_smallest<cudf::fixed_point_scalar<numeric::decimal128>, __int128_t>(*minimum, stream);
+      break;
+    default: break;
+  }
+  if (overflows) {
+    throw std::overflow_error("Overflow on abs: the input of type " +
+                              gqe::utility::data_type_to_string(input.type()) +
+                              " holds the smallest value of its type, which has no absolute value "
+                              "in that type");
   }
 }
 
@@ -964,6 +1044,9 @@ expression_evaluator::evaluate(bool use_like_shift_and,
           }
 
           utility::evidence_expr_dispatch("unary_operation");
+          if (op->unary_operator() == cudf::unary_operator::ABS) {
+            check_abs_range(table.column(col_ref->column_idx()), _stream, _temporary_mr);
+          }
           append_result(cudf::unary_operation(
             table.column(col_ref->column_idx()), op->unary_operator(), _stream, output_mr));
           break;
@@ -1370,15 +1453,21 @@ void expression_evaluator::visit(unary_op_expression const* expression)
 
     bool const child_is_column = child_context.column_idx.has_value();
     bool const child_has_ast   = child_context.cudf_ast_expression.has_value();
-    // Only `not_expression` derives from `unary_op_expression` today and its data_type
-    // is BOOL8, but read it from the raw expression rather than hardcoding to keep this
-    // open to future unary ops. Safe because comparison/logical ops don't recurse.
-    context.result_data_type = expression->data_type(this->_column_types);
+    // `not_expression` is BOOL8. `abs_expression` has the type of its input: take it from the
+    // child's context, because `_column_types` holds only the bound (materialized) columns, while
+    // the expression's own column references are logical indices.
+    bool const is_abs = expression->unary_operator() == cudf::unary_operator::ABS;
+    context.result_data_type =
+      is_abs ? child_context.data_type() : expression->data_type(this->_column_types);
+    // cuDF's AST `ABS` does not check overflow, so `abs` of a signed integer or fixed-point input
+    // runs as `cudf::unary_operation` after `check_abs_range`.
+    bool const is_checked_abs = is_abs && abs_can_overflow(context.result_data_type);
     // Gate on the child actually having an AST-usable representation: subqueries,
     // scalar functions, etc. populate only cudf_scalar / require a materialized
     // column.
-    bool const can_use_cudf_ast =
-      cudf::is_fixed_width(context.result_data_type) && (child_is_column || child_has_ast);
+    bool const can_use_cudf_ast = !is_checked_abs &&
+                                  cudf::is_fixed_width(context.result_data_type) &&
+                                  (child_is_column || child_has_ast);
 
     if (can_use_cudf_ast) {
       auto const op = cudf_to_ast_operator(expression->unary_operator());

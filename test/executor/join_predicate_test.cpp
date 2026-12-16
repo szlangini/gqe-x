@@ -22,6 +22,7 @@
 #include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/expression/unary_op.hpp>
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
@@ -183,4 +184,37 @@ TEST_F(JoinPredicateTest, CastsKeepTheBaseLoweringAndWidenedCastsAreReported)
     EXPECT_EQ(gqe::detail::has_widened_join_predicate_cast(predicate), widened)
       << predicate.to_string();
   }
+}
+
+// `abs` is no join predicate: the AST `ABS` does not check overflow and the operand types are not
+// known here. The optimizer materializes a one-sided `abs` in a project; a two-sided one is
+// rejected loudly in QEP lowering.
+TEST_F(JoinPredicateTest, AbsIsNotASupportedJoinPredicate)
+{
+  auto const left_k  = std::make_shared<gqe::column_reference_expression>(0);
+  auto const right_k = std::make_shared<gqe::column_reference_expression>(1);
+  gqe::less_expression const compare(left_k, right_k);
+  EXPECT_TRUE(gqe::detail::is_join_predicate_supported(compare));
+  gqe::less_expression const with_abs(std::make_shared<gqe::abs_expression>(left_k), right_k);
+  EXPECT_FALSE(gqe::detail::is_join_predicate_supported(with_abs));
+  gqe::not_expression const negated(std::make_shared<gqe::less_expression>(left_k, right_k));
+  EXPECT_TRUE(gqe::detail::is_join_predicate_supported(negated));
+}
+
+// The predicate rewriter itself rejects `abs`, so a join path that skips
+// `is_join_predicate_supported` (the legacy join executor) cannot build an unchecked AST `ABS`,
+// e.g. `ABS(l.x - r.y) < 1` over INT64_MIN (Codex F4'a r2).
+TEST_F(JoinPredicateTest, MakeJoinPredicateRejectsAbs)
+{
+  auto stream    = cudf::get_default_stream();
+  auto const mr  = cudf::get_current_device_resource_ref();
+  auto const lhs = std::make_shared<gqe::column_reference_expression>(0);
+  auto const rhs = std::make_shared<gqe::column_reference_expression>(1);
+  gqe::less_expression const two_sided(
+    std::make_shared<gqe::abs_expression>(std::make_shared<gqe::subtract_expression>(lhs, rhs)),
+    std::make_shared<gqe::literal_expression<int64_t>>(1));
+  EXPECT_THROW((void)gqe::detail::make_join_predicate(two_sided, 1, stream, mr), std::logic_error);
+  gqe::less_expression const without_abs(std::make_shared<gqe::subtract_expression>(lhs, rhs),
+                                         std::make_shared<gqe::literal_expression<int64_t>>(1));
+  EXPECT_NO_THROW((void)gqe::detail::make_join_predicate(without_abs, 1, stream, mr));
 }

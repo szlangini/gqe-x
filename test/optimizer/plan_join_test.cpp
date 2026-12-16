@@ -36,6 +36,7 @@
 #include <gqe/physical/filter.hpp>
 #include <gqe/physical/join.hpp>
 #include <gqe/physical/plan.hpp>
+#include <gqe/physical/project.hpp>
 #include <gqe/qep/physical_qep_transformation.hpp>
 #include <gqe/storage/parquet.hpp>
 #include <gqe/storage/table_provider.hpp>
@@ -257,6 +258,156 @@ TEST_F(PlanJoinHashMapCacheTest, MarkJoinOverridesEqualityGate)
  * `SUM(b) OVER (PARTITION BY a)` lowers to an aggregate and an inner join on the partition key.
  * The join must be null-safe, or the rows with a NULL key lose their partition (Prod-DS query_32).
  */
+namespace {
+
+/**
+ * @brief `<kind>(<argument>) OVER (PARTITION BY a)` over `left_table(a INT64, b INT32)`, where
+ * `argument` is `b` or, with `cast_to_double`, `CAST(b AS DOUBLE)` as DataFusion plans `AVG(b)`.
+ */
+std::shared_ptr<gqe::logical::window_relation> make_partition_window(cudf::aggregation::Kind kind,
+                                                                     bool cast_to_double)
+{
+  auto read = std::make_shared<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::vector<std::string>{"a", "b"},
+    std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64),
+                                 cudf::data_type(cudf::type_id::INT32)},
+    "left_table",
+    nullptr);
+  std::vector<std::unique_ptr<gqe::expression>> arguments;
+  if (cast_to_double) {
+    arguments.push_back(
+      std::make_unique<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                             cudf::data_type(cudf::type_id::FLOAT64)));
+  } else {
+    arguments.push_back(std::make_unique<gqe::column_reference_expression>(1));
+  }
+  std::vector<std::unique_ptr<gqe::expression>> partition_by;
+  partition_by.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  return std::make_shared<gqe::logical::window_relation>(
+    std::move(read),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    kind,
+    std::move(arguments),
+    std::vector<std::unique_ptr<gqe::expression>>{},
+    std::move(partition_by),
+    std::vector<cudf::order>{},
+    gqe::window_frame_bound::unbounded(),
+    gqe::window_frame_bound::unbounded());
+}
+
+/** @brief The aggregation kinds of the aggregate below a partition-only window's join. */
+std::vector<cudf::aggregation::Kind> window_aggregation_kinds(
+  gqe::physical::broadcast_join_relation const& join)
+{
+  auto const children = join.children_unsafe();
+  EXPECT_EQ(children.size(), 2u);
+  auto const* aggregate =
+    dynamic_cast<gqe::physical::concatenate_aggregate_relation const*>(children.at(1));
+  EXPECT_NE(aggregate, nullptr);
+  std::vector<cudf::aggregation::Kind> kinds;
+  if (aggregate == nullptr) { return kinds; }
+  for (auto const& [kind, value] : aggregate->values_unsafe()) {
+    kinds.push_back(kind);
+  }
+  return kinds;
+}
+
+}  // namespace
+
+/**
+ * `AVG(CAST(b AS DOUBLE)) OVER (PARTITION BY a)`: the QEP aggregates have no MEAN, so the window
+ * aggregates SUM and COUNT_VALID, joins them back and divides them in a project. The output keeps
+ * the window's columns `a, b, avg` and the type of AVG.
+ */
+TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyAvgWindowDividesSumByCount)
+{
+  register_tables();
+  auto params = gqe::make_optimization_parameters(true);
+  auto window = make_partition_window(cudf::aggregation::Kind::MEAN, /*cast_to_double=*/true);
+
+  gqe::physical_plan_builder builder(catalog.get(), &params);
+  auto const root    = builder.build(window.get());
+  auto const project = std::dynamic_pointer_cast<gqe::physical::project_relation const>(root);
+  ASSERT_NE(project, nullptr);
+  EXPECT_EQ(project->output_data_types(), window->data_types());
+  auto const expressions = project->output_expressions_unsafe();
+  ASSERT_EQ(expressions.size(), 3u);
+  for (cudf::size_type column = 0; column < 2; ++column) {
+    auto const* reference =
+      dynamic_cast<gqe::column_reference_expression const*>(expressions[column]);
+    ASSERT_NE(reference, nullptr);
+    EXPECT_EQ(reference->column_idx(), column);
+  }
+  auto const* average = dynamic_cast<gqe::divide_expression const*>(expressions[2]);
+  ASSERT_NE(average, nullptr) << expressions[2]->to_string();
+  auto const operands = average->children();
+  ASSERT_EQ(operands.size(), 2u);
+  auto const* sum   = dynamic_cast<gqe::column_reference_expression const*>(operands[0]);
+  auto const* count = dynamic_cast<gqe::column_reference_expression const*>(operands[1]);
+  ASSERT_NE(sum, nullptr);
+  ASSERT_NE(count, nullptr);
+  EXPECT_EQ(sum->column_idx(), 2);
+  EXPECT_EQ(count->column_idx(), 3);
+
+  auto const children = project->children_unsafe();
+  ASSERT_EQ(children.size(), 1u);
+  auto const* join = dynamic_cast<gqe::physical::broadcast_join_relation const*>(children[0]);
+  ASSERT_NE(join, nullptr);
+  EXPECT_NE(dynamic_cast<gqe::nulls_equal_expression const*>(join->condition()), nullptr);
+  // Joined: a, b, CAST(b) (materialized), then the aggregate's a, sum, count.
+  EXPECT_EQ(join->projection_indices(), (std::vector<cudf::size_type>{0, 1, 4, 5}));
+  EXPECT_EQ(window_aggregation_kinds(*join),
+            (std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::SUM,
+                                                  cudf::aggregation::Kind::COUNT_VALID}));
+
+  // QEP aggregates read bare columns, so a project materializes the CAST below the aggregate and
+  // the join, and the aggregate's measures reference it.
+  auto const join_children = join->children_unsafe();
+  ASSERT_EQ(join_children.size(), 2u);
+  auto const* materialize = dynamic_cast<gqe::physical::project_relation const*>(join_children[0]);
+  ASSERT_NE(materialize, nullptr);
+  auto const materialized = materialize->output_expressions_unsafe();
+  ASSERT_EQ(materialized.size(), 3u);
+  EXPECT_EQ(materialized[2]->type(), gqe::expression::expression_type::cast);
+  auto const* aggregate =
+    dynamic_cast<gqe::physical::concatenate_aggregate_relation const*>(join_children[1]);
+  ASSERT_NE(aggregate, nullptr);
+  EXPECT_EQ(aggregate->children_unsafe().at(0), join_children[0]);
+  for (auto const& [kind, value] : aggregate->values_unsafe()) {
+    auto const* reference = dynamic_cast<gqe::column_reference_expression const*>(value);
+    ASSERT_NE(reference, nullptr) << value->to_string();
+    EXPECT_EQ(reference->column_idx(), 2);
+  }
+}
+
+/** An AVG window over an integer argument would divide integers, so it is rejected. */
+TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyAvgWindowRejectsAnIntegerArgument)
+{
+  register_tables();
+  auto params = gqe::make_optimization_parameters(true);
+  auto window = make_partition_window(cudf::aggregation::Kind::MEAN, /*cast_to_double=*/false);
+  gqe::physical_plan_builder builder(catalog.get(), &params);
+  EXPECT_THROW(static_cast<void>(builder.build(window.get())), std::invalid_argument);
+}
+
+/** `MIN`/`MAX(b) OVER (PARTITION BY a)` aggregate MIN/MAX and join back, without a project. */
+TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyMinMaxWindowsAggregateAndJoin)
+{
+  register_tables();
+  auto params = gqe::make_optimization_parameters(true);
+  for (auto const kind : {cudf::aggregation::Kind::MIN, cudf::aggregation::Kind::MAX}) {
+    auto window = make_partition_window(kind, /*cast_to_double=*/false);
+    gqe::physical_plan_builder builder(catalog.get(), &params);
+    auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(
+      builder.build(window.get()));
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->projection_indices(), (std::vector<cudf::size_type>{0, 1, 3}));
+    EXPECT_EQ(window_aggregation_kinds(*join), (std::vector<cudf::aggregation::Kind>{kind}));
+    EXPECT_EQ(join->output_data_types(), window->data_types());
+  }
+}
+
 TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyWindowJoinsNullSafely)
 {
   register_tables();

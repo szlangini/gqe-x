@@ -22,12 +22,21 @@
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
+#include <gqe/expression/unary_op.hpp>
 #include <gqe/logical/fetch.hpp>
 #include <gqe/logical/from_substrait.hpp>
 #include <gqe/logical/project.hpp>
+#include <gqe/logical/window.hpp>
+#include <gqe/optimizer/physical_transformation.hpp>
+#include <gqe/physical/aggregate.hpp>
+#include <gqe/physical/plan.hpp>
+#include <gqe/qep/physical_qep_transformation.hpp>
 #include <gqe/storage/compression.hpp>
+#include <gqe/storage/parquet.hpp>
+#include <gqe/storage/table_provider.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/utility/tpch.hpp>
 #include <gqe_test/base_fixture.hpp>
@@ -35,10 +44,14 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -85,7 +98,8 @@ std::string project_plan(std::string const& function, std::string const& express
   return R"({"extensions": [{"extensionFunction": {"name": ")" + function + R"("}}],
   "relations": [{"root": {"input": {"project": {
     "common": {"emit": {"outputMapping": [3]}},
-    "expressions": [)" + expression + R"(],
+    "expressions": [)" +
+         expression + R"(],
     "input": {"read": {
       "baseSchema": {"names": ["n_nationkey", "n_name", "n_regionkey"],
         "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
@@ -101,8 +115,10 @@ std::string project_plan(std::string const& function, std::string const& express
 std::string fetch_plan(std::string const& offset, std::string const& count)
 {
   return R"({"relations": [{"root": {"input": {"fetch": {
-    "offsetExpr": {"literal": )" + offset + R"(},
-    "countExpr": {"literal": )" + count + R"(},
+    "offsetExpr": {"literal": )" +
+         offset + R"(},
+    "countExpr": {"literal": )" +
+         count + R"(},
     "input": {"read": {
       "baseSchema": {"names": ["n_nationkey", "n_name", "n_regionkey"],
         "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
@@ -120,8 +136,7 @@ std::string const null_i64_literal =
 /** @brief A call of extension function 0 with `arguments`, of the output type `type`. */
 std::string call(std::string const& arguments, std::string const& type)
 {
-  return R"({"scalarFunction": {"arguments": [)" + arguments + R"(], "outputType": )" + type +
-         "}}";
+  return R"({"scalarFunction": {"arguments": [)" + arguments + R"(], "outputType": )" + type + "}}";
 }
 
 std::string const name_argument =
@@ -130,7 +145,7 @@ std::string const name_argument =
 std::string const key_argument =
   R"({"value": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}}})";
 std::string const nullable_string = R"({"string": {"nullability": "NULLABILITY_NULLABLE"}})";
-std::string const nullable_i64     = R"({"i64": {"nullability": "NULLABILITY_NULLABLE"}})";
+std::string const nullable_i64    = R"({"i64": {"nullability": "NULLABILITY_NULLABLE"}})";
 
 /** @brief A literal argument. */
 std::string literal(std::string const& literal)
@@ -172,9 +187,9 @@ TEST_F(SubstraitAggregateTest, OrderedOrderSensitiveAggregatesAreRejected)
       static_cast<void>(parser.from_json(aggregate_plan(function, column, descending_nationkey)));
       ADD_FAILURE() << "an ordered " << function << " was parsed";
     } catch (std::invalid_argument const& error) {
-      EXPECT_EQ(std::string(error.what()),
-                "SubstraitParser cannot parse aggregate function \"" + function +
-                  "\" with an ordering");
+      EXPECT_EQ(
+        std::string(error.what()),
+        "SubstraitParser cannot parse aggregate function \"" + function + "\" with an ordering");
     }
   }
 }
@@ -199,8 +214,7 @@ TEST_F(SubstraitAggregateTest, ScalarFunctionParametersOfEveryIntegerWidthArePar
           "round", call(key_argument + ", " + literal(R"({"i64": "2"})"), nullable_i64)},
         std::pair<std::string, std::string>{
           "substring",
-          call(name_argument + ", " + literal(R"({"i64": "1"})") + ", " +
-                 literal(R"({"i32": 3})"),
+          call(name_argument + ", " + literal(R"({"i64": "1"})") + ", " + literal(R"({"i32": 3})"),
                nullable_string)}}) {
     gqe::substrait_parser parser(&catalog, &opms);
     EXPECT_EQ(parser.from_json(project_plan(function, expression)).size(), 1u) << expression;
@@ -330,10 +344,9 @@ TEST_F(SubstraitAggregateTest, SubstringPositionsAreChecked)
   // DuckDB 1.5.6 returns 'bc' for SUBSTRING('abc', 2, 2147483647). The length is clamped so that
   // the zero-based start plus the length does not overflow cuDF's size type.
   {
-    auto const expression =
-      call(name_argument + ", " + literal(R"({"i64": "2"})") + ", " +
-             literal(R"({"i64": "2147483647"})"),
-           nullable_string);
+    auto const expression = call(name_argument + ", " + literal(R"({"i64": "2"})") + ", " +
+                                   literal(R"({"i64": "2147483647"})"),
+                                 nullable_string);
     gqe::substrait_parser parser(&catalog, &opms);
     auto const parsed = parser.from_json(project_plan("substring", expression));
     auto const* project =
@@ -348,11 +361,264 @@ TEST_F(SubstraitAggregateTest, SubstringPositionsAreChecked)
   }
   // A start before 1 counts differently in SQL and is rejected.
   {
-    auto const expression = call(
-      name_argument + ", " + literal(R"({"i64": "0"})") + ", " + literal(R"({"i64": "2"})"),
-      nullable_string);
+    auto const expression =
+      call(name_argument + ", " + literal(R"({"i64": "0"})") + ", " + literal(R"({"i64": "2"})"),
+           nullable_string);
     gqe::substrait_parser parser(&catalog, &opms);
     EXPECT_THROW(static_cast<void>(parser.from_json(project_plan("substring", expression))),
                  std::invalid_argument);
+  }
+}
+
+TEST_F(SubstraitAggregateTest, AbsIsParsedAsAUnaryOperation)
+{
+  // SELECT abs(n_nationkey) FROM nation
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const parsed = parser.from_json(project_plan("abs", call(key_argument, nullable_i64)));
+  ASSERT_EQ(parsed.size(), 1u);
+  auto const* project =
+    dynamic_cast<gqe::logical::project_relation const*>(parsed[0].relation.get());
+  ASSERT_NE(project, nullptr);
+  auto const* abs =
+    dynamic_cast<gqe::abs_expression const*>(project->output_expressions_unsafe()[0]);
+  ASSERT_NE(abs, nullptr);
+  EXPECT_EQ(abs->unary_operator(), cudf::unary_operator::ABS);
+  auto const* input = dynamic_cast<gqe::column_reference_expression const*>(abs->children()[0]);
+  ASSERT_NE(input, nullptr);
+  EXPECT_EQ(input->column_idx(), 0);
+  EXPECT_EQ(project->data_types(),
+            (std::vector<cudf::data_type>{project->children_unsafe()[0]->data_types()[0]}));
+}
+
+namespace {
+
+/**
+ * @brief `SELECT <function>(n_nationkey) OVER (PARTITION BY n_regionkey) FROM nation`, in the shape
+ * the datafusion-substrait 52.5.0 producer emits (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED
+ * FOLLOWING).
+ */
+std::string window_plan(std::string const& function, std::string const& invocation)
+{
+  return project_plan(function,
+                      R"({"windowFunction": {
+    "arguments": [)" + key_argument +
+                        R"(],
+    "invocation": ")" + invocation +
+                        R"(",
+    "lowerBound": {"unbounded": {}},
+    "upperBound": {"unbounded": {}},
+    "boundsType": "BOUNDS_TYPE_ROWS",
+    "outputType": {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+    "partitions": [{"selection": {"directReference": {"structField": {"field": 2}},
+                                  "rootReference": {}}}]}})");
+}
+
+}  // namespace
+
+TEST_F(SubstraitAggregateTest, AvgMinMaxWindowsAreParsed)
+{
+  for (auto const& [function, kind] :
+       {std::pair<std::string, cudf::aggregation::Kind>{"avg", cudf::aggregation::Kind::MEAN},
+        std::pair<std::string, cudf::aggregation::Kind>{"min", cudf::aggregation::Kind::MIN},
+        std::pair<std::string, cudf::aggregation::Kind>{"max", cudf::aggregation::Kind::MAX}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const parsed = parser.from_json(window_plan(function, "AGGREGATION_INVOCATION_ALL"));
+    ASSERT_EQ(parsed.size(), 1u);
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(parsed[0].relation.get());
+    ASSERT_NE(project, nullptr) << function;
+    auto const* window =
+      dynamic_cast<gqe::logical::window_relation const*>(project->children_unsafe()[0]);
+    ASSERT_NE(window, nullptr) << function;
+    EXPECT_EQ(window->aggr_func(), kind) << function;
+    EXPECT_EQ(window->partition_by_unsafe().size(), 1u) << function;
+    EXPECT_TRUE(window->order_by_unsafe().empty()) << function;
+  }
+}
+
+TEST_F(SubstraitAggregateTest, DistinctAvgWindowIsRejected)
+{
+  // The window relation has no distinct mode. MIN and MAX do not depend on duplicates.
+  gqe::substrait_parser parser(&catalog, &opms);
+  EXPECT_THROW(
+    static_cast<void>(parser.from_json(window_plan("avg", "AGGREGATION_INVOCATION_DISTINCT"))),
+    std::invalid_argument);
+  auto const parsed = parser.from_json(window_plan("max", "AGGREGATION_INVOCATION_DISTINCT"));
+  ASSERT_EQ(parsed.size(), 1u);
+}
+
+namespace {
+
+/**
+ * @brief The Substrait plans gqe-cli (DataFusion 52.5, datafusion-substrait 52.5.0) emits, over the
+ * SF0.01 fixture schema, for
+ *   SELECT o_orderkey AS id, avg(o_custkey) OVER (PARTITION BY o_orderpriority) AS a FROM orders
+ * (DataFusion casts the integer argument: `avg(CAST(o_custkey AS Float64))`; rejected, F4'a r3),
+ *   SELECT o_orderkey AS id, avg(o_shippriority) OVER (PARTITION BY o_orderpriority) AS a FROM
+ * orders
+ * (`avg(CAST(o_shippriority AS Float64))` of an INTEGER) and
+ *   SELECT o_orderkey AS id, min(o_custkey + 1) OVER (PARTITION BY o_orderstatus) AS lo,
+ *     max(o_custkey) OVER (PARTITION BY o_shippriority + 1) AS hi FROM orders
+ * (a computed MIN argument and the computed partition key `CAST(o_shippriority AS Int64) + 1`).
+ */
+std::string const integer_avg_window_plan =
+  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
+"name":"avg"}}],"relations":[{"root":{"input":{"project":{"common":{"emit":{"outputMapping":[4,
+5]}},"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}}],"input":{"project":{"common":{"emit":{"outputMapping":[3,
+4,5,6]}},"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":2}},
+"rootReference":{}}},{"windowFunction":{"arguments":[{"value":{"cast":{"failureBehavior":"FAILURE_BEHAVIOR_THROW_EXCEPTION",
+"input":{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}},"type":{"fp64":{"nullability":"NULLABILITY_NULLABLE"}}}}}],
+"boundsType":"BOUNDS_TYPE_ROWS","lowerBound":{"unbounded":{}},"partitions":[{"selection":{"directReference":{"structField":{"field":2}},
+"rootReference":{}}}],"upperBound":{"unbounded":{}}}}],"input":{"read":{"baseSchema":{"names":["o_orderkey",
+"o_custkey","o_orderstatus","o_totalprice","o_orderdate","o_orderpriority","o_clerk","o_shippriority",
+"o_comment"],"struct":{"nullability":"NULLABILITY_REQUIRED","types":[{"i64":{"nullability":"NULLABILITY_NULLABLE"}},
+{"i64":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}},
+{"decimal":{"nullability":"NULLABILITY_NULLABLE","precision":15,"scale":2}},{"date":{"nullability":"NULLABILITY_NULLABLE"}},
+{"string":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}},
+{"i32":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}}]}},
+"namedTable":{"names":["orders"]},"projection":{"select":{"structItems":[{},{"field":1},{"field":5}]}}}}}}}},
+"names":["id","a"]}}],"version":{"minorNumber":77,"producer":"datafusion"}})json";
+std::string const int32_avg_window_plan =
+  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,
+"extensionUrnReference":4294967295,"name":"avg"}}],
+"relations":[{"root":{"input":{"project":{"common":{"emit":{"outputMapping":[4,5]}},
+"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}}],
+"input":{"project":{"common":{"emit":{"outputMapping":[3,4,5,6]}},
+"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":2}},"rootReference":{}}},
+{"windowFunction":{"arguments":[{"value":{"cast":{"failureBehavior":"FAILURE_BEHAVIOR_THROW_EXCEPTION",
+"input":{"selection":{"directReference":{"structField":{"field":2}},"rootReference":{}}},
+"type":{"fp64":{"nullability":"NULLABILITY_NULLABLE"}}}}}],"boundsType":"BOUNDS_TYPE_ROWS",
+"lowerBound":{"unbounded":{}},
+"partitions":[{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}}],
+"upperBound":{"unbounded":{}}}}],"input":{"read":{"baseSchema":{"names":["o_orderkey","o_custkey",
+"o_orderstatus","o_totalprice","o_orderdate","o_orderpriority","o_clerk","o_shippriority",
+"o_comment"],"struct":{"nullability":"NULLABILITY_REQUIRED",
+"types":[{"i64":{"nullability":"NULLABILITY_NULLABLE"}},
+{"i64":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}},
+{"decimal":{"nullability":"NULLABILITY_NULLABLE","precision":15,"scale":2}},
+{"date":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}},
+{"string":{"nullability":"NULLABILITY_NULLABLE"}},{"i32":{"nullability":"NULLABILITY_NULLABLE"}},
+{"string":{"nullability":"NULLABILITY_NULLABLE"}}]}},"namedTable":{"names":["orders"]},
+"projection":{"select":{"structItems":[{},{"field":5},{"field":7}]}}}}}}}},"names":["id","a"]}}],
+"version":{"minorNumber":77,"producer":"datafusion"}})json";
+
+std::string const computed_operand_windows_plan =
+  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
+"functionAnchor":1,"name":"add"}},{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
+"name":"min"}},{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
+"functionAnchor":2,"name":"max"}}],"relations":[{"root":{"input":{"project":{"common":{"emit":{"outputMapping":[5,
+6,7]}},"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":4}},
+"rootReference":{}}}],"input":{"project":{"common":{"emit":{"outputMapping":[4,5,6,7,8]}},"expressions":[{"selection":{"directReference":{"structField":{}},
+"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":2}},"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":3}},
+"rootReference":{}}},{"windowFunction":{"arguments":[{"value":{"selection":{"directReference":{"structField":{"field":1}},
+"rootReference":{}}}}],"boundsType":"BOUNDS_TYPE_ROWS","functionReference":2,"lowerBound":{"unbounded":{}},
+"partitions":[{"scalarFunction":{"arguments":[{"value":{"cast":{"failureBehavior":"FAILURE_BEHAVIOR_THROW_EXCEPTION",
+"input":{"selection":{"directReference":{"structField":{"field":2}},"rootReference":{}}},"type":{"i64":{"nullability":"NULLABILITY_NULLABLE"}}}}},
+{"value":{"literal":{"i64":"1"}}}],"functionReference":1}}],"upperBound":{"unbounded":{}}}}],
+"input":{"project":{"common":{"emit":{"outputMapping":[5,6,7,8]}},"expressions":[{"selection":{"directReference":{"structField":{}},
+"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":4}},
+"rootReference":{}}}],"input":{"project":{"common":{"emit":{"outputMapping":[4,5,6,7,8]}},"expressions":[{"selection":{"directReference":{"structField":{}},
+"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":1}},"rootReference":{}}},
+{"selection":{"directReference":{"structField":{"field":2}},"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":3}},
+"rootReference":{}}},{"windowFunction":{"arguments":[{"value":{"scalarFunction":{"arguments":[{"value":{"selection":{"directReference":{"structField":{"field":1}},
+"rootReference":{}}}},{"value":{"literal":{"i64":"1"}}}],"functionReference":1}}}],"boundsType":"BOUNDS_TYPE_ROWS",
+"lowerBound":{"unbounded":{}},"partitions":[{"selection":{"directReference":{"structField":{"field":2}},
+"rootReference":{}}}],"upperBound":{"unbounded":{}}}}],"input":{"read":{"baseSchema":{"names":["o_orderkey",
+"o_custkey","o_orderstatus","o_totalprice","o_orderdate","o_orderpriority","o_clerk","o_shippriority",
+"o_comment"],"struct":{"nullability":"NULLABILITY_REQUIRED","types":[{"i64":{"nullability":"NULLABILITY_NULLABLE"}},
+{"i64":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}},
+{"decimal":{"nullability":"NULLABILITY_NULLABLE","precision":15,"scale":2}},{"date":{"nullability":"NULLABILITY_NULLABLE"}},
+{"string":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}},
+{"i32":{"nullability":"NULLABILITY_NULLABLE"}},{"string":{"nullability":"NULLABILITY_NULLABLE"}}]}},
+"namedTable":{"names":["orders"]},"projection":{"select":{"structItems":[{},{"field":1},{"field":2},
+{"field":7}]}}}}}}}}}}}},"names":["id","lo","hi"]}}],"version":{"minorNumber":77,"producer":"datafusion"}})json";
+
+/** @brief Table provider that resolves every table to an unread Parquet file list. */
+class unread_table_provider final : public gqe::storage::table_provider {
+ public:
+  [[nodiscard]] std::shared_ptr<gqe::storage::table> get_table(
+    std::string_view /*table_name*/) const override
+  {
+    return std::make_shared<gqe::storage::parquet_table>(
+      std::vector<std::string>{"unused.parquet"});
+  }
+};
+
+/** @brief Collect the concatenate aggregates of `relation` and its descendants. */
+void collect_aggregates(gqe::physical::relation const* relation,
+                        std::vector<gqe::physical::concatenate_aggregate_relation const*>& out,
+                        std::unordered_set<gqe::physical::relation const*>& visited)
+{
+  // The plan is a DAG: a window's input feeds both its aggregate and its join. Visit each
+  // relation once.
+  if (!visited.insert(relation).second) { return; }
+  if (auto const* aggregate =
+        dynamic_cast<gqe::physical::concatenate_aggregate_relation const*>(relation)) {
+    out.push_back(aggregate);
+  }
+  for (auto const* child : relation->children_unsafe()) {
+    collect_aggregates(child, out, visited);
+  }
+}
+
+}  // namespace
+
+// Partition-only windows lower to an aggregate and a join, whose QEP tasks read bare column
+// references (physical_qep_transformation.cpp). DataFusion's integer AVG casts its argument, and
+// window arguments and partition keys can be computed; plan_window materializes them in a project
+// first, so the real plans lower to QEP (Codex F4'a r1).
+TEST_F(SubstraitAggregateTest, PartitionWindowsWithComputedOperandsLowerToQep)
+{
+  unread_table_provider const provider;
+  for (auto const* plan : {&int32_avg_window_plan, &computed_operand_windows_plan}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const parsed = parser.from_json(*plan);
+    ASSERT_EQ(parsed.size(), 1u);
+    gqe::physical_plan_builder builder(&catalog, &opms);
+    auto const physical = builder.build(parsed[0].relation.get());
+
+    std::vector<gqe::physical::concatenate_aggregate_relation const*> aggregates;
+    std::unordered_set<gqe::physical::relation const*> visited;
+    collect_aggregates(physical.get(), aggregates, visited);
+    EXPECT_EQ(aggregates.size(), plan == &int32_avg_window_plan ? 1u : 2u);
+    for (auto const* aggregate : aggregates) {
+      for (auto const* key : aggregate->keys_unsafe()) {
+        EXPECT_EQ(key->type(), gqe::expression::expression_type::column_reference)
+          << key->to_string();
+      }
+      for (auto const& [kind, value] : aggregate->values_unsafe()) {
+        EXPECT_EQ(value->type(), gqe::expression::expression_type::column_reference)
+          << value->to_string();
+      }
+    }
+
+    auto const identified = gqe::physical::make_identified_plan(physical);
+    EXPECT_NO_THROW(std::ignore =
+                      gqe::qep::physical_qep_transformation(identified, &provider, opms));
+  }
+}
+
+// DataFusion casts a BIGINT AVG argument to FLOAT64, which rounds above 2^53; plan_window rejects
+// such an AVG window instead of returning a rounded average (Codex F4'a r2).
+TEST_F(SubstraitAggregateTest, AvgWindowsOverInt64AreRejected)
+{
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const parsed = parser.from_json(integer_avg_window_plan);
+  ASSERT_EQ(parsed.size(), 1u);
+  gqe::physical_plan_builder builder(&catalog, &opms);
+  try {
+    std::ignore = builder.build(parsed[0].relation.get());
+    ADD_FAILURE() << "an AVG window over a BIGINT was planned";
+  } catch (std::invalid_argument const& error) {
+    EXPECT_NE(std::string(error.what()).find("AVG window over a 64-bit integer"), std::string::npos)
+      << error.what();
   }
 }

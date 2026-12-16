@@ -924,6 +924,322 @@ TEST_F(QepFlightSqlTpchTest, RejectsRoundOutsideTheGrammar)
   }
 }
 
+/**
+ * @brief `abs` and partition-only MIN and MAX windows run on the QEP backend (F4'a).
+ *
+ * `abs` covers zero, negative and positive integers, NULLs (also through a CASE operand), the
+ * largest INT64 result, doubles and a filter. An integer `abs` always runs as
+ * `cudf::unary_operation` after the overflow check (`check_abs_range`, RejectsAbsOverflow), a
+ * double `abs` in the cuDF AST. The windows cover a NULL partition key, NULL arguments, an
+ * all-NULL partition, two partition keys over all orders, and the shape of Prod-DS
+ * query_27/56/88: a window over an aggregate output partitioned by a column, filtered on `ABS`.
+ * gqe-cli accepts these windows only under the guard framework's WindowArgument and WindowKey
+ * policies (rust/gqe-cli/src/guard.rs): AVG only of stored DECIMALs (rule L1), which the fixture
+ * does not have (its DECIMALs are native), so the AVG windows of Prod-DS query_27/88 are covered
+ * by the corpus and by PlanJoinHashMapCacheTest; here MIN and MAX of INTEGER arguments, and
+ * RejectsAvgWindowsOutsideTheGrammar and RejectsInexactWindowDomains for the refusals.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesAbsAndPartitionWindows)
+{
+  constexpr std::array<exact_case, 8> cases{{
+    // abs_int64_max: the largest absolute value of an INT64, without overflow.
+    {"SELECT n_nationkey AS k, abs(n_nationkey - 9223372036854775807) AS a, "
+     "abs(9223372036854775807 "
+     "- n_nationkey) AS b FROM nation WHERE n_nationkey < 2 ORDER BY k",
+     "Results (2 rows):\n"
+     "+---+---------------------+---------------------+\n"
+     "| k | a                   | b                   |\n"
+     "+---+---------------------+---------------------+\n"
+     "| 0 | 9223372036854775807 | 9223372036854775807 |\n"
+     "| 1 | 9223372036854775806 | 9223372036854775806 |\n"
+     "+---+---------------------+---------------------+\n"},
+    // abs_integers
+    {"SELECT n_nationkey AS k, abs(n_nationkey - 12) AS d, abs(n_regionkey - n_nationkey) AS e "
+     "FROM nation WHERE n_nationkey IN (0, 5, 12, 13, 24) ORDER BY k",
+     "Results (5 rows):\n"
+     "+----+----+----+\n"
+     "| k  | d  | e  |\n"
+     "+----+----+----+\n"
+     "| 0  | 12 | 0  |\n"
+     "| 5  | 7  | 5  |\n"
+     "| 12 | 0  | 10 |\n"
+     "| 13 | 1  | 9  |\n"
+     "| 24 | 12 | 23 |\n"
+     "+----+----+----+\n"},
+    // abs_nulls
+    {"SELECT id, k, abs(k) AS a, abs(CASE WHEN id = 4 THEN NULL ELSE id - 5 END) AS b FROM "
+     "(SELECT n_nationkey AS id, CASE WHEN n_nationkey = 3 THEN NULL ELSE n_nationkey - 5 END "
+     "AS k FROM nation WHERE n_nationkey < 7) t ORDER BY id",
+     "Results (7 rows):\n"
+     "+----+----+---+---+\n"
+     "| id | k  | a | b |\n"
+     "+----+----+---+---+\n"
+     "| 0  | -5 | 5 | 5 |\n"
+     "| 1  | -4 | 4 | 4 |\n"
+     "| 2  | -3 | 3 | 3 |\n"
+     "| 3  |    |   | 2 |\n"
+     "| 4  | -1 | 1 |   |\n"
+     "| 5  | 0  | 0 | 0 |\n"
+     "| 6  | 1  | 1 | 1 |\n"
+     "+----+----+---+---+\n"},
+    // abs_doubles
+    {"SELECT c_custkey AS id, CAST(c_acctbal AS DOUBLE) AS b, abs(CAST(c_acctbal AS DOUBLE)) "
+     "AS a FROM customer WHERE c_acctbal < 0 AND c_custkey < 120 ORDER BY id",
+     "Results (9 rows):\n"
+     "+-----+---------+--------+\n"
+     "| id  | b       | a      |\n"
+     "+-----+---------+--------+\n"
+     "| 11  | -272.6  | 272.6  |\n"
+     "| 33  | -78.56  | 78.56  |\n"
+     "| 37  | -917.75 | 917.75 |\n"
+     "| 64  | -646.64 | 646.64 |\n"
+     "| 71  | -611.19 | 611.19 |\n"
+     "| 72  | -362.86 | 362.86 |\n"
+     "| 98  | -551.37 | 551.37 |\n"
+     "| 104 | -588.38 | 588.38 |\n"
+     "| 109 | -716.1  | 716.1  |\n"
+     "+-----+---------+--------+\n"},
+    // abs_filter
+    {"SELECT n_name, n_nationkey AS k FROM nation WHERE abs(n_nationkey - 10) <= 1 ORDER BY k",
+     "Results (3 rows):\n"
+     "+-----------+----+\n"
+     "| n_name    | k  |\n"
+     "+-----------+----+\n"
+     "| INDONESIA | 9  |\n"
+     "| IRAN      | 10 |\n"
+     "| IRAQ      | 11 |\n"
+     "+-----------+----+\n"},
+    // window_null_partitions: NULL partition keys and NULL INTEGER arguments from LEFT joins;
+    // partition k = 4 has only NULL arguments, so MIN and MAX are NULL there
+    {"SELECT id, k, x, min(x) OVER (PARTITION BY k) AS lo, max(x) OVER (PARTITION BY k) AS hi FROM "
+     "(SELECT n.n_nationkey AS id, r.r_regionkey AS k, p.p_size AS x FROM nation AS n LEFT JOIN "
+     "(SELECT r_regionkey FROM region WHERE r_regionkey > 0) AS r ON r.r_regionkey = n.n_regionkey "
+     "LEFT JOIN (SELECT p_partkey, p_size FROM part WHERE p_partkey NOT IN (1, 4, 9, 10, 11)) AS p "
+     "ON p.p_partkey = n.n_nationkey WHERE n.n_nationkey < 12) AS w ORDER BY id",
+     "Results (12 rows):\n"
+     "+----+---+----+----+----+\n"
+     "| id | k | x  | lo | hi |\n"
+     "+----+---+----+----+----+\n"
+     "| 0  |   |    | 15 | 15 |\n"
+     "| 1  | 1 |    | 1  | 21 |\n"
+     "| 2  | 1 | 1  | 1  | 21 |\n"
+     "| 3  | 1 | 21 | 1  | 21 |\n"
+     "| 4  | 4 |    |    |    |\n"
+     "| 5  |   | 15 | 15 | 15 |\n"
+     "| 6  | 3 | 4  | 4  | 45 |\n"
+     "| 7  | 3 | 45 | 4  | 45 |\n"
+     "| 8  | 2 | 41 | 41 | 41 |\n"
+     "| 9  | 2 |    | 41 | 41 |\n"
+     "| 10 | 4 |    |    |    |\n"
+     "| 11 | 4 |    |    |    |\n"
+     "+----+---+----+----+----+\n"},
+    // window_two_keys: INTEGER argument, two partition keys
+    {"SELECT m, b, max(lo) AS lo, max(hi) AS hi FROM (SELECT p_mfgr AS m, p_brand AS b, "
+     "min(p_size) OVER (PARTITION BY p_mfgr, p_brand) AS lo, max(p_size) OVER (PARTITION BY "
+     "p_mfgr, p_brand) AS hi FROM part) AS w GROUP BY m, b ORDER BY m, b",
+     "Results (25 rows):\n"
+     "+----------------+----------+----+----+\n"
+     "| m              | b        | lo | hi |\n"
+     "+----------------+----------+----+----+\n"
+     "| Manufacturer#1 | Brand#11 | 1  | 49 |\n"
+     "| Manufacturer#1 | Brand#12 | 1  | 50 |\n"
+     "| Manufacturer#1 | Brand#13 | 1  | 50 |\n"
+     "| Manufacturer#1 | Brand#14 | 1  | 50 |\n"
+     "| Manufacturer#1 | Brand#15 | 1  | 50 |\n"
+     "| Manufacturer#2 | Brand#21 | 1  | 49 |\n"
+     "| Manufacturer#2 | Brand#22 | 1  | 50 |\n"
+     "| Manufacturer#2 | Brand#23 | 1  | 50 |\n"
+     "| Manufacturer#2 | Brand#24 | 1  | 50 |\n"
+     "| Manufacturer#2 | Brand#25 | 1  | 50 |\n"
+     "| Manufacturer#3 | Brand#31 | 1  | 48 |\n"
+     "| Manufacturer#3 | Brand#32 | 1  | 49 |\n"
+     "| Manufacturer#3 | Brand#33 | 1  | 50 |\n"
+     "| Manufacturer#3 | Brand#34 | 2  | 50 |\n"
+     "| Manufacturer#3 | Brand#35 | 1  | 49 |\n"
+     "| Manufacturer#4 | Brand#41 | 2  | 50 |\n"
+     "| Manufacturer#4 | Brand#42 | 1  | 49 |\n"
+     "| Manufacturer#4 | Brand#43 | 1  | 49 |\n"
+     "| Manufacturer#4 | Brand#44 | 1  | 50 |\n"
+     "| Manufacturer#4 | Brand#45 | 1  | 50 |\n"
+     "| Manufacturer#5 | Brand#51 | 1  | 50 |\n"
+     "| Manufacturer#5 | Brand#52 | 1  | 50 |\n"
+     "| Manufacturer#5 | Brand#53 | 1  | 50 |\n"
+     "| Manufacturer#5 | Brand#54 | 1  | 50 |\n"
+     "| Manufacturer#5 | Brand#55 | 1  | 50 |\n"
+     "+----------------+----------+----+----+\n"},
+    // window_aggregate_q27_shape: a window over an aggregate output partitioned by a column,
+    // filtered on ABS, as Prod-DS query_27/56/88 (there AVG of a SUM of stored DECIMALs)
+    {"SELECT * FROM (SELECT p_mfgr AS m, p_brand AS b, MAX(p_size) AS s, MIN(MAX(p_size)) OVER "
+     "(PARTITION BY p_mfgr) AS a FROM part GROUP BY p_mfgr, p_brand) AS t WHERE abs(s - a) > 0 "
+     "ORDER BY m, a, s, b",
+     "Results (15 rows):\n"
+     "+----------------+----------+----+----+\n"
+     "| m              | b        | s  | a  |\n"
+     "+----------------+----------+----+----+\n"
+     "| Manufacturer#1 | Brand#12 | 50 | 49 |\n"
+     "| Manufacturer#1 | Brand#13 | 50 | 49 |\n"
+     "| Manufacturer#1 | Brand#14 | 50 | 49 |\n"
+     "| Manufacturer#1 | Brand#15 | 50 | 49 |\n"
+     "| Manufacturer#2 | Brand#22 | 50 | 49 |\n"
+     "| Manufacturer#2 | Brand#23 | 50 | 49 |\n"
+     "| Manufacturer#2 | Brand#24 | 50 | 49 |\n"
+     "| Manufacturer#2 | Brand#25 | 50 | 49 |\n"
+     "| Manufacturer#3 | Brand#32 | 49 | 48 |\n"
+     "| Manufacturer#3 | Brand#35 | 49 | 48 |\n"
+     "| Manufacturer#3 | Brand#33 | 50 | 48 |\n"
+     "| Manufacturer#3 | Brand#34 | 50 | 48 |\n"
+     "| Manufacturer#4 | Brand#41 | 50 | 49 |\n"
+     "| Manufacturer#4 | Brand#44 | 50 | 49 |\n"
+     "| Manufacturer#4 | Brand#45 | 50 | 49 |\n"
+     "+----------------+----------+----+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief `abs` of the smallest INT64 fails, in a projection and in a filter.
+ *
+ * DuckDB 1.5.6 raises "Overflow on abs(-9223372036854775808)". cuDF's `ABS` does not check
+ * overflow and would return the input; GQE checks the input's minimum and fails instead.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsAbsOverflow)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  for (auto const* sql :
+       {"SELECT abs(n_nationkey - 9223372036854775807 - 1) AS a FROM nation WHERE n_nationkey = 0",
+        "SELECT count(n_name) AS c FROM nation WHERE abs(n_nationkey - 9223372036854775807 - 1) > "
+        "0"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("Overflow on abs"), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("-9223372036854775808"), std::string::npos) << output;
+  }
+}
+
+/**
+ * @brief Class B (KNOWN-GQE-LIMITS B-25): the overflow check of `abs` reduces every row of its
+ * operand, also rows that an unselected CASE branch or another conjunct of the same filter
+ * excludes. DuckDB 1.5.6 returns rows 0 / 9223372036854775807 / 9223372036854775806 and count 2;
+ * GQE fails loudly with the overflow error. The test pins the loud failure: it must never become a
+ * wrong value.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsAbsOverflowInUnselectedRows)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  for (auto const* sql :
+       {"SELECT k, CASE WHEN v < -9223372036854775807 THEN 0 ELSE abs(v) END AS a FROM (SELECT "
+        "n_nationkey AS k, n_nationkey - 9223372036854775807 - 1 AS v FROM nation WHERE "
+        "n_nationkey < 3) t ORDER BY k",
+        "SELECT count(*) AS c FROM (SELECT n_nationkey - 9223372036854775807 - 1 AS v FROM nation "
+        "WHERE n_nationkey < 3) t WHERE v > -9223372036854775808 AND abs(v) > 0"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("Overflow on abs"), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * @brief AVG windows outside the guard framework's WindowArgument policy fail before execution.
+ *
+ * GQE averages a FLOAT64 sum. The policy accepts AVG only of stored DECIMALs (rule L1, FLOAT64 in
+ * GQE): DataFusion casts an integer argument to FLOAT64, which is not exact above 2^53 (DuckDB
+ * 1.5.6 averages 9007199254740993 and -9007199254740992 to 0.5, the cast values to 0.0, Codex
+ * F4'a r2), so BIGINT and INTEGER arguments, also of aggregates, are refused; plan_window's check
+ * of a 64-bit integer cast stays behind it.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsAvgWindowsOutsideTheGrammar)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  for (auto const* sql : {"SELECT o_orderkey AS id, avg(o_custkey) OVER (PARTITION BY "
+                          "o_orderpriority) AS a FROM orders",
+                          "SELECT p, AVG(SUM(o_custkey)) OVER (PARTITION BY p) AS a FROM "
+                          "(SELECT o_orderpriority AS p, o_custkey FROM orders) t GROUP BY p",
+                          "SELECT p_partkey, avg(p_size) OVER (PARTITION BY p_mfgr) AS a FROM part",
+                          "SELECT p_mfgr AS m, p_brand AS b, AVG(MAX(p_size)) OVER (PARTITION BY "
+                          "p_mfgr) AS a FROM part GROUP BY p_mfgr, p_brand"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("GQE does not support avg as a window function over a value outside "
+                          "the verified grammar"),
+              std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
+ * @brief gqe-cli rejects windows whose partition key or AVG/MIN/MAX argument is outside the guard
+ * framework's grammar (WindowKey and WindowArgument policies; F4'a r5, Codex F4'a r3 and r4),
+ * before serialization.
+ *
+ * GQE stores DECIMAL as FLOAT64 and computes a BIGINT through FLOAT64. DuckDB 1.5.6 partitions the
+ * keys 9007199254740992 and 9007199254740993 apart (minima 0 and 1), FLOAT64 merges them (0 and 0),
+ * also when `+ 0.0` lifts the key to DOUBLE; it averages the DECIMAL(19, 0) values
+ * 9007199254740993 and -9007199254740992 to 0.5, their FLOAT64 sum gives 0, also when a CASE typed
+ * INTEGER by its first THEN hides the BIGINT branches; and its MAX over DECIMAL(19, 0) keeps 2^53 +
+ * 5 (5, FLOAT64 4). An explicit DOUBLE cast of a BIGINT is rejected like the implicit one.
+ * Constant arithmetic is rejected before DataFusion folds it in FLOAT64 (Codex F4'a r5: DuckDB
+ * computes `1000000000000.1 - 1000000000000.0` as 0.1, DataFusion as 0.0999755859375).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsInexactWindowDomains)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::string_view key_error =
+    "GQE does not support a window partition key outside the verified grammar";
+  constexpr std::string_view argument_error =
+    "as a window function over a value outside the verified grammar";
+  constexpr std::array<rejected_case, 7> cases{{
+    {"SELECT n_nationkey, min(n_nationkey) OVER (PARTITION BY CAST(n_nationkey + "
+     "9007199254740992 AS DECIMAL(19,0))) AS m FROM nation WHERE n_nationkey < 2",
+     key_error},
+    {"SELECT n_nationkey, avg(CASE WHEN n_nationkey = 0 THEN CAST(n_nationkey + "
+     "9007199254740993 AS DECIMAL(19,0)) ELSE CAST(n_nationkey - 9007199254740997 AS "
+     "DECIMAL(19,0)) END) OVER (PARTITION BY n_regionkey) AS a FROM nation WHERE n_nationkey IN "
+     "(0, 5)",
+     argument_error},
+    {"SELECT n_nationkey, avg(CASE WHEN n_nationkey = 1 THEN CAST(0 AS INTEGER) WHEN n_nationkey "
+     "= 0 THEN n_nationkey + 9007199254740993 ELSE n_nationkey - 9007199254740997 END) OVER "
+     "(PARTITION BY n_regionkey) AS r, avg(CASE WHEN n_nationkey = 1 THEN CAST(0 AS INTEGER) WHEN "
+     "n_nationkey = 0 THEN n_nationkey + 9007199254740993 ELSE n_nationkey - 9007199254740997 "
+     "END) OVER (PARTITION BY n_nationkey) AS n FROM nation WHERE n_nationkey IN (0, 5)",
+     argument_error},
+    {"SELECT n_nationkey, min(n_nationkey) OVER (PARTITION BY (n_nationkey + 9007199254740992) + "
+     "0.0) AS m FROM nation WHERE n_nationkey < 2",
+     key_error},
+    {"SELECT n_nationkey, CAST(max(CAST(n_nationkey + 9007199254740992 AS DECIMAL(19,0))) OVER "
+     "(PARTITION BY n_regionkey) AS BIGINT) - 9007199254740992 AS m FROM nation WHERE n_nationkey "
+     "IN (0, 5)",
+     argument_error},
+    {"SELECT n_nationkey, avg(CAST(n_nationkey AS DOUBLE)) OVER (PARTITION BY n_regionkey) AS a "
+     "FROM nation",
+     argument_error},
+    {"SELECT n_nationkey, max(1000000000000.1 - 1000000000000.0) OVER (PARTITION BY n_regionkey) "
+     "AS m FROM nation",
+     argument_error},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 namespace {
 
 /**

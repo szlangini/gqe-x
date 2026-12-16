@@ -189,6 +189,9 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
       if (op == cudf::unary_operator::NOT) {
         return std::make_unique<not_expression>(deserialize_expression_shared(msg.input()));
       }
+      if (op == cudf::unary_operator::ABS) {
+        return std::make_unique<abs_expression>(deserialize_expression_shared(msg.input()));
+      }
       throw std::logic_error("Unsupported unary operator for deserialization: " +
                              std::to_string(msg.op()));
     }

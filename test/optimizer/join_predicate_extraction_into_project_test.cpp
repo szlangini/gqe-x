@@ -251,3 +251,40 @@ TEST_F(JoinPredicateExtractionIntoProjectTest, MaterializesUnsupportedOperandUnd
 
   EXPECT_EQ(optimizer_->get_rule_count(rule_t::join_predicate_extraction_into_project), 1u);
 }
+
+// Join predicates exclude `abs` (its AST operator does not check overflow), so a one-sided `abs`
+// operand is materialized in a project, where the expression evaluator checks it.
+TEST_F(JoinPredicateExtractionIntoProjectTest, MaterializesAbsOperand)
+{
+  std::vector<std::shared_ptr<gqe::logical::relation>> sq;
+  auto eq        = std::make_shared<gqe::equal_expression>(col(0), col(3));
+  auto abs_k     = std::make_shared<gqe::abs_expression>(col(0));
+  auto lt        = std::make_shared<gqe::less_expression>(abs_k, col(3));
+  auto condition = std::make_unique<gqe::logical_and_expression>(eq, lt);
+
+  auto join = std::make_shared<gqe::logical::join_relation>(make_left_read(),
+                                                            make_right_read(),
+                                                            sq,
+                                                            std::move(condition),
+                                                            gqe::join_type_type::inner,
+                                                            std::vector<cudf::size_type>{0, 1, 4});
+
+  auto expected_types = join->data_types();
+  auto optimized      = optimizer_->optimize(join);
+  ASSERT_EQ(optimized->type(), relation_t::join);
+  auto* out = static_cast<gqe::logical::join_relation*>(optimized.get());
+
+  auto* left = dynamic_cast<gqe::logical::project_relation*>(out->children_safe()[0].get());
+  ASSERT_NE(left, nullptr);
+  ASSERT_EQ(left->output_expressions_unsafe().size(), 4u);
+  EXPECT_EQ(left->output_expressions_unsafe()[3]->type(), expr_t::unary_op);
+
+  auto* and_expr = dynamic_cast<gqe::binary_op_expression const*>(out->condition());
+  ASSERT_NE(and_expr, nullptr);
+  auto* rewritten_lt = dynamic_cast<gqe::binary_op_expression const*>(and_expr->children()[1]);
+  ASSERT_NE(rewritten_lt, nullptr);
+  EXPECT_EQ(operand_col_idx(rewritten_lt->children()[0]), 3);
+  EXPECT_EQ(operand_col_idx(rewritten_lt->children()[1]), 4);
+  EXPECT_EQ(out->data_types(), expected_types);
+  EXPECT_EQ(optimizer_->get_rule_count(rule_t::join_predicate_extraction_into_project), 1u);
+}

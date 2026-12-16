@@ -105,7 +105,11 @@ namespace {
     }
     case expression_type::unary_op: {
       auto const* unary = dynamic_cast<unary_op_expression const*>(&predicate);
+      // `abs` is excluded: the AST `ABS` does not check overflow (an integer's smallest value has
+      // no absolute value), and the operand types are not known here. The expression evaluator
+      // checks it (`check_abs_range`).
       return unary != nullptr && children.size() == 1 &&
+             unary->unary_operator() != cudf::unary_operator::ABS &&
              has_supported_ast_operator(unary->unary_operator()) && children_are_supported();
     }
     case expression_type::is_null: return children.size() == 1 && children_are_supported();
@@ -171,6 +175,14 @@ class predicate_rewriter : public expression_visitor {
   {
     auto const children = expression->children();
     GQE_EXPECTS(children.size() == 1, "make_join_predicate: unary expression must have one child");
+    // The AST `ABS` does not check overflow (`abs` of an integer's smallest value wraps), so no
+    // join AST may contain it, whatever path builds the join (Codex F4'a r2). The expression
+    // evaluator runs a checked `abs` (`check_abs_range`); the optimizer moves one-sided `abs`
+    // operands into a project.
+    GQE_EXPECTS(expression->unary_operator() != cudf::unary_operator::ABS,
+                "make_join_predicate: abs is not supported in a join predicate (the cuDF AST ABS "
+                "does not check overflow)",
+                std::logic_error);
     auto const* child = rewrite(*children[0]);
     retain(std::make_unique<cudf::ast::operation>(
       cudf_to_ast_operator(expression->unary_operator()), *child));

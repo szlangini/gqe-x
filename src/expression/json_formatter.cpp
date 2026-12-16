@@ -214,6 +214,7 @@ void gqe::expression_json_formatter::visit(const unary_op_expression* expression
   const std::function<const std::string()> type_to_string{[&expression]() -> std::string {
     switch (const auto op = expression->unary_operator()) {
       case cudf::unary_operator::NOT: return "not_expression";
+      case cudf::unary_operator::ABS: return "abs_expression";
       default: return "unknown unary operator type: " + std::to_string(static_cast<int32_t>(op));
     }
   }};

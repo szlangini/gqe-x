@@ -97,8 +97,9 @@ impl Policy {
 }
 
 /// The policies that the planner enforces. The policy framework activates none; each fix that
-/// adds a shape activates its policy with the shape: F13 (`round` on the GPU) activates Round.
-const ACTIVE: &[Policy] = &[Policy::Round];
+/// adds a shape activates its policy with the shape: F13 (`round` on the GPU) activates Round,
+/// F4'a (partition-only AVG/MIN/MAX windows) WindowArgument and WindowKey.
+const ACTIVE: &[Policy] = &[Policy::Round, Policy::WindowArgument, Policy::WindowKey];
 
 #[cfg(test)]
 thread_local! {
