@@ -477,6 +477,26 @@ struct Value {
     class: Class,
     stored: bool,
     float_aggregate: bool,
+    /// The engine's integer type of an integer value ([`integer_type`]), 0 for other classes.
+    integer: u8,
+}
+
+/// INT64, the engine's type of integer `+`, `-`, SUM and COUNT (binary_op.cpp).
+const INT64: u8 = 64;
+
+/// An integer type as bits, with 0x80 for an unsigned type; 0 if `t` is not an integer type.
+fn integer_type(t: &DataType) -> u8 {
+    match t {
+        DataType::Int8 => 8,
+        DataType::Int16 => 16,
+        DataType::Int32 => 32,
+        DataType::Int64 => 64,
+        DataType::UInt8 => 0x80 | 8,
+        DataType::UInt16 => 0x80 | 16,
+        DataType::UInt32 => 0x80 | 32,
+        DataType::UInt64 => 0x80 | 64,
+        _ => 0,
+    }
 }
 
 impl Value {
@@ -485,16 +505,31 @@ impl Value {
             class,
             stored: class == Class::Decimal,
             float_aggregate: false,
+            integer: if class == Class::Integer { INT64 } else { 0 },
         }
     }
 
-    /// This value's class with the provenance of both.
+    /// An integer value of the engine's integer type `integer`.
+    fn integer(integer: u8) -> Value {
+        Value {
+            integer,
+            ..Value::of(Class::Integer)
+        }
+    }
+
+    /// This value's class and type with the provenance of both.
     fn with(self, other: Value) -> Value {
         Value {
-            class: self.class,
             stored: self.stored || other.stored,
             float_aggregate: self.float_aggregate || other.float_aggregate,
+            ..self
         }
+    }
+
+    /// The same class, and for integers the same engine type (a CASE or coalesce of INT32 and
+    /// INT64 alternatives fails in the engine, Codex framework r4).
+    fn same_kind(self, other: Value) -> bool {
+        self.class == other.class && self.integer == other.integer
     }
 
     /// A key: an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL or a DOUBLE
@@ -562,7 +597,9 @@ fn source_value(field: &Field) -> Result<Value, String> {
         _ => None,
     };
     let class = match (source.as_str(), rule.as_str(), gqe.as_str()) {
-        (s, "none", g) if integer.as_ref() == Some(t) && g == s => Class::Integer,
+        (s, "none", g) if integer.as_ref() == Some(t) && g == s => {
+            return Ok(Value::integer(integer_type(t)));
+        }
         ("DOUBLE", "none", "DOUBLE") if float64 => Class::Double,
         ("DATE", "none", "DATE") if *t == DataType::Date32 => Class::Date,
         ("TIMESTAMP", "L2", "BIGINT") if *t == DataType::Timestamp(TimeUnit::Microsecond, None) => {
@@ -604,12 +641,17 @@ fn integer_literal(value: &Expr) -> Option<i64> {
     }
 }
 
-/// NULL, or the analyzer's typed NULL (`CAST(NULL AS t)`).
-fn is_null(value: &Expr) -> bool {
+/// The type of a NULL: `Some(None)` for an untyped NULL, `Some(Some(t))` for a NULL of type `t`
+/// (a typed NULL literal or `CAST(NULL AS t)`), `None` if `value` is not a NULL.
+fn null_type(value: &Expr) -> Option<Option<DataType>> {
     match value {
-        Expr::Literal(v, _) => v.is_null(),
-        Expr::Cast(cast) => matches!(cast.expr.as_ref(), Expr::Literal(v, _) if v.is_null()),
-        _ => false,
+        Expr::Literal(ScalarValue::Null, _) => Some(None),
+        Expr::Literal(v, _) if v.is_null() => Some(Some(v.data_type())),
+        Expr::Cast(cast) => match cast.expr.as_ref() {
+            Expr::Literal(v, _) if v.is_null() => Some(Some(cast.data_type.clone())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -769,6 +811,8 @@ struct Tracer {
     exhausted: bool,
     intervals: WrittenIntervals,
     columns: HashMap<(ColumnKey, Phase), Result<Value, String>>,
+    /// The key checks of aggregate and DISTINCT nodes.
+    nodes: HashMap<(*const LogicalPlan, Phase), Result<(), String>>,
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -776,12 +820,16 @@ enum Definition<'a> {
     Source(&'a Field),
     /// An expression over a plan.
     Expr(&'a Expr, &'a LogicalPlan),
-    /// An aggregate value over a plan, with the GROUP BY keys it depends on.
-    Aggregate(&'a Expr, &'a LogicalPlan, &'a [Expr]),
-    /// Each of these input columns (one, or one per UNION input).
-    Columns(Vec<(&'a LogicalPlan, usize)>),
-    /// An input column of a DISTINCT, all of whose input columns must be keys.
-    Distinct(&'a LogicalPlan, usize),
+    /// An output (a key or a value) of an aggregate node over a plan, whose GROUP BY keys
+    /// (checked once per node and phase) decide it.
+    Aggregate(&'a Expr, &'a LogicalPlan, &'a LogicalPlan, &'a [Expr]),
+    /// An input column.
+    Column(&'a LogicalPlan, usize),
+    /// The column of every UNION input.
+    Union(&'a [std::sync::Arc<LogicalPlan>], usize),
+    /// An input column of a DISTINCT node, all of whose input columns (checked once per node and
+    /// phase) must be keys.
+    Distinct(&'a LogicalPlan, &'a LogicalPlan, usize),
 }
 
 impl Tracer {
@@ -818,42 +866,36 @@ impl Tracer {
             | LogicalPlan::Sort(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Repartition(_)
-            | LogicalPlan::SubqueryAlias(_) => Definition::Columns(vec![(plan.inputs()[0], index)]),
-            LogicalPlan::Distinct(Distinct::All(input)) => Definition::Distinct(input, index),
+            | LogicalPlan::SubqueryAlias(_) => Definition::Column(plan.inputs()[0], index),
+            LogicalPlan::Distinct(Distinct::All(input)) => Definition::Distinct(plan, input, index),
             LogicalPlan::Join(j) => {
                 let left = j.left.schema().fields().len();
                 let right = j.right.schema().fields().len();
                 if matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti) {
-                    Definition::Columns(vec![(&j.right, index)])
+                    Definition::Column(&j.right, index)
                 } else if index < left {
-                    Definition::Columns(vec![(&j.left, index)])
+                    Definition::Column(&j.left, index)
                 } else if j.schema.fields().len() == left + right {
-                    Definition::Columns(vec![(&j.right, index - left)])
+                    Definition::Column(&j.right, index - left)
                 } else {
                     return Err(why!("the output of a {} join", j.join_type));
                 }
             }
             LogicalPlan::Aggregate(a) => {
-                if a.group_expr
-                    .iter()
-                    .any(|g| matches!(g, Expr::GroupingSet(_)))
-                {
-                    return Err("a grouping-set output".into());
-                }
                 let groups = a.group_expr.len();
-                if index < groups {
-                    Definition::Expr(&a.group_expr[index], &a.input)
-                } else {
-                    match a.aggr_expr.get(index - groups) {
-                        Some(e) => Definition::Aggregate(e, &a.input, &a.group_expr),
+                let e = match index < groups {
+                    true => &a.group_expr[index],
+                    false => match a.aggr_expr.get(index - groups) {
+                        Some(e) => e,
                         None => return Err("an untraceable aggregate output".into()),
-                    }
-                }
+                    },
+                };
+                Definition::Aggregate(e, &a.input, plan, &a.group_expr)
             }
             LogicalPlan::Window(w) => {
                 let inputs = w.input.schema().fields().len();
                 if index < inputs {
-                    Definition::Columns(vec![(&w.input, index)])
+                    Definition::Column(&w.input, index)
                 } else {
                     match w.window_expr.get(index - inputs) {
                         Some(e) => Definition::Expr(e, &w.input),
@@ -861,9 +903,7 @@ impl Tracer {
                     }
                 }
             }
-            LogicalPlan::Union(u) => {
-                Definition::Columns(u.inputs.iter().map(|i| (i.as_ref(), index)).collect())
-            }
+            LogicalPlan::Union(u) => Definition::Union(&u.inputs, index),
             other => return Err(why!("the output of a {} node", node_name(other))),
         })
     }
@@ -885,21 +925,31 @@ impl Tracer {
             Err(why) => Err(why),
             Ok(Definition::Source(field)) => source_value(field),
             Ok(Definition::Expr(e, input)) => self.value(e, input, phase, depth + 1),
-            // The GROUP BY keys decide the value (Codex framework r3).
-            Ok(Definition::Aggregate(e, input, groups)) => groups
-                .iter()
-                .try_for_each(|key| self.key(key, input, phase, depth + 1))
-                .and_then(|()| self.value(e, input, phase, depth + 1)),
-            Ok(Definition::Columns(columns)) => self.union(columns, phase, depth),
-            Ok(Definition::Distinct(input, index)) => {
-                let width = input.schema().fields().len();
-                (0..width)
-                    .try_for_each(|i| match self.column(input, i, phase, depth + 1)? {
-                        v if v.is_key() => Ok(()),
-                        _ => Err("a DISTINCT over a column that is not a key".to_string()),
+            // The GROUP BY keys decide the value (Codex framework r3), checked once per node.
+            Ok(Definition::Aggregate(e, input, node, groups)) => self
+                .node_keys(node, phase, depth, |tracer| {
+                    groups.iter().try_for_each(|key| {
+                        tracer.visit(depth + 1)?;
+                        if matches!(key, Expr::GroupingSet(_)) {
+                            return Err("a grouping-set output".to_string());
+                        }
+                        tracer.key(key, input, phase, depth + 1)
                     })
-                    .and_then(|()| self.column(input, index, phase, depth + 1))
-            }
+                })
+                .and_then(|()| self.value(e, input, phase, depth + 1)),
+            Ok(Definition::Column(input, index)) => self.column(input, index, phase, depth + 1),
+            Ok(Definition::Union(inputs, index)) => self.union(inputs, index, phase, depth),
+            Ok(Definition::Distinct(node, input, index)) => self
+                .node_keys(node, phase, depth, |tracer| {
+                    let width = input.schema().fields().len();
+                    (0..width).try_for_each(|i| {
+                        match tracer.column(input, i, phase, depth + 1)? {
+                            v if v.is_key() => Ok(()),
+                            _ => Err("a DISTINCT over a column that is not a key".to_string()),
+                        }
+                    })
+                })
+                .and_then(|()| self.column(input, index, phase, depth + 1)),
         };
         // An exhausted budget fails the whole query; nothing more is traced.
         if !self.exhausted {
@@ -908,19 +958,40 @@ impl Tracer {
         result
     }
 
-    /// Every input column in the grammar, of one class (a constant UNION branch is not).
+    /// The check of a node's keys (`check`), once per node and phase.
+    fn node_keys(
+        &mut self,
+        node: &LogicalPlan,
+        phase: Phase,
+        depth: usize,
+        check: impl FnOnce(&mut Tracer) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit(depth)?;
+        let key = (node as *const LogicalPlan, phase);
+        if let Some(result) = self.nodes.get(&key) {
+            return result.clone();
+        }
+        let result = check(self);
+        if !self.exhausted {
+            self.nodes.insert(key, result.clone());
+        }
+        result
+    }
+
+    /// Every input column in the grammar, of one kind (a constant UNION branch is not).
     fn union(
         &mut self,
-        columns: Vec<(&LogicalPlan, usize)>,
+        inputs: &[std::sync::Arc<LogicalPlan>],
+        index: usize,
         phase: Phase,
         depth: usize,
     ) -> Result<Value, String> {
         let mut value: Option<Value> = None;
-        for (input, i) in columns {
-            let v = self.column(input, i, phase, depth + 1)?;
+        for input in inputs {
+            let v = self.column(input, index, phase, depth + 1)?;
             value = match value {
                 None => Some(v),
-                Some(w) if v.class == w.class => Some(v.with(w)),
+                Some(w) if v.same_kind(w) => Some(v.with(w)),
                 Some(_) => return Err("UNION inputs of different kinds".into()),
             };
         }
@@ -973,7 +1044,7 @@ impl Tracer {
                     Operator::Plus | Operator::Minus
                         if l.class == Integer && r.class == Integer =>
                     {
-                        Ok(Value::of(Integer).with(l).with(r))
+                        Ok(Value::integer(INT64).with(l).with(r))
                     }
                     Operator::Divide if l.class == Double && r.class == Double => {
                         Ok(Value::of(Double).with(l).with(r))
@@ -1048,23 +1119,24 @@ impl Tracer {
     ) -> Result<Value, String> {
         use Class::*;
         let result = match (name, args) {
-            ("count", []) => Value::of(Integer),
+            ("count", []) => Value::integer(INT64),
             ("count", [Expr::Literal(v, _)]) if !v.is_null() => {
                 self.visit(depth + 1)?;
-                Value::of(Integer)
+                Value::integer(INT64)
             }
             // COUNT keeps its argument's provenance (Codex framework r3).
             ("count", [argument]) => {
                 let v = self.value(argument, plan, phase, depth + 1)?;
                 Value {
-                    class: Integer,
                     stored: v.stored,
                     float_aggregate: v.float_aggregate,
+                    ..Value::integer(INT64)
                 }
             }
             // A sum of DOUBLE values depends on the order of the rows.
             ("sum", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
-                v if matches!(v.class, Integer | Decimal) && !v.float_aggregate => v,
+                v if v.class == Integer && !v.float_aggregate => Value::integer(INT64).with(v),
+                v if v.class == Decimal && !v.float_aggregate => v,
                 _ => {
                     return Err(why!(
                         "{}, a sum of a value that is not an integer or a stored DECIMAL",
@@ -1107,30 +1179,58 @@ impl Tracer {
         depth: usize,
     ) -> Result<Value, String> {
         let mut value: Option<Value> = None;
-        let mut literal = false;
+        // The engine types of the integer literals.
+        let mut literals: Vec<u8> = vec![];
         for alternative in alternatives {
             self.visit(depth + 1)?;
-            if is_null(alternative) {
-                continue;
-            }
-            if integer_literal(alternative).is_some() {
-                literal = true;
-                continue;
-            }
-            let v = self.value(alternative, plan, phase, depth + 1)?;
+            let v = match null_type(alternative) {
+                Some(None) => continue,
+                // The analyzer's typed NULLs follow the other alternatives.
+                Some(Some(_)) if phase == Phase::Coerced => continue,
+                // A NULL cast written in the SQL is a written cast: its type is the
+                // alternative's class (Codex framework r4: COALESCE(d, NULL::DOUBLE) is a DOUBLE).
+                Some(Some(t)) => match t {
+                    DataType::Float64 => Value::of(Class::Double),
+                    DataType::Date32 => Value::of(Class::Date),
+                    DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
+                        Value::of(Class::Varchar)
+                    }
+                    t if integer_type(&t) != 0 => Value::integer(integer_type(&t)),
+                    t => {
+                        return Err(why!(
+                            "{}, with a NULL of type {t} written in the SQL",
+                            render(e)
+                        ));
+                    }
+                },
+                None => match alternative {
+                    Expr::Literal(literal, _) if integer_literal(alternative).is_some() => {
+                        literals.push(integer_type(&literal.data_type()));
+                        continue;
+                    }
+                    _ => self.value(alternative, plan, phase, depth + 1)?,
+                },
+            };
             value = match value {
                 None => Some(v),
-                Some(w) if w.class == v.class => Some(v.with(w)),
-                Some(_) => return Err(why!("{}, alternatives of different kinds", render(e))),
+                Some(w) if w.same_kind(v) => Some(v.with(w)),
+                Some(_) => {
+                    return Err(why!(
+                        "{}, alternatives of different kinds or integer types",
+                        render(e)
+                    ));
+                }
             };
         }
-        let value = match (value, literal, predicate) {
-            (Some(v), false, _) => v,
-            (Some(v), true, _) if v.class == Class::Integer => v,
-            (None, true, Some(_)) => Value::of(Class::Integer),
+        let same = |integer: u8| literals.iter().all(|l| *l == integer);
+        let value = match (value, literals.first(), predicate) {
+            (Some(v), None, _) => v,
+            (Some(v), Some(_), _) if v.class == Class::Integer && same(v.integer) => v,
+            (None, Some(l), Some(_)) if same(*l) => Value::integer(*l),
             _ => {
                 return Err(why!(
-                    "{}, without a value of the query or with a literal of another kind",
+                    "{}, without a value of the query or with a literal of another kind or \
+                     integer type",
                     render(e)
                 ));
             }
@@ -1316,7 +1416,11 @@ fn manifest_relations(plan: &LogicalPlan, tracer: &mut Tracer) -> Result<(), Str
                 *scans += 1;
                 for field in scan.source.schema().fields() {
                     tracer.visit(depth + 1)?;
-                    if !field.metadata().contains_key(SOURCE_TYPE_KEY) {
+                    let metadata = field.metadata();
+                    let complete = [SOURCE_TYPE_KEY, LOAD_RULE_KEY, GQE_TYPE_KEY]
+                        .iter()
+                        .all(|key| metadata.get(*key).is_some_and(|v| !v.is_empty()));
+                    if !complete {
                         return Err(why!(
                             "the column {} of {} without a source type in the load manifest",
                             show(field.name()),

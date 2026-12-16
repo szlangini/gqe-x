@@ -241,17 +241,25 @@ impl L2Types {
                     );
                 }
                 let quoted = format!("\"{}\"", source_name.replace('"', "\"\""));
-                // Every column carries its source type: the policies of new shapes read only it
-                // (GQE stores DOUBLE and rule-L1 DECIMAL columns as FLOAT64, which the server
-                // advertises as DECIMAL(15, 2); Codex framework r2).
-                types.sources.entry(name.to_string()).or_default().insert(
-                    column_name.to_string(),
-                    (
-                        source.clone(),
-                        rule.unwrap_or("none").to_string(),
-                        text("gqe_type").unwrap_or("").to_ascii_uppercase(),
-                    ),
-                );
+                // Every column whose manifest entry is complete and consistent carries its source:
+                // the policies of new shapes read only it (GQE stores DOUBLE and rule-L1 DECIMAL
+                // columns as FLOAT64, which the server advertises as DECIMAL(15, 2); Codex
+                // framework r2). A column without a GQE type, or an L1 column not exported as
+                // the DOUBLE cast of its own source column, carries none (Codex framework r4).
+                let gqe_type = text("gqe_type").unwrap_or("").to_ascii_uppercase();
+                let consistent = match rule {
+                    Some("L1") => {
+                        gqe_type == "DOUBLE"
+                            && export == Some(format!("CAST({quoted} AS DOUBLE)").as_str())
+                    }
+                    _ => true,
+                };
+                if !gqe_type.is_empty() && consistent {
+                    types.sources.entry(name.to_string()).or_default().insert(
+                        column_name.to_string(),
+                        (source.clone(), rule.unwrap_or("none").to_string(), gqe_type),
+                    );
+                }
                 let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
                 match (rule, timestamp) {
                     (Some("L2"), Some(data_type)) => {
@@ -513,8 +521,8 @@ mod tests {
         use crate::guard::{GQE_TYPE_KEY, LOAD_RULE_KEY, SOURCE_TYPE_KEY};
         let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [
             {"gqe_name": "sales", "columns": [
-                {"name": "price", "duckdb_type": "DECIMAL(18,2)", "gqe_type": "DOUBLE", "rule": "L1"},
-                {"name": "big", "duckdb_type": "HUGEINT", "gqe_type": "DOUBLE", "rule": "L1"},
+                {"name": "price", "duckdb_type": "DECIMAL(18,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"price\" AS DOUBLE)", "rule": "L1"},
+                {"name": "big", "duckdb_type": "HUGEINT", "gqe_type": "DOUBLE", "export_expr": "CAST(\"big\" AS DOUBLE)", "rule": "L1"},
                 {"name": "x", "duckdb_type": "DOUBLE", "gqe_type": "DOUBLE", "rule": null},
                 {"name": "n", "duckdb_type": "BIGINT", "gqe_type": "BIGINT", "rule": null}]}]}"#;
         let types = L2Types::from_manifest(manifest).unwrap();
@@ -539,6 +547,23 @@ mod tests {
         // A table that the manifest does not list is unchanged.
         let other = schema(&[("time", DataType::Int64)]);
         assert_eq!(types.planning_schema("other", &other).unwrap().as_ref(), &other);
+        // Codex framework r4: an entry without a GQE type, or an L1 column exported from another
+        // column, or not exported, carries no source.
+        let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [
+            {"gqe_name": "sales", "columns": [
+                {"name": "a", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"b\" AS DOUBLE)", "rule": "L1"},
+                {"name": "b", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "rule": "L1"},
+                {"name": "n", "duckdb_type": "BIGINT", "rule": null}]}]}"#;
+        let types = L2Types::from_manifest(manifest).unwrap();
+        let server = schema(&[
+            ("a", DataType::Decimal128(15, 2)),
+            ("b", DataType::Decimal128(15, 2)),
+            ("n", DataType::Int64),
+        ]);
+        let planned = types.planning_schema("sales", &server).unwrap();
+        for i in 0..3 {
+            assert!(planned.field(i).metadata().is_empty(), "{i}");
+        }
     }
 
     #[test]
