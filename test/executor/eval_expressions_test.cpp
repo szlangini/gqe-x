@@ -2164,10 +2164,13 @@ class scoped_evidence_sink {
 
 /**
  * A reference-free literal over a zero-column input with five logical rows is filled
- * (`make_column_from_scalar`). For a NULL literal the fill launches no kernel, only the memset of
- * the null mask, so the `expr_fill` mark ties the NULL flag and the row count to the expression
- * range (SNB bi-8a/8b r32/r59.project: the NULL columns of the FULL join expansion). Run with
- * GQE_EVIDENCE unset (no marks) and set (ctest eval_expressions_evidence).
+ * (`make_column_from_scalar`). The `expr_fill` mark ties the literal's NULL flag, its type class
+ * and the row count to the expression range. Only a NULL fixed-width fill launches no kernel (the
+ * null mask is set with a memset); a NULL STRING fill still fills its offsets with a kernel (SNB
+ * bi-8a/8b r32/r59.project: the NULL columns of the FULL join expansion; Codex evidence-marks r1).
+ * The complete event sequence is checked: each fill mark follows its fill dispatch exactly once and
+ * precedes the dispatch count and the close of its own expression range. Run with GQE_EVIDENCE
+ * unset (no events) and set (ctest eval_expressions_evidence).
  */
 TEST(EvalExpressionsEvidenceTest, LiteralFillMarksNullFlagAndRowCount)
 {
@@ -2179,7 +2182,9 @@ TEST(EvalExpressionsEvidenceTest, LiteralFillMarksNullFlagAndRowCount)
 
   gqe::literal_expression<int64_t> const null_literal(0, true);
   gqe::literal_expression<int64_t> const valid_literal(7);
-  std::vector<gqe::expression const*> const expressions{&null_literal, &valid_literal};
+  gqe::literal_expression<std::string> const null_string(std::string{}, true);
+  std::vector<gqe::expression const*> const expressions{
+    &null_literal, &valid_literal, &null_string};
 
   scoped_evidence_sink const sink;
   gqe::evaluated_expressions evaluated;
@@ -2187,45 +2192,35 @@ TEST(EvalExpressionsEvidenceTest, LiteralFillMarksNullFlagAndRowCount)
     gqe::utility::evidence_task_call const call{"r32.project#0", "next", "gqe::qep::project_task"};
     evaluated = gqe::evaluate_expressions(params, input, expressions);
   }
-  ASSERT_EQ(evaluated.evaluated_result.size(), 2u);
+  ASSERT_EQ(evaluated.evaluated_result.size(), 3u);
   column_wrapper<int64_t> const expected_null({0, 0, 0, 0, 0}, {0, 0, 0, 0, 0});
   column_wrapper<int64_t> const expected_valid{7, 7, 7, 7, 7};
+  cudf::test::strings_column_wrapper const expected_null_string({"", "", "", "", ""},
+                                                                {0, 0, 0, 0, 0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_null, evaluated.evaluated_result[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_valid, evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_null_string, evaluated.evaluated_result[2]);
 
-  using gqe::utility::detail::evidence_event;
-  auto const position = [](std::string const& message) {
-    auto const& events = recorded_evidence();
-    for (std::size_t i = 0; i < events.size(); ++i) {
-      if (events[i].first == evidence_event::mark && events[i].second == message) { return i; }
-    }
-    return events.size();
-  };
   if (!gqe::utility::evidence_enabled()) {
     EXPECT_TRUE(recorded_evidence().empty());
     return;
   }
-  auto const& events = recorded_evidence();
-  for (std::uint64_t ordinal : {0u, 1u}) {
-    auto const range =
-      std::string{"gqe_expr:r32.project#0:"} + std::to_string(ordinal) + ":literal:compute";
-    auto const opened =
-      std::find(events.begin(), events.end(), std::pair{evidence_event::range_open, range});
-    ASSERT_NE(opened, events.end()) << range;
-    auto const dispatch =
-      position("gqe_evidence:expr_dispatch:r32.project#0:" + std::to_string(ordinal) + ":0:fill");
-    auto const fill = position("gqe_evidence:expr_fill:r32.project#0:" + std::to_string(ordinal) +
-                               (ordinal == 0 ? ":null:5" : ":valid:5"));
-    ASSERT_LT(dispatch, events.size()) << ordinal;
-    ASSERT_LT(fill, events.size()) << ordinal;
-    auto const open_at = static_cast<std::size_t>(opened - events.begin());
-    // Inside the expression range: after its opening and its fill dispatch, before it closes.
-    EXPECT_LT(open_at, dispatch);
-    EXPECT_EQ(fill, dispatch + 1);
-    auto const closed = std::find_if(
-      events.begin() + static_cast<std::ptrdiff_t>(fill), events.end(), [](auto const& e) {
-        return e.first == evidence_event::range_close;
-      });
-    EXPECT_NE(closed, events.end());
+  using gqe::utility::detail::evidence_event;
+  evidence_events expected{
+    {evidence_event::range_open, "gqe_task:r32.project#0:next:gqe::qep::project_task"},
+    {evidence_event::mark, "gqe_evidence:expr_inventory:r32.project#0:3"},
+  };
+  for (auto const& [ordinal, fill] : std::vector<std::pair<std::string, std::string>>{
+         {"0", "null:fixed"}, {"1", "valid:fixed"}, {"2", "null:string"}}) {
+    std::string const site = "r32.project#0:" + ordinal;
+    expected.emplace_back(evidence_event::range_open, "gqe_expr:" + site + ":literal:compute");
+    expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_plan:" + site + ":1:fill:cast?");
+    expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatch:" + site + ":0:fill");
+    expected.emplace_back(evidence_event::mark,
+                          "gqe_evidence:expr_fill:" + site + ":" + fill + ":5");
+    expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatches:" + site + ":1");
+    expected.emplace_back(evidence_event::range_close, "");
   }
+  expected.emplace_back(evidence_event::range_close, "");
+  EXPECT_EQ(recorded_evidence(), expected);
 }
