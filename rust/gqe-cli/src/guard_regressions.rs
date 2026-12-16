@@ -14,7 +14,8 @@
 //! fixtures, r1 to r6).
 //!
 //! Each case runs with every policy active. A case that plans must also plan exactly as with no
-//! policy active: a guard that the optimizer removes, folds or prunes leaves no trace (P1).
+//! policy active, compared as canonical Substrait (P1). With no policy active, every case that
+//! plans (the controls) must plan, and no case fails with a policy's reason.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,6 +70,11 @@ fn context() -> SessionContext {
         converted("huge", "HUGEINT"),
         converted("d7", "DECIMAL(7,2)"),
         converted("e7", "DECIMAL(7,2)"),
+        // Codex framework r1 #7, #9: a genuine DOUBLE source (TSBS usage_user) and DECIMAL
+        // precisions 15 and 16 (STORED_DECIMAL_DIGITS is 15).
+        converted("dbl", "DOUBLE"),
+        converted("d15", "DECIMAL(15,2)"),
+        converted("d16", "DECIMAL(16,2)"),
         Field::new("day", DataType::Utf8, true),
     ]));
     ctx.register_table(
@@ -79,7 +85,9 @@ fn context() -> SessionContext {
     ctx
 }
 
-/// The plan GQE would receive with `policies` active (it must serialize to Substrait).
+/// The Substrait plan GQE would receive with `policies` active, canonical: every function
+/// reference is replaced by its function name (the producer numbers functions in an order that
+/// varies between runs), and the extension declarations are dropped.
 fn plan(
     ctx: &SessionContext,
     sql: &str,
@@ -89,10 +97,37 @@ fn plan(
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let plan = crate::validate::gqe_plan(crate::validate::plan_sql(ctx, sql).await?)?;
-            to_substrait_plan(&plan, &ctx.state())?;
-            Ok(format!("{}", plan.display_indent_schema()))
+            let proto = to_substrait_plan(&plan, &ctx.state())?;
+            Ok(canonical(&proto))
         })
     })
+}
+
+/// `proto`'s relations with function names instead of function references.
+fn canonical(proto: &datafusion_substrait::substrait::proto::Plan) -> String {
+    use datafusion_substrait::substrait::proto::extensions::simple_extension_declaration::MappingType;
+    let names: HashMap<u32, &str> = proto
+        .extensions
+        .iter()
+        .filter_map(|e| match &e.mapping_type {
+            Some(MappingType::ExtensionFunction(f)) => Some((f.function_anchor, f.name.as_str())),
+            _ => None,
+        })
+        .collect();
+    let text = format!("{:?}", proto.relations);
+    const KEY: &str = "function_reference: ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(KEY) {
+        out.push_str(&rest[..at + KEY.len()]);
+        rest = &rest[at + KEY.len()..];
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let anchor: u32 = rest[..digits].parse().unwrap_or(u32::MAX);
+        out.push_str(names.get(&anchor).copied().unwrap_or("?"));
+        rest = &rest[digits..];
+    }
+    out.push_str(rest);
+    out
 }
 
 enum Expect {
@@ -171,11 +206,13 @@ const CASES: &[(&str, &str, Expect)] = &[
          a.n_nationkey LIMIT 3",
         Plans,
     ),
-    // A FULL join whose truncating operand the optimizer reduced to a column (`/ 1`).
+    // A FULL join whose integer division the optimizer reduced to a column (`/ 1`): the written
+    // query divides integers, so the FULL join policy is off for the query and the surviving FULL
+    // join fails, as on the base (Codex framework r1 #1: an optimized bare column proves nothing).
     (
-        "guard",
+        "framework r1 #1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 1 = b.n_nationkey",
-        Plans,
+        Fails(FULL),
     ),
     (
         "guard",
@@ -198,6 +235,59 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r3",
         "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id + 1 > b.rk",
+        Plans,
+    ),
+    // Codex framework r1 #1: folded integer division picks the CASE branch.
+    (
+        "framework r1 #1",
+        "SELECT a.n_nationkey,b.n_nationkey FROM nation a FULL JOIN nation b ON CASE WHEN 1/2>0 \
+         THEN a.n_nationkey ELSE a.n_regionkey END=b.n_nationkey",
+        Fails(FULL),
+    ),
+    (
+        "framework r1 #1",
+        "SELECT a.h, b.n_nationkey FROM (SELECT n_nationkey + (1/2) AS h FROM nation) a FULL JOIN \
+         nation b ON a.h = b.n_nationkey",
+        Fails(FULL),
+    ),
+    // Codex framework r1 #2: the guarded key folds to a literal key.
+    (
+        "framework r1 #2",
+        "SELECT n_nationkey FROM nation ORDER BY CASE WHEN 1/2>0 THEN n_nationkey ELSE 0 END, \
+         n_nationkey DESC LIMIT 1",
+        Fails(SORT),
+    ),
+    // Codex framework r1 #3: a folded inner round inside another candidate.
+    (
+        "framework r1 #3",
+        "SELECT n_nationkey FROM nation ORDER BY n_nationkey/2+round(1,0), n_nationkey DESC LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r1 #3",
+        "SELECT round(CAST(n_nationkey/2 AS DOUBLE)+round(1,0),0) FROM nation",
+        Fails("GQE supports round only"),
+    ),
+    // Codex framework r1 #5 (P1): the FULL join becomes INNER; the base infers n = 7 on both
+    // sides.
+    (
+        "framework r1 #5 P1",
+        "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey/1=b.n_nationkey \
+         WHERE a.n_nationkey=7 AND b.n_nationkey IS NOT NULL",
+        Plans,
+    ),
+    // Prod-DS query_56 with server types: a computed sort key of DECIMAL arithmetic.
+    (
+        "framework q56",
+        "SELECT c_custkey FROM customer ORDER BY c_acctbal - 1, c_custkey",
+        Fails(SORT),
+    ),
+    // SNB bi-2: a CASE predicate over constant DATE + INTERVAL arithmetic below a sort key.
+    (
+        "framework bi-2",
+        "SELECT n_nationkey, count(CASE WHEN DATE '2010-06-08' + INTERVAL '100 days' > DATE \
+         '2010-01-01' THEN n_nationkey ELSE NULL END) AS c FROM nation GROUP BY n_nationkey ORDER \
+         BY abs(c - 1) DESC, n_nationkey",
         Plans,
     ),
     // ---------------------------------------------------------------- F13 (round)
@@ -298,6 +388,41 @@ const CASES: &[(&str, &str, Expect)] = &[
          2) FROM customer GROUP BY c_nationkey",
         Plans,
     ),
+    // Codex framework r1 #4: the places of every round call, also of a constant argument.
+    (
+        "framework r1 #4",
+        "SELECT round(1.5::DOUBLE,p_size) FROM part",
+        Fails("literal integer places"),
+    ),
+    // Codex framework r1 #7: a genuine DOUBLE source behind the advertised DECIMAL(15, 2).
+    (
+        "framework r1 #7",
+        "SELECT round(CAST(dbl AS DOUBLE),2) FROM l1",
+        Plans,
+    ),
+    (
+        "framework r1 #7",
+        "SELECT MAX(CAST(dbl AS DOUBLE)) OVER (PARTITION BY g) FROM l1",
+        Plans,
+    ),
+    // DECIMAL precisions 15 (held exactly by FLOAT64) and 16.
+    (
+        "framework r1",
+        "SELECT round(CAST(SUM(d15) AS DOUBLE),0) FROM l1",
+        Plans,
+    ),
+    (
+        "framework r1",
+        "SELECT round(CAST(SUM(d16) AS DOUBLE),0) FROM l1",
+        Fails(ROUND_DOMAIN),
+    ),
+    // Every round candidate of the query decides: a constant round turns the policy off, so the
+    // surviving round fails as on the base.
+    (
+        "framework",
+        "SELECT round(x, 2), round(1.5::DOUBLE, 0) FROM t",
+        Fails(ROUND_DOMAIN),
+    ),
     // ---------------------------------------------------------------- F4'a (windows)
     (
         "F4'a r2 #6",
@@ -369,6 +494,13 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F4'a r6 #2",
         "SELECT MAX(a-b) OVER (PARTITION BY k) FROM (SELECT n_regionkey AS k, 1000000000000.1 AS \
          a, 1000000000000.0 AS b FROM nation) q",
+        Fails(WINDOW_ARG),
+    ),
+    // Codex framework r1 #8: a constant branch of a UNION ALL, the other branch pruned.
+    (
+        "framework r1 #8",
+        "SELECT MAX(a-b) OVER (PARTITION BY k) FROM (SELECT x AS a,x AS b,rk AS k FROM t WHERE \
+         FALSE UNION ALL SELECT 1000000000000.1,1000000000000.0,id FROM t) q",
         Fails(WINDOW_ARG),
     ),
     // P1 (Codex F4'a r6 #3): pruned windows.
@@ -449,21 +581,23 @@ fn codex_counterexamples_and_p1_cases() {
     );
 }
 
-/// With no policy active (the framework alone), no guard is placed in any case.
+/// With no policy active (the framework alone): every control (a case that plans with every
+/// policy) plans, and no case fails with the reason of a policy (Codex framework r1 #9).
 #[test]
-fn inactive_policies_place_no_guard() {
+fn controls_plan_without_policies() {
     let ctx = context();
-    for (_, sql, _) in CASES {
-        with_policies(&[], || {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            runtime.block_on(async {
-                if let Ok(df) = crate::validate::plan_sql(&ctx, sql).await {
-                    let plan = df.into_optimized_plan().unwrap();
-                    assert!(!crate::guard::has_guards(&plan), "{sql}");
-                }
-            })
-        });
+    let reasons = [SORT, FULL, ROUND_TYPE, ROUND_DOMAIN, WINDOW_KEY, WINDOW_ARG];
+    let mut failures = vec![];
+    for (origin, sql, expect) in CASES {
+        match (expect, plan(&ctx, sql, &[])) {
+            (Plans, Err(e)) => failures.push(format!("{origin}: {sql}\nfails: {e}")),
+            (_, Err(e)) if reasons.iter().any(|r| e.to_string().contains(r)) => failures.push(
+                format!("{origin}: {sql}\nfails with a policy's reason: {e}"),
+            ),
+            _ => {}
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 /// P2 (Codex F9 r4 #3, F13 r2, F4'a r5): every level doubles the references to the column below.
@@ -509,6 +643,30 @@ fn tracing_is_memoized_and_bounded() {
             .unwrap_err()
             .to_string();
             assert!(error.contains("too large to trace"), "{error}");
+            assert!(
+                error.len() < 2048,
+                "an unbounded diagnostic of {} bytes",
+                error.len()
+            );
+            // Codex framework r1 #6: NULL branches are charged too, and the diagnostic is bounded.
+            let branches = " WHEN false THEN NULL".repeat(99_980);
+            let error = plan(
+                &ctx,
+                &format!("SELECT round(CASE{branches} ELSE x END, 2) FROM t"),
+                &Policy::ALL,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("too large to trace"),
+                "{}",
+                &error[..error.len().min(400)]
+            );
+            assert!(
+                error.len() < 2048,
+                "an unbounded diagnostic of {} bytes",
+                error.len()
+            );
         })
         .unwrap()
         .join()
