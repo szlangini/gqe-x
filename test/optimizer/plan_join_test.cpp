@@ -1436,6 +1436,72 @@ TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseInexactBigintCasts)
 }
 
 /**
+ * Codex F8a r9: the join AST lowers every integer cast as CAST_TO_INT64, so a UINT64 value of 2^63
+ * or more turns negative and comparisons across 2^63 reverse. Over UINT64 columns with the values
+ * 0, 2^63 - 1, 2^63 and 2^64 - 1, `CAST(a.u AS UBIGINT) > CAST(b.u AS UBIGINT)` holds for six pairs
+ * in DuckDB 1.5.6; the signed model keeps only (2^63 - 1, 0) and (2^64 - 1, 2^63) of them and adds
+ * four others. A split join with a cast to UINT64 in either part is refused; the same residual
+ * without the non-AST conjunct is not split and keeps its cast as on the base.
+ */
+TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseUint64Casts)
+{
+  for (auto const& [name, rows] :
+       {std::pair<std::string, int64_t>{"small_unsigned", 4}, {"large_unsigned", 1000}}) {
+    catalog->register_table(name,
+                            {{"k", cudf::data_type(cudf::type_id::STRING)},
+                             {"u", cudf::data_type(cudf::type_id::UINT64)}},
+                            gqe::storage_kind::system_memory{},
+                            gqe::partitioning_schema_kind::none{},
+                            std::vector<std::vector<std::string>>{});
+    catalog->statistics(name)->add_rows(rows);
+  }
+  auto const read_unsigned = [](std::string table) {
+    return std::make_shared<gqe::logical::read_relation>(
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<std::string>{"k", "u"},
+      std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
+                                   cudf::data_type(cudf::type_id::UINT64)},
+      std::move(table),
+      nullptr);
+  };
+  auto const planner = [&](std::unique_ptr<gqe::expression> condition) {
+    return plan_over(read_unsigned("small_unsigned"),
+                     read_unsigned("large_unsigned"),
+                     std::move(condition),
+                     gqe::join_type_type::inner,
+                     {0, 2});
+  };
+  auto const as_uint64 = [](cudf::size_type index) {
+    return std::make_shared<gqe::cast_expression>(
+      std::make_shared<gqe::column_reference_expression>(index),
+      cudf::data_type{cudf::type_id::UINT64});
+  };
+  // CAST(small.u AS UBIGINT) > CAST(large.u AS UBIGINT): an AST conjunct.
+  auto const greater = [&]() -> std::shared_ptr<gqe::expression> {
+    return std::make_shared<gqe::greater_expression>(as_uint64(1), as_uint64(3));
+  };
+  auto const message = "contains a cast to an integer type that can change its value";
+  // Kept in the join's AST.
+  expect_refused(
+    planner,
+    std::make_unique<gqe::logical_and_expression>(
+      std::make_shared<gqe::logical_and_expression>(equal(0, 2), greater()), substr_not_equal()),
+    message);
+  // Moved after the join (in an OR with the substring comparison).
+  expect_refused(
+    planner,
+    std::make_unique<gqe::logical_and_expression>(
+      equal(0, 2), std::make_shared<gqe::logical_or_expression>(greater(), substr_not_equal())),
+    message);
+  auto const unsplit =
+    planner(std::make_unique<gqe::logical_and_expression>(equal(0, 2), greater()));
+  auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(unsplit);
+  ASSERT_NE(join, nullptr) << unsplit->to_string();
+  EXPECT_EQ(join->condition()->to_string(),
+            gqe::logical_and_expression(equal(0, 2), greater()).to_string());
+}
+
+/**
  * Codex F8a r7: gqe divides integers in INT64 with truncation, DuckDB's `/` does not
  * (a.n_nationkey / 2 > b.n_nationkey on nation: DuckDB 1.5.6 (27, 463), gqe (26, 460)). A split
  * join with an integer division in either part (kept in the join, or moved after it inside a CASE)
