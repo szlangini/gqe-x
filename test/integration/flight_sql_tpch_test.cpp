@@ -910,7 +910,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
   auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
   auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
   ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
-  constexpr std::array<exact_case, 7> cases{{
+  constexpr std::array<exact_case, 6> cases{{
     // left_integer_cast_residual: LEFT join, INTEGER casts in the residual
     {"SELECT a.n_nationkey AS k, b.n_nationkey AS m FROM nation AS a LEFT JOIN nation AS b ON "
      "a.n_regionkey = b.n_regionkey AND CAST(a.n_nationkey AS INTEGER) > CAST(b.n_nationkey AS "
@@ -992,17 +992,6 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
      "+----+-----+\n"
      "| 30 | 175 |\n"
      "+----+-----+\n"},
-    // inner_try_cast_boundary_non_ast: the same next to a non-AST conjunct (the split join)
-    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
-     "a.n_regionkey = b.n_regionkey AND TRY_CAST(a.n_nationkey + 2147483630 AS INTEGER) <= "
-     "CAST(b.n_nationkey + 2147483623 AS INTEGER) AND substr(a.n_name, 1, 1) <> "
-     "substr(b.n_name, 1, 1)",
-     "Results (1 rows):\n"
-     "+----+-----+\n"
-     "| c  | s   |\n"
-     "+----+-----+\n"
-     "| 30 | 175 |\n"
-     "+----+-----+\n"},
     // inner_boolean_cast_non_ast: BOOLEAN casts in a residual with a non-AST conjunct (DuckDB: 8 /
     // 50)
     {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
@@ -1036,12 +1025,13 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
 // substring key (a non-AST residual) QEP would have to move the OR into a filter after the join, so
 // it refuses the join; DuckDB 1.5.6 returns (4, 52) for equal substrings and (46, 326) for unequal
 // ones, the filter would give (12, 221) and (69, 814). With DOUBLE instead of REAL the OR stays in
-// the join and QEP returns DuckDB's results. legacy_task_graph is unchanged: it keeps the substring
-// key and returns (4, 52).
+// the join's AST, which computes the TRY_CAST in INT64 too, so QEP refuses that split join as well
+// (Codex F8a r6); a split join with only exact integer casts runs (typed_case_integer_double).
+// legacy_task_graph is unchanged: it keeps the substring key and returns (4, 52).
 TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::string_view, 4> refused{
+  constexpr std::array<std::string_view, 8> refused{
     // mixed_cast_or_eq_real
     "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
@@ -1065,6 +1055,28 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
     "AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CAST(CASE WHEN a.p_partkey < "
     "b.p_partkey THEN a.p_size ELSE b.p_size END AS SMALLINT) <= CAST(b.p_size AS SMALLINT) OR "
     "CAST(a.p_retailprice AS DOUBLE) < CAST(b.p_retailprice AS DOUBLE))",
+    // Codex F8a r6: a split join keeps its AST conjuncts in the join, where a narrowing TRY_CAST
+    // is computed in INT64 (no NULL on overflow), so a split join with a narrowing cast in either
+    // conjunct list is refused. inner_try_cast_boundary_non_ast (DuckDB 1.5.6: 30 / 175; with >
+    // 36 / 368, the INT64 cast would give 62 / 915)
+    "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+    "a.n_regionkey = b.n_regionkey AND TRY_CAST(a.n_nationkey + 2147483630 AS INTEGER) <= "
+    "CAST(b.n_nationkey + 2147483623 AS INTEGER) AND substr(a.n_name, 1, 1) <> "
+    "substr(b.n_name, 1, 1)",
+    "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation AS a JOIN nation AS b ON "
+    "a.n_regionkey = b.n_regionkey AND TRY_CAST(a.n_nationkey + 2147483630 AS INTEGER) > "
+    "CAST(b.n_nationkey + 2147483623 AS INTEGER) AND substr(a.n_name, 1, 1) <> "
+    "substr(b.n_name, 1, 1)",
+    // mixed_cast_or_eq_double and mixed_cast_or_ne_double: the OR stays in the split join's AST
+    // with its narrowing TRY_CAST (DuckDB 1.5.6: 4 / 52 and 46 / 326)
+    "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+    "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
+    "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+    "INTEGER) OR CAST(a.n_nationkey AS DOUBLE)<CAST(b.n_nationkey AS DOUBLE))",
+    "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+    "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+    "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
+    "INTEGER) OR CAST(a.n_nationkey AS DOUBLE)<CAST(b.n_nationkey AS DOUBLE))",
   };
   for (auto const sql : refused) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
@@ -1076,29 +1088,7 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
       << sql << "\nOutput:\n"
       << output;
   }
-  constexpr std::array<exact_case, 3> controls{{
-    // mixed_cast_or_eq_double
-    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
-     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
-     "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
-     "INTEGER) OR CAST(a.n_nationkey AS DOUBLE)<CAST(b.n_nationkey AS DOUBLE))",
-     "Results (1 rows):\n"
-     "+---+----+\n"
-     "| c | s  |\n"
-     "+---+----+\n"
-     "| 4 | 52 |\n"
-     "+---+----+\n"},
-    // mixed_cast_or_ne_double
-    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
-     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
-     "(TRY_CAST(a.n_nationkey+2147483630 AS INTEGER)<=CAST(b.n_nationkey+2147483623 AS "
-     "INTEGER) OR CAST(a.n_nationkey AS DOUBLE)<CAST(b.n_nationkey AS DOUBLE))",
-     "Results (1 rows):\n"
-     "+----+-----+\n"
-     "| c  | s   |\n"
-     "+----+-----+\n"
-     "| 46 | 326 |\n"
-     "+----+-----+\n"},
+  constexpr std::array<exact_case, 1> controls{{
     // typed_case_integer_double (Codex F8a r5): an INTEGER cast directly above a CASE over the
     // INTEGER column p_size (DataFusion keeps it, as the offline plan shows); the OR moves after
     // the join with the CASE, and the cast is exact, so the split join runs

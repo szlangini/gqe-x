@@ -491,16 +491,17 @@ std::shared_ptr<gqe::expression> cast_greater(cudf::size_type left,
  * The join AST computes every floating-point cast in FLOAT64, so in a split join a FLOAT32
  * comparison next to a non-AST residual moves into the filter above the join with it, where it
  * runs in FLOAT32; a FLOAT64 comparison stays in the join (Codex F8 r1: 20 rows with REAL, 22 with
- * DOUBLE). An INTEGER comparison stays in the join too: the AST computes it in INT64 without
- * wrapping (Codex F8 r3). A BOOLEAN comparison moves into the filter: the AST computes a cast to
- * BOOL8 as CAST_TO_INT64, which keeps the value instead of its truth value (Codex F8 r4).
+ * DOUBLE). A BIGINT comparison stays in the join too (Codex F8 r3); a narrower integer cast in a
+ * split join is refused (Codex F8a r6, SplitJoinsRefuseNarrowingCastsKeptInTheJoin). A BOOLEAN
+ * comparison moves into the filter: the AST computes a cast to BOOL8 as CAST_TO_INT64, which keeps
+ * the value instead of its truth value (Codex F8 r4).
  */
 TEST_F(PlanJoinStringKeyTest, CastsTheAstWouldWidenAreFilteredAfterTheJoin)
 {
   for (auto type : {cudf::type_id::FLOAT32,
                     cudf::type_id::BOOL8,
                     cudf::type_id::FLOAT64,
-                    cudf::type_id::INT32}) {
+                    cudf::type_id::INT64}) {
     auto const root =
       plan(std::make_unique<gqe::logical_and_expression>(
              std::make_shared<gqe::logical_and_expression>(equal(0, 2), cast_greater(1, 3, type)),
@@ -678,27 +679,33 @@ TEST_F(PlanJoinStringKeyTest, LegacyJoinsKeepComputedKeys)
  */
 TEST_F(PlanJoinStringKeyTest, MixedCastConjunctsAreRefusedAfterTheJoin)
 {
-  auto const condition = [](cudf::type_id type) {
+  auto const condition = [](cudf::type_id type, cudf::type_id integer_type = cudf::type_id::INT32) {
     auto const narrowing = std::make_shared<gqe::less_equal_expression>(
       std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(1),
-                                             cudf::data_type{cudf::type_id::INT32}),
+                                             cudf::data_type{integer_type}),
       std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(3),
-                                             cudf::data_type{cudf::type_id::INT32}));
+                                             cudf::data_type{integer_type}));
     return std::make_unique<gqe::logical_and_expression>(
       std::make_shared<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
       std::make_shared<gqe::logical_or_expression>(narrowing, cast_greater(1, 3, type)));
   };
-  try {
-    std::ignore = plan(condition(cudf::type_id::FLOAT32), gqe::join_type_type::inner, {0, 2});
-    ADD_FAILURE() << "a mixed-cast conjunct was moved after the join";
-  } catch (std::invalid_argument const& error) {
-    EXPECT_NE(std::string_view{error.what()}.find(
-                "GQE does not support an inner join residual that needs a filter after the join "
-                "and contains a cast to an integer type narrower than BIGINT"),
-              std::string_view::npos)
-      << error.what();
+  // FLOAT32: the OR moves after the join; FLOAT64 (Codex F8a r6): the OR stays in the split
+  // join's AST, which computes the INTEGER cast in INT64 too. Both are refused.
+  for (auto const type : {cudf::type_id::FLOAT32, cudf::type_id::FLOAT64}) {
+    try {
+      std::ignore = plan(condition(type), gqe::join_type_type::inner, {0, 2});
+      ADD_FAILURE() << "a split join with a narrowing cast was planned";
+    } catch (std::invalid_argument const& error) {
+      EXPECT_NE(std::string_view{error.what()}.find(
+                  "GQE does not support an inner join residual that needs a filter after the "
+                  "join and contains a cast to an integer type narrower than BIGINT"),
+                std::string_view::npos)
+        << error.what();
+    }
   }
-  auto const control = plan(condition(cudf::type_id::FLOAT64), gqe::join_type_type::inner, {0, 2});
+  // A BIGINT cast is exact in the AST: the split join keeps the OR and filters the substring.
+  auto const control = plan(
+    condition(cudf::type_id::FLOAT64, cudf::type_id::INT64), gqe::join_type_type::inner, {0, 2});
   auto const filter  = std::dynamic_pointer_cast<gqe::physical::filter_relation>(control);
   ASSERT_NE(filter, nullptr) << control->to_string();
   EXPECT_EQ(filter->condition_unsafe()->to_string(), substr_not_equal()->to_string());
@@ -1245,4 +1252,88 @@ TEST_F(PlanJoinStringKeyTest, NestedInvalidIndicesAreRejectedBeforeASplit)
         << name << ": " << error.what();
     }
   }
+}
+
+/**
+ * Codex F8a r6: a split join keeps its AST-supported conjuncts in the join, whose AST computes an
+ * integer cast in INT64: a TRY_CAST (the parser drops its NULL-on-overflow) or CAST to a narrower
+ * integer keeps an overflowing value there (Flight inner_try_cast_boundary_non_ast with `>`:
+ * DuckDB 36 / 368, INT64 casts 62 / 915). A split join with such a cast in the join part is refused
+ * like one in the moved part; the same residual without the non-AST conjunct is not split and keeps
+ * its cast, as on the base.
+ */
+TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseNarrowingCastsKeptInTheJoin)
+{
+  auto const narrowing = [](bool greater) -> std::shared_ptr<gqe::expression> {
+    auto left = std::make_shared<gqe::cast_expression>(
+      std::make_shared<gqe::column_reference_expression>(1), cudf::data_type{cudf::type_id::INT32});
+    auto right = std::make_shared<gqe::cast_expression>(
+      std::make_shared<gqe::column_reference_expression>(3), cudf::data_type{cudf::type_id::INT32});
+    if (greater) { return std::make_shared<gqe::greater_expression>(left, right); }
+    return std::make_shared<gqe::less_equal_expression>(left, right);
+  };
+  for (bool const greater : {false, true}) {
+    try {
+      std::ignore =
+        plan(std::make_unique<gqe::logical_and_expression>(
+               std::make_shared<gqe::logical_and_expression>(equal(0, 2), narrowing(greater)),
+               substr_not_equal()),
+             gqe::join_type_type::inner,
+             {0, 2});
+      ADD_FAILURE() << "a split join kept a narrowing cast in its AST (greater=" << greater << ")";
+    } catch (std::invalid_argument const& error) {
+      EXPECT_NE(std::string_view{error.what()}.find(
+                  "GQE does not support an inner join residual that needs a filter after the "
+                  "join and contains a cast to an integer type narrower than BIGINT"),
+                std::string_view::npos)
+        << error.what();
+    }
+    auto const unsplit =
+      plan(std::make_unique<gqe::logical_and_expression>(equal(0, 2), narrowing(greater)),
+           gqe::join_type_type::inner,
+           {0, 2});
+    auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(unsplit);
+    ASSERT_NE(join, nullptr) << "greater=" << greater;
+    EXPECT_EQ(join->condition()->to_string(),
+              gqe::logical_and_expression(equal(0, 2), narrowing(greater)).to_string());
+  }
+}
+
+/**
+ * Codex F8a r6: an ordered window plans as a join of the input with a generated identifier and
+ * the window; the window's emitted columns are not derived, so a join over it is not split and
+ * keeps its condition (QEP rejects ordered windows and generated identifiers before and after).
+ */
+TEST_F(PlanJoinStringKeyTest, JoinsOverOrderedWindowsAreNotSplit)
+{
+  std::vector<std::unique_ptr<gqe::expression>> arguments;
+  arguments.push_back(std::make_unique<gqe::column_reference_expression>(1));
+  std::vector<std::unique_ptr<gqe::expression>> order_by;
+  order_by.push_back(std::make_unique<gqe::column_reference_expression>(1));
+  std::vector<std::unique_ptr<gqe::expression>> partition_by;
+  partition_by.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  auto window = std::make_shared<gqe::logical::window_relation>(
+    read("small_table"),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    cudf::aggregation::Kind::SUM,
+    std::move(arguments),
+    std::move(order_by),
+    std::move(partition_by),
+    std::vector<cudf::order>{cudf::order::ASCENDING},
+    gqe::window_frame_bound::unbounded(),
+    gqe::window_frame_bound::unbounded());
+  // window(k, n, w) JOIN large(k, n) ON w.n = large.n AND SUBSTR(w.k) <> SUBSTR(large.k)
+  auto const substr = [](cudf::size_type column) {
+    return std::make_shared<gqe::substr_expression>(
+      std::make_shared<gqe::column_reference_expression>(column), 0, 1);
+  };
+  auto condition = std::make_unique<gqe::logical_and_expression>(
+    equal(1, 4), std::make_shared<gqe::not_equal_expression>(substr(0), substr(3)));
+  auto const expected = condition->to_string();
+  auto const root     = plan_over(
+    window, read("large_table"), std::move(condition), gqe::join_type_type::inner, {2, 4});
+  auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(root);
+  ASSERT_NE(join, nullptr) << "root type=" << static_cast<int>(root->type());
+  ASSERT_NE(join->condition(), nullptr);
+  EXPECT_EQ(join->condition()->to_string(), expected);
 }
