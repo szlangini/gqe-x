@@ -1161,10 +1161,11 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
      "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
      "a.n_nationkey / 2 > b.n_nationkey",
      division_message},
-    // integer_division_case_non_ast (DuckDB 1.5.6: 27 / 463)
+    // integer_division_case_non_ast (DuckDB 1.5.6: 27 / 463): the division stays inside the CASE
+    // (Codex F8a r8: a Boolean CASE is simplified into conjuncts, this integer CASE is not)
     {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
      "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND CASE WHEN "
-     "a.n_nationkey > b.n_nationkey THEN a.n_nationkey / 2 > b.n_nationkey ELSE FALSE END",
+     "a.n_nationkey > b.n_nationkey THEN a.n_nationkey / 2 ELSE 0 END > b.n_nationkey",
      division_message},
   }};
   for (auto const& [sql, message] : refused) {
