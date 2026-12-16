@@ -163,18 +163,15 @@ const CASES: &[(&str, &[&str])] = &[
         "SELECT k, count(*) AS c, sum(v) AS sv FROM t WHERE v < 0 GROUP BY ROLLUP(k)",
         &["NULL|0|NULL"],
     ),
-    // Without aggregates as well.
-    ("SELECT k FROM t WHERE v < 0 GROUP BY ROLLUP(k)", &["NULL"]),
+    // Without aggregates and without the empty set (Codex F12 r1 #3: with () it is refused).
     (
-        "SELECT k, s FROM t GROUP BY ROLLUP(k, s)",
+        "SELECT k, s FROM t GROUP BY GROUPING SETS ((k), (s))",
         &[
             "1|NULL",
-            "1|NULL",
-            "1|a",
             "2|NULL",
-            "2|a",
             "NULL|NULL",
             "NULL|NULL",
+            "NULL|a",
             "NULL|b",
         ],
     ),
@@ -199,7 +196,10 @@ const CASES: &[(&str, &[&str])] = &[
         ],
     ),
     // A single grouping set is a plain aggregate.
-    ("SELECT k, sum(v) AS sv FROM t GROUP BY GROUPING SETS ((k))", &["1|30", "2|40", "NULL|30"]),
+    (
+        "SELECT k, sum(v) AS sv FROM t GROUP BY GROUPING SETS ((k))",
+        &["1|30", "2|40", "NULL|30"],
+    ),
     // A computed grouping key.
     (
         "SELECT k + 1 AS k1, sum(v) AS sv FROM t GROUP BY ROLLUP(k + 1)",
@@ -226,6 +226,11 @@ async fn grouping_sets_reach_gqe_as_unions_of_aggregates() {
             !text.contains("}, Grouping {"),
             "{sql}: an aggregate with several groupings"
         );
+        // GQE reads named tables only (from_substrait.cpp parse_read_relation).
+        assert!(
+            !text.contains("VirtualTable"),
+            "{sql}: a virtual table reaches GQE"
+        );
         let batches = ctx
             .execute_logical_plan(plan)
             .await
@@ -244,6 +249,7 @@ async fn grouping_function_is_refused() {
         "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
         "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 0",
         "SELECT k, s, grouping(k) + grouping(s) AS level FROM t GROUP BY CUBE(k, s)",
+        "SELECT * FROM (SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)) AS z",
     ] {
         let ctx = context();
         let error = match plan_sql(&ctx, sql).await.and_then(gqe_plan) {
@@ -255,4 +261,99 @@ async fn grouping_function_is_refused() {
             "{sql}: {error}"
         );
     }
+}
+
+/// Codex F12 r1 #5: a user column named `__grouping_id` is not GROUPING().
+#[tokio::test]
+async fn user_column_named_grouping_id_is_planned() {
+    for sql in [
+        "SELECT z.__grouping_id FROM (SELECT k AS __grouping_id FROM t) z",
+        "SELECT __grouping_id FROM (SELECT k AS __grouping_id FROM t) z",
+    ] {
+        let ctx = context();
+        let plan =
+            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let batches = ctx
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&batches), ["1", "1", "2", "NULL"], "{sql}");
+    }
+}
+
+/// Codex F12 r1 #1-#4: forms that the expansion would get wrong or make too large are refused
+/// before execution, each with its reason.
+#[tokio::test]
+async fn unsupported_grouping_sets_are_refused() {
+    // CUBE over 7 keys: 128 grouping sets.
+    let cube7 = "SELECT count(*) AS c FROM t GROUP BY CUBE(k, s, v, k + 1, k + 2, k + 3, k + 4)";
+    // 2 x 64 branches: a ROLLUP over an input that filters by a CUBE of 6 keys.
+    let nested = "SELECT s, count(*) AS c FROM t WHERE v IN (SELECT count(*) FROM t \
+                  GROUP BY CUBE(k, s, v, k + 1, k + 2, k + 3)) GROUP BY ROLLUP(s)";
+    let cases: &[(&str, &str)] = &[
+        // #1: DuckDB returns no row over empty input; a constant-only set would return one.
+        (
+            "SELECT k, count(*) AS c FROM t WHERE v < 0 GROUP BY GROUPING SETS ((k), ('x'))",
+            "GQE does not support grouping by constants only",
+        ),
+        (
+            "SELECT k, count(*) AS c FROM t WHERE v < 0 GROUP BY ROLLUP('x', k)",
+            "GQE does not support grouping by constants only",
+        ),
+        (
+            "SELECT k, count(*) AS c FROM t GROUP BY CUBE(k, 1 + 1)",
+            "GQE does not support grouping by constants only",
+        ),
+        // #2: each grouping set reads the input again.
+        (
+            "SELECT k, sum(v) AS sv FROM (SELECT k, v FROM t LIMIT 1) AS x GROUP BY ROLLUP(k)",
+            "could see different rows",
+        ),
+        (
+            "SELECT k, sum(v) AS sv FROM t WHERE random() < 2 GROUP BY ROLLUP(k)",
+            "could see different rows",
+        ),
+        (
+            "SELECT k, sum(v + random()) AS sv FROM t GROUP BY ROLLUP(k)",
+            "could see different rows",
+        ),
+        // #3: the empty set without aggregates is an aggregate without keys and measures.
+        (
+            "SELECT k FROM t WHERE v < 0 GROUP BY ROLLUP(k)",
+            "the empty grouping set ()",
+        ),
+        (
+            "SELECT k, s FROM t GROUP BY ROLLUP(k, s)",
+            "the empty grouping set ()",
+        ),
+        (
+            "SELECT k FROM t GROUP BY GROUPING SETS ((k), ())",
+            "the empty grouping set ()",
+        ),
+        // #4: at most 64 aggregates per query after the expansion.
+        (cube7, "at most 64 grouping sets"),
+        (nested, "at most 64 grouping sets"),
+    ];
+    for (sql, message) in cases {
+        let ctx = context();
+        let error = match plan_sql(&ctx, sql).await.and_then(gqe_plan) {
+            Ok(plan) => panic!("{sql}: planned\n{plan}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(message), "{sql}: {error}");
+    }
+    // A CUBE wider than the word: an error, not a panic or a wrapped count.
+    let keys: Vec<String> = (0..70).map(|i| format!("k + {i}")).collect();
+    let sql = format!(
+        "SELECT count(*) AS c FROM t GROUP BY CUBE({})",
+        keys.join(", ")
+    );
+    let ctx = context();
+    assert!(
+        plan_sql(&ctx, &sql).await.and_then(gqe_plan).is_err(),
+        "{sql}"
+    );
 }

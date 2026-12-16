@@ -1043,6 +1043,32 @@ TEST_F(QepFlightSqlTpchTest, RejectsGroupingFunction)
 }
 
 /**
+ * F12 r2 (Codex F12 r1): grouping sets that the expansion would get wrong are refused before
+ * execution: a constant-only set (DuckDB returns no row over empty input), an input that each
+ * grouping set would read again (LIMIT), and the empty set () without aggregates over empty and
+ * non-empty input.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
+{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+    {"SELECT n_regionkey, count(*) AS c FROM nation WHERE n_nationkey < 0 GROUP BY GROUPING SETS "
+     "((n_regionkey), ('x'))",
+     "GQE does not support grouping by constants only"},
+    {"SELECT n_regionkey, count(*) AS c FROM (SELECT n_regionkey FROM nation LIMIT 3) AS x GROUP "
+     "BY ROLLUP(n_regionkey)",
+     "could see different rows"},
+    {"SELECT n_regionkey FROM nation GROUP BY ROLLUP(n_regionkey)", "the empty grouping set ()"},
+    {"SELECT n_regionkey FROM nation WHERE n_nationkey < 0 GROUP BY ROLLUP(n_regionkey)",
+     "the empty grouping set ()"},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F4'b: SQL `||` (Substrait str_concat, Prod-DS query_6, query_80 and query_98: "SubstraitParser
  * cannot parse binary scalar function"). A NULL operand makes the result NULL (DuckDB), a literal
  * operand is filled to a column. The expected tables come from the DuckDB oracle over the same SQL.
