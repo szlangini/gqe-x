@@ -24,9 +24,11 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -307,6 +309,23 @@ TEST(ProcessGroupTest, TerminateAllReportsTheKill)
   EXPECT_TRUE(ended[0].killed);
   EXPECT_NE(describe(ended[0]).find("after the node manager's SIGKILL"), std::string::npos)
     << describe(ended[0]);
+}
+
+// Codex F15 r1: a failed waitpid (here ECHILD: the process was reaped elsewhere) leaves the status
+// unknown instead of decoding an uninitialized one.
+TEST(ProcessGroupTest, TerminateAllReportsAnUnknownStatus)
+{
+  process_group group;
+  auto const pid = spawn_sleeper(0);
+  group.add(pid);
+  int status;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+
+  auto const ended = group.terminate_all(std::chrono::seconds(0));
+  ASSERT_EQ(ended.size(), 1u);
+  EXPECT_EQ(ended[0].pid, pid);
+  EXPECT_NE(describe(ended[0]).find("status unknown"), std::string::npos) << describe(ended[0]);
+  EXPECT_NE(describe(ended[0]).find(strerror(ECHILD)), std::string::npos) << describe(ended[0]);
 }
 
 // A task manager that has exited never answers its health check. The start must fail when the exit

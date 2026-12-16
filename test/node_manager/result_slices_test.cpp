@@ -131,6 +131,30 @@ TEST(ResultSlicesTest, EveryRowLargerThanTheLimitIsOneSlicePerRow)
   expect_exact_cover(batch, slices, 16);
 }
 
+// Codex F15 r1: a dictionary column references its whole dictionary from every slice, so slices
+// would repeat it (and the size check would count it per slice). GQE's results hold no dictionary
+// columns (no engine path encodes a result column; the loader types are plain); such a batch is
+// sent unchanged as one message, as before F15.
+TEST(ResultSlicesTest, DictionaryColumnsAreNotSliced)
+{
+  arrow::StringBuilder dictionary;
+  ASSERT_TRUE(dictionary.AppendValues({std::string(4096, 'x'), std::string(4096, 'y')}).ok());
+  arrow::Int32Builder indices;
+  for (int i = 0; i < 1000; ++i) {
+    ASSERT_TRUE(indices.Append(i % 2).ok());
+  }
+  auto const type  = arrow::dictionary(arrow::int32(), arrow::utf8());
+  auto const array = arrow::DictionaryArray::FromArrays(
+                       type, indices.Finish().ValueOrDie(), dictionary.Finish().ValueOrDie())
+                       .ValueOrDie();
+  auto const batch  = arrow::RecordBatch::Make(arrow::schema({arrow::field("d", type)}),
+                                              1000,
+                                              std::vector<std::shared_ptr<arrow::Array>>{array});
+  auto const slices = slice_result(batch, 1024);
+  ASSERT_EQ(slices.size(), 1u);
+  EXPECT_EQ(slices[0], batch);
+}
+
 TEST(ResultSlicesTest, InvalidArgumentsThrow)
 {
   EXPECT_THROW((void)slice_result(nullptr, 1024), std::invalid_argument);

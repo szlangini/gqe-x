@@ -58,6 +58,12 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/calibration -p "test_*.py")
 endif()
 
+# Codex F15 r1: cudf_table_to_arrow converts every result view (needs a GPU).
+add_executable(cudf_to_arrow_test utility/cudf_to_arrow_test.cpp)
+target_link_libraries(cudf_to_arrow_test PRIVATE gqe GTest::gtest_main cudf::cudftestutil
+                                                 cudf::cudftestutil_impl)
+add_test(NAME cudf_to_arrow_test COMMAND cudf_to_arrow_test)
+
 add_executable(uuid_test utility/uuid_test.cpp)
 target_link_libraries(uuid_test PRIVATE gqe GTest::gtest_main)
 add_test(NAME uuid_test COMMAND uuid_test)
@@ -1603,12 +1609,17 @@ target_link_libraries(flight_sql_query_id_test PRIVATE ${ARROW_FLIGHT_SQL_LIBS}
 target_compile_definitions(flight_sql_query_id_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
 add_test(NAME flight_sql_query_id_test COMMAND flight_sql_query_id_test)
+# The entry must pass every test of the file; the count is derived from its TEST/TEST_F lines so
+# that it cannot go stale (Codex F15 r1).
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/integration/flight_sql_query_id_test.cpp
+     GQEX_QUERY_ID_TESTS REGEX "^TEST(_F)?\\(")
+list(LENGTH GQEX_QUERY_ID_TESTS GQEX_QUERY_ID_TEST_COUNT)
 set_tests_properties(
   flight_sql_query_id_test
   PROPERTIES ENVIRONMENT_MODIFICATION
              "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_EVIDENCE=set:1;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_query_id_test.log"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
-             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 3 tests")
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] ${GQEX_QUERY_ID_TEST_COUNT} tests")
 # The test runs these binaries; gqe-cli (root CMakeLists.txt) prints the reply's query id.
 add_dependencies(flight_sql_query_id_test gqe_node_manager gqe_task_manager)
 
