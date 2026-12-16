@@ -62,9 +62,10 @@
 //! original output). The expansion computes it per branch and projects it as an Int64 literal; the
 //! branch aggregate does not compute it. So GQE evaluates no grouping id and no bit operation. A
 //! user column named `__grouping_id` is an ordinary column. The expansion's literal id is pruned
-//! with the unused column. `GROUPING()` of a plain `GROUP BY` stays with DataFusion, which resolves
-//! it to 0 without an id, as SQL does (Codex F12 r2 #2). A `GROUPING()` that is not a measure of
-//! an aggregate is refused.
+//! with the unused column. `GROUPING()` of a plain `GROUP BY` is 0, as SQL says (Codex F12 r2
+//! #2), and BIGINT as in DuckDB (Codex F12 r4 B; DataFusion would resolve it to an Int32 0): the
+//! rule makes such a `GROUP BY` its single grouping set, whose `GROUPING()` is the literal 0. A
+//! `GROUPING()` that is not a measure of an aggregate is refused.
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -193,67 +194,113 @@ fn has_null_literal(data_type: &DataType) -> bool {
     )
 }
 
-/// Whether the output column `index` of `plan` has the same type in GQE as in DataFusion's
-/// schema: a column read from a table, passed through unchanged, a string (one GQE type), or a
-/// `CASE` whose results are such columns or NULL (its type is its results' type). A column
-/// computed otherwise below the aggregate (`k + v`: Int32 here, INT64 in GQE) is not, so a NULL of
-/// its DataFusion type could differ from GQE's branches (Codex F12 r3 #3).
-fn typed_like_datafusion(plan: &LogicalPlan, index: usize) -> bool {
-    if matches!(
-        plan.schema().field(index).data_type(),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    ) {
-        return true;
+/// The most (plan node, column) pairs that [`TypeTracer`] visits per aggregate (Codex F12 r4 #1).
+const MAX_TRACE_VISITS: usize = 10_000;
+
+/// Whether an output column of a plan has the same type in GQE as in DataFusion's schema: a
+/// column read from a table, passed through unchanged, a string (one GQE type), or a `CASE` whose
+/// results are such columns or NULL (its type is its results' type). A column computed otherwise
+/// below the aggregate (`k + v`: Int32 here, INT64 in GQE) is not, so a NULL of its DataFusion
+/// type could differ from GQE's branches (Codex F12 r3 #3). Each (plan node, column) is decided
+/// once (memoized; shared projections would otherwise be revisited exponentially often), and at
+/// most [`MAX_TRACE_VISITS`] are visited: beyond that the tracer fails, which refuses the query.
+struct TypeTracer {
+    memo: std::collections::HashMap<(*const LogicalPlan, usize), bool>,
+    visits: usize,
+}
+
+impl TypeTracer {
+    fn new() -> Self {
+        Self { memo: std::collections::HashMap::new(), visits: 0 }
     }
-    fn expr_ok(expr: &Expr, input: &LogicalPlan) -> bool {
-        match expr {
-            Expr::Alias(alias) => expr_ok(&alias.expr, input),
-            Expr::Column(column) => input
-                .schema()
-                .index_of_column(column)
-                .is_ok_and(|index| typed_like_datafusion(input, index)),
+
+    fn column(&mut self, plan: &LogicalPlan, index: usize) -> Result<bool> {
+        let key = (plan as *const LogicalPlan, index);
+        if let Some(known) = self.memo.get(&key) {
+            return Ok(*known);
+        }
+        self.visits += 1;
+        if self.visits > MAX_TRACE_VISITS {
+            return plan_err!(
+                "GQE does not support grouping sets over this input: tracing the types of the \
+                 padded grouping keys visits more than {MAX_TRACE_VISITS} plan columns"
+            );
+        }
+        let typed = self.decide(plan, index)?;
+        self.memo.insert(key, typed);
+        Ok(typed)
+    }
+
+    fn expr(&mut self, expr: &Expr, input: &LogicalPlan) -> Result<bool> {
+        Ok(match expr {
+            Expr::Alias(alias) => self.expr(&alias.expr, input)?,
+            Expr::Column(column) => match input.schema().index_of_column(column) {
+                Ok(index) => self.column(input, index)?,
+                Err(_) => false,
+            },
             Expr::Literal(value, _) => value.is_null(),
             Expr::Case(case) => {
-                case.when_then_expr.iter().all(|(_, then)| expr_ok(then, input))
-                    && case.else_expr.as_ref().is_none_or(|e| expr_ok(e, input))
-            }
-            _ => false,
-        }
-    }
-    match plan {
-        LogicalPlan::TableScan(_) => true,
-        LogicalPlan::Projection(projection) => expr_ok(&projection.expr[index], &projection.input),
-        LogicalPlan::Filter(_)
-        | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_)
-        | LogicalPlan::SubqueryAlias(_)
-        | LogicalPlan::Repartition(_) => typed_like_datafusion(plan.inputs()[0], index),
-        LogicalPlan::Union(union) => {
-            union.inputs.iter().all(|input| typed_like_datafusion(input, index))
-        }
-        LogicalPlan::Join(join) => {
-            use datafusion::logical_expr::JoinType;
-            let left = join.left.schema().fields().len();
-            match join.join_type {
-                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
-                    if index < left {
-                        typed_like_datafusion(&join.left, index)
-                    } else {
-                        typed_like_datafusion(&join.right, index - left)
+                for (_, then) in &case.when_then_expr {
+                    if !self.expr(then, input)? {
+                        return Ok(false);
                     }
                 }
-                JoinType::LeftSemi | JoinType::LeftAnti => typed_like_datafusion(&join.left, index),
-                JoinType::RightSemi | JoinType::RightAnti => {
-                    typed_like_datafusion(&join.right, index)
+                match &case.else_expr {
+                    Some(e) => self.expr(e, input)?,
+                    None => true,
                 }
-                _ => false,
             }
-        }
-        LogicalPlan::Aggregate(aggregate) => match aggregate.group_expr.get(index) {
-            Some(key @ Expr::Column(_)) => expr_ok(key, &aggregate.input),
             _ => false,
-        },
-        _ => false,
+        })
+    }
+
+    fn decide(&mut self, plan: &LogicalPlan, index: usize) -> Result<bool> {
+        if matches!(
+            plan.schema().field(index).data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return Ok(true);
+        }
+        use datafusion::logical_expr::JoinType;
+        match plan {
+            LogicalPlan::TableScan(_) => Ok(true),
+            LogicalPlan::Projection(projection) => {
+                self.expr(&projection.expr[index], &projection.input)
+            }
+            LogicalPlan::Filter(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Repartition(_) => self.column(plan.inputs()[0], index),
+            LogicalPlan::Union(union) => {
+                for input in &union.inputs {
+                    if !self.column(input, index)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            LogicalPlan::Join(join) => {
+                let left = join.left.schema().fields().len();
+                match join.join_type {
+                    JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                        if index < left {
+                            self.column(&join.left, index)
+                        } else {
+                            self.column(&join.right, index - left)
+                        }
+                    }
+                    JoinType::LeftSemi | JoinType::LeftAnti => self.column(&join.left, index),
+                    JoinType::RightSemi | JoinType::RightAnti => self.column(&join.right, index),
+                    _ => Ok(false),
+                }
+            }
+            LogicalPlan::Aggregate(aggregate) => match aggregate.group_expr.get(index) {
+                Some(key @ Expr::Column(_)) => self.expr(key, &aggregate.input),
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        }
     }
 }
 
@@ -469,17 +516,21 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         );
     }
     // F12 r4: the keys are columns, each at most once per set, and every key outside a set has a
-    // NULL that GQE reads with the type of its branches.
-    if !distinct.iter().all(|key| matches!(key, Expr::Column(_))) {
+    // NULL that GQE reads with the type of its branches. A single set pads nothing: it is an
+    // ordinary GROUP BY (Codex F12 r4 #2).
+    if sets.len() > 1 && !distinct.iter().all(|key| matches!(key, Expr::Column(_))) {
         return plan_err!(
             "GQE supports only columns as grouping keys of grouping sets: the expansion pads a \
              key outside a set with a NULL of the key's type, which for a computed key may differ \
              from GQE's type"
         );
     }
-    if sets.iter().any(|keys| keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key))) {
+    if sets.len() > 1
+        && sets.iter().any(|keys| keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key)))
+    {
         return plan_err!("GQE does not support a grouping set with the same grouping key twice");
     }
+    let mut tracer = TypeTracer::new();
     for (index, key) in distinct.iter().enumerate() {
         if sets.iter().all(|keys| keys.contains(key)) {
             continue;
@@ -492,10 +543,7 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
                 field.name()
             );
         }
-        let Expr::Column(column) = key else { unreachable!("the keys are columns") };
-        let input = &aggregate.input;
-        let typed =
-            input.schema().index_of_column(column).is_ok_and(|i| typed_like_datafusion(input, i));
+        let typed = tracer.expr(key, &aggregate.input)?;
         if !typed {
             return plan_err!(
                 "GQE does not support the grouping key {} outside a grouping set: it is computed \
@@ -581,16 +629,17 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
 #[derive(Debug, Default)]
 pub struct ResolveGroupingPerSet;
 
-/// Whether `plan` is an aggregate over grouping sets that calls `GROUPING()`.
+/// Whether `plan` is an aggregate with grouping keys that calls `GROUPING()`.
 fn calls_grouping(plan: &LogicalPlan) -> bool {
-    grouping_set(plan).is_some()
+    matches!(plan, LogicalPlan::Aggregate(a) if !a.group_expr.is_empty())
         && plan.expressions().iter().any(|e| {
             e.exists(|e| Ok(matches!(e, Expr::AggregateFunction(f) if f.func.name() == "grouping")))
                 .unwrap_or(false)
         })
 }
 
-/// `aggregate` with every `GROUPING(...)` measure replaced by `gqe_grouping(...)`.
+/// `aggregate` with every `GROUPING(...)` measure replaced by `gqe_grouping(...)`, grouped by
+/// `set`.
 fn replace_grouping(aggregate: &Aggregate, set: &GroupingSet) -> Result<LogicalPlan> {
     let keys = set.distinct_expr();
     let placeholder = Arc::new(AggregateUDF::new_from_impl(GroupingPlaceholder::new()));
@@ -624,7 +673,7 @@ fn replace_grouping(aggregate: &Aggregate, set: &GroupingSet) -> Result<LogicalP
         .collect::<Result<Vec<_>>>()?;
     Ok(LogicalPlan::Aggregate(Aggregate::try_new(
         Arc::clone(&aggregate.input),
-        aggregate.group_expr.clone(),
+        vec![Expr::GroupingSet(set.clone())],
         measures,
     )?))
 }
@@ -656,11 +705,27 @@ impl AnalyzerRule for ResolveGroupingPerSet {
         // replaced aggregate are recomputed.
         plan.transform_up_with_subqueries(|node| {
             if calls_grouping(&node) {
-                let (LogicalPlan::Aggregate(aggregate), Some(set)) = (&node, grouping_set(&node))
-                else {
-                    unreachable!("calls_grouping holds only for an aggregate over grouping sets");
+                let LogicalPlan::Aggregate(aggregate) = &node else {
+                    unreachable!("calls_grouping holds only for an aggregate");
                 };
-                return replace_grouping(aggregate, set).map(Transformed::yes);
+                // A plain GROUP BY is its single grouping set, so that GROUPING() is the BIGINT
+                // literal 0 as in DuckDB (Codex F12 r4 B; DataFusion's is Int32).
+                let set = match grouping_set(&node) {
+                    Some(set) => set.clone(),
+                    None if aggregate
+                        .group_expr
+                        .iter()
+                        .all(|key| !matches!(key, Expr::GroupingSet(_))) =>
+                    {
+                        GroupingSet::GroupingSets(vec![aggregate.group_expr.clone()])
+                    }
+                    None => {
+                        return plan_err!(
+                            "GQE expects a grouping set to be the only grouping expression"
+                        );
+                    }
+                };
+                return replace_grouping(aggregate, &set).map(Transformed::yes);
             }
             node.recompute_schema().map(Transformed::yes)
         })

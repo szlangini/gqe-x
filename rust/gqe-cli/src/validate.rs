@@ -823,7 +823,12 @@ fn check_constant_grouping(plan: &LogicalPlan) -> Result<()> {
 fn check_grouping_set_columns(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::Aggregate(a) = node {
-            if a.group_expr.iter().any(|key| matches!(key, Expr::GroupingSet(_))) {
+            // A single explicit grouping set pads nothing: an ordinary GROUP BY (Codex F12 r4 #2).
+            let single = matches!(
+                a.group_expr.as_slice(),
+                [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] if sets.len() == 1
+            );
+            if !single && a.group_expr.iter().any(|key| matches!(key, Expr::GroupingSet(_))) {
                 let bare = a.group_expr.iter().all(|key| match key {
                     Expr::GroupingSet(set) => {
                         set.distinct_expr().iter().all(|k| matches!(k, Expr::Column(_)))
