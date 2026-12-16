@@ -27,62 +27,165 @@ use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 
 use crate::guard::{Policy, SOURCE_TYPE_KEY, with_policies};
 
-/// The TPC-H fixture tables (`gqex_tpch_sf0.01_ddl.json`, the columns used) and the tables of the
-/// synthetic cases.
-const DDL: [&str; 6] = [
+/// The TPC-H fixture tables (`gqex_tpch_sf0.01_ddl.json`, the columns used), the Prod-DS tables
+/// of query_84 (the columns used) and the tables of the synthetic cases.
+const DDL: [&str; 9] = [
     "CREATE TABLE nation (n_nationkey BIGINT NOT NULL, n_name VARCHAR NOT NULL, n_regionkey \
      BIGINT NOT NULL, n_comment VARCHAR NOT NULL)",
     "CREATE TABLE part (p_partkey BIGINT NOT NULL, p_name VARCHAR NOT NULL, p_size INTEGER NOT \
      NULL, p_retailprice DECIMAL(15,2) NOT NULL)",
     "CREATE TABLE customer (c_custkey BIGINT NOT NULL, c_name VARCHAR NOT NULL, c_nationkey \
      BIGINT NOT NULL, c_acctbal DECIMAL(15,2) NOT NULL)",
-    // Codex F9 r1 to r4 (the former `truncation.rs` tests).
-    "CREATE TABLE t (id BIGINT NOT NULL, rk BIGINT NOT NULL, x DOUBLE)",
+    // Codex F9 r1 to r4 (the former `truncation.rs` tests), framework r2 #2 (y).
+    "CREATE TABLE t (id BIGINT NOT NULL, rk BIGINT NOT NULL, x DOUBLE, y DOUBLE)",
     // Codex F4'a r5: (id, x) rows with x REAL.
     "CREATE TABLE r (id BIGINT NOT NULL, x REAL)",
     // Codex F13 r2: BIGINT values in one group.
     "CREATE TABLE b (g INTEGER, k BIGINT, a DOUBLE)",
+    // Prod-DS query_84 (load manifest: DECIMAL(7,2) prices, VARCHAR surrogate keys).
+    "CREATE TABLE web_sales (ws_sold_date_sk VARCHAR, ws_ext_sales_price DECIMAL(7,2))",
+    "CREATE TABLE catalog_sales (cs_sold_date_sk VARCHAR, cs_ext_sales_price DECIMAL(7,2))",
+    "CREATE TABLE date_dim (d_date_sk VARCHAR, d_date_id VARCHAR, d_week_seq INTEGER, \
+     d_day_name VARCHAR, d_year INTEGER)",
 ];
 
-/// A loader-converted column as the server advertises it (DECIMAL(15, 2)), with its manifest
-/// source type ([`SOURCE_TYPE_KEY`], Codex F13 r3).
-fn converted(name: &str, source: &str) -> Field {
-    Field::new(name, DataType::Decimal128(15, 2), true).with_metadata(HashMap::from([(
-        SOURCE_TYPE_KEY.to_string(),
-        source.to_string(),
-    )]))
+/// How the planner sees the stored FLOAT64 columns (DOUBLE and loader-converted DECIMAL).
+#[derive(Clone, Copy, Debug)]
+enum Types {
+    /// As GQE stores them: FLOAT64.
+    Physical,
+    /// As the server advertises them: DECIMAL(15, 2).
+    Server,
 }
 
-fn context() -> SessionContext {
-    let ctx = SessionContext::new();
-    crate::functions::register_gqe_functions(&ctx);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async {
-        for ddl in DDL {
-            ctx.sql(ddl).await.unwrap().collect().await.unwrap();
-        }
-    });
-    // Synthetic L1 manifests (Codex F13 r3): DECIMAL(18,2) and HUGEINT sources, and Prod-DS's
-    // DECIMAL(7,2) (query_84's web_sales and catalog_sales).
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("g", DataType::Int32, true),
-        converted("d18", "DECIMAL(18,2)"),
-        converted("huge", "HUGEINT"),
-        converted("d7", "DECIMAL(7,2)"),
-        converted("e7", "DECIMAL(7,2)"),
-        // Codex framework r1 #7, #9: a genuine DOUBLE source (TSBS usage_user) and DECIMAL
-        // precisions 15 and 16 (STORED_DECIMAL_DIGITS is 15).
-        converted("dbl", "DOUBLE"),
-        converted("d15", "DECIMAL(15,2)"),
-        converted("d16", "DECIMAL(16,2)"),
-        Field::new("day", DataType::Utf8, true),
-    ]));
+/// The DuckDB type name of a DDL column (the load manifest's `duckdb_type`).
+fn source_type(t: &DataType) -> String {
+    match t {
+        DataType::Int8 => "TINYINT".into(),
+        DataType::Int16 => "SMALLINT".into(),
+        DataType::Int32 => "INTEGER".into(),
+        DataType::Int64 => "BIGINT".into(),
+        DataType::Float32 => "REAL".into(),
+        DataType::Float64 => "DOUBLE".into(),
+        DataType::Decimal128(p, s) => format!("DECIMAL({p},{s})"),
+        DataType::Date32 => "DATE".into(),
+        DataType::Timestamp(..) => "TIMESTAMP".into(),
+        DataType::Boolean => "BOOLEAN".into(),
+        _ => "VARCHAR".into(),
+    }
+}
+
+/// A column as the planner sees it with `types`, with its manifest source type if `manifest`.
+fn field(name: &str, source: &str, planned: DataType, types: Types, manifest: bool) -> Field {
+    let stored = matches!(planned, DataType::Float64 | DataType::Decimal128(..));
+    let planned = match (types, stored) {
+        (Types::Server, true) => DataType::Decimal128(15, 2),
+        (Types::Physical, true) => DataType::Float64,
+        (_, false) => planned,
+    };
+    let field = Field::new(name, planned, true);
+    match manifest {
+        true => field.with_metadata(HashMap::from([(
+            SOURCE_TYPE_KEY.to_string(),
+            source.to_string(),
+        )])),
+        false => field,
+    }
+}
+
+fn register(ctx: &SessionContext, name: &str, fields: Vec<Field>) {
     ctx.register_table(
-        "l1",
-        Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()),
+        name,
+        Arc::new(MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]]).unwrap()),
     )
     .unwrap();
+}
+
+/// The tables with `types`, and with every column's load-manifest source type if `manifest`.
+fn context_with(types: Types, manifest: bool) -> SessionContext {
+    let ctx = SessionContext::new();
+    crate::functions::register_gqe_functions(&ctx);
+    let ddl = SessionContext::new();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        for statement in DDL {
+            ddl.sql(statement).await.unwrap().collect().await.unwrap();
+        }
+        for name in ddl
+            .catalog("datafusion")
+            .unwrap()
+            .schema("public")
+            .unwrap()
+            .table_names()
+        {
+            let table = ddl.table(name.as_str()).await.unwrap();
+            let fields = table
+                .schema()
+                .as_arrow()
+                .fields()
+                .iter()
+                .map(|f| {
+                    let planned = match f.data_type() {
+                        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+                        t => t.clone(),
+                    };
+                    field(
+                        f.name(),
+                        &source_type(f.data_type()),
+                        planned,
+                        types,
+                        manifest,
+                    )
+                })
+                .collect();
+            register(&ctx, &name, fields);
+        }
+    });
+    let stored = DataType::Float64;
+    // Synthetic L1 manifests (Codex F13 r3): DECIMAL(18,2) and HUGEINT sources, and Prod-DS's
+    // DECIMAL(7,2) (query_84's web_sales and catalog_sales).
+    register(
+        &ctx,
+        "l1",
+        vec![
+            field("g", "INTEGER", DataType::Int32, types, manifest),
+            field("d18", "DECIMAL(18,2)", stored.clone(), types, manifest),
+            field("huge", "HUGEINT", stored.clone(), types, manifest),
+            field("d7", "DECIMAL(7,2)", stored.clone(), types, manifest),
+            field("e7", "DECIMAL(7,2)", stored.clone(), types, manifest),
+            // Codex framework r1 #7, #9: a genuine DOUBLE source (TSBS usage_user) and DECIMAL
+            // precisions 15 and 16 (STORED_DECIMAL_DIGITS is 15).
+            field("dbl", "DOUBLE", stored.clone(), types, manifest),
+            field("d15", "DECIMAL(15,2)", stored.clone(), types, manifest),
+            field("d16", "DECIMAL(16,2)", stored, types, manifest),
+            field("day", "VARCHAR", DataType::Utf8, types, manifest),
+        ],
+    );
+    // SNB bi-2: a rule-L2 TIMESTAMP as planned (microseconds); ClickBench: hits.eventtime.
+    let micros = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
+    register(
+        &ctx,
+        "ev",
+        vec![
+            field("id", "BIGINT", DataType::Int64, types, manifest),
+            field("ts", "TIMESTAMP", micros.clone(), types, manifest),
+            field("d", "DATE", DataType::Date32, types, manifest),
+        ],
+    );
+    register(
+        &ctx,
+        "hits",
+        vec![
+            field("userid", "BIGINT", DataType::Int64, types, manifest),
+            field("eventtime", "TIMESTAMP", micros, types, manifest),
+        ],
+    );
     ctx
+}
+
+/// The tables as the server advertises them, with the load manifest (the campaign's setup).
+fn context() -> SessionContext {
+    context_with(Types::Server, true)
 }
 
 /// The Substrait plan GQE would receive with `policies` active, canonical: every function
@@ -140,13 +243,75 @@ use Expect::*;
 
 const SORT: &str = "GQE does not support a computed sort key over";
 const FULL: &str = "GQE does not support a FULL OUTER join condition over";
-const ROUND_TYPE: &str = "GQE supports round only of DOUBLE values, not of";
-const ROUND_DOMAIN: &str = "GQE supports round only of DOUBLE values computed from DOUBLE source";
-const WINDOW_KEY: &str = "GQE does not support a window partition key outside bare source columns";
-const WINDOW_ARG: &str = "as a window function over a value outside bare source columns";
+const ROUND: &str = "GQE supports round only of DOUBLE values in the verified grammar";
+const PLACES: &str = "GQE supports round only with literal integer places";
+const WINDOW_KEY: &str = "GQE does not support a window partition key outside the verified grammar";
+const WINDOW_ARG: &str = "as a window function over a value outside the verified grammar";
+const TOO_LARGE: &str = "too large to verify";
 
-/// (origin, SQL, expected outcome).
+/// The reasons of the policies.
+const REASONS: [&str; 6] = [SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG];
+
+/// SNB bi-2's sort key (counts of a CASE over a TIMESTAMP and a DATE plus whole days).
+const BI_2: &str = "SELECT id, count(CASE WHEN ts < '2010-06-08 00:00:00'::DATE + INTERVAL '100 \
+                    days' THEN id ELSE NULL END) AS c1, count(CASE WHEN ts >= '2010-06-08 \
+                    00:00:00'::DATE + INTERVAL '100 days' THEN id ELSE NULL END) AS c2 FROM ev \
+                    GROUP BY id ORDER BY abs(coalesce(c1, 0) - coalesce(c2, 0)) DESC, id LIMIT 100";
+
+/// SNB bi-8's FULL join and sort key.
+const BI_8: &str = "SELECT p.k, p.s FROM (SELECT coalesce(a.n_nationkey, q.k) AS k, CASE WHEN \
+                    a.n_nationkey IS NULL THEN 0 ELSE 100 END + coalesce(q.c, 0) AS s FROM nation \
+                    a FULL JOIN (SELECT n_regionkey AS k, count(*) AS c FROM nation GROUP BY \
+                    n_regionkey) q ON a.n_nationkey = q.k) p ORDER BY p.s + p.k DESC, p.k LIMIT 10";
+
+/// Prod-DS query_84 as written (the columns used).
+const Q84: &str = "WITH wscs AS (SELECT sold_date_sk, sales_price FROM (SELECT ws_sold_date_sk AS \
+                   sold_date_sk, ws_ext_sales_price AS sales_price FROM web_sales UNION ALL SELECT \
+                   cs_sold_date_sk AS sold_date_sk, cs_ext_sales_price AS sales_price FROM \
+                   catalog_sales)), wswscs AS (SELECT d_week_seq, SUM(CASE WHEN (d_day_name = \
+                   'Sunday') THEN sales_price ELSE NULL END) AS sun_sales, SUM(CASE WHEN \
+                   (d_day_name = 'Monday') THEN sales_price ELSE NULL END) AS mon_sales, \
+                   ANY_VALUE(d_day_name) AS any_day_name_label, COUNT(DISTINCT d_date_id) AS \
+                   distinct_date_id_count FROM wscs, date_dim WHERE d_date_sk = sold_date_sk GROUP \
+                   BY d_week_seq) SELECT d_week_seq1, ROUND(CAST(sun_sales1 AS DOUBLE) / \
+                   CAST(sun_sales2 AS DOUBLE), 2), ROUND(CAST(mon_sales1 AS DOUBLE) / \
+                   CAST(mon_sales2 AS DOUBLE), 2), y.any_day_name_label AS any_day_name_label, \
+                   y.distinct_date_id_count AS distinct_date_id_count FROM (SELECT \
+                   wswscs.d_week_seq AS d_week_seq1, sun_sales AS sun_sales1, mon_sales AS \
+                   mon_sales1, wswscs.any_day_name_label, wswscs.distinct_date_id_count FROM \
+                   wswscs, date_dim WHERE date_dim.d_week_seq = wswscs.d_week_seq AND d_year = \
+                   1998) AS y, (SELECT wswscs.d_week_seq AS d_week_seq2, sun_sales AS sun_sales2, \
+                   mon_sales AS mon_sales2 FROM wswscs, date_dim WHERE date_dim.d_week_seq = \
+                   wswscs.d_week_seq AND d_year = 1998 + 1) AS z WHERE d_week_seq1 = d_week_seq2 - \
+                   53 ORDER BY d_week_seq1";
+
+/// (origin, SQL, expected outcome), with the server's types and the load manifest.
 const CASES: &[(&str, &str, Expect)] = &[
+    // ---------------------------------------------------------------- targets
+    ("SNB bi-2", BI_2, Plans),
+    ("SNB bi-8", BI_8, Plans),
+    ("Prod-DS query_84", Q84, Plans),
+    // Prod-DS query_27/56/88: AVG(SUM(stored DECIMAL)) partitioned by an integer or text.
+    (
+        "Prod-DS query_27",
+        "SELECT c_nationkey, AVG(SUM(c_acctbal)) OVER (PARTITION BY c_nationkey) AS a FROM \
+         customer GROUP BY c_nationkey, c_name ORDER BY c_nationkey, a",
+        Plans,
+    ),
+    (
+        "Prod-DS query_56",
+        "SELECT c_name, AVG(SUM(c_acctbal)) OVER (PARTITION BY c_name) FROM customer GROUP BY \
+         c_name, c_nationkey",
+        Plans,
+    ),
+    // query_56's sort key: arithmetic of stored DECIMAL sums (with the server's types).
+    (
+        "Prod-DS query_56",
+        "SELECT s, a FROM (SELECT c_name, SUM(c_acctbal) AS s, AVG(SUM(c_acctbal)) OVER \
+         (PARTITION BY c_name) AS a FROM customer GROUP BY c_name, c_nationkey) q ORDER BY s - a, \
+         c_name",
+        Fails(SORT),
+    ),
     // ---------------------------------------------------------------- F9 (sort keys, FULL joins)
     (
         "F9 r2 #2",
@@ -173,7 +338,8 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r3 #1",
         "SELECT id FROM t ORDER BY CAST(x AS BIGINT) + CAST(x AS BIGINT), id",
-        Fails(SORT),
+        // The base rejects the cast of the advertised DECIMAL(15, 2) itself.
+        Fails("GQE does not support a cast from"),
     ),
     (
         "F9 r3 #2",
@@ -183,7 +349,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r3 #2",
         "SELECT a.id, b.rk FROM (SELECT id, rk, id / 2 AS h FROM t) AS a FULL JOIN t AS b ON a.rk \
-         = b.rk AND a.h > b.rk",
+         = b.rk AND a.h = b.rk",
         Fails(FULL),
     ),
     // P1 (Codex F9 r4 #1): simplified to the base's bare-column sort.
@@ -206,9 +372,7 @@ const CASES: &[(&str, &str, Expect)] = &[
          a.n_nationkey LIMIT 3",
         Plans,
     ),
-    // A FULL join whose integer division the optimizer reduced to a column (`/ 1`): the written
-    // query divides integers, so the FULL join policy is off for the query and the surviving FULL
-    // join fails, as on the base (Codex framework r1 #1: an optimized bare column proves nothing).
+    // Codex framework r1 #1: an optimized bare column proves nothing.
     (
         "framework r1 #1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 1 = b.n_nationkey",
@@ -219,13 +383,8 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 2 = b.n_nationkey",
         Fails(FULL),
     ),
-    // F9 r3, r4: computed keys and FULL conditions without truncation plan.
+    // Computed keys and FULL conditions in the grammar plan.
     ("F9 r3", "SELECT id FROM t ORDER BY id + rk DESC, id", Plans),
-    (
-        "F9 r3",
-        "SELECT id FROM t ORDER BY CAST(id AS DOUBLE) / 2 + rk DESC, id",
-        Plans,
-    ),
     ("F9 r3", "SELECT id / 2 AS h FROM t ORDER BY h", Plans),
     (
         "F9 r3",
@@ -234,8 +393,19 @@ const CASES: &[(&str, &str, Expect)] = &[
     ),
     (
         "F9 r3",
-        "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id + 1 > b.rk",
+        "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id = b.id",
         Plans,
+    ),
+    // Outside the grammar: a literal in arithmetic, a non-equality FULL condition.
+    (
+        "framework r3",
+        "SELECT id FROM t ORDER BY CAST(id AS DOUBLE) / 2 + rk DESC, id",
+        Fails(SORT),
+    ),
+    (
+        "framework r3",
+        "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id + 1 > b.rk",
+        Fails(FULL),
     ),
     // Codex framework r1 #1: folded integer division picks the CASE branch.
     (
@@ -250,7 +420,7 @@ const CASES: &[(&str, &str, Expect)] = &[
          nation b ON a.h = b.n_nationkey",
         Fails(FULL),
     ),
-    // Codex framework r1 #2: the guarded key folds to a literal key.
+    // Codex framework r1 #2: the key folds to a literal key.
     (
         "framework r1 #2",
         "SELECT n_nationkey FROM nation ORDER BY CASE WHEN 1/2>0 THEN n_nationkey ELSE 0 END, \
@@ -266,35 +436,114 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r1 #3",
         "SELECT round(CAST(n_nationkey/2 AS DOUBLE)+round(1,0),0) FROM nation",
-        Fails("GQE supports round only"),
+        Fails(ROUND),
     ),
-    // Codex framework r1 #5 (P1): the FULL join becomes INNER; the base infers n = 7 on both
-    // sides.
+    // Codex framework r1 #5 (P1): the FULL join becomes INNER.
     (
         "framework r1 #5 P1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey/1=b.n_nationkey \
          WHERE a.n_nationkey=7 AND b.n_nationkey IS NOT NULL",
         Plans,
     ),
-    // Prod-DS query_56 with server types: a computed sort key of DECIMAL arithmetic.
     (
         "framework q56",
         "SELECT c_custkey FROM customer ORDER BY c_acctbal - 1, c_custkey",
         Fails(SORT),
     ),
-    // SNB bi-2: a CASE predicate over constant DATE + INTERVAL arithmetic below a sort key.
+    // ---------------------------------------------------------------- framework r2
+    // #1 (P1): the lowering removes the cast of the rule-L2 timestamp; `/ 1` folds.
     (
-        "framework bi-2",
-        "SELECT n_nationkey, count(CASE WHEN DATE '2010-06-08' + INTERVAL '100 days' > DATE \
-         '2010-01-01' THEN n_nationkey ELSE NULL END) AS c FROM nation GROUP BY n_nationkey ORDER \
-         BY abs(c - 1) DESC, n_nationkey",
+        "framework r2 #1 P1",
+        "SELECT userid FROM hits ORDER BY userid/1, CAST(eventtime AS TIMESTAMP) LIMIT 3",
         Plans,
+    ),
+    // #2: a sub-day interval on a DATE.
+    (
+        "framework r2 #2",
+        "SELECT ROUND(CASE WHEN DATE '2010-01-01' + INTERVAL '1 hour' > DATE '2010-01-01' THEN x \
+         ELSE y END,2) FROM t",
+        Fails(ROUND),
+    ),
+    (
+        "framework r2 #2",
+        "SELECT id FROM t ORDER BY CASE WHEN DATE '2010-01-01' + INTERVAL '1 hour' > DATE \
+         '2010-01-01' THEN id ELSE rk END + id LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r2 #2",
+        "SELECT id, count(CASE WHEN ts < DATE '2010-06-08' + INTERVAL '1 hour' THEN id ELSE NULL \
+         END) AS c FROM ev GROUP BY id ORDER BY abs(c), id",
+        // The base rejects sub-day temporal arithmetic in a query on timestamp columns.
+        Fails("only DATE ± INTERVAL of whole days"),
+    ),
+    // #3: implicit FLOAT64 casts of stored DECIMALs.
+    (
+        "framework r2 #3",
+        "SELECT c_custkey FROM customer ORDER BY (c_acctbal + 0.1) - c_acctbal, c_custkey LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r2 #3",
+        "SELECT a.c_custkey FROM customer a FULL JOIN customer b ON a.c_custkey = b.c_custkey AND \
+         (a.c_acctbal + 0.1) - a.c_acctbal = 0.1",
+        Fails(FULL),
+    ),
+    // #4: a DECIMAL(15, 2) cast of a DOUBLE source is not an identity.
+    (
+        "framework r2 #4",
+        "SELECT ROUND(CAST(CAST(dbl AS DECIMAL(15,2)) AS DOUBLE),1) FROM l1",
+        Fails(ROUND),
+    ),
+    (
+        "framework r2 #4",
+        "SELECT MIN(g) OVER (PARTITION BY CAST(dbl AS DECIMAL(15,2))) FROM l1",
+        Fails(WINDOW_KEY),
+    ),
+    // #5: DECIMAL(18,2) and HUGEINT sources in every policy.
+    (
+        "framework r2 #5",
+        "SELECT a.g FROM l1 a FULL JOIN l1 b ON a.d18 = b.d18",
+        Fails(FULL),
+    ),
+    (
+        "framework r2 #5",
+        "SELECT a.g FROM l1 a FULL JOIN l1 b ON a.huge = b.huge",
+        Fails(FULL),
+    ),
+    (
+        "framework r2 #5",
+        "SELECT g FROM l1 ORDER BY -d18",
+        Fails(SORT),
+    ),
+    (
+        "framework r2 #5",
+        "SELECT g FROM l1 ORDER BY -huge",
+        Fails(SORT),
+    ),
+    // #6: a folded round, and MIN of constants, inside another candidate.
+    (
+        "framework r2 #6",
+        "SELECT id FROM t ORDER BY round(0.285,2)*id-0.285*id, id LIMIT 1",
+        Fails(SORT),
+    ),
+    (
+        "framework r2 #6",
+        "SELECT id FROM t, (SELECT MIN(a) AS m FROM (SELECT 0.285 AS a UNION ALL SELECT 0.29)) q \
+         ORDER BY m * id - 0.285 * id, id LIMIT 1",
+        Fails(SORT),
+    ),
+    // #10: places through casts.
+    (
+        "framework r2 #10",
+        "SELECT ROUND(x, 2::BOOLEAN::INTEGER) FROM t",
+        Fails(PLACES),
     ),
     // ---------------------------------------------------------------- F13 (round)
     (
         "F13 r1 #1",
         "SELECT ROUND(p_size, -1) FROM part",
-        Fails(ROUND_TYPE),
+        Fails(ROUND),
     ),
     // A constant: DataFusion folds it, as on the base (P1).
     (
@@ -306,27 +555,27 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F13 r1 #2",
         "SELECT ROUND(CASE WHEN p_size=1 THEN p_size ELSE 9007199254740993 END,0)-9007199254740992 \
          FROM part",
-        Fails("GQE supports round only of DOUBLE values"),
+        Fails(ROUND),
     ),
     (
         "F13 r1 #3",
         "SELECT ROUND(p_size * 0.285,2) FROM part",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
     (
         "F13 r1 #4",
         "SELECT ROUND(CAST(p_size AS DECIMAL(7,2)),21)=CAST(p_size AS DECIMAL(7,2)) FROM part",
-        Fails(ROUND_TYPE),
+        Fails(ROUND),
     ),
     (
         "F13 r2 #3",
         "SELECT ROUND(AVG(n_nationkey),0) FROM nation",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
     (
         "F13 r2 #3",
         "SELECT g, ROUND(AVG(k),0) FROM b GROUP BY g",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
     // P1 (Codex F13 r2 #4): folded and pruned.
     (
@@ -342,7 +591,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F13 r2 #5",
         "SELECT ROUND(CAST(n_nationkey AS REAL),2) FROM nation",
-        Fails(ROUND_TYPE),
+        Fails(ROUND),
     ),
     // P1 (Codex F13 r3 #1): a constant folded only in a later optimizer pass.
     (
@@ -354,12 +603,12 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F13 r3 #2",
         "SELECT ROUND(CAST(SUM(d18) AS DOUBLE),0) FROM l1",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
     (
         "F13 r3 #2",
         "SELECT ROUND(CAST(SUM(huge) AS DOUBLE),0) FROM l1",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
     (
         "F13 r3 #2",
@@ -370,10 +619,9 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F13 r3 #3",
         "SELECT ROUND(CAST(CASE WHEN c_custkey / 2 > 0 THEN c_acctbal ELSE NULL END AS DOUBLE),0) \
          FROM customer",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
-    // F13 r2 #1, #2: Prod-DS query_84 (sums of a CASE over a UNION ALL of stored DECIMALs, cast
-    // after the aggregate) with server types, and the Flight fixture's form.
+    // F13 r2 #1, #2: query_84's form over the synthetic manifest.
     (
         "F13 r2 #1",
         "SELECT g, ROUND(CAST(s1 AS DOUBLE) / CAST(s2 AS DOUBLE), 2) FROM (SELECT g, SUM(CASE WHEN \
@@ -392,7 +640,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r1 #4",
         "SELECT round(1.5::DOUBLE,p_size) FROM part",
-        Fails("literal integer places"),
+        Fails(PLACES),
     ),
     // Codex framework r1 #7: a genuine DOUBLE source behind the advertised DECIMAL(15, 2).
     (
@@ -414,14 +662,13 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r1",
         "SELECT round(CAST(SUM(d16) AS DOUBLE),0) FROM l1",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
-    // Every round candidate of the query decides: a constant round turns the policy off, so the
-    // surviving round fails as on the base.
+    // Every round candidate of the query decides.
     (
         "framework",
         "SELECT round(x, 2), round(1.5::DOUBLE, 0) FROM t",
-        Fails(ROUND_DOMAIN),
+        Fails(ROUND),
     ),
     // ---------------------------------------------------------------- F4'a (windows)
     (
@@ -516,7 +763,7 @@ const CASES: &[(&str, &str, Expect)] = &[
          n_nationkey / 2 ELSE 0 END) OVER (PARTITION BY n_regionkey) AS unused FROM nation) s",
         Plans,
     ),
-    // P1: ordered windows (Prod-DS query_46: a cumulative MAX over window outputs) are not new.
+    // P1: ordered windows (Prod-DS query_46) are not new.
     (
         "corpus P1",
         "SELECT MAX(s) OVER (PARTITION BY n_regionkey ORDER BY n_nationkey ROWS BETWEEN UNBOUNDED \
@@ -524,7 +771,6 @@ const CASES: &[(&str, &str, Expect)] = &[
          (PARTITION BY n_regionkey ORDER BY n_nationkey) AS s FROM nation) q",
         Plans,
     ),
-    // Windows that F4'a supports (Prod-DS query_27/56/88: AVG(SUM(stored DECIMAL))).
     (
         "F4'a",
         "SELECT MIN(n_nationkey) OVER (PARTITION BY n_regionkey) FROM nation",
@@ -532,19 +778,19 @@ const CASES: &[(&str, &str, Expect)] = &[
     ),
     (
         "F4'a",
+        "SELECT MAX(c_acctbal) OVER (PARTITION BY c_nationkey + c_custkey) FROM customer",
+        Plans,
+    ),
+    (
+        "framework r3",
         "SELECT MAX(c_acctbal) OVER (PARTITION BY c_nationkey + 1) FROM customer",
-        Plans,
+        Fails(WINDOW_KEY),
     ),
+    // AVG of integers: DuckDB sums them exactly, GQE in FLOAT64.
     (
-        "F4'a",
-        "SELECT c_nationkey, AVG(SUM(c_acctbal)) OVER (PARTITION BY c_nationkey) FROM customer \
-         GROUP BY c_nationkey",
-        Plans,
-    ),
-    (
-        "F4'a",
+        "framework r3",
         "SELECT AVG(p_size) OVER (PARTITION BY p_partkey) FROM part",
-        Plans,
+        Fails(WINDOW_ARG),
     ),
 ];
 
@@ -586,12 +832,11 @@ fn codex_counterexamples_and_p1_cases() {
 #[test]
 fn controls_plan_without_policies() {
     let ctx = context();
-    let reasons = [SORT, FULL, ROUND_TYPE, ROUND_DOMAIN, WINDOW_KEY, WINDOW_ARG];
     let mut failures = vec![];
     for (origin, sql, expect) in CASES {
         match (expect, plan(&ctx, sql, &[])) {
             (Plans, Err(e)) => failures.push(format!("{origin}: {sql}\nfails: {e}")),
-            (_, Err(e)) if reasons.iter().any(|r| e.to_string().contains(r)) => failures.push(
+            (_, Err(e)) if REASONS.iter().any(|r| e.to_string().contains(r)) => failures.push(
                 format!("{origin}: {sql}\nfails with a policy's reason: {e}"),
             ),
             _ => {}
@@ -600,55 +845,115 @@ fn controls_plan_without_policies() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// P2 (Codex F9 r4 #3, F13 r2, F4'a r5): every level doubles the references to the column below.
-/// The memoized tracer visits each plan column once; one budget bounds a phase.
+/// Codex framework r2 minor: query_84 in every combination of planning types and load manifest.
+/// Without the manifest the Round policy is off and query_84's surviving round fails, as on the
+/// base; with it, query_84 plans exactly as without policies.
+#[test]
+fn query_84_in_every_schema_and_manifest() {
+    for types in [Types::Physical, Types::Server] {
+        for manifest in [true, false] {
+            let ctx = context_with(types, manifest);
+            let base = plan(&ctx, Q84, &[]).unwrap_or_else(|e| panic!("{types:?}: {e}"));
+            match (manifest, plan(&ctx, Q84, &Policy::ALL)) {
+                (true, Ok(guarded)) => assert_eq!(guarded, base, "{types:?} with the manifest"),
+                (true, Err(e)) => panic!("{types:?} with the manifest: {e}"),
+                (false, Ok(_)) => panic!("{types:?} without the manifest plans"),
+                (false, Err(e)) => assert!(
+                    e.to_string()
+                        .contains("without a source type in the load manifest"),
+                    "{types:?} without the manifest: {e}"
+                ),
+            }
+        }
+    }
+}
+
+/// The targets with the physical planning types and the manifest plan as with the server's
+/// types; without the manifest every new shape of them fails (the source type comes only from
+/// the manifest).
+#[test]
+fn targets_need_the_manifest() {
+    let targets: Vec<_> = CASES
+        .iter()
+        .filter(|(origin, _, expect)| origin.starts_with("SNB") && matches!(expect, Plans))
+        .collect();
+    let physical = context_with(Types::Physical, true);
+    let bare = context_with(Types::Server, false);
+    for (origin, sql, _) in targets {
+        let base = plan(&physical, sql, &[]).unwrap();
+        assert_eq!(
+            plan(&physical, sql, &Policy::ALL).unwrap_or_else(|e| panic!("{origin}: {e}")),
+            base,
+            "{origin} with physical types"
+        );
+        let error = plan(&bare, sql, &Policy::ALL).unwrap_err().to_string();
+        assert!(
+            error.contains("without a source type in the load manifest"),
+            "{origin}: {error}"
+        );
+    }
+}
+
+/// P2 (Codex F9 r4 #3, F13 r2, F4'a r5, framework r2 #7, #8): every level doubles the references
+/// to the column below; the memoized tracer visits each plan column once. One budget per query
+/// covers both phases and the final traversal, and every diagnostic is bounded.
 #[test]
 fn tracing_is_memoized_and_bounded() {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(|| {
             let ctx = context();
-            let mut sql = "SELECT id AS c, x AS v, rk FROM t".to_string();
+            let mut sql = "SELECT id AS c, rk FROM t".to_string();
             for _ in 0..20 {
-                sql = format!("SELECT c + c AS c, v + v AS v, rk FROM ({sql})");
+                sql = format!("SELECT c + c AS c, rk FROM ({sql})");
             }
             for accepted in [
-                format!("SELECT c FROM ({sql}) ORDER BY c + 1"),
-                format!("SELECT round(v, 2) FROM ({sql})"),
+                format!("SELECT c FROM ({sql}) ORDER BY c + rk"),
+                format!("SELECT round(CAST(c AS DOUBLE) / CAST(rk AS DOUBLE), 2) FROM ({sql})"),
                 format!("SELECT MIN(c) OVER (PARTITION BY rk + c) FROM ({sql})"),
             ] {
-                if let Err(e) = plan(&ctx, &accepted, &Policy::ALL) {
-                    panic!("{accepted}: {e}");
+                let base = plan(&ctx, &accepted, &[]).unwrap();
+                match plan(&ctx, &accepted, &Policy::ALL) {
+                    Ok(guarded) => assert_eq!(guarded, base, "{accepted}"),
+                    Err(e) => panic!("{accepted}: {e}"),
                 }
             }
             let bottom = sql.replacen("SELECT id AS c", "SELECT id / 2 AS c", 1);
             let error = plan(
                 &ctx,
-                &format!("SELECT c FROM ({bottom}) ORDER BY c + 1"),
+                &format!("SELECT c FROM ({bottom}) ORDER BY c + rk"),
                 &Policy::ALL,
             )
             .unwrap_err()
             .to_string();
-            assert!(error.contains("the integer division"), "{error}");
-            // A literal IN list larger than the budget: the computed key is unverified.
-            let list = (0..120_000)
+            assert!(error.contains(SORT), "{error}");
+            let bounded = |error: &str| {
+                assert!(
+                    error.len() < 2048,
+                    "an unbounded diagnostic of {} bytes: {}",
+                    error.len(),
+                    &error[..error.len().min(400)]
+                )
+            };
+            // Codex framework r2 #7: a round next to a literal IN list larger than the budget.
+            let list = (0..60_000)
                 .map(|i| i.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
             let error = plan(
                 &ctx,
-                &format!("SELECT id FROM t ORDER BY id IN ({list}), id"),
+                &format!("SELECT round(x, 2), id IN ({list}) FROM t"),
                 &Policy::ALL,
             )
             .unwrap_err()
             .to_string();
-            assert!(error.contains("too large to trace"), "{error}");
             assert!(
-                error.len() < 2048,
-                "an unbounded diagnostic of {} bytes",
-                error.len()
+                error.contains(TOO_LARGE),
+                "{}",
+                &error[..error.len().min(400)]
             );
-            // Codex framework r1 #6: NULL branches are charged too, and the diagnostic is bounded.
+            bounded(&error);
+            // Codex framework r1 #6: NULL branches are charged too.
             let branches = " WHEN false THEN NULL".repeat(99_980);
             let error = plan(
                 &ctx,
@@ -657,16 +962,33 @@ fn tracing_is_memoized_and_bounded() {
             )
             .unwrap_err()
             .to_string();
+            bounded(&error);
+            // Codex framework r2 #8: a nested CASE in a window argument.
+            let branches = " WHEN FALSE THEN NULL".repeat(400);
+            let error = plan(
+                &ctx,
+                &format!("SELECT MAX(CASE{branches} ELSE x END) OVER (PARTITION BY rk) FROM t"),
+                &Policy::ALL,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
-                error.contains("too large to trace"),
+                error.contains(WINDOW_ARG),
                 "{}",
                 &error[..error.len().min(400)]
             );
-            assert!(
-                error.len() < 2048,
-                "an unbounded diagnostic of {} bytes",
-                error.len()
-            );
+            bounded(&error);
+            let nested = (0..300).fold("x".to_string(), |e, _| {
+                format!("CASE WHEN rk IS NULL THEN {e} ELSE y END")
+            });
+            let error = plan(
+                &ctx,
+                &format!("SELECT MAX({nested}) OVER (PARTITION BY rk) FROM t"),
+                &Policy::ALL,
+            )
+            .unwrap_err()
+            .to_string();
+            bounded(&error);
         })
         .unwrap()
         .join()
