@@ -789,6 +789,260 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
 }
 
 /**
+ * F12 precondition: an aggregate without grouping keys returns one row over empty input (COUNT 0,
+ * other aggregates NULL), also over a join and as the NULL-padded branch of a UNION ALL, the shape
+ * gqe-cli gives the empty grouping set. Plain SQL without grouping sets, so it runs on the base as
+ * well. The expected tables come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesKeylessAggregatesOverEmptyInput)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // empty_keyless: COUNT 0, SUM/MIN/AVG NULL
+    {"SELECT count(*) AS c, sum(n_nationkey) AS s, min(n_name) AS m, avg(n_nationkey) AS a "
+     "FROM nation WHERE n_nationkey < 0",
+     "Results (1 rows):\n"
+     "+---+---+---+---+\n"
+     "| c | s | m | a |\n"
+     "+---+---+---+---+\n"
+     "| 0 |   |   |   |\n"
+     "+---+---+---+---+\n"},
+    // empty_keyless_join: over an empty join
+    {"SELECT count(*) AS c, sum(r_regionkey) AS s FROM nation JOIN region ON n_regionkey = "
+     "r_regionkey WHERE n_nationkey < 0",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| c | s |\n"
+     "+---+---+\n"
+     "| 0 |   |\n"
+     "+---+---+\n"},
+    // empty_padded_union: the NULL-padded keyless branch of a UNION ALL
+    {"SELECT k, c, s FROM (SELECT n_regionkey AS k, count(*) AS c, sum(n_nationkey) AS s FROM "
+     "nation WHERE n_nationkey < 0 GROUP BY n_regionkey UNION ALL SELECT CAST(NULL AS BIGINT) "
+     "AS k, count(*) AS c, sum(n_nationkey) AS s FROM nation WHERE n_nationkey < 0) AS u ORDER "
+     "BY k",
+     "Results (1 rows):\n"
+     "+---+---+---+\n"
+     "| k | c | s |\n"
+     "+---+---+---+\n"
+     "|   | 0 |   |\n"
+     "+---+---+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F12: GROUP BY ROLLUP, CUBE and GROUPING SETS (Prod-DS query_55, query_6, query_78: "Does not
+ * support groupby with multiple keys"). gqe-cli expands an aggregate over grouping sets into a
+ * UNION ALL of plain aggregates, one per set over the same input, with the excluded keys as typed
+ * NULLs; GQE's Substrait consumer still refuses several groupings. Real NULL keys (CASE ... THEN
+ * NULL) next to the NULLs of excluded keys, ascending and descending order, a duplicate grouping
+ * set, the empty grouping set over empty input (one row), and the query_55 (ROLLUP over a join,
+ * AVG) and query_6 (ROLLUP over UNION ALL with ||) shapes. The expected tables come from the DuckDB
+ * oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesGroupingSets)
+{
+  constexpr std::array<exact_case, 7> cases{{
+    // rollup_null_keys: ROLLUP(k, s) with real NULL keys; ties broken by sv, c
+    {"SELECT k, s, sum(v) AS sv, count(*) AS c FROM (SELECT CASE WHEN n_regionkey = 1 THEN "
+     "NULL ELSE n_regionkey END AS k, CASE WHEN n_nationkey IN (0, 3, 6, 9) THEN NULL ELSE "
+     "substr(n_name, 1, 1) END AS s, n_nationkey AS v FROM nation WHERE n_nationkey < 12) AS t "
+     "GROUP BY ROLLUP(k, s) ORDER BY k, s, sv, c",
+     "Results (17 rows):\n"
+     "+---+---+----+----+\n"
+     "| k | s | sv | c  |\n"
+     "+---+---+----+----+\n"
+     "| 0 | E | 5  | 1  |\n"
+     "| 0 |   | 0  | 1  |\n"
+     "| 0 |   | 5  | 2  |\n"
+     "| 2 | I | 8  | 1  |\n"
+     "| 2 |   | 9  | 1  |\n"
+     "| 2 |   | 17 | 2  |\n"
+     "| 3 | G | 7  | 1  |\n"
+     "| 3 |   | 6  | 1  |\n"
+     "| 3 |   | 13 | 2  |\n"
+     "| 4 | E | 4  | 1  |\n"
+     "| 4 | I | 21 | 2  |\n"
+     "| 4 |   | 25 | 3  |\n"
+     "|   | A | 1  | 1  |\n"
+     "|   | B | 2  | 1  |\n"
+     "|   |   | 3  | 1  |\n"
+     "|   |   | 6  | 3  |\n"
+     "|   |   | 66 | 12 |\n"
+     "+---+---+----+----+\n"},
+    // rollup_null_keys_desc: the same, descending (NULLs last as in DuckDB)
+    {"SELECT k, s, sum(v) AS sv, count(*) AS c FROM (SELECT CASE WHEN n_regionkey = 1 THEN "
+     "NULL ELSE n_regionkey END AS k, CASE WHEN n_nationkey IN (0, 3, 6, 9) THEN NULL ELSE "
+     "substr(n_name, 1, 1) END AS s, n_nationkey AS v FROM nation WHERE n_nationkey < 12) AS t "
+     "GROUP BY ROLLUP(k, s) ORDER BY k DESC, s DESC, sv DESC, c DESC",
+     "Results (17 rows):\n"
+     "+---+---+----+----+\n"
+     "| k | s | sv | c  |\n"
+     "+---+---+----+----+\n"
+     "| 4 | I | 21 | 2  |\n"
+     "| 4 | E | 4  | 1  |\n"
+     "| 4 |   | 25 | 3  |\n"
+     "| 3 | G | 7  | 1  |\n"
+     "| 3 |   | 13 | 2  |\n"
+     "| 3 |   | 6  | 1  |\n"
+     "| 2 | I | 8  | 1  |\n"
+     "| 2 |   | 17 | 2  |\n"
+     "| 2 |   | 9  | 1  |\n"
+     "| 0 | E | 5  | 1  |\n"
+     "| 0 |   | 5  | 2  |\n"
+     "| 0 |   | 0  | 1  |\n"
+     "|   | B | 2  | 1  |\n"
+     "|   | A | 1  | 1  |\n"
+     "|   |   | 66 | 12 |\n"
+     "|   |   | 6  | 3  |\n"
+     "|   |   | 3  | 1  |\n"
+     "+---+---+----+----+\n"},
+    // cube_null_keys: CUBE(k, s)
+    {"SELECT k, s, min(v) AS lo FROM (SELECT CASE WHEN n_regionkey = 1 THEN NULL ELSE "
+     "n_regionkey END AS k, CASE WHEN n_nationkey IN (0, 3, 6, 9) THEN NULL ELSE "
+     "substr(n_name, 1, 1) END AS s, n_nationkey AS v FROM nation WHERE n_nationkey < 12) AS t "
+     "GROUP BY CUBE(k, s) ORDER BY k, s, lo",
+     "Results (23 rows):\n"
+     "+---+---+----+\n"
+     "| k | s | lo |\n"
+     "+---+---+----+\n"
+     "| 0 | E | 5  |\n"
+     "| 0 |   | 0  |\n"
+     "| 0 |   | 0  |\n"
+     "| 2 | I | 8  |\n"
+     "| 2 |   | 8  |\n"
+     "| 2 |   | 9  |\n"
+     "| 3 | G | 7  |\n"
+     "| 3 |   | 6  |\n"
+     "| 3 |   | 6  |\n"
+     "| 4 | E | 4  |\n"
+     "| 4 | I | 10 |\n"
+     "| 4 |   | 4  |\n"
+     "|   | A | 1  |\n"
+     "|   | A | 1  |\n"
+     "|   | B | 2  |\n"
+     "|   | B | 2  |\n"
+     "|   | E | 4  |\n"
+     "|   | G | 7  |\n"
+     "|   | I | 8  |\n"
+     "|   |   | 0  |\n"
+     "|   |   | 0  |\n"
+     "|   |   | 1  |\n"
+     "|   |   | 3  |\n"
+     "+---+---+----+\n"},
+    // grouping_sets_duplicate_and_empty: a duplicate set yields its rows twice; () is the total
+    {"SELECT k, sum(v) AS sv FROM (SELECT CASE WHEN n_regionkey = 1 THEN NULL ELSE n_regionkey "
+     "END AS k, CASE WHEN n_nationkey IN (0, 3, 6, 9) THEN NULL ELSE substr(n_name, 1, 1) END "
+     "AS s, n_nationkey AS v FROM nation WHERE n_nationkey < 12) AS t GROUP BY GROUPING SETS "
+     "((k), (k), ()) ORDER BY k, sv",
+     "Results (11 rows):\n"
+     "+---+----+\n"
+     "| k | sv |\n"
+     "+---+----+\n"
+     "| 0 | 5  |\n"
+     "| 0 | 5  |\n"
+     "| 2 | 17 |\n"
+     "| 2 | 17 |\n"
+     "| 3 | 13 |\n"
+     "| 3 | 13 |\n"
+     "| 4 | 25 |\n"
+     "| 4 | 25 |\n"
+     "|   | 6  |\n"
+     "|   | 6  |\n"
+     "|   | 66 |\n"
+     "+---+----+\n"},
+    // rollup_empty_input: the empty grouping set over empty input is one row
+    {"SELECT n_regionkey AS k, count(*) AS c, sum(n_nationkey) AS s FROM nation WHERE "
+     "n_nationkey < 0 GROUP BY ROLLUP(n_regionkey)",
+     "Results (1 rows):\n"
+     "+---+---+---+\n"
+     "| k | c | s |\n"
+     "+---+---+---+\n"
+     "|   | 0 |   |\n"
+     "+---+---+---+\n"},
+    // rollup_query55_shape: query_55: ROLLUP over a join, ordered by AVG and the keys
+    {"SELECT r_name, n_name, avg(n_nationkey) AS a FROM nation JOIN region ON n_regionkey = "
+     "r_regionkey GROUP BY ROLLUP(r_name, n_name) ORDER BY a, r_name, n_name",
+     "Results (31 rows):\n"
+     "+-------------+----------------+------+\n"
+     "| r_name      | n_name         | a    |\n"
+     "+-------------+----------------+------+\n"
+     "| AFRICA      | ALGERIA        | 0.0  |\n"
+     "| AMERICA     | ARGENTINA      | 1.0  |\n"
+     "| AMERICA     | BRAZIL         | 2.0  |\n"
+     "| AMERICA     | CANADA         | 3.0  |\n"
+     "| MIDDLE EAST | EGYPT          | 4.0  |\n"
+     "| AFRICA      | ETHIOPIA       | 5.0  |\n"
+     "| EUROPE      | FRANCE         | 6.0  |\n"
+     "| EUROPE      | GERMANY        | 7.0  |\n"
+     "| ASIA        | INDIA          | 8.0  |\n"
+     "| ASIA        | INDONESIA      | 9.0  |\n"
+     "| AMERICA     |                | 9.4  |\n"
+     "| AFRICA      |                | 10.0 |\n"
+     "| MIDDLE EAST | IRAN           | 10.0 |\n"
+     "| MIDDLE EAST | IRAQ           | 11.0 |\n"
+     "| MIDDLE EAST |                | 11.6 |\n"
+     "| ASIA        | JAPAN          | 12.0 |\n"
+     "|             |                | 12.0 |\n"
+     "| MIDDLE EAST | JORDAN         | 13.0 |\n"
+     "| ASIA        |                | 13.6 |\n"
+     "| AFRICA      | KENYA          | 14.0 |\n"
+     "| AFRICA      | MOROCCO        | 15.0 |\n"
+     "| EUROPE      |                | 15.4 |\n"
+     "| AFRICA      | MOZAMBIQUE     | 16.0 |\n"
+     "| AMERICA     | PERU           | 17.0 |\n"
+     "| ASIA        | CHINA          | 18.0 |\n"
+     "| EUROPE      | ROMANIA        | 19.0 |\n"
+     "| MIDDLE EAST | SAUDI ARABIA   | 20.0 |\n"
+     "| ASIA        | VIETNAM        | 21.0 |\n"
+     "| EUROPE      | RUSSIA         | 22.0 |\n"
+     "| EUROPE      | UNITED KINGDOM | 23.0 |\n"
+     "| AMERICA     | UNITED STATES  | 24.0 |\n"
+     "+-------------+----------------+------+\n"},
+    // rollup_query6_shape: query_6/query_78: ROLLUP(channel, id) over UNION ALL with ||
+    {"SELECT channel, id, sum(v) AS s FROM (SELECT 'region' AS channel, 'r' || r_name AS id, "
+     "r_regionkey AS v FROM region UNION ALL SELECT 'nation' AS channel, 'n' || n_name AS id, "
+     "n_nationkey AS v FROM nation WHERE n_nationkey < 4) AS x GROUP BY ROLLUP(channel, id) "
+     "ORDER BY channel, id, s",
+     "Results (12 rows):\n"
+     "+---------+--------------+----+\n"
+     "| channel | id           | s  |\n"
+     "+---------+--------------+----+\n"
+     "| nation  | nALGERIA     | 0  |\n"
+     "| nation  | nARGENTINA   | 1  |\n"
+     "| nation  | nBRAZIL      | 2  |\n"
+     "| nation  | nCANADA      | 3  |\n"
+     "| nation  |              | 6  |\n"
+     "| region  | rAFRICA      | 0  |\n"
+     "| region  | rAMERICA     | 1  |\n"
+     "| region  | rASIA        | 2  |\n"
+     "| region  | rEUROPE      | 3  |\n"
+     "| region  | rMIDDLE EAST | 4  |\n"
+     "| region  |              | 10 |\n"
+     "|         |              | 16 |\n"
+     "+---------+--------------+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F12: GROUPING() needs the grouping set id, which GQE does not compute; gqe-cli refuses it
+ * before execution (Prod-DS query_16, query_34 and query_11/21 use it).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsGroupingFunction)
+{
+  constexpr std::string_view message = "GQE does not support GROUPING()";
+  for (auto const* sql :
+       {"SELECT n_regionkey, grouping(n_regionkey) AS g FROM nation GROUP BY ROLLUP(n_regionkey)",
+        "SELECT n_regionkey, count(*) AS c FROM nation GROUP BY ROLLUP(n_regionkey) HAVING "
+        "grouping(n_regionkey) = 0"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F4'b: SQL `||` (Substrait str_concat, Prod-DS query_6, query_80 and query_98: "SubstraitParser
  * cannot parse binary scalar function"). A NULL operand makes the result NULL (DuckDB), a literal
  * operand is filled to a column. The expected tables come from the DuckDB oracle over the same SQL.

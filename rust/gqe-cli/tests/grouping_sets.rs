@@ -1,0 +1,241 @@
+// Copyright 2026 NVIDIA Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! F12: GROUPING SETS, ROLLUP and CUBE reach GQE as a UNION ALL of plain aggregates, one per
+//! grouping set, each over the same input (measures recomputed per set, never re-aggregated).
+//! GQE's Substrait consumer refuses an aggregate with more than one grouping, so the plan GQE
+//! receives must not contain one. GROUPING() needs the grouping set id, which GQE does not
+//! compute; it is refused.
+//!
+//! The expected rows come from DuckDB 1.5.6 over the same table and SQL (sorted, `NULL` for SQL
+//! NULL). They include real NULL keys next to the NULLs of excluded keys, duplicate grouping sets,
+//! the empty grouping set over empty input (one row) and grouping sets without aggregates.
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, Int32Array, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::datasource::MemTable;
+use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::prelude::SessionContext;
+use gqe_cli::functions::register_gqe_functions;
+use gqe_cli::validate::{gqe_plan, plan_sql};
+
+/// `t(k INT, s VARCHAR, v INT)` = (1, 'a', 10), (1, NULL, 20), (NULL, 'b', 30), (2, 'a', 40).
+fn context() -> SessionContext {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("v", DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), Some(1), None, Some(2)])),
+            Arc::new(StringArray::from(vec![
+                Some("a"),
+                None,
+                Some("b"),
+                Some("a"),
+            ])),
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+        ],
+    )
+    .unwrap();
+    let ctx = SessionContext::new();
+    register_gqe_functions(&ctx);
+    ctx.register_table(
+        "t",
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    ctx
+}
+
+/// Whether `plan` (with subqueries) still has an aggregate over grouping sets or a column of the
+/// internal grouping set id.
+fn has_grouping_sets(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(aggregate) = node
+            && aggregate
+                .group_expr
+                .iter()
+                .any(|e| matches!(e, Expr::GroupingSet(_)))
+        {
+            found = true;
+        }
+        if node
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| f.name() == "__grouping_id")
+        {
+            found = true;
+        }
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })
+    .unwrap();
+    found
+}
+
+/// The rows of `batches`, each as `|`-joined values with `NULL` for SQL NULL, sorted.
+fn rows(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let values: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    if column.is_null(row) {
+                        "NULL".to_string()
+                    } else {
+                        array_value_to_string(column, row).unwrap()
+                    }
+                })
+                .collect();
+            rows.push(values.join("|"));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+const CASES: &[(&str, &[&str])] = &[
+    // Real NULL keys (k NULL, s NULL) next to the NULLs of excluded keys.
+    (
+        "SELECT k, s, sum(v) AS sv, count(*) AS c FROM t GROUP BY ROLLUP(k, s)",
+        &[
+            "1|NULL|20|1",
+            "1|NULL|30|2",
+            "1|a|10|1",
+            "2|NULL|40|1",
+            "2|a|40|1",
+            "NULL|NULL|100|4",
+            "NULL|NULL|30|1",
+            "NULL|b|30|1",
+        ],
+    ),
+    (
+        "SELECT k, s, min(v) AS lo FROM t GROUP BY CUBE(k, s)",
+        &[
+            "1|NULL|10",
+            "1|NULL|20",
+            "1|a|10",
+            "2|NULL|40",
+            "2|a|40",
+            "NULL|NULL|10",
+            "NULL|NULL|20",
+            "NULL|NULL|30",
+            "NULL|a|10",
+            "NULL|b|30",
+            "NULL|b|30",
+        ],
+    ),
+    // A duplicate grouping set yields its rows twice.
+    (
+        "SELECT k, sum(v) AS sv FROM t GROUP BY GROUPING SETS ((k), (k), ())",
+        &[
+            "1|30", "1|30", "2|40", "2|40", "NULL|100", "NULL|30", "NULL|30",
+        ],
+    ),
+    // The empty grouping set over empty input is one row.
+    (
+        "SELECT k, count(*) AS c, sum(v) AS sv FROM t WHERE v < 0 GROUP BY ROLLUP(k)",
+        &["NULL|0|NULL"],
+    ),
+    // Without aggregates as well.
+    ("SELECT k FROM t WHERE v < 0 GROUP BY ROLLUP(k)", &["NULL"]),
+    (
+        "SELECT k, s FROM t GROUP BY ROLLUP(k, s)",
+        &[
+            "1|NULL",
+            "1|NULL",
+            "1|a",
+            "2|NULL",
+            "2|a",
+            "NULL|NULL",
+            "NULL|NULL",
+            "NULL|b",
+        ],
+    ),
+    // DISTINCT aggregates are rewritten per grouping set.
+    (
+        "SELECT k, count(DISTINCT s) AS ds FROM t GROUP BY ROLLUP(k)",
+        &["1|1", "2|1", "NULL|1", "NULL|2"],
+    ),
+    // A computed grouping key.
+    (
+        "SELECT k + 1 AS k1, sum(v) AS sv FROM t GROUP BY ROLLUP(k + 1)",
+        &["2|30", "3|40", "NULL|100", "NULL|30"],
+    ),
+];
+
+#[tokio::test]
+async fn grouping_sets_reach_gqe_as_unions_of_aggregates() {
+    for (sql, expected) in CASES {
+        let ctx = context();
+        let plan =
+            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(
+            !has_grouping_sets(&plan),
+            "{sql}: grouping sets reach GQE:\n{plan}"
+        );
+        // The Substrait plan GQE receives has one grouping per aggregate.
+        let proto =
+            datafusion_substrait::logical_plan::producer::to_substrait_plan(&plan, &ctx.state())
+                .unwrap();
+        let text = format!("{proto:?}");
+        assert!(
+            !text.contains("}, Grouping {"),
+            "{sql}: an aggregate with several groupings"
+        );
+        let batches = ctx
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let expected: Vec<String> = expected.iter().map(|r| r.to_string()).collect();
+        assert_eq!(rows(&batches), expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn grouping_function_is_refused() {
+    for sql in [
+        "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
+        "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 0",
+        "SELECT k, s, grouping(k) + grouping(s) AS level FROM t GROUP BY CUBE(k, s)",
+    ] {
+        let ctx = context();
+        let error = match plan_sql(&ctx, sql).await.and_then(gqe_plan) {
+            Ok(plan) => panic!("{sql}: planned\n{plan}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("GQE does not support GROUPING()"),
+            "{sql}: {error}"
+        );
+    }
+}
