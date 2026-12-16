@@ -54,23 +54,33 @@
 //!   sets in one `GROUP BY` on the SQL text ([`check_written_set_count`]), before DataFusion
 //!   enumerates the sets of a mixed `GROUP BY s, CUBE(...)` (Codex F12 r2 #3).
 //!
-//! `GROUPING()` over grouping sets needs the grouping set id of each row, which GQE does not
-//! compute. The analyzer rule [`RejectGroupingFunction`] runs first, before DataFusion resolves
-//! `GROUPING()` into expressions over its internal `__grouping_id` column, and refuses a call in
-//! an aggregate over grouping sets or outside an aggregate ("GQE does not support GROUPING()").
-//! In a plain `GROUP BY` DataFusion resolves it to 0 without an id, as SQL does (Codex F12 r2 #2). A user column named `__grouping_id` is
-//! an ordinary column. The expansion's literal id is pruned with the unused column.
+//! `GROUPING()` (F13) is a literal per branch, as in DuckDB 1.5.6: BIGINT, and `GROUPING(a, b)`
+//! has `a` as the most significant bit, set when `a` is outside the grouping set. The analyzer
+//! rule [`ResolveGroupingPerSet`] runs first, before DataFusion resolves `GROUPING()` into bit
+//! operations over its internal `__grouping_id` column, and replaces each `GROUPING(...)` of an
+//! aggregate over grouping sets by the placeholder aggregate `gqe_grouping` (named like the
+//! original output). The expansion computes it per branch and projects it as an Int64 literal; the
+//! branch aggregate does not compute it. So GQE evaluates no grouping id and no bit operation. A
+//! user column named `__grouping_id` is an ordinary column. The expansion's literal id is pruned
+//! with the unused column. `GROUPING()` of a plain `GROUP BY` stays with DataFusion, which resolves
+//! it to 0 without an id, as SQL does (Codex F12 r2 #2). A `GROUPING()` that is not a measure of
+//! an aggregate is refused.
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, Result, ScalarValue, plan_err};
-use datafusion::logical_expr::expr::GroupingSet;
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection, Union};
+use datafusion::logical_expr::expr::{AggregateFunction, GroupingSet};
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::{
+    Accumulator, Aggregate, AggregateUDF, AggregateUDFImpl, Expr, LogicalPlan, Projection,
+    Signature, Union, Volatility,
+};
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::sql::sqlparser::ast::{
     Expr as SqlExpr, GroupByExpr, Query, SetExpr, Statement, Visit, Visitor,
 };
+use std::any::Any;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -319,6 +329,72 @@ fn grouping_sets(set: &GroupingSet) -> Vec<Vec<&Expr>> {
     }
 }
 
+/// The name of the placeholder aggregate of `GROUPING()` ([`ResolveGroupingPerSet`]).
+const GROUPING_PLACEHOLDER: &str = "gqe_grouping";
+
+/// The placeholder aggregate `gqe_grouping(keys...)`: BIGINT, computed only by the expansion as a
+/// literal per grouping set. It has no accumulator.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct GroupingPlaceholder {
+    signature: Signature,
+}
+
+impl GroupingPlaceholder {
+    fn new() -> Self {
+        Self { signature: Signature::variadic_any(Volatility::Immutable) }
+    }
+}
+
+impl AggregateUDFImpl for GroupingPlaceholder {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        GROUPING_PLACEHOLDER
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        plan_err!("GROUPING() is computed by the grouping-set expansion, not as an aggregate")
+    }
+
+    fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        plan_err!("GROUPING() is computed by the grouping-set expansion, not as an aggregate")
+    }
+}
+
+/// The arguments of a `gqe_grouping` measure (possibly aliased), or `None` for another measure.
+fn grouping_arguments(measure: &Expr) -> Option<&[Expr]> {
+    match measure {
+        Expr::Alias(alias) => grouping_arguments(&alias.expr),
+        Expr::AggregateFunction(function) if function.func.name() == GROUPING_PLACEHOLDER => {
+            Some(&function.params.args)
+        }
+        _ => None,
+    }
+}
+
+/// The value of `GROUPING(arguments)` for the grouping set `keys`, as in DuckDB: the first
+/// argument is the most significant bit, set when the argument is outside the set.
+fn grouping_value(arguments: &[Expr], keys: &[&Expr]) -> Result<Expr> {
+    if arguments.is_empty() || arguments.len() > 63 {
+        return plan_err!("GQE supports GROUPING() of 1 to 63 grouping keys");
+    }
+    let mut value = 0i64;
+    for argument in arguments {
+        value = (value << 1) | i64::from(!keys.contains(&argument));
+    }
+    Ok(Expr::Literal(ScalarValue::Int64(Some(value)), None))
+}
+
 /// The literal grouping set id of type `data_type` with the bits of `excluded`.
 fn grouping_id(excluded: u64, data_type: &datafusion::arrow::datatypes::DataType) -> Result<Expr> {
     use datafusion::arrow::datatypes::DataType;
@@ -357,7 +433,14 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     }
     let id_type = schema.field(id_index).data_type();
     let sets = grouping_sets(set);
-    if aggregate.aggr_expr.is_empty() && sets.iter().any(|keys| keys.is_empty()) {
+    // The measures that the branch aggregates compute: all but GROUPING().
+    let measures: Vec<Expr> = aggregate
+        .aggr_expr
+        .iter()
+        .filter(|measure| grouping_arguments(measure).is_none())
+        .cloned()
+        .collect();
+    if measures.is_empty() && sets.iter().any(|keys| keys.is_empty()) {
         return plan_err!(
             "GQE does not support the empty grouping set () without aggregates: DataFusion plans \
              it as a one-row virtual table, which GQE does not read"
@@ -430,7 +513,7 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         let branch = Aggregate::try_new(
             Arc::clone(&aggregate.input),
             included.iter().map(|key| (*key).clone()).collect(),
-            aggregate.aggr_expr.clone(),
+            measures.clone(),
         )?;
         let branch_schema = Arc::clone(&branch.schema);
         let mut excluded = 0u64;
@@ -447,8 +530,15 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
             }
         }
         exprs.push(grouping_id(excluded, id_type)?);
-        for measure in 0..aggregate.aggr_expr.len() {
-            exprs.push(column(&branch_schema, included.len() + measure));
+        let mut computed = included.len();
+        for measure in &aggregate.aggr_expr {
+            match grouping_arguments(measure) {
+                Some(arguments) => exprs.push(grouping_value(arguments, &keys)?),
+                None => {
+                    exprs.push(column(&branch_schema, computed));
+                    computed += 1;
+                }
+            }
         }
         // Each expression takes the name of the aggregate's output column.
         let exprs = exprs
@@ -485,38 +575,100 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     )?)))
 }
 
-/// The analyzer rule that refuses `GROUPING()` over grouping sets (module documentation).
-/// Registered first, before DataFusion's analyzer resolves `GROUPING()` into expressions over
-/// `__grouping_id`.
+/// The analyzer rule that replaces `GROUPING()` of an aggregate over grouping sets by the
+/// placeholder `gqe_grouping` (module documentation). Registered first, before DataFusion's
+/// analyzer resolves `GROUPING()` into bit operations over `__grouping_id`.
 #[derive(Debug, Default)]
-pub struct RejectGroupingFunction;
+pub struct ResolveGroupingPerSet;
 
-impl AnalyzerRule for RejectGroupingFunction {
-    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.apply_with_subqueries(|node| {
-            // DataFusion resolves GROUPING() of a plain GROUP BY to 0.
-            if let LogicalPlan::Aggregate(aggregate) = node {
-                if !aggregate.group_expr.iter().any(|key| matches!(key, Expr::GroupingSet(_))) {
-                    return Ok(TreeNodeRecursion::Continue);
+/// Whether `plan` is an aggregate over grouping sets that calls `GROUPING()`.
+fn calls_grouping(plan: &LogicalPlan) -> bool {
+    grouping_set(plan).is_some()
+        && plan.expressions().iter().any(|e| {
+            e.exists(|e| Ok(matches!(e, Expr::AggregateFunction(f) if f.func.name() == "grouping")))
+                .unwrap_or(false)
+        })
+}
+
+/// `aggregate` with every `GROUPING(...)` measure replaced by `gqe_grouping(...)`.
+fn replace_grouping(aggregate: &Aggregate, set: &GroupingSet) -> Result<LogicalPlan> {
+    let keys = set.distinct_expr();
+    let placeholder = Arc::new(AggregateUDF::new_from_impl(GroupingPlaceholder::new()));
+    let measures = aggregate
+        .aggr_expr
+        .iter()
+        .map(|measure| match measure {
+            Expr::AggregateFunction(function) if function.func.name() == "grouping" => {
+                let params = &function.params;
+                if params.distinct || params.filter.is_some() || !params.order_by.is_empty() {
+                    return plan_err!(
+                        "GQE supports GROUPING() without DISTINCT, FILTER or ORDER BY"
+                    );
                 }
+                if params.args.is_empty() || !params.args.iter().all(|a| keys.contains(&a)) {
+                    return plan_err!("GQE supports GROUPING() only of grouping keys");
+                }
+                let name = measure.schema_name().to_string();
+                Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
+                    Arc::clone(&placeholder),
+                    params.args.clone(),
+                    false,
+                    None,
+                    vec![],
+                    None,
+                ))
+                .alias(name))
             }
-            node.apply_expressions(|expr| {
-                expr.apply(|e| match e {
-                    Expr::AggregateFunction(function) if function.func.name() == "grouping" => {
-                        plan_err!(
-                            "GQE does not support GROUPING(): it needs the grouping set id of \
-                             each row, which GQE does not compute"
-                        )
-                    }
-                    _ => Ok(TreeNodeRecursion::Continue),
-                })
-            })
+            measure => Ok(measure.clone()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(LogicalPlan::Aggregate(Aggregate::try_new(
+        Arc::clone(&aggregate.input),
+        aggregate.group_expr.clone(),
+        measures,
+    )?))
+}
+
+impl AnalyzerRule for ResolveGroupingPerSet {
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        let mut found = false;
+        plan.apply_with_subqueries(|node| {
+            if !matches!(node, LogicalPlan::Aggregate(_)) {
+                node.apply_expressions(|expr| {
+                    expr.apply(|e| match e {
+                        Expr::AggregateFunction(f) if f.func.name() == "grouping" => {
+                            plan_err!("GQE does not support GROUPING() outside an aggregate")
+                        }
+                        Expr::WindowFunction(w) if w.fun.name() == "grouping" => {
+                            plan_err!("GQE does not support GROUPING() as a window function")
+                        }
+                        _ => Ok(TreeNodeRecursion::Continue),
+                    })
+                })?;
+            }
+            found |= calls_grouping(node);
+            Ok(TreeNodeRecursion::Continue)
         })?;
-        Ok(plan)
+        if !found {
+            return Ok(plan);
+        }
+        // The placeholder is BIGINT where DataFusion's GROUPING() is INT32, so the schemas above a
+        // replaced aggregate are recomputed.
+        plan.transform_up_with_subqueries(|node| {
+            if calls_grouping(&node) {
+                let (LogicalPlan::Aggregate(aggregate), Some(set)) = (&node, grouping_set(&node))
+                else {
+                    unreachable!("calls_grouping holds only for an aggregate over grouping sets");
+                };
+                return replace_grouping(aggregate, set).map(Transformed::yes);
+            }
+            node.recompute_schema().map(Transformed::yes)
+        })
+        .map(|transformed| transformed.data)
     }
 
     fn name(&self) -> &str {
-        "gqe_reject_grouping_function"
+        "gqe_resolve_grouping_per_set"
     }
 }
 

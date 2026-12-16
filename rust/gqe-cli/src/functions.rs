@@ -59,7 +59,7 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 
 use crate::distinct::RewriteDistinctAggregates;
-use crate::grouping_sets::{ExpandGroupingSets, RejectGroupingFunction};
+use crate::grouping_sets::{ExpandGroupingSets, ResolveGroupingPerSet};
 use crate::validate::RejectUnsupportedModifiers;
 
 /// The `any_value` aggregate. See the module documentation.
@@ -192,8 +192,8 @@ pub fn character_length_udf() -> ScalarUDF {
 ///
 /// These are the functions that DataFusion lacks, the optimizer rule
 /// [`ExpandGroupingSets`], which expands grouping sets into a UNION ALL of
-/// aggregates, with the analyzer rule [`RejectGroupingFunction`], which refuses
-/// GROUPING(), the optimizer rule [`RewriteDistinctAggregates`], which removes
+/// aggregates, with the analyzer rule [`ResolveGroupingPerSet`], which makes
+/// GROUPING() a literal per set, the optimizer rule [`RewriteDistinctAggregates`], which removes
 /// the DISTINCT aggregates that GQE cannot execute, and
 /// [`RejectUnsupportedModifiers`], which fails planning
 /// for modifiers that would be dropped on the way to GQE. Every client that
@@ -211,8 +211,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         let mut builder = SessionStateBuilder::new_from_existing(state.clone());
         if let Some(analyzer) = builder.analyzer() {
             analyzer.rules.insert(0, Arc::new(RejectUnsupportedModifiers::written()));
-            // GROUPING() is refused before DataFusion's analyzer resolves it.
-            analyzer.rules.insert(0, Arc::new(RejectGroupingFunction));
+            // GROUPING() becomes a literal per grouping set before DataFusion's analyzer resolves it.
+            analyzer.rules.insert(0, Arc::new(ResolveGroupingPerSet));
         }
         *state = builder.build();
     }
