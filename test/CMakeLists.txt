@@ -1473,6 +1473,16 @@ target_link_libraries(fault_boundary_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                   GTest::gtest_main)
 add_test(NAME fault_boundary_test COMMAND fault_boundary_test)
 
+# F15: DoGet's result slices (result_slices.cpp lives in the gqe_node_manager executable).
+add_executable(
+  result_slices_test node_manager/result_slices_test.cpp
+                     ${CMAKE_SOURCE_DIR}/src/node_manager/result_slices.cpp)
+target_include_directories(result_slices_test BEFORE
+                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
+target_link_libraries(result_slices_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
+                                                 GTest::gtest_main)
+add_test(NAME result_slices_test COMMAND result_slices_test)
+
 add_executable(
   process_group_test node_manager/process_group_test.cpp
                      ${CMAKE_SOURCE_DIR}/src/node_manager/spawn.cpp)

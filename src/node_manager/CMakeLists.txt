@@ -9,6 +9,7 @@ add_executable(
   node_manager.cpp
   fault_boundary.cpp
   service.cpp
+  result_slices.cpp
   spawn.cpp
   task_manager_group.cpp
   nvshmem_bootstrap.cpp

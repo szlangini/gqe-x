@@ -241,6 +241,74 @@ TEST(ProcessGroupTest, MoveTransfersOwnership)
   EXPECT_EQ(errno, ECHILD);
 }
 
+/// Spawn `/bin/sh -c <script>`.
+pid_t spawn_shell(char const* script)
+{
+  char* argv[] = {
+    const_cast<char*>("/bin/sh"), const_cast<char*>("-c"), const_cast<char*>(script), nullptr};
+  pid_t pid;
+  int err = posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, environ);
+  if (err != 0) { throw std::runtime_error("posix_spawn failed"); }
+  return pid;
+}
+
+// F15: a crash keeps its own signal in terminate_all's result (and log), also with the zero
+// timeout of a failed group (the node manager's J200 log only said "did not exit in time").
+TEST(ProcessGroupTest, TerminateAllReportsHowEachProcessEnded)
+{
+  process_group group;
+  auto const crashed = spawn_shell("kill -SEGV $$");
+  auto const failed  = spawn_shell("exit 3");
+  auto const running = spawn_sleeper(sleeper_seconds);
+  group.add(crashed);
+  group.add(failed);
+  group.add(running);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+  auto const ended = group.terminate_all(std::chrono::seconds(2));
+  ASSERT_EQ(ended.size(), 3u);
+  EXPECT_EQ(group.size(), 0);
+  // Those that had ended come first, in rank order.
+  EXPECT_EQ(ended[0].pid, crashed);
+  EXPECT_EQ(ended[0].kind, exit_kind::signaled);
+  EXPECT_EQ(ended[0].code, SIGSEGV);
+  EXPECT_TRUE(ended[0].exited_before_terminate);
+  EXPECT_FALSE(ended[0].killed);
+  EXPECT_NE(describe(ended[0]).find("was killed by signal 11"), std::string::npos)
+    << describe(ended[0]);
+  EXPECT_NE(describe(ended[0]).find("before it was terminated"), std::string::npos);
+  EXPECT_EQ(ended[1].pid, failed);
+  EXPECT_EQ(ended[1].kind, exit_kind::exited);
+  EXPECT_EQ(ended[1].code, 3);
+  EXPECT_TRUE(ended[1].exited_before_terminate);
+  EXPECT_EQ(describe(ended[1]), "exited with status 3 before it was terminated");
+  EXPECT_EQ(ended[2].pid, running);
+  EXPECT_EQ(ended[2].kind, exit_kind::signaled);
+  EXPECT_EQ(ended[2].code, SIGTERM);
+  EXPECT_FALSE(ended[2].exited_before_terminate);
+  EXPECT_FALSE(ended[2].killed);
+  EXPECT_NE(describe(ended[2]).find("after SIGTERM"), std::string::npos) << describe(ended[2]);
+}
+
+// F15: with the zero timeout of a failed group, a process that ignores SIGTERM is killed, and the
+// result says so (its SIGKILL may be the node manager's own).
+TEST(ProcessGroupTest, TerminateAllReportsTheKill)
+{
+  process_group group;
+  auto const stubborn = spawn_shell("trap '' TERM; while :; do sleep 1; done");
+  group.add(stubborn);
+  std::this_thread::sleep_for(reap_grace_period);
+
+  auto const ended = group.terminate_all(std::chrono::seconds(0));
+  ASSERT_EQ(ended.size(), 1u);
+  EXPECT_EQ(ended[0].pid, stubborn);
+  EXPECT_EQ(ended[0].kind, exit_kind::signaled);
+  EXPECT_EQ(ended[0].code, SIGKILL);
+  EXPECT_TRUE(ended[0].killed);
+  EXPECT_NE(describe(ended[0]).find("after the node manager's SIGKILL"), std::string::npos)
+    << describe(ended[0]);
+}
+
 // A task manager that has exited never answers its health check. The start must fail when the exit
 // is noticed, not after every poll of the health check has run out, which takes about 30 s per
 // rank.

@@ -1,0 +1,149 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file F15: DoGet serves the merged result batch as zero-copy slices of at most a given size,
+ * whose rows together are the batch's rows in order (`gqe::node_manager::slice_result`).
+ */
+
+#include <gqe/node_manager/result_slices.hpp>
+
+#include <gtest/gtest.h>
+
+#include <arrow/api.h>
+#include <arrow/util/byte_size.h>
+
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gqe::node_manager {
+namespace {
+
+/// A batch of @p rows rows: an INT64 key (0, 1, ...), a STRING of @p width characters per row (the
+/// row at @p wide_row, if any, has @p wide_width characters) with every seventh row NULL.
+std::shared_ptr<arrow::RecordBatch> make_batch(std::int64_t rows,
+                                               int width,
+                                               std::int64_t wide_row = -1,
+                                               int wide_width        = 0)
+{
+  arrow::Int64Builder keys;
+  arrow::StringBuilder text;
+  for (std::int64_t i = 0; i < rows; ++i) {
+    EXPECT_TRUE(keys.Append(i).ok());
+    if (i % 7 == 6) {
+      EXPECT_TRUE(text.AppendNull().ok());
+    } else {
+      EXPECT_TRUE(text.Append(std::string(i == wide_row ? wide_width : width, 'a' + i % 26)).ok());
+    }
+  }
+  auto schema =
+    arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::utf8())});
+  return arrow::RecordBatch::Make(
+    schema, rows, {keys.Finish().ValueOrDie(), text.Finish().ValueOrDie()});
+}
+
+/// Checks that @p slices are consecutive, cover @p batch in order and are each at most @p max
+/// referenced bytes (a single row may exceed it).
+void expect_exact_cover(std::shared_ptr<arrow::RecordBatch> const& batch,
+                        std::vector<std::shared_ptr<arrow::RecordBatch>> const& slices,
+                        std::int64_t max)
+{
+  std::int64_t rows = 0;
+  for (auto const& slice : slices) {
+    ASSERT_GT(slice->num_rows(), 0);
+    EXPECT_TRUE(slice->Equals(*batch->Slice(rows, slice->num_rows())));
+    EXPECT_TRUE(slice->schema()->Equals(*batch->schema()));
+    auto const bytes = arrow::util::ReferencedBufferSize(*slice).ValueOrDie();
+    if (slice->num_rows() > 1) { EXPECT_LE(bytes, max) << "rows " << slice->num_rows(); }
+    rows += slice->num_rows();
+  }
+  EXPECT_EQ(rows, batch->num_rows());
+  auto const table = arrow::Table::FromRecordBatches(batch->schema(), slices).ValueOrDie();
+  auto const whole = arrow::Table::FromRecordBatches({batch}).ValueOrDie();
+  EXPECT_TRUE(table->Equals(*whole));
+}
+
+TEST(ResultSlicesTest, BatchThatFitsIsOneSlice)
+{
+  auto const batch  = make_batch(100, 10);
+  auto const bytes  = arrow::util::ReferencedBufferSize(*batch).ValueOrDie();
+  auto const slices = slice_result(batch, bytes);
+  ASSERT_EQ(slices.size(), 1u);
+  EXPECT_EQ(slices[0], batch);
+}
+
+TEST(ResultSlicesTest, EmptyBatchIsOneSlice)
+{
+  auto const batch  = make_batch(0, 10);
+  auto const slices = slice_result(batch, 1);
+  ASSERT_EQ(slices.size(), 1u);
+  EXPECT_EQ(slices[0], batch);
+}
+
+TEST(ResultSlicesTest, LargeBatchIsCutIntoOrderedSlices)
+{
+  auto const batch = make_batch(10'000, 40);
+  for (std::int64_t const max : {std::int64_t{1024}, std::int64_t{4096}, std::int64_t{65'536}}) {
+    auto const slices = slice_result(batch, max);
+    EXPECT_GT(slices.size(), 1u) << max;
+    expect_exact_cover(batch, slices, max);
+  }
+}
+
+TEST(ResultSlicesTest, SkewedRowsStayWithinTheLimit)
+{
+  // Row 5000 holds 100 KiB, far above the average; the slice around it is halved until it fits,
+  // and the row alone is a slice.
+  auto const batch  = make_batch(10'000, 8, 5000, 100 * 1024);
+  auto const slices = slice_result(batch, 4096);
+  expect_exact_cover(batch, slices, 4096);
+  bool alone = false;
+  for (auto const& slice : slices) {
+    alone =
+      alone || (slice->num_rows() == 1 &&
+                std::static_pointer_cast<arrow::Int64Array>(slice->column(0))->Value(0) == 5000);
+  }
+  EXPECT_TRUE(alone);
+}
+
+TEST(ResultSlicesTest, EveryRowLargerThanTheLimitIsOneSlicePerRow)
+{
+  auto const batch  = make_batch(20, 100);
+  auto const slices = slice_result(batch, 16);
+  EXPECT_EQ(slices.size(), 20u);
+  expect_exact_cover(batch, slices, 16);
+}
+
+TEST(ResultSlicesTest, InvalidArgumentsThrow)
+{
+  EXPECT_THROW((void)slice_result(nullptr, 1024), std::invalid_argument);
+  EXPECT_THROW((void)slice_result(make_batch(10, 1), 0), std::invalid_argument);
+  EXPECT_THROW((void)slice_result(make_batch(10, 1), -1), std::invalid_argument);
+}
+
+TEST(ResultSlicesTest, DefaultSliceIs64MiB)
+{
+  EXPECT_EQ(default_result_slice_bytes, std::int64_t{64} * 1024 * 1024);
+  // The ctest entry runs without the test hook (GQE_TEST_RESULT_SLICE_BYTES).
+  EXPECT_EQ(result_slice_bytes(), default_result_slice_bytes);
+}
+
+}  // namespace
+}  // namespace gqe::node_manager

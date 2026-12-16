@@ -19,6 +19,7 @@
 
 #include <gqe/catalog.hpp>
 #include <gqe/node_manager/fault_boundary.hpp>
+#include <gqe/node_manager/result_slices.hpp>
 #include <gqe/node_manager/task_manager_group.hpp>
 #include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/logger.hpp>
@@ -37,6 +38,7 @@
 #include <arrow/type.h>
 #include <google/protobuf/any.pb.h>
 
+#include <exception>
 #include <string_view>
 #include <vector>
 
@@ -151,7 +153,16 @@ arrow::Status service::DoGet(arrow::flight::ServerCallContext const& /*context*/
     _results.erase(it);
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make({batch}));
+  // F15: one Flight message per zero-copy slice of the merged batch (at most
+  // `result_slice_bytes()` each), in row order; a client decodes at most 512 MiB per message.
+  auto const schema = batch->schema();
+  std::vector<std::shared_ptr<arrow::RecordBatch>> slices;
+  try {
+    slices = slice_result(std::move(batch), result_slice_bytes());
+  } catch (std::exception const& e) {
+    return arrow::Status::Invalid("Unable to slice the result: ", e.what());
+  }
+  ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make(std::move(slices), schema));
   *stream = std::make_unique<arrow::flight::RecordBatchStream>(reader);
   return arrow::Status::OK();
 }

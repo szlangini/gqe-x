@@ -101,13 +101,79 @@ void process_group::wait_all()
   _pids.clear();
 }
 
-void process_group::terminate_all(std::chrono::seconds timeout)
+namespace {
+
+/// The @ref termination of @p pid from its wait status.
+termination ended_from_status(pid_t pid,
+                              int status,
+                              bool exited_before_terminate,
+                              bool killed) noexcept
 {
-  signal_all(SIGTERM);
+  termination ended{.pid                     = pid,
+                    .kind                    = exit_kind::exited,
+                    .code                    = 0,
+                    .core_dumped             = false,
+                    .exited_before_terminate = exited_before_terminate,
+                    .killed                  = killed};
+  if (WIFSIGNALED(status)) {
+    ended.kind        = exit_kind::signaled;
+    ended.code        = WTERMSIG(status);
+    ended.core_dumped = WCOREDUMP(status);
+  } else if (WIFEXITED(status)) {
+    ended.code = WEXITSTATUS(status);
+  }
+  return ended;
+}
+
+/// Whether @p ended is the expected end of a terminated process: by the SIGTERM, or status 0.
+bool ended_as_terminated(termination const& ended) noexcept
+{
+  if (ended.exited_before_terminate || ended.killed) { return false; }
+  return ended.kind == exit_kind::signaled ? ended.code == SIGTERM : ended.code == 0;
+}
+
+}  // namespace
+
+std::string describe(termination const& ended)
+{
+  auto text = ended.kind == exit_kind::exited
+                ? std::format("exited with status {}", ended.code)
+                : std::format("was killed by signal {} ({}){}",
+                              ended.code,
+                              strsignal(ended.code),
+                              ended.core_dumped ? ", core dumped" : "");
+  if (ended.exited_before_terminate) {
+    text += " before it was terminated";
+  } else if (ended.killed) {
+    // A process that was already dying keeps its own signal; SIGKILL here may also be ours.
+    text += " after the node manager's SIGKILL";
+  } else {
+    text += " after SIGTERM";
+  }
+  return text;
+}
+
+std::vector<termination> process_group::terminate_all(std::chrono::seconds timeout)
+{
+  std::vector<termination> ended;
+  ended.reserve(_pids.size());
+  // A process that already ended (a crash) is reaped first, so that it keeps its own status.
+  std::vector<bool> reaped(_pids.size(), false);
+  for (std::size_t i = 0; i < _pids.size(); ++i) {
+    int status;
+    if (_pids[i] > 0 && waitpid(_pids[i], &status, WNOHANG) > 0) {
+      ended.push_back(ended_from_status(_pids[i], status, /*exited_before_terminate=*/true, false));
+      reaped[i] = true;
+    }
+  }
+  for (std::size_t i = 0; i < _pids.size(); ++i) {
+    if (_pids[i] > 0 && !reaped[i]) { kill(_pids[i], SIGTERM); }
+  }
 
   auto deadline = std::chrono::steady_clock::now() + timeout;
-  for (auto pid : _pids) {
-    if (pid <= 0) { continue; }
+  for (std::size_t i = 0; i < _pids.size(); ++i) {
+    auto const pid = _pids[i];
+    if (pid <= 0 || reaped[i]) { continue; }
     int status;
     bool exited = false;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -122,8 +188,17 @@ void process_group::terminate_all(std::chrono::seconds timeout)
       kill(pid, SIGKILL);
       waitpid(pid, &status, 0);
     }
+    ended.push_back(ended_from_status(pid, status, false, /*killed=*/!exited));
+  }
+  for (auto const& process : ended) {
+    if (ended_as_terminated(process)) {
+      GQE_LOG_INFO("Child process pid {} {}", process.pid, describe(process));
+    } else {
+      GQE_LOG_WARN("Child process pid {} {}", process.pid, describe(process));
+    }
   }
   _pids.clear();
+  return ended;
 }
 
 // ============================================================================

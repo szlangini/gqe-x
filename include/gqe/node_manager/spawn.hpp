@@ -51,6 +51,25 @@ struct exit_status {
 };
 
 /**
+ * @brief How a child process of a group ended when the group was terminated (F15: the node manager
+ * logs it, so that a task manager's crash signal is visible).
+ */
+struct termination {
+  pid_t pid;                     ///< Process ID.
+  exit_kind kind;                ///< How the process terminated.
+  int code;                      ///< Exit code (if @c exited) or signal number (if @c signaled).
+  bool core_dumped;              ///< Whether the kernel wrote a core dump.
+  bool exited_before_terminate;  ///< Whether it had already ended before the group's SIGTERM.
+  bool killed;                   ///< Whether the group sent it SIGKILL after the timeout.
+};
+
+/**
+ * @brief The text of @p ended for the log, for example "was killed by signal 11 (Segmentation
+ * fault) before it was terminated" or "exited with status 0 after SIGTERM".
+ */
+[[nodiscard]] std::string describe(termination const& ended);
+
+/**
  * @brief RAII owner for a group of child processes.
  *
  * On destruction, sends SIGTERM to every process, waits up to a timeout for
@@ -121,9 +140,14 @@ class process_group {
   /**
    * @brief Send SIGTERM to all, wait up to @p timeout, then SIGKILL stragglers.
    *
-   * After this call the group is empty.
+   * Processes that already ended are reaped before the SIGTERM, so a crash keeps its own status.
+   * Each process's end is logged (a warning unless it ended by the SIGTERM or with status 0 after
+   * it) and returned. After this call the group is empty.
+   *
+   * @return How each process of the group ended: those that had already ended first, then the
+   * others in rank order.
    */
-  void terminate_all(std::chrono::seconds timeout = std::chrono::seconds(5));
+  std::vector<termination> terminate_all(std::chrono::seconds timeout = std::chrono::seconds(5));
 
  private:
   std::vector<pid_t> _pids;

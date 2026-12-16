@@ -1,0 +1,89 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <gqe/node_manager/result_slices.hpp>
+
+#include <arrow/record_batch.h>
+#include <arrow/util/byte_size.h>
+
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+
+namespace gqe::node_manager {
+
+namespace {
+
+/// The referenced buffer bytes of @p batch, or -1 if Arrow cannot size it.
+std::int64_t referenced_bytes(arrow::RecordBatch const& batch)
+{
+  auto const size = arrow::util::ReferencedBufferSize(batch);
+  return size.ok() ? *size : -1;
+}
+
+}  // namespace
+
+std::int64_t result_slice_bytes()
+{
+  static std::int64_t const bytes = [] {
+    auto const* text = std::getenv("GQE_TEST_RESULT_SLICE_BYTES");
+    if (text == nullptr) { return default_result_slice_bytes; }
+    std::string_view const value(text);
+    std::int64_t parsed     = 0;
+    auto const [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (error != std::errc{} || end != value.data() + value.size() || parsed <= 0) {
+      return default_result_slice_bytes;
+    }
+    return parsed;
+  }();
+  return bytes;
+}
+
+std::vector<std::shared_ptr<arrow::RecordBatch>> slice_result(
+  std::shared_ptr<arrow::RecordBatch> batch, std::int64_t max_bytes)
+{
+  if (batch == nullptr) { throw std::invalid_argument("slice_result: the batch is null"); }
+  if (max_bytes <= 0) { throw std::invalid_argument("slice_result: max_bytes must be positive"); }
+  auto const rows  = batch->num_rows();
+  auto const total = referenced_bytes(*batch);
+  if (rows == 0 || (total >= 0 && total <= max_bytes)) { return {std::move(batch)}; }
+
+  // A first guess at the batch's average row size; each slice is then sized exactly and halved
+  // until it fits (strings can make some rows much larger than the average).
+  auto const total_bytes =
+    total > 0 ? total : static_cast<std::int64_t>(arrow::util::TotalBufferSize(*batch));
+  auto const average_row  = std::max<std::int64_t>(1, total_bytes / rows);
+  auto const guess_length = std::max<std::int64_t>(1, max_bytes / average_row);
+
+  std::vector<std::shared_ptr<arrow::RecordBatch>> slices;
+  for (std::int64_t offset = 0; offset < rows;) {
+    auto length = std::min(guess_length, rows - offset);
+    auto slice  = batch->Slice(offset, length);
+    for (auto bytes = referenced_bytes(*slice); bytes > max_bytes && length > 1;
+         bytes      = referenced_bytes(*slice)) {
+      length /= 2;
+      slice = batch->Slice(offset, length);
+    }
+    slices.push_back(std::move(slice));
+    offset += length;
+  }
+  return slices;
+}
+
+}  // namespace gqe::node_manager
