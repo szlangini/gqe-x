@@ -137,7 +137,9 @@ termination ended_from_wait(pid_t pid,
                     .code                    = 0,
                     .core_dumped             = false,
                     .exited_before_terminate = exited_before_terminate,
-                    .killed                  = killed};
+                    .killed                  = killed,
+                    .kill_result             = 0,
+                    .kill_errno              = 0};
   if (!ended.status_known) { return ended; }
   if (WIFSIGNALED(waited.status)) {
     ended.kind        = exit_kind::signaled;
@@ -168,7 +170,7 @@ std::string describe(termination const& ended)
   } else if (ended.kind == exit_kind::exited) {
     text = std::format("exited with status {}", ended.code);
   } else {
-    text = std::format("was killed by signal {} ({}){}",
+    text = std::format("was terminated by signal {} ({}){}",
                        ended.code,
                        strsignal(ended.code),
                        ended.core_dumped ? ", core dumped" : "");
@@ -176,11 +178,13 @@ std::string describe(termination const& ended)
   if (ended.exited_before_terminate) {
     text += " before it was terminated";
   } else if (ended.killed) {
-    // The SIGKILL was sent; it ended the process only if the wait reports that signal.
-    bool const by_kill =
-      ended.status_known && ended.kind == exit_kind::signaled && ended.code == SIGKILL;
-    text += by_kill ? ", ended by the node manager's SIGKILL"
-                    : " after the node manager's SIGKILL was sent";
+    // What waitpid observed and what the node manager did, side by side: a SIGKILL from elsewhere
+    // (the kernel's OOM killer) looks the same to waitpid.
+    text += std::format("; the node manager had sent SIGKILL (kill rc={}", ended.kill_result);
+    if (ended.kill_result != 0) {
+      text += std::format(", errno {} ({})", ended.kill_errno, strerror(ended.kill_errno));
+    }
+    text += ")";
   } else {
     text += " after SIGTERM";
   }
@@ -220,12 +224,18 @@ std::vector<termination> process_group::terminate_all(std::chrono::seconds timeo
     // a process that has ended meanwhile is not reported as killed.
     if (waited.returned == 0) { waited = wait_for(pid, WNOHANG); }
     bool const killed = waited.returned == 0;
+    int kill_result   = 0;
+    int kill_errno    = 0;
     if (killed) {
       GQE_LOG_WARN("Child process pid {} did not exit in time, sending SIGKILL", pid);
-      kill(pid, SIGKILL);
-      waited = wait_for(pid, 0);
+      kill_result = kill(pid, SIGKILL);
+      kill_errno  = kill_result != 0 ? errno : 0;
+      waited      = wait_for(pid, 0);
     }
-    ended.push_back(ended_from_wait(pid, waited, false, killed));
+    auto process        = ended_from_wait(pid, waited, false, killed);
+    process.kill_result = kill_result;
+    process.kill_errno  = kill_errno;
+    ended.push_back(process);
   }
   for (auto const& process : ended) {
     if (ended_as_terminated(process)) {

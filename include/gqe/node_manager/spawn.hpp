@@ -63,14 +63,17 @@ struct termination {
   bool core_dumped;              ///< Whether the kernel wrote a core dump.
   bool exited_before_terminate;  ///< Whether it had already ended before the group's SIGTERM.
   bool killed;                   ///< Whether the group sent it SIGKILL after the timeout.
+  int kill_result;               ///< The return value of that kill call (if @c killed).
+  int kill_errno;                ///< The errno of a failed kill call (if @c killed).
 };
 
 /**
- * @brief The text of @p ended for the log, for example "was killed by signal 11 (Segmentation
- * fault) before it was terminated", "exited with status 0 after SIGTERM", "was killed by signal 9
- * (Killed), ended by the node manager's SIGKILL" (the wait confirms the signal), "exited with
- * status 0 after the node manager's SIGKILL was sent" (sent, but not what ended it) or "ended with
- * status unknown: waitpid failed with errno 10 (No child processes) after SIGTERM".
+ * @brief The text of @p ended for the log, for example "was terminated by signal 11
+ * (Segmentation fault) before it was terminated", "exited with status 0 after SIGTERM", "was
+ * terminated by signal 9 (Killed); the node manager had sent SIGKILL (kill rc=0)" or "ended with
+ * status unknown: waitpid failed with errno 10 (No child processes) after SIGTERM". The observed
+ * end and the node manager's kill call are reported side by side: a SIGKILL from elsewhere (the
+ * kernel's OOM killer) looks the same to waitpid.
  */
 [[nodiscard]] std::string describe(termination const& ended);
 

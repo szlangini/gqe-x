@@ -54,7 +54,7 @@ class service : public arrow::flight::FlightServerBase {
    * It sets `*query_id` to the id of the query's execution on the task managers as soon as that
    * exists, also if it then throws (see `node_manager::execute_on_task_managers`).
    */
-  using execute_query_callback = std::function<std::shared_ptr<arrow::RecordBatch>(
+  using execute_query_callback = std::function<std::vector<std::shared_ptr<arrow::RecordBatch>>(
     void const* data, std::size_t size, std::optional<utility::uuid>* query_id)>;
 
   /** @brief Key of the query id in the `app_metadata` JSON object of a query's endpoint. */
@@ -69,7 +69,8 @@ class service : public arrow::flight::FlightServerBase {
 
   /** @brief Callback invoked to execute a serialized `proto::PhysicalRelation` SELECT plan. */
   using execute_physical_plan_callback =
-    std::function<std::shared_ptr<arrow::RecordBatch>(void const* data, std::size_t size)>;
+    std::function<std::vector<std::shared_ptr<arrow::RecordBatch>>(void const* data,
+                                                                   std::size_t size)>;
 
   /** @brief Callback invoked to apply a single session option by name and value. */
   using set_option_callback =
@@ -129,11 +130,11 @@ class service : public arrow::flight::FlightServerBase {
 
  private:
   /**
-   * Build a FlightInfo wrapping a ticket for the cached @p batch. Its single endpoint carries
-   * @p app_metadata.
+   * Build a FlightInfo wrapping a ticket for the cached @p batches (one schema; at least one
+   * batch). Its single endpoint carries @p app_metadata.
    */
   [[nodiscard]] arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> make_flight_info(
-    std::shared_ptr<arrow::RecordBatch> batch,
+    std::vector<std::shared_ptr<arrow::RecordBatch>> batches,
     arrow::flight::FlightDescriptor const& descriptor,
     std::string app_metadata = "");
 
@@ -183,7 +184,7 @@ class service : public arrow::flight::FlightServerBase {
    * expire and deallocate results.
    */
   std::mutex _results_mutex;
-  std::unordered_map<utility::uuid, std::shared_ptr<arrow::RecordBatch>>
+  std::unordered_map<utility::uuid, std::vector<std::shared_ptr<arrow::RecordBatch>>>
     _results;  ///< Guarded by @c _results_mutex.
 };
 

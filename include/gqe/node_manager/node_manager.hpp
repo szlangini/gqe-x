@@ -130,7 +130,9 @@ class node_manager {
 
   /// Result of executing a plan on task managers.
   struct execution_result {
-    std::shared_ptr<arrow::RecordBatch> batch;         ///< Query result (null for writes).
+    /// Query result: the batches of the merged ranks' results (none for writes and for an
+    /// empty result).
+    std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
     std::optional<gqe::table_statistics> write_stats;  ///< Write statistics (absent for queries).
   };
 
@@ -312,11 +314,11 @@ class node_manager {
    * @param[out] query_id If not null, set to the query id of the plan's execution on the task
    *        managers as soon as it exists (see @ref execute_on_task_managers), also if the call
    *        then fails. It stays empty if the call fails before that.
-   * @return The query result as an Arrow RecordBatch, or nullptr if the plan
-   *         produced no output.
+   * @return The query result as Arrow record batches in row order, or none if the plan
+   *         produced no output or no rows.
    * @throws std::logic_error if the plan is a write operation.
    */
-  [[nodiscard]] std::shared_ptr<arrow::RecordBatch> execute_substrait_query(
+  [[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> execute_substrait_query(
     void const* data, std::size_t size, std::optional<utility::uuid>* query_id = nullptr);
 
   /**
@@ -357,14 +359,14 @@ class node_manager {
    *
    * @param data Raw bytes of the serialised `proto::PhysicalRelation`.
    * @param size Size of @p data in bytes.
-   * @return The query result as an Arrow RecordBatch, or nullptr if the plan
-   *         produced no output.
+   * @return The query result as Arrow record batches in row order, or none if the plan
+   *         produced no output or no rows.
    * @throws std::runtime_error if the bytes do not parse as a
    *         `proto::PhysicalRelation`.
    * @throws std::logic_error if the plan is a write operation.
    */
-  [[nodiscard]] std::shared_ptr<arrow::RecordBatch> execute_physical_plan_query(void const* data,
-                                                                                std::size_t size);
+  [[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> execute_physical_plan_query(
+    void const* data, std::size_t size);
 
   /**
    * @brief Dispatch a physical plan to all task managers and collect results.

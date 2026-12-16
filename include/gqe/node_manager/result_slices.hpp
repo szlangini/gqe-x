@@ -59,4 +59,33 @@ inline constexpr std::int64_t default_result_slice_bytes = std::int64_t{64} << 2
 [[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> slice_result(
   std::shared_ptr<arrow::RecordBatch> batch, std::int64_t max_bytes);
 
+/**
+ * @brief Slices every batch of @p batches with @ref slice_result, in order: the messages of DoGet.
+ *
+ * @param[in] batches The result's batches, all of one schema. Must not be empty.
+ * @param[in] max_bytes The size limit of one slice. Must be positive.
+ * @throws std::invalid_argument if @p batches is empty, a batch is null or @p max_bytes is not
+ * positive.
+ */
+[[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> slice_results(
+  std::vector<std::shared_ptr<arrow::RecordBatch>> const& batches, std::int64_t max_bytes);
+
+/**
+ * @brief Joins the ranks' partial results, in rank order, into the batches of one table.
+ *
+ * The batches get a common nullability (`utility::with_common_nullability`), are joined into a
+ * table and combined (`CombineChunks`), and every batch of the combined table is returned. A
+ * STRING column whose characters exceed 2 GiB cannot be one chunk (32-bit offsets), so the
+ * combined table can have several batches; the node manager used to read only the first one
+ * (Codex F15 r3). The returned rows are checked against the table's row count.
+ *
+ * @param[in] partials The ranks' partial results (non-null batches).
+ * @param[in] max_batch_rows Test hook: the most rows of one returned batch; 0 means no limit.
+ * @return The batches, or none if the partial results have no rows (the caller then answers with
+ * an empty result, KNOWN-GQE-LIMITS B-34).
+ * @throws std::runtime_error if the partial results cannot be joined or rows are lost.
+ */
+[[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> merge_partial_results(
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials, std::int64_t max_batch_rows = 0);
+
 }  // namespace gqe::node_manager

@@ -142,23 +142,24 @@ arrow::Status service::DoGet(arrow::flight::ServerCallContext const& /*context*/
   }
 
   auto handle = utility::uuid::from_string(parsed.statement_handle());
-  std::shared_ptr<arrow::RecordBatch> batch;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
   {
     std::lock_guard guard(_results_mutex);
     auto it = _results.find(handle);
     if (it == _results.end()) {
       return arrow::Status::KeyError(fmt::format("Result handle not found: {}", handle));
     }
-    batch = it->second;
+    batches = std::move(it->second);
     _results.erase(it);
   }
+  if (batches.empty()) { return arrow::Status::Invalid("Result handle without a batch"); }
 
-  // F15: one Flight message per zero-copy slice of the merged batch (at most
+  // F15: one Flight message per zero-copy slice of the merged batches (at most
   // `result_slice_bytes()` each), in row order; a client decodes at most 512 MiB per message.
-  auto const schema = batch->schema();
+  auto const schema = batches.front()->schema();
   std::vector<std::shared_ptr<arrow::RecordBatch>> slices;
   try {
-    slices = slice_result(std::move(batch), result_slice_bytes());
+    slices = slice_results(batches, result_slice_bytes());
   } catch (std::exception const& e) {
     return arrow::Status::Invalid("Unable to slice the result: ", e.what());
   }
@@ -196,14 +197,18 @@ arrow::Status service::DoPut(arrow::flight::ServerCallContext const& /*context*/
 }
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::make_flight_info(
-  std::shared_ptr<arrow::RecordBatch> batch,
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches,
   arrow::flight::FlightDescriptor const& descriptor,
   std::string app_metadata)
 {
-  auto handle = utility::uuid::generate();
+  if (batches.empty() || batches.front() == nullptr) {
+    return arrow::Status::Invalid("A query result needs at least one batch");
+  }
+  auto const schema = batches.front()->schema();
+  auto handle       = utility::uuid::generate();
   {
     std::lock_guard guard(_results_mutex);
-    _results[handle] = batch;
+    _results[handle] = std::move(batches);
   }
 
   ARROW_ASSIGN_OR_RAISE(auto ticket_payload,
@@ -215,7 +220,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::make_flight_i
                                   /*app_metadata=*/std::move(app_metadata)}};
 
   ARROW_ASSIGN_OR_RAISE(auto flight_info,
-                        arrow::flight::FlightInfo::Make(*batch->schema(),
+                        arrow::flight::FlightInfo::Make(*schema,
                                                         descriptor,
                                                         std::move(endpoints),
                                                         /*total_records=*/-1,
@@ -237,19 +242,20 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_subst
     return status;
   };
 
-  std::shared_ptr<arrow::RecordBatch> result_batch;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> result_batches;
   try {
-    result_batch = _on_query(plan_bytes.data(), plan_bytes.size(), &query_id);
+    result_batches = _on_query(plan_bytes.data(), plan_bytes.size(), &query_id);
   } catch (std::invalid_argument const& e) {
     return fail(arrow::Status::Invalid(e.what()));
   } catch (std::exception const& e) {
     return fail(to_flight_status(e));
   }
 
-  if (!result_batch) {
+  if (result_batches.empty()) {
+    // An empty result has no batch; it is sent as one without columns (KNOWN-GQE-LIMITS B-34).
     auto empty_schema = arrow::schema({});
-    result_batch =
-      arrow::RecordBatch::Make(empty_schema, 0, std::vector<std::shared_ptr<arrow::Array>>{});
+    result_batches.push_back(
+      arrow::RecordBatch::Make(empty_schema, 0, std::vector<std::shared_ptr<arrow::Array>>{}));
   }
   // The text is `utility::uuid::to_string`, as in the evidence mark `gqe_evidence:query:<uuid>`.
   // A plan that ran on no task manager (no output relation) has no id and no metadata.
@@ -258,7 +264,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_subst
     app_metadata = std::string("{\"") + std::string(query_id_metadata_key) + "\":\"" +
                    query_id->to_string() + "\"}";
   }
-  auto info = make_flight_info(std::move(result_batch), descriptor, std::move(app_metadata));
+  auto info = make_flight_info(std::move(result_batches), descriptor, std::move(app_metadata));
   if (!info.ok()) { return fail(info.status()); }
   return info;
 }
@@ -266,21 +272,22 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_subst
 arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_physical_plan_select(
   std::string const& plan_bytes, arrow::flight::FlightDescriptor const& descriptor)
 {
-  std::shared_ptr<arrow::RecordBatch> result_batch;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> result_batches;
   try {
-    result_batch = _on_physical_plan(plan_bytes.data(), plan_bytes.size());
+    result_batches = _on_physical_plan(plan_bytes.data(), plan_bytes.size());
   } catch (std::invalid_argument const& e) {
     return arrow::Status::Invalid(e.what());
   } catch (std::exception const& e) {
     return to_flight_status(e);
   }
 
-  if (!result_batch) {
+  if (result_batches.empty()) {
+    // An empty result has no batch; it is sent as one without columns (KNOWN-GQE-LIMITS B-34).
     auto empty_schema = arrow::schema({});
-    result_batch =
-      arrow::RecordBatch::Make(empty_schema, 0, std::vector<std::shared_ptr<arrow::Array>>{});
+    result_batches.push_back(
+      arrow::RecordBatch::Make(empty_schema, 0, std::vector<std::shared_ptr<arrow::Array>>{}));
   }
-  return make_flight_info(std::move(result_batch), descriptor);
+  return make_flight_info(std::move(result_batches), descriptor);
 }
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::build_get_tables_info(
@@ -337,7 +344,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::build_get_tab
                                          table_schema_array,
                                          row_count_array});
 
-  return make_flight_info(std::move(batch), descriptor);
+  return make_flight_info({std::move(batch)}, descriptor);
 }
 
 arrow::Result<int64_t> service::execute_substrait_write(std::string const& plan_bytes)

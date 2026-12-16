@@ -23,6 +23,7 @@
 #include <gqe/node_manager/log_drain.hpp>
 #include <gqe/node_manager/log_stream_service.hpp>
 #include <gqe/node_manager/nvshmem_bootstrap.hpp>
+#include <gqe/node_manager/result_slices.hpp>
 #include <gqe/node_manager/service.hpp>
 #include <gqe/node_manager/spawn.hpp>
 #include <gqe/node_manager/stats_tables.hpp>
@@ -38,7 +39,6 @@
 #include <gqe/rpc/serialization/storage.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
-#include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/fault_injection.hpp>
 #include <gqe/utility/logger.hpp>
@@ -825,19 +825,9 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 
   auto write_stats = has_write_stats ? std::optional{aggregated_write_stats} : std::nullopt;
 
-  if (partial_results.empty()) { return {nullptr, write_stats}; }
-
-  // The ranks' partitions can differ in null-mask presence, hence in the nullable flags.
-  partial_results = utility::with_common_nullability(std::move(partial_results));
-  auto table      = arrow::Table::FromRecordBatches(partial_results).ValueOrDie();
-  auto combined = table->CombineChunks().ValueOrDie();
-  auto reader   = std::make_shared<arrow::TableBatchReader>(*combined);
-  std::shared_ptr<arrow::RecordBatch> batch;
-  auto st = reader->ReadNext(&batch);
-  if (!st.ok()) {
-    throw std::runtime_error(std::format("Failed to read combined batch: {}", st.ToString()));
-  }
-  return {batch, write_stats};
+  // Every batch of the combined table: a STRING column over 2 GiB stays in several chunks
+  // (Codex F15 r3; before, only the first batch was read). Rows are checked; none: empty result.
+  return {merge_partial_results(std::move(partial_results)), write_stats};
 }
 
 void node_manager::refresh_stats_tables_if_stale(
@@ -959,7 +949,7 @@ gqe::optimizer::optimization_configuration make_default_optimizer_rules()
 
 }  // namespace
 
-std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(
+std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait_query(
   void const* data, std::size_t size, std::optional<utility::uuid>* query_id)
 {
   std::scoped_lock guard(_execute_mutex);
@@ -968,7 +958,7 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(
   gqe::substrait_parser parser(_catalog.get(), &_config.opt_params);
   auto queries = parser.from_binary(data, size);
 
-  if (queries.empty()) { return nullptr; }
+  if (queries.empty()) { return {}; }
 
   GQE_EXPECTS(queries.size() == 1,
               std::format("Expected exactly one parsed query relation, got {}", queries.size()));
@@ -999,8 +989,11 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(
   collector.collect(physical_plan.get());
   refresh_stats_tables_if_stale(collector.table_names);
 
-  auto batch = execute_on_task_managers(physical_plan, nullptr, query_id).batch;
-  return relabel_batch_columns(std::move(batch), query.output_column_names);
+  auto batches = execute_on_task_managers(physical_plan, nullptr, query_id).batches;
+  for (auto& batch : batches) {
+    batch = relabel_batch_columns(std::move(batch), query.output_column_names);
+  }
+  return batches;
 }
 
 std::optional<gqe::table_statistics> node_manager::execute_substrait_statement(void const* data,
@@ -1098,8 +1091,8 @@ std::optional<gqe::table_statistics> node_manager::execute_substrait_statement(v
   return result.write_stats;
 }
 
-std::shared_ptr<arrow::RecordBatch> node_manager::execute_physical_plan_query(void const* data,
-                                                                              std::size_t size)
+std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_physical_plan_query(
+  void const* data, std::size_t size)
 {
   std::lock_guard guard(_execute_mutex);
   _teardown.throw_if_begun();
@@ -1122,7 +1115,7 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_physical_plan_query(vo
   collector.collect(physical_plan.get());
   refresh_stats_tables_if_stale(collector.table_names);
 
-  return execute_on_task_managers(physical_plan).batch;
+  return execute_on_task_managers(physical_plan).batches;
 }
 
 }  // namespace gqe::node_manager

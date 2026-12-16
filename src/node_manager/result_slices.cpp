@@ -17,13 +17,18 @@
 
 #include <gqe/node_manager/result_slices.hpp>
 
+#include <gqe/utility/cudf_to_arrow.hpp>
+
 #include <arrow/record_batch.h>
+#include <arrow/table.h>
 #include <arrow/type.h>
 #include <arrow/util/byte_size.h>
 
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <format>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -102,6 +107,61 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> slice_result(
     offset += length;
   }
   return slices;
+}
+
+std::vector<std::shared_ptr<arrow::RecordBatch>> slice_results(
+  std::vector<std::shared_ptr<arrow::RecordBatch>> const& batches, std::int64_t max_bytes)
+{
+  if (batches.empty()) { throw std::invalid_argument("slice_results: no batch"); }
+  std::vector<std::shared_ptr<arrow::RecordBatch>> slices;
+  for (auto const& batch : batches) {
+    auto batch_slices = slice_result(batch, max_bytes);
+    slices.insert(slices.end(),
+                  std::make_move_iterator(batch_slices.begin()),
+                  std::make_move_iterator(batch_slices.end()));
+  }
+  return slices;
+}
+
+std::vector<std::shared_ptr<arrow::RecordBatch>> merge_partial_results(
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials, std::int64_t max_batch_rows)
+{
+  if (partials.empty()) { return {}; }
+  partials          = utility::with_common_nullability(std::move(partials));
+  auto table_result = arrow::Table::FromRecordBatches(partials);
+  if (!table_result.ok()) {
+    throw std::runtime_error(
+      std::format("Failed to join the partial results: {}", table_result.status().ToString()));
+  }
+  auto const table = table_result.ValueOrDie();
+  if (table->num_rows() == 0) { return {}; }
+  auto combined_result = table->CombineChunks();
+  if (!combined_result.ok()) {
+    throw std::runtime_error(std::format("Failed to combine the partial results: {}",
+                                         combined_result.status().ToString()));
+  }
+  auto const combined = combined_result.ValueOrDie();
+
+  arrow::TableBatchReader reader(*combined);
+  if (max_batch_rows > 0) { reader.set_chunksize(max_batch_rows); }
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  std::int64_t rows = 0;
+  while (true) {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto const status = reader.ReadNext(&batch);
+    if (!status.ok()) {
+      throw std::runtime_error(
+        std::format("Failed to read the combined result: {}", status.ToString()));
+    }
+    if (batch == nullptr) { break; }
+    rows += batch->num_rows();
+    batches.push_back(std::move(batch));
+  }
+  if (rows != table->num_rows()) {
+    throw std::runtime_error(std::format(
+      "The merged result has {} of the partial results' {} rows", rows, table->num_rows()));
+  }
+  return batches;
 }
 
 }  // namespace gqe::node_manager
