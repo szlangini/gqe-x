@@ -17,7 +17,9 @@
 
 /**
  * @file F15: DoGet serves the merged result batch as zero-copy slices of at most a given size,
- * whose rows together are the batch's rows in order (`gqe::node_manager::slice_result`).
+ * whose rows together are the batch's rows in order (`gqe::node_manager::slice_result`). The
+ * ranks' partial results are merged into every batch of the combined table
+ * (`merge_partial_results`, Codex F15 r3), and DoGet slices each (`slice_results`).
  */
 
 #include <gqe/node_manager/result_slices.hpp>
@@ -28,6 +30,7 @@
 #include <arrow/util/byte_size.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -153,6 +156,98 @@ TEST(ResultSlicesTest, DictionaryColumnsAreNotSliced)
   auto const slices = slice_result(batch, 1024);
   ASSERT_EQ(slices.size(), 1u);
   EXPECT_EQ(slices[0], batch);
+}
+
+/// The keys of every batch of @p batches, in order.
+std::vector<std::int64_t> keys_of(std::vector<std::shared_ptr<arrow::RecordBatch>> const& batches)
+{
+  std::vector<std::int64_t> keys;
+  for (auto const& batch : batches) {
+    auto const& column = static_cast<arrow::Int64Array const&>(*batch->column(0));
+    for (std::int64_t i = 0; i < column.length(); ++i) {
+      keys.push_back(column.Value(i));
+    }
+  }
+  return keys;
+}
+
+/// A batch of @p rows rows with keys from @p first_key and a STRING of @p width bytes per row. The
+/// character data is not written (only its size matters), so huge batches stay cheap.
+std::shared_ptr<arrow::RecordBatch> make_wide_batch(std::int64_t first_key,
+                                                    std::int32_t rows,
+                                                    std::int32_t width)
+{
+  arrow::Int64Builder keys;
+  arrow::Int32Builder offsets;
+  for (std::int32_t i = 0; i < rows; ++i) {
+    EXPECT_TRUE(keys.Append(first_key + i).ok());
+    EXPECT_TRUE(offsets.Append(i * width).ok());
+  }
+  EXPECT_TRUE(offsets.Append(rows * width).ok());
+  auto const offset_array = offsets.Finish().ValueOrDie();
+  auto data               = arrow::AllocateBuffer(std::int64_t{rows} * width).ValueOrDie();
+  auto const text         = std::make_shared<arrow::StringArray>(
+    rows, offset_array->data()->buffers[1], std::shared_ptr<arrow::Buffer>(std::move(data)));
+  auto schema =
+    arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::utf8())});
+  return arrow::RecordBatch::Make(schema, rows, {keys.Finish().ValueOrDie(), text});
+}
+
+// Codex F15 r3: the node manager read only the first batch of the combined table of the ranks'
+// partial results. The batch-size hook (`max_batch_rows`) makes several batches from small inputs.
+TEST(ResultSlicesTest, MergeReturnsEveryBatchInOrder)
+{
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials{
+    make_wide_batch(0, 3, 4), make_wide_batch(3, 0, 4), make_wide_batch(3, 2, 4)};
+  auto const merged = merge_partial_results(partials, /*max_batch_rows=*/2);
+  ASSERT_GE(merged.size(), 3u);
+  for (auto const& batch : merged) {
+    EXPECT_LE(batch->num_rows(), 2);
+  }
+  EXPECT_EQ(keys_of(merged), (std::vector<std::int64_t>{0, 1, 2, 3, 4}));
+}
+
+TEST(ResultSlicesTest, MergeWithoutLimitIsOneBatch)
+{
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials{make_wide_batch(0, 3, 4),
+                                                            make_wide_batch(3, 2, 4)};
+  auto const merged = merge_partial_results(partials);
+  ASSERT_EQ(merged.size(), 1u);
+  EXPECT_EQ(keys_of(merged), (std::vector<std::int64_t>{0, 1, 2, 3, 4}));
+}
+
+// An empty result stays without a batch (B-34: the service supplies the schema-less batch).
+TEST(ResultSlicesTest, EmptyMergeHasNoBatch)
+{
+  EXPECT_TRUE(merge_partial_results({}).empty());
+  EXPECT_TRUE(merge_partial_results({make_wide_batch(0, 0, 4), make_wide_batch(0, 0, 4)}).empty());
+}
+
+// Two partial results of 1.2 GiB of characters each: one STRING column cannot hold both (32-bit
+// offsets), so CombineChunks keeps two chunks; all 6 rows must come back.
+TEST(ResultSlicesTest, MergeOfStringsOver2GiBKeepsEveryRow)
+{
+  constexpr std::int32_t width = 400 << 20;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials{make_wide_batch(0, 3, width),
+                                                            make_wide_batch(3, 3, width)};
+  auto const merged = merge_partial_results(partials);
+  ASSERT_GE(merged.size(), 2u);
+  EXPECT_EQ(keys_of(merged), (std::vector<std::int64_t>{0, 1, 2, 3, 4, 5}));
+}
+
+// DoGet slices every merged batch, in order.
+TEST(ResultSlicesTest, SliceResultsCoversEveryBatch)
+{
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches{make_batch(100, 64), make_batch(50, 64)};
+  auto const slices = slice_results(batches, 1024);
+  ASSERT_GT(slices.size(), 2u);
+  std::int64_t rows = 0;
+  for (auto const& slice : slices) {
+    rows += slice->num_rows();
+  }
+  EXPECT_EQ(rows, 150);
+  EXPECT_EQ(slices.front()->schema(), batches.front()->schema());
+  EXPECT_THROW((void)slice_results({}, 1024), std::invalid_argument);
 }
 
 TEST(ResultSlicesTest, InvalidArgumentsThrow)

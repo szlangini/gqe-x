@@ -276,7 +276,7 @@ TEST(ProcessGroupTest, TerminateAllReportsHowEachProcessEnded)
   EXPECT_EQ(ended[0].code, SIGSEGV);
   EXPECT_TRUE(ended[0].exited_before_terminate);
   EXPECT_FALSE(ended[0].killed);
-  EXPECT_NE(describe(ended[0]).find("was killed by signal 11"), std::string::npos)
+  EXPECT_NE(describe(ended[0]).find("was terminated by signal 11"), std::string::npos)
     << describe(ended[0]);
   EXPECT_NE(describe(ended[0]).find("before it was terminated"), std::string::npos);
   EXPECT_EQ(ended[1].pid, failed);
@@ -307,8 +307,10 @@ TEST(ProcessGroupTest, TerminateAllReportsTheKill)
   EXPECT_EQ(ended[0].kind, exit_kind::signaled);
   EXPECT_EQ(ended[0].code, SIGKILL);
   EXPECT_TRUE(ended[0].killed);
-  EXPECT_NE(describe(ended[0]).find("ended by the node manager's SIGKILL"), std::string::npos)
-    << describe(ended[0]);
+  // Codex F15 r3: the report gives the observed signal and the node manager's kill call with its
+  // result, without claiming that the call caused the end.
+  EXPECT_EQ(describe(ended[0]),
+            "was terminated by signal 9 (Killed); the node manager had sent SIGKILL (kill rc=0)");
 }
 
 // Codex F15 r2: the first process uses up the shared deadline; the second has exited by itself
@@ -331,8 +333,10 @@ TEST(ProcessGroupTest, TerminateAllWaitsOnceMoreBeforeTheKill)
   EXPECT_TRUE(ended[0].killed);
   EXPECT_EQ(ended[0].kind, exit_kind::signaled);
   EXPECT_EQ(ended[0].code, SIGKILL);
-  EXPECT_NE(describe(ended[0]).find("ended by the node manager's SIGKILL"), std::string::npos)
-    << describe(ended[0]);
+  // Codex F15 r3: the report gives the observed signal and the node manager's kill call with its
+  // result, without claiming that the call caused the end.
+  EXPECT_EQ(describe(ended[0]),
+            "was terminated by signal 9 (Killed); the node manager had sent SIGKILL (kill rc=0)");
   EXPECT_EQ(ended[1].pid, leaving);
   EXPECT_FALSE(ended[1].killed);
   EXPECT_EQ(ended[1].kind, exit_kind::exited);
