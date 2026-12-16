@@ -913,8 +913,8 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCastsToVarchar)
      "| region  | 3         | 1 |\n"
      "| region  | 4         | 1 |\n"
      "+---------+-----------+---+\n"},
-    // varchar_to_varchar: a cast of VARCHAR to VARCHAR/TEXT, also NULL
-    {"SELECT n_nationkey, CAST(n_name AS VARCHAR) AS name, CAST(CASE WHEN n_nationkey % 4 = 0 "
+    // varchar_to_varchar: a cast of VARCHAR to VARCHAR/TEXT, also NULL (IN, not `%`: B-20)
+    {"SELECT n_nationkey, CAST(n_name AS VARCHAR) AS name, CAST(CASE WHEN n_nationkey IN (0, 4) "
      "THEN NULL ELSE n_name END AS TEXT) AS maybe_name FROM nation WHERE n_nationkey < 6 ORDER "
      "BY n_nationkey",
      "Results (6 rows):\n"
