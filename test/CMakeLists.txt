@@ -1194,6 +1194,24 @@ target_link_libraries(sort_fetch_to_top_k_test PUBLIC GTest::gtest_main
                                                       GTest::gmock)
 add_test(NAME sort_fetch_to_top_k_test COMMAND sort_fetch_to_top_k_test)
 
+# F9: computed sort keys (CPU-only lowering).
+add_executable(computed_sort_key_test optimizer/computed_sort_key_test.cpp)
+target_include_directories(computed_sort_key_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(computed_sort_key_test PUBLIC gqe)
+target_link_libraries(computed_sort_key_test PUBLIC GTest::gtest_main
+                                                    GTest::gmock)
+add_test(NAME computed_sort_key_test COMMAND computed_sort_key_test)
+
+# F9: FULL OUTER join expansion (CPU-only lowering).
+add_executable(full_join_expansion_test optimizer/full_join_expansion_test.cpp)
+target_include_directories(full_join_expansion_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(full_join_expansion_test PUBLIC gqe)
+target_link_libraries(full_join_expansion_test PUBLIC GTest::gtest_main
+                                                      GTest::gmock)
+add_test(NAME full_join_expansion_test COMMAND full_join_expansion_test)
+
 add_executable(join_children_swap_test optimizer/join_children_swap_test.cpp)
 target_include_directories(join_children_swap_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -1527,7 +1545,7 @@ target_compile_definitions(flight_sql_tpch_test
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
 # runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
-    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans:QepFlightSqlTpchTest.ExecutesKeylessJoins:QepFlightSqlTpchTest.ExecutesKeylessExistsJoins:QepFlightSqlTpchTest.RejectsKeylessJoinsOverCountOnlyInputs:QepFlightSqlTpchTest.ExecutesInnerJoinsWithNonAstResiduals:QepFlightSqlTpchTest.ExecutesJoinResidualsWithIntegerCasts:QepFlightSqlTpchTest.RefusesMixedCastResidualsAfterTheJoin:QepFlightSqlTpchTest.RefusesInexactCastsAndIntegerDivisionAfterTheJoin:QepFlightSqlTpchTest.ExecutesRound:QepFlightSqlTpchTest.RejectsRoundOutsideTheGrammar:QepFlightSqlTpchTest.ExecutesAbsAndPartitionWindows:QepFlightSqlTpchTest.RejectsAbsOverflow:QepFlightSqlTpchTest.RejectsAbsOverflowInUnselectedRows:QepFlightSqlTpchTest.RejectsAvgWindowsOutsideTheGrammar:QepFlightSqlTpchTest.RejectsInexactWindowDomains"
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans:QepFlightSqlTpchTest.ExecutesKeylessJoins:QepFlightSqlTpchTest.ExecutesKeylessExistsJoins:QepFlightSqlTpchTest.RejectsKeylessJoinsOverCountOnlyInputs:QepFlightSqlTpchTest.ExecutesInnerJoinsWithNonAstResiduals:QepFlightSqlTpchTest.ExecutesJoinResidualsWithIntegerCasts:QepFlightSqlTpchTest.RefusesMixedCastResidualsAfterTheJoin:QepFlightSqlTpchTest.RefusesInexactCastsAndIntegerDivisionAfterTheJoin:QepFlightSqlTpchTest.ExecutesRound:QepFlightSqlTpchTest.RejectsRoundOutsideTheGrammar:QepFlightSqlTpchTest.ExecutesAbsAndPartitionWindows:QepFlightSqlTpchTest.RejectsAbsOverflow:QepFlightSqlTpchTest.RejectsAbsOverflowInUnselectedRows:QepFlightSqlTpchTest.RejectsAvgWindowsOutsideTheGrammar:QepFlightSqlTpchTest.RejectsInexactWindowDomains:QepFlightSqlTpchTest.ExecutesFullOuterJoins:QepFlightSqlTpchTest.ExecutesComputedSortKeys:QepFlightSqlTpchTest.RejectsFullJoinsWithWidenedCasts:QepFlightSqlTpchTest.RejectsTruncatingSortKeysAndFullResiduals"
 )
 # The semantics entry must pass exactly the tests of its filter; the count is derived from the
 # filter so that it cannot go stale.

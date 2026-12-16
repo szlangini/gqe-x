@@ -42,6 +42,7 @@ enum class logical_optimization_rule_type {
   normalize_decimal_widths,
   identity_project_elimination,
   sort_fetch_to_top_k,
+  full_join_expansion,
   num_rules
 };
 

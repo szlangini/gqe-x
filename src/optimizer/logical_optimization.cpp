@@ -36,6 +36,7 @@
 #include <gqe/optimizer/rules/extract_complex_expressions_into_project.hpp>
 #include <gqe/optimizer/rules/extract_join_predicate_into_project.hpp>
 #include <gqe/optimizer/rules/fix_partial_filter_column_references.hpp>
+#include <gqe/optimizer/rules/full_join_expansion.hpp>
 #include <gqe/optimizer/rules/identity_project_elimination.hpp>
 #include <gqe/optimizer/rules/join_children_swap.hpp>
 #include <gqe/optimizer/rules/join_perfect_hash.hpp>
@@ -109,6 +110,8 @@ std::unique_ptr<gqe::optimizer::optimization_rule> gqe::optimizer::logical_optim
       return std::make_unique<identity_project_elimination>(cat);
     case logical_optimization_rule_type::sort_fetch_to_top_k:
       return std::make_unique<sort_fetch_to_top_k>(cat);
+    case logical_optimization_rule_type::full_join_expansion:
+      return std::make_unique<full_join_expansion>(cat);
     default:
       throw std::runtime_error("Logical Optimizer: logical_optimization_rule_type " +
                                std::to_string(static_cast<size_t>(rule_type)) + " not supported");

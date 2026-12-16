@@ -74,21 +74,33 @@ namespace gqe::node_manager {
 namespace {
 
 /**
- * Visitor that collects table names from read and write relations in a physical plan.
- * The base visitor's default implementations recurse into children and subqueries.
+ * Collects the table names of the read and write relations of a physical plan, its subqueries
+ * included. A plan is a DAG: an expanded FULL join reads each input twice (F9), so the walk
+ * visits each relation once; a tree walk visits the inputs below n such joins 2^n times.
  */
-struct table_name_collector : public physical::relation_visitor {
+struct table_name_collector {
   std::unordered_set<std::string> table_names;
 
-  void visit(physical::read_relation* rel) override
+  void collect(physical::relation* root)
   {
-    table_names.insert(rel->table_name());
-    visit_children(rel);
-  }
-  void visit(physical::write_relation* rel) override
-  {
-    table_names.insert(rel->table_name());
-    visit_children(rel);
+    std::unordered_set<physical::relation const*> visited;
+    std::vector<physical::relation*> pending{root};
+    while (!pending.empty()) {
+      auto* relation = pending.back();
+      pending.pop_back();
+      if (!visited.insert(relation).second) { continue; }
+      if (auto const* read = dynamic_cast<physical::read_relation const*>(relation)) {
+        table_names.insert(read->table_name());
+      } else if (auto const* write = dynamic_cast<physical::write_relation const*>(relation)) {
+        table_names.insert(write->table_name());
+      }
+      for (auto* child : relation->children_unsafe()) {
+        pending.push_back(child);
+      }
+      for (auto* subquery : relation->subqueries_unsafe()) {
+        pending.push_back(subquery);
+      }
+    }
   }
 };
 
@@ -658,7 +670,7 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 
   // Build the table catalog: only the tables referenced by this plan.
   table_name_collector collector;
-  physical_plan->accept(collector);
+  collector.collect(physical_plan.get());
   auto const& referenced_tables = collector.table_names;
   for (auto const& name : referenced_tables) {
     if (_catalog->is_unusable(name)) {
@@ -936,7 +948,9 @@ gqe::optimizer::optimization_configuration make_default_optimizer_rules()
      gqe::optimizer::logical_optimization_rule_type::join_unique_keys,
      gqe::optimizer::logical_optimization_rule_type::aggregate_perfect_hash,
      gqe::optimizer::logical_optimization_rule_type::join_perfect_hash,
-     gqe::optimizer::logical_optimization_rule_type::fix_partial_filter_column_references},
+     gqe::optimizer::logical_optimization_rule_type::fix_partial_filter_column_references,
+     // Last: it shares the inputs of each FULL join between two joins (see the rule).
+     gqe::optimizer::logical_optimization_rule_type::full_join_expansion},
     {});
 }
 
@@ -967,16 +981,19 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_substrait_query(
   GQE_LOG_TRACE("Catalog statistics before optimization:\n{}", _catalog->to_string());
 
   auto optimized = optimizer.optimize(query.relation);
-  GQE_LOG_TRACE("Optimized logical plan:\n{}", optimized->to_string());
+  // The plan strings are built only when traced: a plan is a DAG, which to_string() prints as a
+  // tree (an input below n expanded FULL joins 2^n times, F9).
+  bool const trace_plans = gqe::utility::logger()->should_log(spdlog::level::trace);
+  if (trace_plans) { GQE_LOG_TRACE("Optimized logical plan:\n{}", optimized->to_string()); }
 
   gqe::physical_plan_builder plan_builder(_catalog.get(), &_config.opt_params);
   auto physical_plan = plan_builder.build(optimized.get());
-  GQE_LOG_TRACE("Physical plan:\n{}", physical_plan->to_string());
+  if (trace_plans) { GQE_LOG_TRACE("Physical plan:\n{}", physical_plan->to_string()); }
 
   // If this query reads a statistics table, lazily re-materialize it from the catalog before the
   // read is dispatched (no-op if already current).
   table_name_collector collector;
-  physical_plan->accept(collector);
+  collector.collect(physical_plan.get());
   refresh_stats_tables_if_stale(collector.table_names);
 
   auto batch = execute_on_task_managers(physical_plan, nullptr, query_id).batch;
@@ -1099,7 +1116,7 @@ std::shared_ptr<arrow::RecordBatch> node_manager::execute_physical_plan_query(vo
 
   // Re-materialize statistics tables on demand if this plan reads one (no-op otherwise).
   table_name_collector collector;
-  physical_plan->accept(collector);
+  collector.collect(physical_plan.get());
   refresh_stats_tables_if_stale(collector.table_names);
 
   return execute_on_task_managers(physical_plan).batch;

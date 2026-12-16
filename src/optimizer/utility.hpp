@@ -116,6 +116,21 @@ inline void swap_projection_indices_inplace(std::vector<cudf::size_type>& projec
 bool keys_cover_unique_key(relation_properties const& props,
                            std::vector<cudf::size_type> const& equi_keys);
 
+/**
+ * @brief Return true if @p value contains an operation that GQE computes with another result than
+ * DuckDB 1.5.6: an integer division (GQE truncates `7 / 2` to 3; DuckDB's `/` divides as DOUBLE,
+ * 3.5) or a cast of a floating-point or fixed-point value to an integer (GQE truncates 1.5 to 1;
+ * DuckDB rounds to 2). Both are inherited; paths that newly accept an expression (computed sort
+ * keys, FULL join residuals) reject these (Codex F9 r2,
+ * experiment/design/NUMERIC-DOMAIN-POLICY.md). An expression whose type cannot be derived counts as
+ * such an operation.
+ *
+ * @param value        The expression.
+ * @param column_types The types of the columns @p value references.
+ */
+[[nodiscard]] bool has_truncating_integer_operation(
+  gqe::expression const& value, std::vector<cudf::data_type> const& column_types);
+
 }  // namespace utility
 }  // namespace optimizer
 }  // namespace gqe

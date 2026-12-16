@@ -56,7 +56,7 @@ pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
     // DuckDB: ['60', '40', '20', '20', 'NULL']
     ("SELECT c.\"interval\" * 2 FROM c ORDER BY k", Ok((&["Int64"], &["60", "40", "20", "20", "NULL"]))),
     // DuckDB: ['3', '4', '2', '1', '5']
-    ("SELECT k FROM c ORDER BY \"interval\" + 0, k", Ok((&["Int64"], &["3", "4", "2", "1", "5"]))),
+    ("SELECT k FROM c ORDER BY \"interval\" + 0, k", Err("GQE verifies new shapes only over load-manifest tables")),
     // DuckDB: ['7', '42']
     ("SELECT x FROM interval ORDER BY x", Ok((&["Int64"], &["7", "42"]))),
     // DuckDB: ['7', '42']

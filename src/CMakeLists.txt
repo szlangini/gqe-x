@@ -136,6 +136,7 @@ add_library(
   optimizer/rules/uniqueness_propagation.cpp
   optimizer/rules/string_to_int_literal.cpp
   optimizer/rules/fix_partial_filter_column_references.cpp
+  optimizer/rules/full_join_expansion.cpp
   optimizer/rules/sort_fetch_to_top_k.cpp
   optimizer/statistics.cpp
   optimizer/utility.cpp

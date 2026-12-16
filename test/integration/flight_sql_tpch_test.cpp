@@ -1240,6 +1240,445 @@ TEST_F(QepFlightSqlTpchTest, RejectsInexactWindowDomains)
   }
 }
 
+/**
+ * F9: FULL OUTER joins (SNB bi-8, Prod-DS query_38 and query_46: "broadcast QEP lowering supports
+ * only inner, left, left-semi, and left-anti joins"). gqe-cli accepts them only under the guard
+ * framework's FullJoin policy (rust/gqe-cli/src/guard.rs): equalities of grammar keys (integers,
+ * DATE, TIMESTAMP, VARCHAR) over load-manifest columns, without a residual. NULL keys (from LEFT
+ * joins), duplicates, empty sides, VARCHAR keys in both orientations. Residuals, DOUBLE keys and
+ * CASE keys with an integer predicate are refused (RejectsTruncatingSortKeysAndFullResiduals). The
+ * expected tables come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesFullOuterJoins)
+{
+  constexpr std::array<exact_case, 7> cases{{
+    // full_null_keys_duplicates: NULL keys from LEFT joins on both sides stay unmatched (each row
+    // once), a region with a NULL key, nations whose key is NULL, duplicate left keys
+    {"WITH a AS (SELECT n.n_nationkey, r.r_regionkey AS rk FROM nation AS n LEFT JOIN (SELECT "
+     "r_regionkey FROM region WHERE r_regionkey <> 1) AS r ON r.r_regionkey = n.n_regionkey "
+     "WHERE n.n_nationkey < 10), b AS (SELECT r.r_name, x.n_regionkey AS rk FROM region AS r "
+     "LEFT JOIN (SELECT DISTINCT n_regionkey FROM nation WHERE n_regionkey <> 2) AS x ON "
+     "x.n_regionkey = r.r_regionkey WHERE r.r_regionkey <> 3) SELECT a.n_nationkey, a.rk AS "
+     "a_rk, b.r_name, b.rk AS b_rk FROM a FULL JOIN b ON a.rk = b.rk ORDER BY a.n_nationkey "
+     "NULLS FIRST, b.r_name",
+     "Results (12 rows):\n"
+     "+-------------+------+-------------+------+\n"
+     "| n_nationkey | a_rk | r_name      | b_rk |\n"
+     "+-------------+------+-------------+------+\n"
+     "|             |      | AMERICA     | 1    |\n"
+     "|             |      | ASIA        |      |\n"
+     "| 0           | 0    | AFRICA      | 0    |\n"
+     "| 1           |      |             |      |\n"
+     "| 2           |      |             |      |\n"
+     "| 3           |      |             |      |\n"
+     "| 4           | 4    | MIDDLE EAST | 4    |\n"
+     "| 5           | 0    | AFRICA      | 0    |\n"
+     "| 6           | 3    |             |      |\n"
+     "| 7           | 3    |             |      |\n"
+     "| 8           | 2    |             |      |\n"
+     "| 9           | 2    |             |      |\n"
+     "+-------------+------+-------------+------+\n"},
+    // full_empty_right: every left row, NULL-padded
+    {"SELECT n.n_nationkey, n.n_regionkey, r.r_name FROM (SELECT n_nationkey, n_regionkey FROM "
+     "nation WHERE n_nationkey < 5) AS n FULL JOIN (SELECT r_regionkey, r_name FROM region "
+     "WHERE r_regionkey < 0) AS r ON n.n_regionkey = r.r_regionkey ORDER BY n.n_nationkey",
+     "Results (5 rows):\n"
+     "+-------------+-------------+--------+\n"
+     "| n_nationkey | n_regionkey | r_name |\n"
+     "+-------------+-------------+--------+\n"
+     "| 0           | 0           |        |\n"
+     "| 1           | 1           |        |\n"
+     "| 2           | 1           |        |\n"
+     "| 3           | 1           |        |\n"
+     "| 4           | 4           |        |\n"
+     "+-------------+-------------+--------+\n"},
+    // full_empty_left: every right row, NULL-padded
+    {"SELECT n.n_nationkey, r.r_regionkey, r.r_name FROM (SELECT n_nationkey, n_regionkey FROM "
+     "nation WHERE n_nationkey < 0) AS n FULL JOIN region AS r ON n.n_regionkey = "
+     "r.r_regionkey ORDER BY r.r_regionkey",
+     "Results (5 rows):\n"
+     "+-------------+-------------+-------------+\n"
+     "| n_nationkey | r_regionkey | r_name      |\n"
+     "+-------------+-------------+-------------+\n"
+     "|             | 0           | AFRICA      |\n"
+     "|             | 1           | AMERICA     |\n"
+     "|             | 2           | ASIA        |\n"
+     "|             | 3           | EUROPE      |\n"
+     "|             | 4           | MIDDLE EAST |\n"
+     "+-------------+-------------+-------------+\n"},
+    // full_both_empty: no rows; exact COUNT(*) of the join
+    {"SELECT count(n.n_nationkey) AS nations, count(r.r_name) AS regions, count(*) AS "
+     "total_rows FROM (SELECT n_nationkey, n_regionkey FROM nation WHERE n_nationkey < 0) AS n "
+     "FULL JOIN (SELECT r_regionkey, r_name FROM region WHERE r_regionkey < 0) AS r ON "
+     "n.n_regionkey = r.r_regionkey",
+     "Results (1 rows):\n"
+     "+---------+---------+------------+\n"
+     "| nations | regions | total_rows |\n"
+     "+---------+---------+------------+\n"
+     "| 0       | 0       | 0          |\n"
+     "+---------+---------+------------+\n"},
+    // full_duplicates_both_sides: duplicate keys on both sides (pair counts), unmatched left keys
+    {"SELECT a.k AS a_k, b.k AS b_k, count(*) AS pairs FROM (SELECT n_regionkey AS k FROM "
+     "nation WHERE n_nationkey < 10) AS a FULL JOIN (SELECT n_regionkey AS k FROM nation WHERE "
+     "n_nationkey >= 18 AND n_regionkey <> 0) AS b ON a.k = b.k GROUP BY a.k, b.k ORDER BY a.k "
+     "NULLS FIRST, b.k NULLS FIRST",
+     "Results (5 rows):\n"
+     "+-----+-----+-------+\n"
+     "| a_k | b_k | pairs |\n"
+     "+-----+-----+-------+\n"
+     "| 0   |     | 2     |\n"
+     "| 1   | 1   | 3     |\n"
+     "| 2   | 2   | 4     |\n"
+     "| 3   | 3   | 6     |\n"
+     "| 4   | 4   | 1     |\n"
+     "+-----+-----+-------+\n"},
+    // full_string_keys_left_larger: VARCHAR keys with NULLs, the larger input on the left
+    {"SELECT a.id, b.rk FROM (SELECT n.n_nationkey AS id, x.n_name AS name FROM nation AS n "
+     "LEFT JOIN (SELECT n_nationkey, n_name FROM nation WHERE n_regionkey <> 2) AS x ON "
+     "x.n_nationkey = n.n_nationkey WHERE n.n_nationkey < 12) AS a FULL JOIN (SELECT "
+     "n_regionkey AS rk, n_name AS name FROM nation WHERE n_nationkey >= 8 AND n_nationkey < "
+     "16) AS b ON a.name = b.name ORDER BY a.id NULLS FIRST, b.rk, b.name",
+     "Results (18 rows):\n"
+     "+----+----+\n"
+     "| id | rk |\n"
+     "+----+----+\n"
+     "|    | 0  |\n"
+     "|    | 0  |\n"
+     "|    | 2  |\n"
+     "|    | 2  |\n"
+     "|    | 2  |\n"
+     "|    | 4  |\n"
+     "| 0  |    |\n"
+     "| 1  |    |\n"
+     "| 2  |    |\n"
+     "| 3  |    |\n"
+     "| 4  |    |\n"
+     "| 5  |    |\n"
+     "| 6  |    |\n"
+     "| 7  |    |\n"
+     "| 8  |    |\n"
+     "| 9  |    |\n"
+     "| 10 | 4  |\n"
+     "| 11 | 4  |\n"
+     "+----+----+\n"},
+    // full_string_keys_right_larger: VARCHAR keys, the smaller input on the left (Codex F9 r1: a
+    // mark anti join rejects STRING keys)
+    {"SELECT a.id, b.rk FROM (SELECT n_regionkey AS rk, n_name AS name FROM nation WHERE "
+     "n_nationkey >= 8 AND n_nationkey < 16) AS b FULL JOIN (SELECT n.n_nationkey AS id, "
+     "x.n_name AS name FROM nation AS n LEFT JOIN (SELECT n_nationkey, n_name FROM nation "
+     "WHERE n_regionkey <> 2) AS x ON x.n_nationkey = n.n_nationkey WHERE n.n_nationkey < 12) "
+     "AS a ON b.name = a.name ORDER BY a.id NULLS FIRST, b.rk, b.name",
+     "Results (18 rows):\n"
+     "+----+----+\n"
+     "| id | rk |\n"
+     "+----+----+\n"
+     "|    | 0  |\n"
+     "|    | 0  |\n"
+     "|    | 2  |\n"
+     "|    | 2  |\n"
+     "|    | 2  |\n"
+     "|    | 4  |\n"
+     "| 0  |    |\n"
+     "| 1  |    |\n"
+     "| 2  |    |\n"
+     "| 3  |    |\n"
+     "| 4  |    |\n"
+     "| 5  |    |\n"
+     "| 6  |    |\n"
+     "| 7  |    |\n"
+     "| 8  |    |\n"
+     "| 9  |    |\n"
+     "| 10 | 4  |\n"
+     "| 11 | 4  |\n"
+     "+----+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F9: ORDER BY over computed keys (SNB bi-8: "concatenate_sort_relation keys must be bare column
+ * references"), with ties, NULLs, ASC null orders, plain DESC and LIMIT, and the bi-8 shape with
+ * its FULL join. gqe-cli accepts them only under the guard framework's SortKey policy: grammar keys
+ * (+ and - of integers, one-branch CASE, coalesce, abs). A written DESC NULLS FIRST/LAST keeps the
+ * base engine's inverted NULL placement (KNOWN-GQE-LIMITS B-11, not changed here), so the cases
+ * use plain DESC, whose NULLs come last as in DuckDB. The expected tables come from the DuckDB
+ * oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedSortKeys)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // sort_computed_ties_limit: integer addition and a one-branch CASE; IRAN, EGYPT and JORDAN tie
+    // on the computed key at the LIMIT boundary and are ordered by n_name
+    {"SELECT n_name, n_regionkey, n_nationkey FROM nation WHERE n_regionkey >= 3 ORDER BY "
+     "n_regionkey + n_regionkey + CASE WHEN n_name = 'IRAQ' THEN 1 ELSE 0 END DESC, n_name "
+     "LIMIT 4",
+     "Results (4 rows):\n"
+     "+--------+-------------+-------------+\n"
+     "| n_name | n_regionkey | n_nationkey |\n"
+     "+--------+-------------+-------------+\n"
+     "| IRAQ   | 4           | 11          |\n"
+     "| EGYPT  | 4           | 4           |\n"
+     "| IRAN   | 4           | 10          |\n"
+     "| JORDAN | 4           | 13          |\n"
+     "+--------+-------------+-------------+\n"},
+    // sort_computed_nulls_last_asc: computed key with NULLs (a LEFT join), ASC NULLS LAST, DESC
+    // tie-breaker
+    {"SELECT t.n_name, t.n_regionkey FROM (SELECT n.n_name, n.n_regionkey, r.r_regionkey AS k "
+     "FROM nation AS n LEFT JOIN (SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r "
+     "ON r.r_regionkey = n.n_regionkey) AS t ORDER BY t.k + t.n_regionkey ASC NULLS LAST, "
+     "t.n_name DESC",
+     "Results (25 rows):\n"
+     "+----------------+-------------+\n"
+     "| n_name         | n_regionkey |\n"
+     "+----------------+-------------+\n"
+     "| MOZAMBIQUE     | 0           |\n"
+     "| MOROCCO        | 0           |\n"
+     "| KENYA          | 0           |\n"
+     "| ETHIOPIA       | 0           |\n"
+     "| ALGERIA        | 0           |\n"
+     "| UNITED STATES  | 1           |\n"
+     "| PERU           | 1           |\n"
+     "| CANADA         | 1           |\n"
+     "| BRAZIL         | 1           |\n"
+     "| ARGENTINA      | 1           |\n"
+     "| UNITED KINGDOM | 3           |\n"
+     "| RUSSIA         | 3           |\n"
+     "| ROMANIA        | 3           |\n"
+     "| GERMANY        | 3           |\n"
+     "| FRANCE         | 3           |\n"
+     "| SAUDI ARABIA   | 4           |\n"
+     "| JORDAN         | 4           |\n"
+     "| IRAQ           | 4           |\n"
+     "| IRAN           | 4           |\n"
+     "| EGYPT          | 4           |\n"
+     "| VIETNAM        | 2           |\n"
+     "| JAPAN          | 2           |\n"
+     "| INDONESIA      | 2           |\n"
+     "| INDIA          | 2           |\n"
+     "| CHINA          | 2           |\n"
+     "+----------------+-------------+\n"},
+    // sort_computed_desc_default_nulls: DESC without NULLS FIRST/LAST sorts NULLs last (DuckDB)
+    {"SELECT t.n_name, t.n_regionkey FROM (SELECT n.n_name, n.n_regionkey, r.r_regionkey AS k "
+     "FROM nation AS n LEFT JOIN (SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r "
+     "ON r.r_regionkey = n.n_regionkey WHERE n.n_nationkey < 14) AS t ORDER BY t.k + "
+     "t.n_regionkey DESC, t.n_name",
+     "Results (14 rows):\n"
+     "+-----------+-------------+\n"
+     "| n_name    | n_regionkey |\n"
+     "+-----------+-------------+\n"
+     "| EGYPT     | 4           |\n"
+     "| IRAN      | 4           |\n"
+     "| IRAQ      | 4           |\n"
+     "| JORDAN    | 4           |\n"
+     "| FRANCE    | 3           |\n"
+     "| GERMANY   | 3           |\n"
+     "| ARGENTINA | 1           |\n"
+     "| BRAZIL    | 1           |\n"
+     "| CANADA    | 1           |\n"
+     "| ALGERIA   | 0           |\n"
+     "| ETHIOPIA  | 0           |\n"
+     "| INDIA     | 2           |\n"
+     "| INDONESIA | 2           |\n"
+     "| JAPAN     | 2           |\n"
+     "+-----------+-------------+\n"},
+    // sort_computed_asc_nulls_first: written ASC NULLS FIRST; LIMIT
+    {"SELECT t.n_name, t.n_regionkey FROM (SELECT n.n_name, n.n_regionkey, r.r_regionkey AS k "
+     "FROM nation AS n LEFT JOIN (SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r "
+     "ON r.r_regionkey = n.n_regionkey WHERE n.n_nationkey < 14) AS t ORDER BY t.k + "
+     "t.n_regionkey ASC NULLS FIRST, t.n_name LIMIT 10",
+     "Results (10 rows):\n"
+     "+-----------+-------------+\n"
+     "| n_name    | n_regionkey |\n"
+     "+-----------+-------------+\n"
+     "| INDIA     | 2           |\n"
+     "| INDONESIA | 2           |\n"
+     "| JAPAN     | 2           |\n"
+     "| ALGERIA   | 0           |\n"
+     "| ETHIOPIA  | 0           |\n"
+     "| ARGENTINA | 1           |\n"
+     "| BRAZIL    | 1           |\n"
+     "| CANADA    | 1           |\n"
+     "| FRANCE    | 3           |\n"
+     "| GERMANY   | 3           |\n"
+     "+-----------+-------------+\n"},
+    // bi8_shape: SNB bi-8: FULL join of an interest list and per-person counts, two LEFT joins,
+    // ORDER BY score + coalesce(sum(...), 0) DESC, id LIMIT
+    {"WITH interested AS (SELECT c_custkey AS id FROM customer WHERE c_mktsegment = 'BUILDING' "
+     "AND c_custkey < 120), messages AS (SELECT o_custkey AS id, count(*) AS cnt FROM orders "
+     "WHERE o_orderpriority = '1-URGENT' AND o_custkey < 150 GROUP BY o_custkey), score AS "
+     "(SELECT coalesce(interested.id, messages.id) AS id, CASE WHEN interested.id IS NULL THEN "
+     "0 ELSE 100 END + coalesce(messages.cnt, 0) AS score FROM interested FULL JOIN messages "
+     "ON interested.id = messages.id), knows AS (SELECT o_custkey AS p1, o_custkey + CASE WHEN "
+     "o_orderkey < 1500 THEN 1 ELSE 4 END AS p2 FROM orders WHERE o_orderkey < 3000) SELECT "
+     "p.id, p.score, coalesce(sum(f.score), 0) AS friends_score FROM score AS p LEFT JOIN "
+     "knows ON knows.p1 = p.id LEFT JOIN score AS f ON f.id = knows.p2 GROUP BY p.id, p.score "
+     "ORDER BY p.score + coalesce(sum(f.score), 0) DESC, p.id LIMIT 20",
+     "Results (20 rows):\n"
+     "+-----+-------+---------------+\n"
+     "| id  | score | friends_score |\n"
+     "+-----+-------+---------------+\n"
+     "| 38  | 1     | 200           |\n"
+     "| 13  | 102   | 6             |\n"
+     "| 73  | 108   | 0             |\n"
+     "| 40  | 104   | 3             |\n"
+     "| 64  | 101   | 6             |\n"
+     "| 109 | 106   | 1             |\n"
+     "| 79  | 4     | 101           |\n"
+     "| 17  | 3     | 100           |\n"
+     "| 44  | 3     | 100           |\n"
+     "| 98  | 102   | 0             |\n"
+     "| 103 | 102   | 0             |\n"
+     "| 113 | 102   | 0             |\n"
+     "| 116 | 102   | 0             |\n"
+     "| 1   | 101   | 0             |\n"
+     "| 8   | 101   | 0             |\n"
+     "| 11  | 101   | 0             |\n"
+     "| 26  | 1     | 100           |\n"
+     "| 32  | 101   | 0             |\n"
+     "| 47  | 101   | 0             |\n"
+     "| 77  | 101   | 0             |\n"
+     "+-----+-------+---------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F9 r2: a FULL join whose residual casts to REAL fails loudly instead of comparing in DOUBLE.
+ * gqe-cli refuses it (FullJoin policy: equalities of grammar keys only); behind it, the expansion
+ * does not expand it and QEP lowering rejects it. The join AST has only INT64 and FLOAT64 casts.
+ * REAL (and DuckDB 1.5.6) holds 16777216 and 16777217 as 16777216, so DuckDB matches nations 1 and
+ * 2 and returns 3 rows; the DOUBLE comparison matches none and returns 4 (Codex F9 r1).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsFullJoinsWithWidenedCasts)
+{
+  // The QEP backend, where FULL joins are new; the default backend is the legacy one (Codex F9 r3).
+  auto [set_exit_code, set_output] =
+    set_execution_backend(gqe::to_string(gqe::execution_backend_type::qep_task_graph));
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  auto [exit_code, output] = run_sql(
+    g_config.client_bin,
+    g_server.port(),
+    "SELECT a.n_nationkey AS a_key, b.n_nationkey AS b_key FROM (SELECT n_nationkey, n_regionkey, "
+    "n_nationkey + 16777215 AS x FROM nation WHERE n_nationkey IN (1, 2)) AS a FULL JOIN (SELECT "
+    "n_nationkey, n_regionkey, n_nationkey + 16777215 AS x FROM nation WHERE n_nationkey IN (1, "
+    "2)) AS b ON a.n_regionkey = b.n_regionkey AND CAST(a.x AS REAL) >= CAST(b.x AS REAL) AND "
+    "a.n_nationkey < b.n_nationkey");
+  EXPECT_NE(exit_code, 0) << "Output:\n" << output;
+  EXPECT_NE(output.find("GQE does not support a FULL OUTER join condition over"), std::string::npos)
+    << output;
+}
+
+/**
+ * F9 (Codex F9 r2, r3): computed sort keys and FULL join conditions outside the guard framework's
+ * SortKey and FullJoin policies fail before execution. Integer division and casts from DOUBLE to
+ * an integer: GQE truncates both, DuckDB 1.5.6 divides as DOUBLE and rounds the cast: it sorts
+ * nation 0 first (GQE ties 0 and 1 and returns 1), sorts nation 2 before 3 (1.0 rounds to 1, 1.5
+ * to 2; GQE ties both at 1 and returns 3), and its FULL joins return the rows (2, NULL) and
+ * (3, 1) (GQE: three unmatched rows). The policies are decided on the written and the coerced
+ * plan, so they also see a division that the optimizer extracts as a common expression
+ * (`n / 2 + n / 2`) or folds (`1 / 2`), and trace operands through projections and CTEs. Also
+ * refused: `*`, FULL residuals that are no equality (also DOUBLE comparisons), DOUBLE keys (NaN
+ * matches NaN in DuckDB) and CASE keys with an integer predicate.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
+{
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view message;
+  };
+  constexpr std::string_view sort_message = "GQE does not support a computed sort key over";
+  constexpr std::string_view full_message = "GQE does not support a FULL OUTER join condition over";
+  constexpr std::array<rejected_case, 16> cases{{
+    // sort_int_div
+    {"SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2, n_nationkey DESC LIMIT 1",
+     sort_message},
+    // sort_double_to_bigint
+    {"SELECT n_nationkey FROM nation WHERE n_nationkey IN (2, 3) ORDER BY CAST(CAST(n_nationkey "
+     "AS DOUBLE) / 2 AS BIGINT), n_nationkey DESC LIMIT 1",
+     sort_message},
+    // sort_repeated_int_div: DataFusion extracts the common `n_nationkey / 2` into a projection
+    {"SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2 + n_nationkey / 2, n_nationkey DESC "
+     "LIMIT 1",
+     sort_message},
+    // sort_repeated_double_to_bigint
+    {"SELECT n_nationkey FROM nation WHERE n_nationkey IN (2, 3) ORDER BY CAST(CAST(n_nationkey "
+     "AS DOUBLE) / 2 AS BIGINT) + CAST(CAST(n_nationkey AS DOUBLE) / 2 AS BIGINT), n_nationkey "
+     "DESC LIMIT 1",
+     sort_message},
+    // sort_projected_int_div
+    {"SELECT n_nationkey FROM (SELECT n_nationkey / 2 AS h, n_nationkey FROM nation) AS t ORDER BY "
+     "h * 2, n_nationkey DESC LIMIT 1",
+     sort_message},
+    // sort_cte_int_div
+    {"WITH t AS (SELECT n_nationkey / 2 AS h, n_nationkey FROM nation) SELECT n_nationkey FROM t "
+     "ORDER BY h * 2, n_nationkey DESC LIMIT 1",
+     sort_message},
+    // full_int_div
+    {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
+     "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
+     "r_regionkey = 1) AS b ON a.rk = b.rk AND a.id / 2 > b.rk ORDER BY a.id",
+     full_message},
+    // full_double_to_bigint
+    {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
+     "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
+     "r_regionkey = 1) AS b ON a.rk = b.rk AND CAST(CAST(a.id AS DOUBLE) / 2 AS BIGINT) > b.rk "
+     "ORDER BY a.id",
+     full_message},
+    // full_constant_int_div: DataFusion folds `1 / 2` to 0
+    {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
+     "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
+     "r_regionkey = 1) AS b ON a.rk = b.rk AND a.id * (1 / 2) > b.rk ORDER BY a.id",
+     full_message},
+    // full_projected_int_div
+    {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk, n_nationkey / 2 AS h "
+     "FROM nation WHERE n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM "
+     "region WHERE r_regionkey = 1) AS b ON a.rk = b.rk AND a.h > b.rk ORDER BY a.id",
+     full_message},
+    // full_residual: a non-equality residual
+    {"SELECT n.n_name, r.r_name FROM (SELECT n_name, n_regionkey, n_nationkey FROM nation "
+     "WHERE n_nationkey < 12) AS n FULL JOIN region AS r ON n.n_regionkey = r.r_regionkey AND "
+     "n.n_nationkey > r.r_regionkey * 3 ORDER BY n.n_name NULLS FIRST, r.r_name",
+     full_message},
+    // full_nan_keys: DOUBLE keys
+    {"SELECT a.id, b.name FROM (SELECT n_nationkey AS id, CASE WHEN n_nationkey < 3 THEN "
+     "CAST('NaN' AS DOUBLE) ELSE CAST(n_regionkey AS DOUBLE) END AS k FROM nation WHERE "
+     "n_nationkey < 12) AS a FULL JOIN (SELECT r_name AS name, CASE WHEN r_regionkey = 0 THEN "
+     "CAST('NaN' AS DOUBLE) ELSE CAST(r_regionkey AS DOUBLE) END AS k FROM region WHERE "
+     "r_regionkey <> 2) AS b ON a.k = b.k ORDER BY a.id NULLS FIRST, b.name",
+     full_message},
+    // full_double_division: a DOUBLE comparison in the residual
+    {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
+     "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
+     "r_regionkey = 1) AS b ON a.rk = b.rk AND CAST(a.id AS DOUBLE) / 2 > b.rk ORDER BY a.id",
+     full_message},
+    // full_case_integer_predicate: a CASE key with an integer predicate
+    {"WITH a AS (SELECT n_nationkey, CASE WHEN n_regionkey = 1 THEN NULL ELSE n_regionkey END "
+     "AS rk FROM nation WHERE n_nationkey < 10), b AS (SELECT r_name, CASE WHEN r_regionkey = "
+     "2 THEN NULL ELSE r_regionkey END AS rk FROM region WHERE r_regionkey <> 3) SELECT "
+     "a.n_nationkey, a.rk AS a_rk, b.r_name, b.rk AS b_rk FROM a FULL JOIN b ON a.rk = b.rk "
+     "ORDER BY a.n_nationkey NULLS FIRST, b.r_name",
+     full_message},
+    // sort_multiplication
+    {"SELECT n_name, n_regionkey, n_nationkey FROM nation WHERE n_regionkey >= 3 ORDER BY "
+     "n_regionkey * 2 + CASE WHEN n_nationkey > 12 THEN 1 ELSE 0 END DESC, n_name LIMIT 4",
+     sort_message},
+    // sort_case_between: a CASE key with a BETWEEN predicate
+    {"SELECT n_name, n_regionkey FROM nation ORDER BY CASE WHEN n_nationkey BETWEEN 6 AND 11 "
+     "THEN NULL ELSE n_regionkey + 1 END ASC NULLS LAST, n_name DESC",
+     sort_message},
+  }};
+  // gqe-cli rejects the plans before any backend runs them; the QEP backend is selected so that a
+  // plan that passed would run where computed sort keys and FULL joins are new (Codex F9 r3).
+  auto [set_exit_code, set_output] =
+    set_execution_backend(gqe::to_string(gqe::execution_backend_type::qep_task_graph));
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 namespace {
 
 /**

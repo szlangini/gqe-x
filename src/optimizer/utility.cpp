@@ -18,6 +18,7 @@
 #include "utility.hpp"
 
 #include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/expression.hpp>
 #include <gqe/optimizer/relation_properties.hpp>
@@ -25,8 +26,10 @@
 
 #include <cudf/binaryop.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -142,6 +145,34 @@ bool keys_cover_unique_key(relation_properties const& props,
       return true;
   }
   return false;
+}
+
+bool has_truncating_integer_operation(gqe::expression const& value,
+                                      std::vector<cudf::data_type> const& column_types)
+{
+  try {
+    if (value.type() == gqe::expression::expression_type::binary_op) {
+      auto const op = static_cast<gqe::binary_op_expression const&>(value).binary_operator();
+      if ((op == cudf::binary_operator::DIV || op == cudf::binary_operator::FLOOR_DIV) &&
+          cudf::is_integral(value.data_type(column_types))) {
+        return true;
+      }
+    }
+    if (value.type() == gqe::expression::expression_type::cast) {
+      auto const& cast    = static_cast<gqe::cast_expression const&>(value);
+      auto const children = value.children();
+      if (cudf::is_integral(cast.out_type()) && children.size() == 1) {
+        auto const from = children[0]->data_type(column_types);
+        if (cudf::is_floating_point(from) || cudf::is_fixed_point(from)) { return true; }
+      }
+    }
+  } catch (std::exception const&) {
+    return true;
+  }
+  auto const children = value.children();
+  return std::ranges::any_of(children, [&](auto const* child) {
+    return child == nullptr || has_truncating_integer_operation(*child, column_types);
+  });
 }
 
 }  // namespace gqe::optimizer::utility

@@ -17,6 +17,8 @@
 
 #include <gqe/optimizer/physical_transformation.hpp>
 
+#include "utility.hpp"
+
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/logical/aggregate.hpp>
 #include <gqe/logical/fetch.hpp>
@@ -42,6 +44,7 @@
 #include <gqe/physical/write.hpp>
 #include <gqe/utility/error.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace gqe {
@@ -166,13 +169,61 @@ std::shared_ptr<physical::relation> physical_plan_builder::build(
 
       bool const use_like_shift_and = _params && _params->filter_use_like_shift_and;
 
+      // The QEP merge sort reads bare column references as keys (physical_qep_transformation.cpp).
+      // A computed key (`ORDER BY p.score + coalesce(sum(f.score), 0)`, SNB bi-8) is evaluated by
+      // a project below the sort as a column after the input columns, and a project above the
+      // sort drops those columns again, so the output schema stays the input's. A key with an
+      // integer division or a DOUBLE-to-integer cast is not materialized: GQE truncates both
+      // (Codex F9 r2: `ORDER BY n_nationkey / 2` tied 0 and 1, DuckDB divides as DOUBLE), so the
+      // sort fails loudly in QEP lowering as before F9.
+      auto const input_types       = children_physical[0]->output_data_types();
+      auto const num_input_columns = static_cast<cudf::size_type>(input_types.size());
+      bool const has_computed_key  = std::ranges::any_of(keys, [](auto const& key) {
+        return key->type() != expression::expression_type::column_reference;
+      });
+      bool const can_materialize_keys =
+        has_computed_key && std::ranges::none_of(keys, [&](auto const& key) {
+          return contains_subquery(key.get()) ||
+                 optimizer::utility::has_truncating_integer_operation(*key, input_types);
+        });
+      auto sort_input = std::move(children_physical[0]);
+      if (can_materialize_keys) {
+        std::vector<std::unique_ptr<expression>> materialized;
+        for (cudf::size_type column = 0; column < num_input_columns; ++column) {
+          materialized.push_back(std::make_unique<column_reference_expression>(column));
+        }
+        for (auto& key : keys) {
+          if (key->type() == expression::expression_type::column_reference) { continue; }
+          materialized.push_back(std::move(key));
+          key = std::make_unique<column_reference_expression>(
+            static_cast<cudf::size_type>(materialized.size()) - 1);
+        }
+        sort_input = std::make_shared<physical::project_relation>(std::move(sort_input),
+                                                                  std::move(subqueries_physical),
+                                                                  std::move(materialized),
+                                                                  use_like_shift_and);
+        subqueries_physical.clear();
+      }
+
       out_physical_relation = std::make_shared<physical::concatenate_sort_relation>(
-        std::move(children_physical[0]),
+        std::move(sort_input),
         std::move(subqueries_physical),
         std::move(keys),
         logical_sort_relation->column_orders(),
         logical_sort_relation->null_orders(),
         use_like_shift_and);
+
+      if (can_materialize_keys) {
+        std::vector<std::unique_ptr<expression>> input_columns;
+        for (cudf::size_type column = 0; column < num_input_columns; ++column) {
+          input_columns.push_back(std::make_unique<column_reference_expression>(column));
+        }
+        out_physical_relation = std::make_shared<physical::project_relation>(
+          std::move(out_physical_relation),
+          std::vector<std::shared_ptr<physical::relation>>{},
+          std::move(input_columns),
+          use_like_shift_and);
+      }
       break;
     }
     case logical::relation::relation_type::top_k: {

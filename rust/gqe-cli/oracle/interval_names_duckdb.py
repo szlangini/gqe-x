@@ -61,6 +61,7 @@ SPELL = "the statement must write every name interval unquoted, in lower case an
 ASCII = "only its ASCII spelling is the keyword"
 CONST = "GQE does not read a constant as the alias interval"
 SCOPE = "is named interval or has a column named interval (in any case)"
+MANIFEST = "GQE verifies new shapes only over load-manifest tables"
 
 # --- The Trading shape (DuckDB and DataFusion: the alias).
 ok("SELECT k % 2 AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval")
@@ -81,7 +82,9 @@ ok('SELECT k AS "INTERVAL" FROM d ORDER BY 1')
 ok('SELECT "interval" FROM c ORDER BY k')
 ok('SELECT "interval" + 1, "interval" * 2 FROM c WHERE "interval" > 15 ORDER BY k')
 ok('SELECT c."interval" * 2 FROM c ORDER BY k')
-ok('SELECT k FROM c ORDER BY "interval" + 0, k')
+# A computed sort key (F9) is verified only over load-manifest tables, which this oracle's tables
+# are not (rust/gqe-cli/src/guard.rs, SortKey policy): refused since F9 activates SortKey.
+reject('SELECT k FROM c ORDER BY "interval" + 0, k', MANIFEST)
 ok("SELECT x FROM interval ORDER BY x")
 ok('SELECT "interval".x FROM interval ORDER BY 1')
 ok("SELECT i.x FROM interval AS i ORDER BY 1")
