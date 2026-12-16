@@ -177,16 +177,21 @@ std::shared_ptr<physical::relation> physical_plan_builder::build(
       // integer division or a DOUBLE-to-integer cast is not materialized: GQE truncates both
       // (Codex F9 r2: `ORDER BY n_nationkey / 2` tied 0 and 1, DuckDB divides as DOUBLE), so the
       // sort fails loudly in QEP lowering as before F9.
-      if (++_sort_input_schema_lookups > _sort_input_schema_lookup_limit) {
-        throw std::length_error("physical_plan_builder: more than " +
-                                std::to_string(_sort_input_schema_lookup_limit) +
-                                " sort input schema lookups");
-      }
-      auto const input_types       = children_physical[0]->output_data_types();
-      auto const num_input_columns = static_cast<cudf::size_type>(input_types.size());
-      bool const has_computed_key  = std::ranges::any_of(keys, [](auto const& key) {
+      // The input schema is requested only for a computed key: deriving it recurses through every
+      // input, which is exponential over stacked windows (Codex policies r1).
+      bool const has_computed_key = std::ranges::any_of(keys, [](auto const& key) {
         return key->type() != expression::expression_type::column_reference;
       });
+      std::vector<cudf::data_type> input_types;
+      if (has_computed_key) {
+        if (++_sort_input_schema_lookups > _sort_input_schema_lookup_limit) {
+          throw std::length_error("physical_plan_builder: more than " +
+                                  std::to_string(_sort_input_schema_lookup_limit) +
+                                  " sort input schema lookups");
+        }
+        input_types = children_physical[0]->output_data_types();
+      }
+      auto const num_input_columns = static_cast<cudf::size_type>(input_types.size());
       bool const can_materialize_keys =
         has_computed_key && std::ranges::none_of(keys, [&](auto const& key) {
           return contains_subquery(key.get()) ||
