@@ -161,9 +161,10 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
  * join AST computes every integer cast in INT64 without wrapping or rounding, the regular evaluator
  * in the target type, which wraps narrowing casts and truncates fractional values; a TRY_CAST loses
  * its NULL on overflow in both (KNOWN-GQE-LIMITS B-27, Codex F8a r7). Only a cast from the same
- * type or from a smaller integer type of a compatible sign is exact, for BIGINT targets too. An
- * input type that `known_type` cannot determine (for example arithmetic, an aggregate result, or a
- * CASE with differently typed branches) counts as inexact.
+ * type or from a smaller integer type of a compatible sign is exact, for BIGINT targets too. No
+ * cast to UINT64 is exact: the join's INT64 turns values of 2^63 or more negative (Codex F8a r9).
+ * An input type that `known_type` cannot determine (for example arithmetic, an aggregate result, or
+ * a CASE with differently typed branches) counts as inexact.
  */
 [[nodiscard]] bool has_inexact_integer_cast(expression const& value,
                                             column_types_type const& column_types)
@@ -173,6 +174,9 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
     auto const out      = cast.out_type();
     auto const children = value.children();
     if (cudf::is_integral(out) && out.id() != cudf::type_id::BOOL8) {
+      // The join computes integer casts in INT64, where UINT64 values of 2^63 or more turn
+      // negative (Codex F8a r9).
+      if (out.id() == cudf::type_id::UINT64) { return true; }
       if (children.size() != 1 || children[0] == nullptr) { return true; }
       auto const in = known_type(*children[0], column_types);
       if (!in.has_value()) { return true; }
@@ -334,8 +338,8 @@ template <typename InputTypes>
                                    }),
               "GQE does not support an inner join residual that needs a filter after the join and "
               "contains a cast to an integer type that can change its value: only casts from a "
-              "narrower integer type are exact (the join computes integer casts in BIGINT, without "
-              "NULL for TRY_CAST, the filter would wrap or truncate them)",
+              "narrower integer type are exact, and none to UBIGINT (the join computes integer "
+              "casts in BIGINT, without NULL for TRY_CAST, the filter would wrap or truncate them)",
               std::invalid_argument);
   GQE_EXPECTS(std::ranges::none_of(conjuncts,
                                    [&](auto const* conjunct) {
