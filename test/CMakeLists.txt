@@ -853,6 +853,13 @@ target_link_libraries(eval_expressions_test PUBLIC GTest::gtest_main
 target_link_libraries(eval_expressions_test PUBLIC cudf::cudftestutil
                                                    cudf::cudftestutil_impl)
 add_test(NAME eval_expressions COMMAND eval_expressions_test)
+set_tests_properties(eval_expressions PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=unset:)
+# Opt-in evidence: the expr_fill mark of a literal fill (SNB bi-8 NULL columns).
+add_test(NAME eval_expressions_evidence
+         COMMAND eval_expressions_test
+                 --gtest_filter=EvalExpressionsEvidenceTest.LiteralFillMarksNullFlagAndRowCount)
+set_tests_properties(eval_expressions_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                         GQE_EVIDENCE=set:1)
 
 add_executable(like_expression_test executor/like_expression_test.cpp)
 target_include_directories(like_expression_test
