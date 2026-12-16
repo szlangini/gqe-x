@@ -31,7 +31,6 @@
 #include <gqe/physical/read.hpp>
 #include <gqe/physical/sort.hpp>
 #include <gqe/physical/top_k.hpp>
-#include <gqe/physical/window.hpp>
 #include <gqe/utility/error.hpp>
 
 #include <cudf/utilities/traits.hpp>
@@ -214,7 +213,9 @@ struct inner_join_condition_split {
  * `has_widened_join_predicate_cast`) is filtered after the join too, where the evaluator computes
  * it in its type; integer casts stay in the AST, which computes them in INT64 without wrapping. A
  * conjunct that must move and also contains a narrowing integer cast (an OR of both, Codex F8a r1)
- * would change that cast's value in the filter, so such a join fails loudly instead.
+ * would change that cast's value in the filter, and a narrowing cast that stays in the join's AST
+ * is computed in INT64 (Codex F8a r6), so a split join with a narrowing cast in either part fails
+ * loudly instead.
  *
  * Only QEP splits: legacy_task_graph evaluates computed equality operands as join keys and runs
  * these joins as on 12ccf29; a split would drop such keys and multiply the join output (Codex F8a
@@ -290,16 +291,19 @@ template <typename InputTypes>
   GQE_EXPECTS(std::ranges::all_of(node.projection_indices(),
                                   [&](auto index) { return index >= 0 && index < joined_width; }),
               "physical_plan_builder: join projection index is out of range");
-  // Column references read their type by unchecked index, so every moved reference is validated
-  // against the joined width before any type is inferred (Codex F8a r2); std::out_of_range if not.
-  gqe::validate_column_references(gqe::collect_column_references(filter_conjuncts), joined_width);
-  GQE_EXPECTS(std::ranges::none_of(filter_conjuncts,
+  // Column references read their type by unchecked index, so every reference is validated against
+  // the joined width before any type is inferred (Codex F8a r2); std::out_of_range if not.
+  gqe::validate_column_references(gqe::collect_column_references(conjuncts), joined_width);
+  // Both parts are checked (Codex F8a r6): the filter would wrap a narrowing cast, and the join's
+  // AST computes one in INT64 (a TRY_CAST loses its NULL on overflow, KNOWN-GQE-LIMITS B-27). The
+  // join was not executable before the split, so refusing it changes no executed join.
+  GQE_EXPECTS(std::ranges::none_of(conjuncts,
                                    [&](auto const* conjunct) {
                                      return has_narrowing_integer_cast(*conjunct, column_types);
                                    }),
               "GQE does not support an inner join residual that needs a filter after the join and "
               "contains a cast to an integer type narrower than BIGINT: the join computes the cast "
-              "in BIGINT, the filter would wrap it",
+              "in BIGINT (no NULL for TRY_CAST), the filter would wrap it",
               std::invalid_argument);
   return inner_join_condition_split{
     std::move(join_condition), make_conjunction(filter_conjuncts), joined_width};
@@ -437,6 +441,10 @@ std::optional<physical_plan_builder::checked_types> physical_plan_builder::check
       found != _checked_types.end() && found->second.relation.lock() == relation) {
     return found->second.types;
   }
+  if (++_checked_derivations > _checked_derivation_limit) {
+    throw std::length_error(std::format(
+      "physical_plan_builder: more than {} checked schema derivations", _checked_derivation_limit));
+  }
   auto types = derive_checked_output_types(relation);
   _checked_types.insert_or_assign(relation.get(), checked_types_entry{relation, types});
   return types;
@@ -559,27 +567,11 @@ physical_plan_builder::derive_checked_output_types(
       types.resize(keys.size() + values.size(), std::nullopt);
       return types;
     }
-    case type::window: {
-      auto in = input(0);
-      if (!in) { return std::nullopt; }
-      auto const& window = static_cast<physical::window_relation const&>(*relation);
-      auto referenced    = const_expressions(window.arguments_unsafe());
-      for (auto const* key : window.partition_by_unsafe()) {
-        referenced.push_back(key);
-      }
-      for (auto const* key : window.order_by_unsafe()) {
-        referenced.push_back(key);
-      }
-      check_references(referenced, in->size());
-      in->push_back(std::nullopt);
-      return in;
-    }
-    case type::gen_ident_col: {
-      auto in = input(0);
-      if (!in) { return std::nullopt; }
-      in->push_back(cudf::data_type{cudf::type_id::INT64});
-      return in;
-    }
+    // An ordered window emits columns of its generated identifier input that its join projects
+    // (plan_window.cpp); neither is derived here, so a join over one is not split (Codex F8a r6).
+    // QEP rejects both relations before and after F8a.
+    case type::window:
+    case type::gen_ident_col: return std::nullopt;
     case type::concatenate_sort: {
       auto in = input(0);
       if (!in) { return std::nullopt; }

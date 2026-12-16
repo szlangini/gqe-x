@@ -51,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -374,7 +375,10 @@ class PlanJoinStringKeyTest : public gqe::test::BaseFixture {
       std::move(projection));
     params.execution_backend = backend;
     gqe::physical_plan_builder builder(catalog.get(), &params);
-    return builder.build(join.get());
+    builder.limit_checked_output_derivations(derivation_limit);
+    auto root   = builder.build(join.get());
+    derivations = builder.checked_output_derivations();
+    return root;
   }
 
   /** @brief `column(left) == column(right)`. */
@@ -397,6 +401,10 @@ class PlanJoinStringKeyTest : public gqe::test::BaseFixture {
 
   std::unique_ptr<gqe::catalog> catalog;
   gqe::optimization_parameters params = gqe::make_optimization_parameters(true);
+  /// The bound on checked schema derivations of the next `plan_over` (std::length_error past it).
+  std::size_t derivation_limit = std::numeric_limits<std::size_t>::max();
+  /// The checked schema derivations of the last `plan_over` that returned.
+  std::size_t derivations = 0;
 };
 
 /**
@@ -978,6 +986,7 @@ TEST_F(PlanJoinStringKeyTest, SharedUnionInputsKeepSchemaLookupsLinear)
       split ? std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal())
             : equality_condition();
     std::shared_ptr<gqe::physical::relation> root;
+    derivation_limit = bound;
     ASSERT_NO_THROW(root = plan_over(levels.back(),
                                      read("large_table"),
                                      std::move(condition),
@@ -986,6 +995,8 @@ TEST_F(PlanJoinStringKeyTest, SharedUnionInputsKeepSchemaLookupsLinear)
                                      backend))
       << "split=" << split << " backend=" << gqe::to_string(backend);
     EXPECT_LE(leaf->lookups(), bound);
+    // Codex F8a r6: each union, the leaf and the right input are derived once by a split join.
+    EXPECT_LE(derivations, depth + 2) << "split=" << split;
     bool const is_split =
       std::dynamic_pointer_cast<gqe::physical::filter_relation>(root) != nullptr;
     // Never print the shared graph: its text expands every shared input (Codex F8a r5).
@@ -1152,6 +1163,9 @@ TEST_F(PlanJoinStringKeyTest, AggregateChainsKeepSchemaLookupsLinear)
       std::move(measures));
   }
   std::shared_ptr<gqe::physical::relation> root;
+  // Codex F8a r6: the checked derivation itself is bounded, so a derivation without memoization
+  // fails fast (std::length_error) instead of visiting 2^40 inputs.
+  derivation_limit = bound;
   ASSERT_NO_THROW(
     root = plan_over(level,
                      read("large_table"),
@@ -1160,6 +1174,9 @@ TEST_F(PlanJoinStringKeyTest, AggregateChainsKeepSchemaLookupsLinear)
                      {0, 2}))
     << "depth=" << depth;
   EXPECT_LE(count->lookups, bound);
+  // The 40 levels, the projection, its read and the right read, each once.
+  EXPECT_LE(derivations, depth + 3);
+  EXPECT_GE(derivations, depth);
   EXPECT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(root), nullptr)
     << "depth=" << depth << " root type=" << static_cast<int>(root->type());
 }
@@ -1186,6 +1203,9 @@ TEST_F(PlanJoinStringKeyTest, SharedJoinChainsKeepSchemaLookupsLinear)
       std::vector<cudf::size_type>{0, 1});
   }
   std::shared_ptr<gqe::physical::relation> root;
+  // Codex F8a r6: the checked derivation itself is bounded, so a derivation without memoization
+  // fails fast (std::length_error) instead of visiting 2^40 inputs.
+  derivation_limit = bound;
   ASSERT_NO_THROW(
     root = plan_over(level,
                      read("large_table"),
@@ -1194,6 +1214,9 @@ TEST_F(PlanJoinStringKeyTest, SharedJoinChainsKeepSchemaLookupsLinear)
                      {0, 2}))
     << "depth=" << depth;
   EXPECT_LE(count->lookups, bound);
+  // The 40 levels, the projection, its read and the right read, each once.
+  EXPECT_LE(derivations, depth + 3);
+  EXPECT_GE(derivations, depth);
   EXPECT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(root), nullptr)
     << "depth=" << depth << " root type=" << static_cast<int>(root->type());
 }

@@ -24,6 +24,8 @@
 
 #include <cudf/types.hpp>
 
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -60,6 +62,24 @@ class physical_plan_builder {
    * @return Generated physical plan.
    */
   std::shared_ptr<physical::relation> build(logical::relation const* logical_plan);
+
+  /**
+   * @brief The number of relation schemas that split joins derived in this builder (each relation
+   * at most once, `checked_output_types`).
+   */
+  [[nodiscard]] std::size_t checked_output_derivations() const noexcept
+  {
+    return _checked_derivations;
+  }
+
+  /**
+   * @brief Fail with `std::length_error` once split joins derive more than `limit` relation
+   * schemas (a bound for tests of shared plans).
+   */
+  void limit_checked_output_derivations(std::size_t limit) noexcept
+  {
+    _checked_derivation_limit = limit;
+  }
 
  private:
   /**
@@ -107,6 +127,8 @@ class physical_plan_builder {
     std::optional<checked_types> types;
   };
   std::unordered_map<physical::relation const*, checked_types_entry> _checked_types;
+  std::size_t _checked_derivations      = 0;
+  std::size_t _checked_derivation_limit = std::numeric_limits<std::size_t>::max();
   estimator _estimator;
 };
 
