@@ -252,6 +252,12 @@ state_container merge_sort_task::finalize(state_container&& accumulator,
   // key into a NULL row and rejects an all-NULL dictionary without keys (Codex mark-merge r3).
   // Its copy evidence stays incomplete (`evidence_column_payload` records a loss for the nested
   // dictionary payload), so a verifier keeps it pending.
+  //
+  // Behaviour change against the base with evidence off (intended, not observability only): the
+  // base called cudf::merge for a lone dictionary chunk and for all-empty chunks. A lone
+  // dictionary chunk now keeps a NaN key as NaN (cudf::merge made it NULL) and accepts an
+  // all-NULL dictionary without keys (cudf::merge rejected it); all-empty chunks with a dictionary
+  // payload return an empty copy instead of failing in the key matching (Codex evidence-marks r1).
   bool const dictionary = is_lone && has_dictionary_column(sorted_chunk_views[lone_index]);
   bool const copy_lone  = is_lone && (utility::evidence_op_plan_active() || dictionary);
   // All chunks empty: a copy of the first (empty) chunk, with evidence on or off. cudf::merge
