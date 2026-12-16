@@ -238,15 +238,23 @@ TEST(ResultSlicesTest, MergeOfStringsOver2GiBKeepsEveryRow)
 // DoGet slices every merged batch, in order.
 TEST(ResultSlicesTest, SliceResultsCoversEveryBatch)
 {
-  std::vector<std::shared_ptr<arrow::RecordBatch>> batches{make_batch(100, 64), make_batch(50, 64)};
+  // Distinct sentinel keys per batch (1000..1099, then 5000..5049): the slices, concatenated, must
+  // be exactly both batches' rows in order.
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches{make_wide_batch(1000, 100, 64),
+                                                           make_wide_batch(5000, 50, 64)};
   auto const slices = slice_results(batches, 1024);
   ASSERT_GT(slices.size(), 2u);
-  std::int64_t rows = 0;
-  for (auto const& slice : slices) {
-    rows += slice->num_rows();
+  std::vector<std::int64_t> expected;
+  for (std::int64_t key = 1000; key < 1100; ++key) {
+    expected.push_back(key);
   }
-  EXPECT_EQ(rows, 150);
-  EXPECT_EQ(slices.front()->schema(), batches.front()->schema());
+  for (std::int64_t key = 5000; key < 5050; ++key) {
+    expected.push_back(key);
+  }
+  EXPECT_EQ(keys_of(slices), expected);
+  for (auto const& slice : slices) {
+    EXPECT_TRUE(slice->schema()->Equals(*batches.front()->schema())) << slice->schema()->ToString();
+  }
   EXPECT_THROW((void)slice_results({}, 1024), std::invalid_argument);
 }
 
