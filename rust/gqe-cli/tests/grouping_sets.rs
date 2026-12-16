@@ -486,6 +486,19 @@ async fn plain_grouping_and_64_mixed_sets_are_planned() {
             .await
             .unwrap();
         assert_eq!(rows(&batches), expected, "{sql}");
+        // Codex F12 r4 B: BIGINT as in DuckDB 1.5.6, also without grouping sets.
+        if let Some(index) = batches[0]
+            .schema()
+            .fields()
+            .iter()
+            .position(|f| f.name() == "g")
+        {
+            assert_eq!(
+                batches[0].schema().field(index).data_type(),
+                &DataType::Int64,
+                "{sql}"
+            );
+        }
     }
     let sql = "SELECT x.s, count(*) AS c FROM t AS x, t AS y, t AS z \
                GROUP BY x.s, CUBE(x.k, x.v, y.k, y.s, y.v), ROLLUP(z.k)";
@@ -689,5 +702,68 @@ async fn unsupported_grouping_sets_are_refused() {
     assert!(
         plan_sql(&ctx, &sql).await.and_then(gqe_plan).is_err(),
         "{sql}"
+    );
+}
+
+/// Codex F12 r4 #2: a single explicit grouping set pads nothing, so it is an ordinary GROUP BY,
+/// also over computed keys (DuckDB 1.5.6 rows).
+#[tokio::test]
+async fn single_grouping_set_takes_the_plain_path() {
+    for (sql, expected) in [
+        (
+            "SELECT k + 1 AS k1, count(*) AS c FROM t GROUP BY GROUPING SETS ((k + 1))",
+            vec!["2|2", "3|1", "NULL|1"],
+        ),
+        (
+            "SELECT k + v AS kv, s, count(*) AS c FROM t GROUP BY GROUPING SETS ((k + v, s))",
+            vec!["11|a|1", "21|NULL|1", "42|a|1", "NULL|b|1"],
+        ),
+    ] {
+        let ctx = context();
+        let plan =
+            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(!has_grouping_sets(&plan), "{sql}:\n{plan}");
+        let batches = ctx
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&batches), expected, "{sql}");
+    }
+}
+
+/// Codex F12 r4 #1: the padding tracer visits each (plan node, column) once. 32 layers of
+/// `CASE ... THEN a ELSE b END AS a`, `... AS b` would take 2^32 visits without memoization; the
+/// planning must finish within 60 seconds (it takes milliseconds).
+#[test]
+fn padding_tracer_is_memoized() {
+    let mut inner = "SELECT k AS a, v AS b, s FROM t".to_string();
+    for _ in 0..32 {
+        inner = format!(
+            "SELECT CASE WHEN s = 'a' THEN a ELSE b END AS a, \
+             CASE WHEN s = 'b' THEN b ELSE a END AS b, s FROM ({inner}) AS x"
+        );
+    }
+    let sql = format!("SELECT a, count(*) AS c FROM ({inner}) AS y GROUP BY ROLLUP(a)");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(async {
+            let ctx = context();
+            match plan_sql(&ctx, &sql).await.and_then(gqe_plan) {
+                Ok(_) => "planned".to_string(),
+                Err(error) => error.to_string(),
+            }
+        });
+        let _ = sender.send(result);
+    });
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the padding tracer did not finish within 60 seconds");
+    assert_eq!(
+        result, "planned",
+        "32 CASE layers of columns keep DataFusion's type"
     );
 }
