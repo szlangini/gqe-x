@@ -962,6 +962,18 @@ expression_evaluator::evaluate(bool use_like_shift_and,
         case gqe::expression::expression_type::literal: {
           // expand literal to a column
           utility::evidence_expr_dispatch("fill");
+          // Opt-in evidence: `gqe_evidence:expr_fill:<task label>:<ordinal>:<null|valid>:<rows>`
+          // ties the literal's NULL flag and the filled row count to this expression range. A NULL
+          // fill launches no kernel: cuDF builds an all-null mask with a memset (the NULL columns
+          // of the FULL join expansion, SNB bi-8). Inert when evidence is disabled.
+          if (utility::evidence_enabled() && _evidence_ordinal.has_value()) {
+            utility::evidence_mark(
+              "expr_fill",
+              utility::evidence_current_task_label(),
+              utility::evidence_number(*_evidence_ordinal),
+              context->literal_is_null ? "null" : "valid",
+              utility::evidence_number(static_cast<std::uint64_t>(_input.row_count())));
+          }
           append_result(cudf::make_column_from_scalar(
             *context->cudf_scalar.value().get(), _input.row_count(), _stream, output_mr));
           break;
@@ -1833,6 +1845,7 @@ void expression_evaluator::create_literal_context(literal_expression<T> const* e
     context.cudf_ast_expression = std::make_unique<cudf::ast::literal>(*scalar);
     context.cudf_scalar         = std::move(scalar);
     context.result_data_type    = expression->data_type({});
+    context.literal_is_null     = expression->is_null();
   }
 }
 

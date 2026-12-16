@@ -409,6 +409,7 @@ class expression_evaluator : public expression_visitor {
       column_idx;  ///< Holds the index of the target column if the expression is either a
                    ///< `column_reference_expression` or is evaluated as a sub-task.
     cudf::data_type result_data_type;  ///< Cached output type.
+    bool literal_is_null = false;  ///< Whether a `literal_expression` is NULL (opt-in evidence).
   };
 
  private:
