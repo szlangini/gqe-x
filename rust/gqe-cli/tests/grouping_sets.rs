@@ -15,8 +15,10 @@
 //! F12: GROUPING SETS, ROLLUP and CUBE reach GQE as a UNION ALL of plain aggregates, one per
 //! grouping set, each over the same input (measures recomputed per set, never re-aggregated).
 //! GQE's Substrait consumer refuses an aggregate with more than one grouping, so the plan GQE
-//! receives must not contain one. GROUPING() needs the grouping set id, which GQE does not
-//! compute; it is refused.
+//! receives must not contain one. GROUPING() over several grouping sets is a BIGINT literal per
+//! set (F13, DuckDB's bits); without an expansion (a plain GROUP BY, a single explicit set)
+//! gqe-cli leaves it to DataFusion, which resolves it to 0 as in the base (INT32 where DuckDB has
+//! BIGINT: KNOWN-GQE-LIMITS B-32).
 //!
 //! The expected rows come from DuckDB 1.5.6 over the same table and SQL (sorted, `NULL` for SQL
 //! NULL). They include real NULL keys next to the NULLs of excluded keys, duplicate grouping sets,
@@ -427,38 +429,25 @@ async fn grouping_function_is_a_literal_per_set() {
 #[tokio::test]
 async fn unsupported_grouping_functions_are_refused() {
     for (sql, message) in [
-        // Codex F12 r5: GROUPING() only in an expansion of several sets. A plain GROUP BY and a
-        // single explicit set keep the base shape and refuse it (with a computed key, a computed
-        // sort key, a user column named __grouping_id; DuckDB returns 0 for each).
+        // Codex F12 r6: more than 63 GROUPING() arguments, also when the outer query prunes
+        // the measure (DuckDB refuses the statement).
         (
-            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k",
-            "GQE supports GROUPING()",
+            "SELECT c FROM (SELECT k, grouping(k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, \
+             k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, \
+             k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k) AS g, \
+             count(*) AS c FROM t GROUP BY ROLLUP(k)) AS x",
+            "GQE supports GROUPING() of 1 to 63 grouping keys",
+        ),
+        // Codex F12 r6: a subquery in a measure would run once per grouping set.
+        (
+            "SELECT k, grouping(k) AS g, sum(CASE WHEN k IN (SELECT k FROM t LIMIT 1) THEN v \
+             ELSE 0 END) AS sv FROM t GROUP BY ROLLUP(k)",
+            "GQE does not support a subquery in an aggregate over grouping sets",
         ),
         (
-            "SELECT k, count(*) AS c FROM t GROUP BY k HAVING grouping(k) = 0",
-            "GQE supports GROUPING()",
-        ),
-        (
-            "SELECT k + 1 AS k1, grouping(k + 1) AS g, count(*) AS c FROM t GROUP BY k + 1 \
-             ORDER BY k1",
-            "GQE supports GROUPING()",
-        ),
-        (
-            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k ORDER BY abs(k)",
-            "GQE supports GROUPING()",
-        ),
-        (
-            "SELECT x.__grouping_id, grouping(x.__grouping_id) AS g, count(*) AS c \
-             FROM (SELECT k AS __grouping_id FROM t) AS x GROUP BY x.__grouping_id",
-            "GQE supports GROUPING()",
-        ),
-        (
-            "SELECT k + 1 AS k1, grouping(k + 1) AS g FROM t GROUP BY GROUPING SETS ((k + 1))",
-            "GQE supports GROUPING()",
-        ),
-        (
-            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY GROUPING SETS ((k))",
-            "GQE supports GROUPING()",
+            "SELECT k, sum(CASE WHEN k IN (SELECT k FROM t WHERE random() < 0.5) THEN v ELSE 0 \
+             END) AS sv FROM t GROUP BY ROLLUP(k)",
+            "GQE does not support a subquery in an aggregate over grouping sets",
         ),
         // A computed GROUPING() argument in an expansion: not a key, or a computed key.
         (
@@ -503,9 +492,52 @@ async fn unsupported_grouping_functions_are_refused() {
     }
 }
 
+/// Codex F12 r2 #2 / r6: without an expansion (a plain GROUP BY, a single explicit set) GROUPING()
+/// stays DataFusion's 0, as in the base (also with a computed key, a computed sort key and a user
+/// column named __grouping_id); DuckDB 1.5.6 returns the same rows.
+#[tokio::test]
+async fn grouping_without_expansion_keeps_the_base_shape() {
+    for (sql, expected) in [
+        (
+            "SELECT k, count(*) AS c FROM t GROUP BY k HAVING grouping(k) = 0",
+            vec!["1|2", "2|1", "NULL|1"],
+        ),
+        (
+            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k ORDER BY abs(k)",
+            vec!["1|0|2", "2|0|1", "NULL|0|1"],
+        ),
+        (
+            "SELECT k + 1 AS k1, grouping(k + 1) AS g, count(*) AS c FROM t GROUP BY k + 1",
+            vec!["2|0|2", "3|0|1", "NULL|0|1"],
+        ),
+        (
+            "SELECT x.__grouping_id, grouping(x.__grouping_id) AS g, count(*) AS c \
+             FROM (SELECT k AS __grouping_id FROM t) AS x GROUP BY x.__grouping_id",
+            vec!["1|0|2", "2|0|1", "NULL|0|1"],
+        ),
+        (
+            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY GROUPING SETS ((k))",
+            vec!["1|0|2", "2|0|1", "NULL|0|1"],
+        ),
+    ] {
+        let ctx = context();
+        let plan =
+            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(!has_grouping_sets(&plan), "{sql}:\n{plan}");
+        let batches = ctx
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&batches), expected, "{sql}");
+    }
+}
+
 /// Codex F12 r2 #3: a mixed CUBE with exactly 64 sets plans.
 #[tokio::test]
-async fn plain_grouping_and_64_mixed_sets_are_planned() {
+async fn mixed_cube_with_64_sets_is_planned() {
     let sql = "SELECT x.s, count(*) AS c FROM t AS x, t AS y, t AS z \
                GROUP BY x.s, CUBE(x.k, x.v, y.k, y.s, y.v), ROLLUP(z.k)";
     let ctx = context();
