@@ -611,12 +611,48 @@ TEST_F(SubstraitAggregateTest, PartitionWindowsWithComputedOperandsLowerToQep)
 }
 
 // DataFusion casts a BIGINT AVG argument to FLOAT64, which rounds above 2^53; plan_window rejects
-// such an AVG window instead of returning a rounded average (Codex F4'a r2).
+// such an AVG window instead of returning a rounded average (Codex F4'a r2). The parser takes
+// column types from the catalog, where TPC-H's o_custkey is INT32, so the plan reads a table whose
+// o_custkey is a real INT64 column (Codex policies r1).
 TEST_F(SubstraitAggregateTest, AvgWindowsOverInt64AreRejected)
 {
+  catalog.register_table("bigint_orders",
+                         {{"o_orderkey", cudf::data_type(cudf::type_id::INT64)},
+                          {"o_custkey", cudf::data_type(cudf::type_id::INT64)},
+                          {"o_orderpriority", cudf::data_type(cudf::type_id::STRING)}},
+                         gqe::storage_kind::parquet_file{{"/bigint_orders"}},
+                         gqe::partitioning_schema_kind::automatic{});
+  std::string plan               = integer_avg_window_plan;
+  std::string const orders_table = R"("namedTable":{"names":["orders"]})";
+  auto const table_at            = plan.find(orders_table);
+  ASSERT_NE(table_at, std::string::npos);
+  plan.replace(table_at, orders_table.size(), R"("namedTable":{"names":["bigint_orders"]})");
+
   gqe::substrait_parser parser(&catalog, &opms);
-  auto const parsed = parser.from_json(integer_avg_window_plan);
+  auto const parsed = parser.from_json(plan);
   ASSERT_EQ(parsed.size(), 1u);
+
+  // The AVG argument is CAST(o_custkey AS DOUBLE) over the INT64 column.
+  std::vector<gqe::logical::relation*> pending{parsed[0].relation.get()};
+  gqe::logical::window_relation const* window = nullptr;
+  while (!pending.empty() && window == nullptr) {
+    auto* const relation = pending.back();
+    pending.pop_back();
+    window = dynamic_cast<gqe::logical::window_relation const*>(relation);
+    for (auto* child : relation->children_unsafe()) {
+      pending.push_back(child);
+    }
+  }
+  ASSERT_NE(window, nullptr);
+  EXPECT_EQ(window->aggr_func(), cudf::aggregation::Kind::MEAN);
+  ASSERT_EQ(window->arguments_unsafe().size(), 1u);
+  auto const* argument = window->arguments_unsafe()[0];
+  ASSERT_EQ(argument->type(), gqe::expression::expression_type::cast) << argument->to_string();
+  auto const input_types = window->children_unsafe()[0]->data_types();
+  EXPECT_EQ(argument->children()[0]->data_type(input_types).id(), cudf::type_id::INT64)
+    << argument->to_string();
+  EXPECT_EQ(argument->data_type(input_types).id(), cudf::type_id::FLOAT64);
+
   gqe::physical_plan_builder builder(&catalog, &opms);
   try {
     std::ignore = builder.build(parsed[0].relation.get());
