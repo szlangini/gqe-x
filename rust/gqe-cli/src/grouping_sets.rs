@@ -52,7 +52,10 @@
 //! - more than [`MAX_BRANCHES`] aggregates in the expanded plan, counted over the whole plan with
 //!   nested expansions multiplied, before any set is enumerated; and more than [`MAX_BRANCHES`]
 //!   sets in one `GROUP BY` on the SQL text ([`check_written_set_count`]), before DataFusion
-//!   enumerates the sets of a mixed `GROUP BY s, CUBE(...)` (Codex F12 r2 #3).
+//!   enumerates the sets of a mixed `GROUP BY s, CUBE(...)` (Codex F12 r2 #3). A single explicit
+//!   set is no expansion and counts nothing (F13 r9);
+//! - a filter without columns in the final plan of a query that expands, which DataFusion leaves
+//!   when it pushes a filter on padded keys or GROUPING() into a branch (F13 r9).
 //!
 //! `GROUPING()` (F13) is a literal per branch, as in DuckDB 1.5.6: BIGINT, and `GROUPING(a, b)`
 //! has `a` as the most significant bit, set when `a` is outside the grouping set. The analyzer
@@ -359,6 +362,27 @@ pub fn check_expanded_plan(before: &LogicalPlan, optimized: &LogicalPlan) -> Res
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
+    // F13 r9 (Codex F12 r8): DataFusion pushes a filter above the expansion into its branches,
+    // where the padded keys and GROUPING() are literals; a predicate on them becomes a constant
+    // that it may move below a branch's aggregate (the aggregate of () then returns a row that SQL
+    // filters out). A filter without columns is refused in the final plan of such a query.
+    let mut constant = None;
+    optimized.apply_with_subqueries(|node| {
+        if let LogicalPlan::Filter(filter) = node {
+            if filter.predicate.column_refs().is_empty() {
+                constant = Some(filter.predicate.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if let Some(predicate) = constant {
+        return plan_err!(
+            "GQE does not support a filter pushed into a grouping-set branch ({predicate}): \
+             DataFusion moves a predicate on a padded key or GROUPING() below the branch's \
+             aggregate, which can then return a row that SQL filters out"
+        );
+    }
     if inputs > MAX_EXPANDED_UNION_INPUTS || reads > MAX_EXPANDED_TABLE_READS {
         return plan_err!(
             "GQE expands at most {MAX_EXPANDED_UNION_INPUTS} UNION inputs and \
@@ -382,13 +406,17 @@ fn grouping_set(plan: &LogicalPlan) -> Option<&GroupingSet> {
 
 /// The number of aggregates that expanding every grouping set in `plan` produces, where each copy
 /// of an expanded input counts (`copies`: the product of the set counts of the enclosing
-/// aggregates over grouping sets), or `None` if it overflows.
+/// aggregates over grouping sets), or `None` if it overflows. A single explicit grouping set is
+/// not an expansion (it becomes a plain GROUP BY) and counts nothing (F13 r9, Codex F12 r8).
 fn branches(plan: &LogicalPlan, copies: usize) -> Option<usize> {
     let (copies, own) = match grouping_set(plan) {
-        Some(set) => {
-            let copies = copies.checked_mul(set_count(set)?)?;
-            (copies, copies)
-        }
+        Some(set) => match set_count(set)? {
+            1 => (copies, 0),
+            n => {
+                let copies = copies.checked_mul(n)?;
+                (copies, copies)
+            }
+        },
         None => (copies, 0),
     };
     let mut total = Some(own);
@@ -813,8 +841,15 @@ impl OptimizerRule for ExpandGroupingSets {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        let mut has_set = false;
+        plan.apply_with_subqueries(|node| {
+            has_set = grouping_set(node).is_some();
+            Ok(if has_set { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+        if !has_set {
+            return Ok(Transformed::no(plan));
+        }
         match branches(&plan, 1) {
-            Some(0) => return Ok(Transformed::no(plan)),
             Some(n) if n <= MAX_BRANCHES => {}
             _ => {
                 return plan_err!(
