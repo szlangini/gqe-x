@@ -143,6 +143,7 @@ pub async fn plan_statement(
     statement: &datafusion::sql::sqlparser::ast::Statement,
 ) -> Result<datafusion::prelude::DataFrame> {
     check_statement_literals(std::slice::from_ref(statement))?;
+    crate::grouping_sets::check_written_set_count(statement)?;
     let planned = ctx
         .state()
         .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
@@ -662,6 +663,9 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     if pass == Pass::Written {
         check_constant_grouping(plan)?;
     }
+    if pass == Pass::Optimized {
+        check_keyless_over_empty(plan)?;
+    }
     if pass == Pass::Coerced {
         crate::timestamps::check_coerced_timestamps(plan)?;
         for_each_comparison(plan, |operand, _, schema, traced| {
@@ -802,6 +806,38 @@ fn check_constant_grouping(plan: &LogicalPlan) -> Result<()> {
                 return plan_err!(
                     "GQE does not support grouping by constants only: DataFusion drops the keys, \
                      so an empty input returns one row where SQL returns none"
+                );
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+/// Refuses an aggregate without keys whose input the optimizer proved empty (Codex F12 r2 B).
+/// DataFusion moves a predicate without columns below such an aggregate (a `HAVING k = 2` on
+/// `ROLLUP(k)`, where `k` is NULL in the branch of `()`), so the aggregate returns its one row
+/// over empty input where SQL filters it out; the empty input is a Substrait virtual table, which
+/// GQE does not read either.
+fn check_keyless_over_empty(plan: &LogicalPlan) -> Result<()> {
+    fn proven_empty(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::EmptyRelation(empty) => !empty.produce_one_row,
+            LogicalPlan::Projection(_)
+            | LogicalPlan::Filter(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_) => plan.inputs().into_iter().all(proven_empty),
+            _ => false,
+        }
+    }
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(aggregate) = node {
+            if aggregate.group_expr.is_empty() && proven_empty(&aggregate.input) {
+                return plan_err!(
+                    "GQE does not support an aggregate without grouping keys over an input that \
+                     the optimizer proved empty: DataFusion may have moved a filter of its \
+                     result below it, and GQE does not read the empty input (a virtual table)"
                 );
             }
         }

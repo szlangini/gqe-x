@@ -36,7 +36,12 @@
 //!
 //! Refused before the expansion, each with its reason (Codex F12 r1):
 //! - a constant-only grouping set (`GROUPING SETS ((k), ('x'))`), by the written-plan check
-//!   `check_constant_grouping` (validate.rs), which checks every non-empty set;
+//!   `check_constant_grouping` (validate.rs), which checks every non-empty set, and again by the
+//!   expansion on the optimized plan, where DataFusion may have folded a key to a constant
+//!   (`CASE WHEN FALSE THEN v ELSE 1 END`, Codex F12 r2 #1): DataFusion would drop the keys of
+//!   that branch, which then returns a row over empty input;
+//! - a key outside a set of a type without a GQE NULL literal for its padding (BOOLEAN, SMALLINT:
+//!   from_substrait.cpp, Codex F12 r2 B);
 //! - an input that the branches could read differently (a LIMIT, a volatile expression) or
 //!   volatile keys or measures, as for the DISTINCT rewrite ([`crate::distinct::unrepeatable`]):
 //!   each branch reads the input again. A floating-point aggregate below is not refused (unlike
@@ -45,20 +50,28 @@
 //! - the empty set `()` without measures: DataFusion makes an aggregate without keys and measures
 //!   a one-row `EmptyRelation`, a Substrait virtual table that GQE does not read;
 //! - more than [`MAX_BRANCHES`] aggregates in the expanded plan, counted over the whole plan with
-//!   nested expansions multiplied, before any set is enumerated.
+//!   nested expansions multiplied, before any set is enumerated; and more than [`MAX_BRANCHES`]
+//!   sets in one `GROUP BY` on the SQL text ([`check_written_set_count`]), before DataFusion
+//!   enumerates the sets of a mixed `GROUP BY s, CUBE(...)` (Codex F12 r2 #3).
 //!
-//! `GROUPING()` needs the grouping set id of each row, which GQE does not compute. The analyzer
-//! rule [`RejectGroupingFunction`] runs first, before DataFusion resolves `GROUPING()` into
-//! expressions over its internal `__grouping_id` column, and refuses every call of the aggregate
-//! function `grouping` ("GQE does not support GROUPING()"). A user column named `__grouping_id` is
+//! `GROUPING()` over grouping sets needs the grouping set id of each row, which GQE does not
+//! compute. The analyzer rule [`RejectGroupingFunction`] runs first, before DataFusion resolves
+//! `GROUPING()` into expressions over its internal `__grouping_id` column, and refuses a call in
+//! an aggregate over grouping sets or outside an aggregate ("GQE does not support GROUPING()").
+//! In a plain `GROUP BY` DataFusion resolves it to 0 without an id, as SQL does (Codex F12 r2 #2). A user column named `__grouping_id` is
 //! an ordinary column. The expansion's literal id is pruned with the unused column.
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::GroupingSet;
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection, Union};
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion::sql::sqlparser::ast::{
+    Expr as SqlExpr, GroupByExpr, Query, SetExpr, Statement, Visit, Visitor,
+};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// The optimizer rule that expands an aggregate over grouping sets into a `UNION ALL` of plain
@@ -86,6 +99,106 @@ fn set_count(set: &GroupingSet) -> Option<usize> {
         }
         GroupingSet::GroupingSets(sets) => Some(sets.len()),
     }
+}
+
+/// The number of grouping sets of one written `GROUP BY` expression, as DataFusion's SQL planner
+/// counts it, saturating.
+fn written_set_count(expr: &SqlExpr) -> u128 {
+    match expr {
+        SqlExpr::Rollup(keys) => keys.len() as u128 + 1,
+        SqlExpr::Cube(keys) => {
+            u32::try_from(keys.len()).ok().and_then(|n| 1u128.checked_shl(n)).unwrap_or(u128::MAX)
+        }
+        SqlExpr::GroupingSets(sets) => sets.len() as u128,
+        _ => 1,
+    }
+}
+
+/// Refuses a `GROUP BY` of `statement` (also in a subquery, a CTE or a view definition) whose
+/// grouping sets, the product over its expressions as DataFusion crosses them (`GROUP BY s,
+/// CUBE(a, b)`), are more than [`MAX_BRANCHES`]. On the SQL text, before DataFusion enumerates the
+/// sets (Codex F12 r2 #3).
+pub fn check_written_set_count(statement: &Statement) -> Result<()> {
+    struct Counter(bool);
+    impl Counter {
+        fn set_expr(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+                        let count = exprs
+                            .iter()
+                            .map(written_set_count)
+                            .fold(1u128, |product, n| product.saturating_mul(n));
+                        self.0 |= count > MAX_BRANCHES as u128;
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.set_expr(left);
+                    self.set_expr(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Counter {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.set_expr(&query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    let mut counter = Counter(false);
+    let _ = statement.visit(&mut counter);
+    if counter.0 {
+        return plan_err!(
+            "GQE expands at most {MAX_BRANCHES} grouping sets per query (nested expansions \
+             multiplied); this query has more"
+        );
+    }
+    Ok(())
+}
+
+/// Whether a NULL of `data_type` has a GQE literal (from_substrait.cpp, the NULL literal of a
+/// key outside a grouping set). The timestamps are Int64 for GQE (`lower_timestamps`).
+fn has_null_literal(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Date32
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Timestamp(..)
+    )
+}
+
+/// Whether the grouping key `key` of the optimized plan is a constant: no column, no subquery and
+/// not volatile (an outer reference is constant within its subquery).
+fn is_constant_key(key: &Expr) -> bool {
+    !key.is_volatile()
+        && !key
+            .exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::Column(_)
+                        | Expr::ScalarSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::GroupingSet(_)
+                ))
+            })
+            .unwrap_or(true)
 }
 
 /// The grouping set of an aggregate over grouping sets.
@@ -201,6 +314,24 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
             );
         }
     }
+    if sets.iter().any(|keys| !keys.is_empty() && keys.iter().all(|key| is_constant_key(key))) {
+        return plan_err!(
+            "GQE does not support grouping by constants only: the optimizer folded the keys of a \
+             grouping set to constants, and DataFusion drops them, so an empty input returns one \
+             row where SQL returns none"
+        );
+    }
+    if let Some(field) =
+        schema.fields()[..distinct.len()].iter().find(|field| !has_null_literal(field.data_type()))
+    {
+        if sets.iter().any(|keys| keys.len() < distinct.len()) {
+            return plan_err!(
+                "GQE has no NULL literal of type {} for the grouping key {} outside a grouping set",
+                field.data_type(),
+                field.name()
+            );
+        }
+    }
     let mut branches = Vec::new();
     for keys in sets {
         // The keys of this set, each once, in the order of the distinct keys.
@@ -264,14 +395,21 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     )?)))
 }
 
-/// The analyzer rule that refuses `GROUPING()` (module documentation). Registered first, before
-/// DataFusion's analyzer resolves `GROUPING()` into expressions over `__grouping_id`.
+/// The analyzer rule that refuses `GROUPING()` over grouping sets (module documentation).
+/// Registered first, before DataFusion's analyzer resolves `GROUPING()` into expressions over
+/// `__grouping_id`.
 #[derive(Debug, Default)]
 pub struct RejectGroupingFunction;
 
 impl AnalyzerRule for RejectGroupingFunction {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.apply_with_subqueries(|node| {
+            // DataFusion resolves GROUPING() of a plain GROUP BY to 0.
+            if let LogicalPlan::Aggregate(aggregate) = node {
+                if !aggregate.group_expr.iter().any(|key| matches!(key, Expr::GroupingSet(_))) {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+            }
             node.apply_expressions(|expr| {
                 expr.apply(|e| match e {
                     Expr::AggregateFunction(function) if function.func.name() == "grouping" => {
