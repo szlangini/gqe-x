@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace gqe {
 
@@ -176,6 +177,11 @@ std::shared_ptr<physical::relation> physical_plan_builder::build(
       // integer division or a DOUBLE-to-integer cast is not materialized: GQE truncates both
       // (Codex F9 r2: `ORDER BY n_nationkey / 2` tied 0 and 1, DuckDB divides as DOUBLE), so the
       // sort fails loudly in QEP lowering as before F9.
+      if (++_sort_input_schema_lookups > _sort_input_schema_lookup_limit) {
+        throw std::length_error("physical_plan_builder: more than " +
+                                std::to_string(_sort_input_schema_lookup_limit) +
+                                " sort input schema lookups");
+      }
       auto const input_types       = children_physical[0]->output_data_types();
       auto const num_input_columns = static_cast<cudf::size_type>(input_types.size());
       bool const has_computed_key  = std::ranges::any_of(keys, [](auto const& key) {

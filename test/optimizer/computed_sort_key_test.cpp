@@ -22,6 +22,7 @@
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/logical/read.hpp>
 #include <gqe/logical/sort.hpp>
+#include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/physical/plan.hpp>
 #include <gqe/physical/project.hpp>
@@ -35,6 +36,7 @@
 
 #include <cudf/types.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -193,5 +195,83 @@ TEST_F(ComputedSortKeyTest, TruncatingKeysAreNotMaterialized)
       EXPECT_ANY_THROW(std::ignore =
                          gqe::qep::physical_qep_transformation(identified, &provider, params));
     }
+  }
+}
+
+namespace {
+
+/**
+ * @brief `depth` stacked `MIN(v) OVER (PARTITION BY k)` windows over `input`. Each lowers to a
+ * join of its input with an aggregate of the same input, so a physical schema derivation of the
+ * top visits the shared inputs about 3^depth times.
+ */
+std::shared_ptr<gqe::logical::relation> window_stack(std::shared_ptr<gqe::logical::relation> input,
+                                                     std::size_t depth)
+{
+  for (std::size_t level = 0; level < depth; ++level) {
+    std::vector<std::unique_ptr<gqe::expression>> arguments;
+    arguments.push_back(std::make_unique<gqe::column_reference_expression>(1));
+    std::vector<std::unique_ptr<gqe::expression>> partition_by;
+    partition_by.push_back(std::make_unique<gqe::column_reference_expression>(0));
+    input = std::make_shared<gqe::logical::window_relation>(
+      std::move(input),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      cudf::aggregation::Kind::MIN,
+      std::move(arguments),
+      std::vector<std::unique_ptr<gqe::expression>>{},
+      std::move(partition_by),
+      std::vector<cudf::order>{},
+      gqe::window_frame_bound::unbounded{},
+      gqe::window_frame_bound::unbounded{});
+  }
+  return input;
+}
+
+}  // namespace
+
+/**
+ * Codex policies r1: sort lowering needs its input schema only to materialize a computed key. A
+ * sort over column keys must not request it, because the schema derivation of a deep window stack
+ * is exponential; the builder fails with std::length_error before a lookup past the limit. A
+ * computed key over a plain read requests it once. Never print the deep plan: its text expands
+ * every shared input.
+ */
+TEST_F(ComputedSortKeyTest, ColumnKeysDoNotDeriveTheInputSchema)
+{
+  constexpr std::size_t depth = 40;
+  {
+    std::vector<std::unique_ptr<gqe::expression>> keys;
+    keys.push_back(std::make_unique<gqe::column_reference_expression>(1));
+    auto const sort = std::make_shared<gqe::logical::sort_relation>(
+      window_stack(read_r(), depth),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::AFTER},
+      std::move(keys));
+    gqe::physical_plan_builder builder(catalog.get(), &params);
+    builder.limit_sort_input_schema_lookups(0);
+    std::shared_ptr<gqe::physical::relation> physical;
+    ASSERT_NO_THROW(physical = builder.build(sort.get()));
+    EXPECT_EQ(builder.sort_input_schema_lookups(), 0u);
+    EXPECT_NE(dynamic_cast<gqe::physical::concatenate_sort_relation const*>(physical.get()),
+              nullptr);
+  }
+  {
+    std::vector<std::unique_ptr<gqe::expression>> keys;
+    keys.push_back(
+      std::make_unique<gqe::add_expression>(std::make_shared<gqe::column_reference_expression>(0),
+                                            std::make_shared<gqe::column_reference_expression>(1)));
+    auto const sort = std::make_shared<gqe::logical::sort_relation>(
+      read_r(),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::AFTER},
+      std::move(keys));
+    gqe::physical_plan_builder builder(catalog.get(), &params);
+    builder.limit_sort_input_schema_lookups(1);
+    std::shared_ptr<gqe::physical::relation> physical;
+    ASSERT_NO_THROW(physical = builder.build(sort.get()));
+    EXPECT_EQ(builder.sort_input_schema_lookups(), 1u);
+    EXPECT_NE(dynamic_cast<gqe::physical::project_relation const*>(physical.get()), nullptr);
   }
 }

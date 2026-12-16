@@ -81,6 +81,24 @@ class physical_plan_builder {
     _checked_derivation_limit = limit;
   }
 
+  /**
+   * @brief The number of sort input schemas this builder requested (`output_data_types` of a
+   * sort's physical input, needed only to materialize computed sort keys, F9).
+   */
+  [[nodiscard]] std::size_t sort_input_schema_lookups() const noexcept
+  {
+    return _sort_input_schema_lookups;
+  }
+
+  /**
+   * @brief Fail with `std::length_error` before a sort requests more than `limit` input schemas
+   * (a bound for tests of deep plans, whose recursive schema derivation can be exponential).
+   */
+  void limit_sort_input_schema_lookups(std::size_t limit) noexcept
+  {
+    _sort_input_schema_lookup_limit = limit;
+  }
+
  private:
   /**
    * @brief The column types of a physical relation, each where it is known without gqe's
@@ -132,6 +150,8 @@ class physical_plan_builder {
   std::unordered_map<physical::relation const*, checked_types_entry> _checked_types;
   std::size_t _checked_derivations      = 0;
   std::size_t _checked_derivation_limit = std::numeric_limits<std::size_t>::max();
+  std::size_t _sort_input_schema_lookups      = 0;
+  std::size_t _sort_input_schema_lookup_limit = std::numeric_limits<std::size_t>::max();
   estimator _estimator;
 };
 
