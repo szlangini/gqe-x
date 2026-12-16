@@ -307,8 +307,37 @@ TEST(ProcessGroupTest, TerminateAllReportsTheKill)
   EXPECT_EQ(ended[0].kind, exit_kind::signaled);
   EXPECT_EQ(ended[0].code, SIGKILL);
   EXPECT_TRUE(ended[0].killed);
-  EXPECT_NE(describe(ended[0]).find("after the node manager's SIGKILL"), std::string::npos)
+  EXPECT_NE(describe(ended[0]).find("ended by the node manager's SIGKILL"), std::string::npos)
     << describe(ended[0]);
+}
+
+// Codex F15 r2: the first process uses up the shared deadline; the second has exited by itself
+// meanwhile. One last non-blocking wait before the SIGKILL finds it, so it is not reported as
+// killed. The first one's report says that the SIGKILL ended it.
+TEST(ProcessGroupTest, TerminateAllWaitsOnceMoreBeforeTheKill)
+{
+  process_group group;
+  auto const stubborn = spawn_shell("trap '' TERM; while :; do sleep 1; done");
+  auto const leaving  = spawn_shell("trap '' TERM; sleep 0.5; exit 0");
+  group.add(stubborn);
+  group.add(leaving);
+  // The shells must have set their traps before the SIGTERM; the second exits after 0.5 s, before
+  // the deadline of the first.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  auto const ended = group.terminate_all(std::chrono::seconds(1));
+  ASSERT_EQ(ended.size(), 2u);
+  EXPECT_EQ(ended[0].pid, stubborn);
+  EXPECT_TRUE(ended[0].killed);
+  EXPECT_EQ(ended[0].kind, exit_kind::signaled);
+  EXPECT_EQ(ended[0].code, SIGKILL);
+  EXPECT_NE(describe(ended[0]).find("ended by the node manager's SIGKILL"), std::string::npos)
+    << describe(ended[0]);
+  EXPECT_EQ(ended[1].pid, leaving);
+  EXPECT_FALSE(ended[1].killed);
+  EXPECT_EQ(ended[1].kind, exit_kind::exited);
+  EXPECT_EQ(ended[1].code, 0);
+  EXPECT_EQ(describe(ended[1]), "exited with status 0 after SIGTERM");
 }
 
 // Codex F15 r1: a failed waitpid (here ECHILD: the process was reaped elsewhere) leaves the status

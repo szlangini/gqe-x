@@ -38,19 +38,40 @@ namespace {
 using int_column    = cudf::test::fixed_width_column_wrapper<std::int64_t>;
 using string_column = cudf::test::strings_column_wrapper;
 
-std::shared_ptr<arrow::RecordBatch> expected_batch(std::vector<std::int64_t> const& keys,
-                                                   std::vector<std::string> const& names)
+/// Checks @p batch against the expected names, nullability flags and values. The values are
+/// compared column by column (Array::Equals ignores the field flags), the flags separately: cuDF
+/// exports `column.nullable()` (a null mask is allocated) as the Arrow nullable flag, and
+/// RecordBatch::Equals compares the flags even without metadata (Codex F15 r2).
+void expect_batch(arrow::RecordBatch const& batch,
+                  std::vector<std::string> const& names,
+                  std::vector<bool> const& nullable,
+                  std::vector<std::shared_ptr<arrow::Array>> const& values)
 {
-  arrow::Int64Builder key_builder;
-  arrow::StringBuilder name_builder;
-  EXPECT_TRUE(key_builder.AppendValues(keys).ok());
-  EXPECT_TRUE(name_builder.AppendValues(names).ok());
-  auto schema =
-    arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::utf8())});
-  return arrow::RecordBatch::Make(
-    schema,
-    static_cast<std::int64_t>(keys.size()),
-    {key_builder.Finish().ValueOrDie(), name_builder.Finish().ValueOrDie()});
+  ASSERT_EQ(batch.num_columns(), static_cast<int>(names.size())) << batch.ToString();
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    auto const& field = batch.schema()->field(static_cast<int>(i));
+    EXPECT_EQ(field->name(), names[i]);
+    EXPECT_EQ(field->nullable(), nullable[i]) << field->ToString();
+    auto const& column = batch.column(static_cast<int>(i));
+    EXPECT_TRUE(column->Equals(*values[i])) << column->ToString() << "\nexpected\n"
+                                            << values[i]->ToString();
+  }
+}
+
+std::shared_ptr<arrow::Array> int64_array(std::vector<std::int64_t> const& values,
+                                          std::vector<bool> const& valid = {})
+{
+  arrow::Int64Builder builder;
+  EXPECT_TRUE(
+    (valid.empty() ? builder.AppendValues(values) : builder.AppendValues(values, valid)).ok());
+  return builder.Finish().ValueOrDie();
+}
+
+std::shared_ptr<arrow::Array> string_array(std::vector<std::string> const& values)
+{
+  arrow::StringBuilder builder;
+  EXPECT_TRUE(builder.AppendValues(values).ok());
+  return builder.Finish().ValueOrDie();
 }
 
 TEST(CudfToArrowTest, EveryViewIsConverted)
@@ -68,10 +89,10 @@ TEST(CudfToArrowTest, EveryViewIsConverted)
   auto const batch = gqe::utility::cudf_table_to_arrow(views, names);
   ASSERT_NE(batch, nullptr);
   EXPECT_EQ(batch->num_rows(), 5);
-  auto const expected = expected_batch({1, 2, 3, 4, 5}, {"a", "b", "c", "d", "e"});
-  EXPECT_TRUE(batch->Equals(*expected, /*check_metadata=*/false))
-    << batch->ToString() << "\nexpected\n"
-    << expected->ToString();
+  expect_batch(*batch,
+               {"k", "s"},
+               {false, false},
+               {int64_array({1, 2, 3, 4, 5}), string_array({"a", "b", "c", "d", "e"})});
 }
 
 TEST(CudfToArrowTest, SingleViewIsUnchanged)
@@ -82,8 +103,28 @@ TEST(CudfToArrowTest, SingleViewIsUnchanged)
   std::array<std::string, 2> const names{"k", "s"};
   auto const batch = gqe::utility::cudf_table_to_arrow(views, names);
   ASSERT_NE(batch, nullptr);
-  EXPECT_TRUE(batch->Equals(*expected_batch({7, 8}, {"x", "y"}), /*check_metadata=*/false))
-    << batch->ToString();
+  expect_batch(*batch, {"k", "s"}, {false, false}, {int64_array({7, 8}), string_array({"x", "y"})});
+}
+
+// Codex F15 r2 (class B): views whose columns differ in null-mask presence have different Arrow
+// nullable flags; the batches are joined with the union of the flags (nullable if any view is).
+TEST(CudfToArrowTest, ViewsWithMixedNullMasksAreConverted)
+{
+  int_column first_keys{1, 2, 3};
+  string_column first_names{"a", "b", "c"};
+  int_column second_keys({4, 0}, {true, false});
+  string_column second_names{"d", "e"};
+  std::array<cudf::table_view, 2> const views{cudf::table_view{{first_keys, first_names}},
+                                              cudf::table_view{{second_keys, second_names}}};
+  std::array<std::string, 2> const names{"k", "s"};
+  auto const batch = gqe::utility::cudf_table_to_arrow(views, names);
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(batch->num_rows(), 5);
+  expect_batch(*batch,
+               {"k", "s"},
+               {true, false},
+               {int64_array({1, 2, 3, 4, 0}, {true, true, true, true, false}),
+                string_array({"a", "b", "c", "d", "e"})});
 }
 
 }  // namespace
