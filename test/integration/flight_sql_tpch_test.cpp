@@ -789,6 +789,172 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
 }
 
 /**
+ * F14: casts to VARCHAR on the GPU as in DuckDB 1.5.6: a signed integer becomes its decimal text
+ * (cuDF from_integers), including the BIGINT and INTEGER extremes and NULL, and a string is copied.
+ * The shapes of Prod-DS query_join_J50/J100/J200 (LENGTH(CAST(x AS VARCHAR))), query_1 (min over
+ * VARCHAR(8)) and query_78 (UNION ALL of VARCHAR and INTEGER coerces the INTEGER to VARCHAR).
+ * Before F14 cuDF refused the cast ("Unary cast type must be fixed-width"). The expected tables
+ * come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCastsToVarchar)
+{
+  constexpr std::array<exact_case, 6> cases{{
+    // int_to_varchar: BIGINT, INTEGER and negative values
+    {"SELECT n_nationkey, CAST(n_nationkey AS VARCHAR) AS b, CAST(CAST(n_regionkey AS INTEGER) "
+     "AS VARCHAR) AS i, CAST(n_nationkey - 12 AS VARCHAR) AS neg FROM nation ORDER BY "
+     "n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+----+---+-----+\n"
+     "| n_nationkey | b  | i | neg |\n"
+     "+-------------+----+---+-----+\n"
+     "| 0           | 0  | 0 | -12 |\n"
+     "| 1           | 1  | 1 | -11 |\n"
+     "| 2           | 2  | 1 | -10 |\n"
+     "| 3           | 3  | 1 | -9  |\n"
+     "| 4           | 4  | 4 | -8  |\n"
+     "| 5           | 5  | 0 | -7  |\n"
+     "| 6           | 6  | 3 | -6  |\n"
+     "| 7           | 7  | 3 | -5  |\n"
+     "| 8           | 8  | 2 | -4  |\n"
+     "| 9           | 9  | 2 | -3  |\n"
+     "| 10          | 10 | 4 | -2  |\n"
+     "| 11          | 11 | 4 | -1  |\n"
+     "| 12          | 12 | 2 | 0   |\n"
+     "| 13          | 13 | 4 | 1   |\n"
+     "| 14          | 14 | 0 | 2   |\n"
+     "| 15          | 15 | 0 | 3   |\n"
+     "| 16          | 16 | 0 | 4   |\n"
+     "| 17          | 17 | 1 | 5   |\n"
+     "| 18          | 18 | 2 | 6   |\n"
+     "| 19          | 19 | 3 | 7   |\n"
+     "| 20          | 20 | 4 | 8   |\n"
+     "| 21          | 21 | 2 | 9   |\n"
+     "| 22          | 22 | 3 | 10  |\n"
+     "| 23          | 23 | 3 | 11  |\n"
+     "| 24          | 24 | 1 | 12  |\n"
+     "+-------------+----+---+-----+\n"},
+    // int_to_varchar_extremes_null: BIGINT and INTEGER extremes and NULL
+    {"SELECT n_nationkey, CAST(CASE WHEN n_nationkey = 0 THEN 9223372036854775807 WHEN "
+     "n_nationkey = 1 THEN -9223372036854775807 - 1 WHEN n_nationkey = 2 THEN NULL ELSE "
+     "n_nationkey END AS VARCHAR) AS v, CAST(CASE WHEN n_nationkey = 3 THEN 2147483647 WHEN "
+     "n_nationkey = 4 THEN -2147483647 - 1 WHEN n_nationkey = 5 THEN NULL ELSE "
+     "CAST(n_nationkey AS INTEGER) END AS VARCHAR) AS w FROM nation WHERE n_nationkey < 8 "
+     "ORDER BY n_nationkey",
+     "Results (8 rows):\n"
+     "+-------------+----------------------+-------------+\n"
+     "| n_nationkey | v                    | w           |\n"
+     "+-------------+----------------------+-------------+\n"
+     "| 0           | 9223372036854775807  | 0           |\n"
+     "| 1           | -9223372036854775808 | 1           |\n"
+     "| 2           |                      | 2           |\n"
+     "| 3           | 3                    | 2147483647  |\n"
+     "| 4           | 4                    | -2147483648 |\n"
+     "| 5           | 5                    |             |\n"
+     "| 6           | 6                    | 6           |\n"
+     "| 7           | 7                    | 7           |\n"
+     "+-------------+----------------------+-------------+\n"},
+    // j_query_fingerprint: the J-queries' LENGTH(CAST(x AS VARCHAR)) sum
+    {"SELECT n_nationkey, COALESCE(LENGTH(CAST(n_regionkey AS VARCHAR)), 0) * 1 + "
+     "COALESCE(LENGTH(CAST(n_nationkey AS VARCHAR)), 0) * 2 + COALESCE(LENGTH(CAST(n_name AS "
+     "VARCHAR)), 0) * 3 AS fp FROM nation ORDER BY n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+----+\n"
+     "| n_nationkey | fp |\n"
+     "+-------------+----+\n"
+     "| 0           | 24 |\n"
+     "| 1           | 30 |\n"
+     "| 2           | 21 |\n"
+     "| 3           | 21 |\n"
+     "| 4           | 18 |\n"
+     "| 5           | 27 |\n"
+     "| 6           | 21 |\n"
+     "| 7           | 24 |\n"
+     "| 8           | 18 |\n"
+     "| 9           | 30 |\n"
+     "| 10          | 17 |\n"
+     "| 11          | 17 |\n"
+     "| 12          | 20 |\n"
+     "| 13          | 23 |\n"
+     "| 14          | 20 |\n"
+     "| 15          | 26 |\n"
+     "| 16          | 35 |\n"
+     "| 17          | 17 |\n"
+     "| 18          | 20 |\n"
+     "| 19          | 26 |\n"
+     "| 20          | 41 |\n"
+     "| 21          | 26 |\n"
+     "| 22          | 23 |\n"
+     "| 23          | 47 |\n"
+     "| 24          | 44 |\n"
+     "+-------------+----+\n"},
+    // q1_min_varchar8: query_1's min over CAST(INTEGER AS VARCHAR(8))
+    {"SELECT min(CAST(CAST(n_nationkey AS INTEGER) AS VARCHAR(8))) AS lo, max(CAST(n_nationkey "
+     "AS VARCHAR)) AS hi, count(*) AS c FROM nation",
+     "Results (1 rows):\n"
+     "+----+----+----+\n"
+     "| lo | hi | c  |\n"
+     "+----+----+----+\n"
+     "| 0  | 9  | 25 |\n"
+     "+----+----+----+\n"},
+    // q78_union_coercion: query_78's UNION ALL of VARCHAR and INTEGER
+    {"SELECT channel, id, count(*) AS c FROM (SELECT 'nation' AS channel, n_name AS id FROM "
+     "nation WHERE n_nationkey < 3 UNION ALL SELECT 'region' AS channel, CAST(r_regionkey AS "
+     "INTEGER) AS id FROM region) AS x GROUP BY channel, id ORDER BY channel, id",
+     "Results (8 rows):\n"
+     "+---------+-----------+---+\n"
+     "| channel | id        | c |\n"
+     "+---------+-----------+---+\n"
+     "| nation  | ALGERIA   | 1 |\n"
+     "| nation  | ARGENTINA | 1 |\n"
+     "| nation  | BRAZIL    | 1 |\n"
+     "| region  | 0         | 1 |\n"
+     "| region  | 1         | 1 |\n"
+     "| region  | 2         | 1 |\n"
+     "| region  | 3         | 1 |\n"
+     "| region  | 4         | 1 |\n"
+     "+---------+-----------+---+\n"},
+    // varchar_to_varchar: a cast of VARCHAR to VARCHAR/TEXT, also NULL
+    {"SELECT n_nationkey, CAST(n_name AS VARCHAR) AS name, CAST(CASE WHEN n_nationkey % 4 = 0 "
+     "THEN NULL ELSE n_name END AS TEXT) AS maybe_name FROM nation WHERE n_nationkey < 6 ORDER "
+     "BY n_nationkey",
+     "Results (6 rows):\n"
+     "+-------------+-----------+------------+\n"
+     "| n_nationkey | name      | maybe_name |\n"
+     "+-------------+-----------+------------+\n"
+     "| 0           | ALGERIA   |            |\n"
+     "| 1           | ARGENTINA | ARGENTINA  |\n"
+     "| 2           | BRAZIL    | BRAZIL     |\n"
+     "| 3           | CANADA    | CANADA     |\n"
+     "| 4           | EGYPT     |            |\n"
+     "| 5           | ETHIOPIA  | ETHIOPIA   |\n"
+     "+-------------+-----------+------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F14: a cast to VARCHAR of anything but a signed integer or a string (DOUBLE, DECIMAL, DATE,
+ * BOOLEAN), also an implicit one (a UNION of VARCHAR and DOUBLE) or one that DataFusion would fold
+ * on the client, is refused before execution: its text could differ from DuckDB's.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsOtherCastsToVarchar)
+{
+  constexpr std::string_view message = "GQE casts to a string only signed integers and strings";
+  for (auto const* sql :
+       {"SELECT CAST(o_totalprice AS VARCHAR) AS x FROM orders LIMIT 3",
+        "SELECT CAST(o_orderdate AS VARCHAR) AS x FROM orders LIMIT 3",
+        "SELECT CAST(n_nationkey * 1.5 AS VARCHAR) AS x FROM nation",
+        "SELECT CAST(n_nationkey > 3 AS VARCHAR) AS x FROM nation",
+        "SELECT id FROM (SELECT n_name AS id FROM nation UNION ALL SELECT CAST(r_regionkey AS "
+        "DOUBLE) AS id FROM region) AS x",
+        "SELECT CAST(1.5 AS VARCHAR) AS x FROM nation"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F13: GROUPING() as in DuckDB 1.5.6 (BIGINT; GROUPING(a, b) has a as the most significant bit, set
  * when a is outside the grouping set) in SELECT and ORDER BY over ROLLUP, CUBE and explicit
  * grouping sets, and the Prod-DS query_16 shape (ROLLUP over a join with AVG, COUNT(DISTINCT) and

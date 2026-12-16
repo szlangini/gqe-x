@@ -1681,6 +1681,85 @@ TEST_P(EvalExpressionsTest, Cast)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_2, evaluated.evaluated_result[2]);
 }
 
+/**
+ * F14: a cast of a signed integer to STRING is cuDF's `from_integers` (decimal digits and a
+ * leading '-', as DuckDB 1.5.6 casts INTEGER/BIGINT to VARCHAR), including the INT64 and INT8
+ * extremes, zero and NULL; a cast of a STRING to STRING copies the column (Prod-DS query_78,
+ * query_1 and the J-queries; before F14 both failed in `cudf::cast`: "Unary cast type must be
+ * fixed-width").
+ */
+TEST_P(EvalExpressionsTest, CastToString)
+{
+  std::vector<int64_t> const big_values{
+    std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max(), 0, -42, 7};
+  std::vector<bool> const validity{true, true, true, true, false};
+  auto big    = column_wrapper<int64_t>(big_values.begin(), big_values.end(), validity.begin());
+  auto medium = column_wrapper<int32_t>(
+    {std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max(), 0, -42, 7},
+    {1, 1, 1, 1, 0});
+  auto small = column_wrapper<int16_t>({-32768, 32767, 0, -42, 7}, {1, 1, 1, 1, 0});
+  auto tiny  = column_wrapper<int8_t>({-128, 127, 0, -42, 7}, {1, 1, 1, 1, 0});
+  auto text  = cudf::test::strings_column_wrapper({"a", "", "\xc3\xa4", "x", "y"}, {1, 1, 1, 1, 0});
+  auto const table  = cudf::table_view{{big, medium, small, tiny, text}};
+  auto const string = cudf::data_type(cudf::type_id::STRING);
+  std::vector<std::unique_ptr<gqe::cast_expression>> casts;
+  for (int column = 0; column < 5; ++column) {
+    casts.push_back(std::make_unique<gqe::cast_expression>(
+      std::make_shared<gqe::column_reference_expression>(column), string));
+  }
+  std::vector<gqe::expression const*> expressions;
+  for (auto const& cast : casts) {
+    expressions.push_back(cast.get());
+  }
+  auto evaluated =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+  ASSERT_EQ(evaluated.evaluated_result.size(), 5u);
+
+  using strings = cudf::test::strings_column_wrapper;
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    strings({"-9223372036854775808", "9223372036854775807", "0", "-42", ""}, {1, 1, 1, 1, 0}),
+    evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    strings({"-2147483648", "2147483647", "0", "-42", ""}, {1, 1, 1, 1, 0}),
+    evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(strings({"-32768", "32767", "0", "-42", ""}, {1, 1, 1, 1, 0}),
+                                 evaluated.evaluated_result[2]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(strings({"-128", "127", "0", "-42", ""}, {1, 1, 1, 1, 0}),
+                                 evaluated.evaluated_result[3]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(text, evaluated.evaluated_result[4]);
+}
+
+/**
+ * F14: a cast to STRING from any other type (floating point, DECIMAL, dates, booleans, unsigned
+ * integers) is refused with GQE's reason: its text form could differ from DuckDB's.
+ */
+TEST_P(EvalExpressionsTest, CastToStringFromOtherTypesIsRefused)
+{
+  auto doubles         = column_wrapper<double>{1.5, 0.1};
+  auto days            = cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, int32_t>{0, 1};
+  auto flags           = column_wrapper<bool>{true, false};
+  auto unsigned_values = column_wrapper<uint32_t>{1, 2};
+  auto const table     = cudf::table_view{{doubles, days, flags, unsigned_values}};
+  for (int column = 0; column < 4; ++column) {
+    gqe::cast_expression const cast(std::make_shared<gqe::column_reference_expression>(column),
+                                    cudf::data_type(cudf::type_id::STRING));
+    std::vector<gqe::expression const*> const expressions{&cast};
+    try {
+      std::ignore = gqe::evaluate_expressions(
+        this->optimization_params, gqe::expression_input(table), expressions);
+      ADD_FAILURE() << "column " << column << " was cast to STRING";
+    } catch (std::invalid_argument const& error) {
+      EXPECT_NE(std::string(error.what())
+                  .find("GQE casts to STRING only signed integers and "
+                        "strings"),
+                std::string::npos)
+        << error.what();
+    } catch (std::exception const& error) {
+      ADD_FAILURE() << "column " << column << ": not GQE's refusal: " << error.what();
+    }
+  }
+}
+
 TEST_P(EvalExpressionsTest, EmptyInput)
 {
   auto c_0   = column_wrapper<int32_t>{};
@@ -2322,6 +2401,59 @@ TEST(EvalExpressionsEvidenceTest, LiteralFillMarksNullFlagAndRowCount)
     expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatch:" + site + ":0:fill");
     expected.emplace_back(evidence_event::mark,
                           "gqe_evidence:expr_fill:" + site + ":" + fill + ":5");
+    expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatches:" + site + ":1");
+    expected.emplace_back(evidence_event::range_close, "");
+  }
+  expected.emplace_back(evidence_event::range_close, "");
+  EXPECT_EQ(recorded_evidence(), expected);
+}
+
+/**
+ * F14: a cast of an integer to STRING is planned and dispatched as `cast_to_string` (cuDF's
+ * `from_integers`), and a cast of a STRING to STRING as `cast_copy` (a column copy, no conversion
+ * kernel). Run with GQE_EVIDENCE unset (no events) and set (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, CastToStringDispatchesFromIntegersOrCopy)
+{
+  column_wrapper<int32_t> integers({-1, 0, 7}, {1, 1, 0});
+  cudf::test::strings_column_wrapper text({"a", "", "b"}, {1, 1, 0});
+  cudf::table_view const table{{integers, text}};
+  auto const params = gqe::make_optimization_parameters(true);
+  auto const string = cudf::data_type(cudf::type_id::STRING);
+  gqe::cast_expression const from_integer(std::make_shared<gqe::column_reference_expression>(0),
+                                          string);
+  gqe::cast_expression const from_string(std::make_shared<gqe::column_reference_expression>(1),
+                                         string);
+  std::vector<gqe::expression const*> const expressions{&from_integer, &from_string};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r7.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 2u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::strings_column_wrapper({"-1", "0", ""}, {1, 1, 0}),
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(text, evaluated.evaluated_result[1]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  evidence_events expected{
+    {evidence_event::range_open, "gqe_task:r7.project#0:next:gqe::qep::project_task"},
+    {evidence_event::mark, "gqe_evidence:expr_inventory:r7.project#0:2"},
+  };
+  for (auto const& [ordinal, kind] : std::vector<std::pair<std::string, std::string>>{
+         {"0", "cast_to_string"}, {"1", "cast_copy"}}) {
+    std::string const site = "r7.project#0:" + ordinal;
+    expected.emplace_back(evidence_event::range_open, "gqe_expr:" + site + ":cast:compute");
+    expected.emplace_back(evidence_event::mark,
+                          "gqe_evidence:expr_plan:" + site + ":1:" + kind + ":cast?");
+    expected.emplace_back(evidence_event::mark,
+                          "gqe_evidence:expr_dispatch:" + site + ":0:" + kind);
     expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatches:" + site + ":1");
     expected.emplace_back(evidence_event::range_close, "");
   }
