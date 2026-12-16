@@ -22,7 +22,10 @@
 #include <gqe/optimizer/estimator.hpp>
 #include <gqe/physical/relation.hpp>
 
+#include <cudf/types.hpp>
+
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -59,6 +62,28 @@ class physical_plan_builder {
   std::shared_ptr<physical::relation> build(logical::relation const* logical_plan);
 
  private:
+  /**
+   * @brief The column types of a physical relation, each where it is known without gqe's
+   * asserting type inference, else `std::nullopt`.
+   */
+  using checked_types = std::vector<std::optional<cudf::data_type>>;
+
+  /**
+   * @brief The checked output schema of `relation`, derived without `output_data_types`.
+   *
+   * Every projection index and column reference of every nested filter, join, project,
+   * aggregate, window, sort and top-k is checked against its input width (`0 <= i < width`,
+   * `std::out_of_range` otherwise) before a type is read by index. Each relation is derived once
+   * per build (memoized by relation), so shared inputs stay linear. A relation type whose schema
+   * is not derived here (user-defined, write, bounded hash aggregate, shuffle join) gives
+   * `std::nullopt`. Used only by joins that split their condition (`plan_join`, F8a).
+   */
+  std::optional<checked_types> checked_output_types(
+    std::shared_ptr<physical::relation> const& relation);
+
+  std::optional<checked_types> derive_checked_output_types(
+    std::shared_ptr<physical::relation> const& relation);
+
   std::shared_ptr<physical::relation> plan_join(
     logical::join_relation const& node,
     std::vector<logical::relation*> const& children_logical,
@@ -76,6 +101,12 @@ class physical_plan_builder {
   // A cache for keeping track of the previously-generated physical relations. Without the cache,
   // the builder can only generate a tree instead of a DAG.
   std::unordered_map<logical::relation const*, std::weak_ptr<physical::relation>> _cache;
+  /// The schemas that `checked_output_types` derived, with the relation they belong to.
+  struct checked_types_entry {
+    std::weak_ptr<physical::relation> relation;
+    std::optional<checked_types> types;
+  };
+  std::unordered_map<physical::relation const*, checked_types_entry> _checked_types;
   estimator _estimator;
 };
 

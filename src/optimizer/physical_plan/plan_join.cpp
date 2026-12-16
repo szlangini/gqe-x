@@ -24,14 +24,21 @@
 #include <gqe/expression/utility.hpp>
 #include <gqe/logical/join.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
+#include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/filter.hpp>
 #include <gqe/physical/join.hpp>
+#include <gqe/physical/project.hpp>
+#include <gqe/physical/read.hpp>
+#include <gqe/physical/sort.hpp>
+#include <gqe/physical/top_k.hpp>
+#include <gqe/physical/window.hpp>
 #include <gqe/utility/error.hpp>
 
 #include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <cassert>
+#include <format>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -40,6 +47,9 @@
 namespace gqe {
 
 namespace {
+
+/** @brief Column types where known (`physical_plan_builder::checked_types`). */
+using column_types_type = std::vector<std::optional<cudf::data_type>>;
 
 /**
  * @brief Whether the join condition is composed only of equality leaves
@@ -116,8 +126,8 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
  * on non-literal nodes because `if_then_else_expression::data_type` asserts equal branch types
  * (Codex F8a r3).
  */
-[[nodiscard]] std::optional<cudf::data_type> known_type(
-  expression const& value, std::vector<cudf::data_type> const& column_types)
+[[nodiscard]] std::optional<cudf::data_type> known_type(expression const& value,
+                                                        column_types_type const& column_types)
 {
   auto const children = value.children();
   switch (value.type()) {
@@ -128,7 +138,8 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
       }
       return column_types[static_cast<std::size_t>(index)];
     }
-    case expression::expression_type::literal: return value.data_type(column_types);
+    // A literal's type is its own; it reads no column.
+    case expression::expression_type::literal: return value.data_type({});
     case expression::expression_type::cast:
       return static_cast<cast_expression const&>(value).out_type();
     case expression::expression_type::if_then_else: {
@@ -155,7 +166,7 @@ void collect_conjuncts(expression const* condition, std::vector<expression const
  * FLOAT64 or DECIMAL, or a CASE with differently typed branches) counts as narrowing.
  */
 [[nodiscard]] bool has_narrowing_integer_cast(expression const& value,
-                                              std::vector<cudf::data_type> const& column_types)
+                                              column_types_type const& column_types)
 {
   if (value.type() == expression::expression_type::cast) {
     auto const& cast    = static_cast<cast_expression const&>(value);
@@ -209,18 +220,20 @@ struct inner_join_condition_split {
  * these joins as on 12ccf29; a split would drop such keys and multiply the join output (Codex F8a
  * r1).
  *
- * The inputs' schema is read only once the conjuncts show that a split may be needed (some
- * conjunct the join AST cannot evaluate), and from the physical inputs: their
- * `output_data_types` check projection indices against their inputs (physical/filter.cpp,
- * physical/join.cpp) and read only the first input of a UNION ALL (physical/set.cpp), as QEP
- * lowering does for every join. The logical `data_types` indexes projections unchecked and visits
- * both inputs of every UNION ALL, 2^i leaves for a shared chain of i unions (Codex F8a r4).
+ * The inputs' schemas are read only once the conjuncts show that a split may be needed (some
+ * conjunct the join AST cannot evaluate), through `input_types`
+ * (`physical_plan_builder::checked_output_types`): every nested index is checked and each
+ * relation is derived once per build. The logical `data_types` and the physical
+ * `output_data_types` index projections unchecked and revisit shared inputs (2^i lookups for a
+ * chain of i shared unions, joins or aggregates, Codex F8a r4, r5). An input whose schema is not
+ * derived is not split, as on the base.
  *
  * @return The split, or `std::nullopt` if the join keeps its condition unchanged.
  */
+template <typename InputTypes>
 [[nodiscard]] std::optional<inner_join_condition_split> split_unsupported_inner_residual(
   logical::join_relation const& node,
-  std::vector<std::shared_ptr<physical::relation>> const& children_physical,
+  InputTypes&& input_types,
   optimization_parameters const* params)
 {
   if (params == nullptr || params->execution_backend != execution_backend_type::qep_task_graph) {
@@ -251,12 +264,15 @@ struct inner_join_condition_split {
     (in_join ? join_conjuncts : filter_conjuncts).push_back(conjunct);
   }
   if (join_conjuncts.empty() || filter_conjuncts.empty()) { return std::nullopt; }
-  assert(children_physical.size() == 2);
-  auto column_types      = children_physical[0]->output_data_types();
-  auto const right_types = children_physical[1]->output_data_types();
-  // An input without output types (a user-defined relation) gives no width to split against;
-  // such a join keeps its condition as on the base.
-  if (column_types.empty() || right_types.empty()) { return std::nullopt; }
+  std::optional<column_types_type> left_types  = input_types(0);
+  std::optional<column_types_type> right_types = input_types(1);
+  // An input whose schema is not derived, or that has no columns, gives no width to split
+  // against; such a join keeps its condition as on the base.
+  if (!left_types.has_value() || !right_types.has_value() || left_types->empty() ||
+      right_types->empty()) {
+    return std::nullopt;
+  }
+  auto column_types           = std::move(*left_types);
   auto const left_num_columns = static_cast<cudf::size_type>(column_types.size());
   auto const analysis = optimizer::utility::analyze_join_condition(condition, left_num_columns);
   if (!analysis.has_value() || analysis->keys.left.empty() || analysis->residual == nullptr ||
@@ -267,7 +283,7 @@ struct inner_join_condition_split {
   auto const kept =
     optimizer::utility::analyze_join_condition(join_condition.get(), left_num_columns);
   if (!kept.has_value() || kept->keys.left.empty()) { return std::nullopt; }
-  column_types.insert(column_types.end(), right_types.begin(), right_types.end());
+  column_types.insert(column_types.end(), right_types->begin(), right_types->end());
   auto const joined_width = static_cast<cudf::size_type>(column_types.size());
   // The split join emits all columns and the filter applies the original projection, which QEP's
   // join check (`index >= 0 && index < width`) no longer sees (Codex F8a r3).
@@ -353,7 +369,8 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
    * - mark-join is in use, OR
    * - the user opt-in is set AND the join condition is equality-only.
    */
-  auto split                 = split_unsupported_inner_residual(node, children_physical, _params);
+  auto split = split_unsupported_inner_residual(
+    node, [&](std::size_t side) { return checked_output_types(children_physical[side]); }, _params);
   auto const* join_condition = split ? split->join_condition.get() : node.condition();
 
   bool const is_equality_only = is_equality_only_condition(join_condition);
@@ -409,6 +426,199 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
     std::move(split->filter_condition),
     node.projection_indices(),
     use_like_shift_and);
+}
+
+std::optional<physical_plan_builder::checked_types> physical_plan_builder::checked_output_types(
+  std::shared_ptr<physical::relation> const& relation)
+{
+  GQE_EXPECTS(
+    relation != nullptr, "physical_plan_builder: a join input is null", std::invalid_argument);
+  if (auto const found = _checked_types.find(relation.get());
+      found != _checked_types.end() && found->second.relation.lock() == relation) {
+    return found->second.types;
+  }
+  auto types = derive_checked_output_types(relation);
+  _checked_types.insert_or_assign(relation.get(), checked_types_entry{relation, types});
+  return types;
+}
+
+namespace {
+
+/** @brief Throws std::out_of_range unless every column reference of `values` is below `width`. */
+void check_references(std::vector<expression const*> const& values, std::size_t width)
+{
+  gqe::validate_column_references(gqe::collect_column_references(values),
+                                  static_cast<cudf::size_type>(width));
+}
+
+/** @brief `input` projected to `indices`, each checked to be in `[0, input.size())`. */
+column_types_type checked_projection(std::vector<cudf::size_type> const& indices,
+                                     column_types_type const& input,
+                                     char const* relation_name)
+{
+  column_types_type output;
+  output.reserve(indices.size());
+  for (auto const index : indices) {
+    if (index < 0 || static_cast<std::size_t>(index) >= input.size()) {
+      throw std::out_of_range(
+        std::format("physical_plan_builder: {} projection index {} is out of range for {} columns",
+                    relation_name,
+                    index,
+                    input.size()));
+    }
+    output.push_back(input[static_cast<std::size_t>(index)]);
+  }
+  return output;
+}
+
+/** @brief The expressions of `pointers` as pointers to const. */
+template <typename Pointers>
+std::vector<expression const*> const_expressions(Pointers const& pointers)
+{
+  return {pointers.begin(), pointers.end()};
+}
+
+}  // namespace
+
+std::optional<physical_plan_builder::checked_types>
+physical_plan_builder::derive_checked_output_types(
+  std::shared_ptr<physical::relation> const& relation)
+{
+  using type          = physical::relation::relation_type;
+  auto const children = relation->children_safe();
+  auto input          = [&](std::size_t i) -> std::optional<checked_types> {
+    if (i >= children.size()) { return std::nullopt; }
+    return checked_output_types(children[i]);
+  };
+  switch (relation->type()) {
+    case type::read: {
+      // A read's types are its own member (no recursion).
+      auto const types = static_cast<physical::read_relation const&>(*relation).output_data_types();
+      return checked_types(types.begin(), types.end());
+    }
+    case type::filter: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      auto& filter = static_cast<physical::filter_relation&>(*relation);
+      if (auto const* condition = filter.condition_unsafe()) {
+        check_references({condition}, in->size());
+      }
+      return checked_projection(filter.projection_indices(), *in, "filter");
+    }
+    case type::project: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      auto const outputs =
+        static_cast<physical::project_relation const&>(*relation).output_expressions_unsafe();
+      check_references(const_expressions(outputs), in->size());
+      checked_types types;
+      types.reserve(outputs.size());
+      for (auto const* output : outputs) {
+        types.push_back(known_type(*output, *in));
+      }
+      return types;
+    }
+    case type::broadcast_join:
+    case type::shuffle_join: {
+      auto left  = input(0);
+      auto right = input(1);
+      if (!left || !right) { return std::nullopt; }
+      auto const& join  = static_cast<physical::join_relation_base const&>(*relation);
+      checked_types all = *left;
+      all.insert(all.end(), right->begin(), right->end());
+      if (auto const* condition = join.condition()) { check_references({condition}, all.size()); }
+      switch (join.join_type()) {
+        case join_type_type::inner:
+        case join_type_type::full:
+        case join_type_type::left:
+        case join_type_type::single:
+          return checked_projection(join.projection_indices(), all, "join");
+        case join_type_type::left_semi:
+        case join_type_type::left_anti:
+          return checked_projection(join.projection_indices(), *left, "join");
+        default: return std::nullopt;
+      }
+    }
+    case type::concatenate_aggregate: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      auto const& aggregate = static_cast<physical::aggregate_relation_base const&>(*relation);
+      auto const keys       = aggregate.keys_unsafe();
+      auto const values     = aggregate.values_unsafe();
+      auto referenced       = const_expressions(keys);
+      for (auto const& value : values) {
+        referenced.push_back(value.second);
+      }
+      check_references(referenced, in->size());
+      checked_types types;
+      types.reserve(keys.size() + values.size());
+      for (auto const* key : keys) {
+        types.push_back(known_type(*key, *in));
+      }
+      // Aggregate result types are not derived here; the guard treats unknown as narrowing.
+      types.resize(keys.size() + values.size(), std::nullopt);
+      return types;
+    }
+    case type::window: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      auto const& window = static_cast<physical::window_relation const&>(*relation);
+      auto referenced    = const_expressions(window.arguments_unsafe());
+      for (auto const* key : window.partition_by_unsafe()) {
+        referenced.push_back(key);
+      }
+      for (auto const* key : window.order_by_unsafe()) {
+        referenced.push_back(key);
+      }
+      check_references(referenced, in->size());
+      in->push_back(std::nullopt);
+      return in;
+    }
+    case type::gen_ident_col: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      in->push_back(cudf::data_type{cudf::type_id::INT64});
+      return in;
+    }
+    case type::concatenate_sort: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      check_references(const_expressions(
+                         static_cast<physical::sort_relation_base const&>(*relation).keys_unsafe()),
+                       in->size());
+      return in;
+    }
+    case type::top_k: {
+      auto in = input(0);
+      if (!in) { return std::nullopt; }
+      auto const key = static_cast<physical::top_k_relation const&>(*relation).key_index();
+      if (key < 0 || static_cast<std::size_t>(key) >= in->size()) {
+        throw std::out_of_range(
+          std::format("physical_plan_builder: top-k key index {} is out of range for {} columns",
+                      key,
+                      in->size()));
+      }
+      return in;
+    }
+    case type::fetch: return input(0);
+    case type::union_all: {
+      auto left  = input(0);
+      auto right = input(1);
+      if (!left || !right) { return std::nullopt; }
+      if (left->size() != right->size()) {
+        throw std::invalid_argument(
+          std::format("physical_plan_builder: UNION ALL inputs have {} and {} columns",
+                      left->size(),
+                      right->size()));
+      }
+      for (std::size_t i = 0; i < left->size(); ++i) {
+        if ((*left)[i] != (*right)[i]) { (*left)[i] = std::nullopt; }
+      }
+      return left;
+    }
+    // User-defined, write, bounded hash aggregate and shuffle relations: not derived, no split.
+    default: return std::nullopt;
+  }
 }
 
 }  // namespace gqe
