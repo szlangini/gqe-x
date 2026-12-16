@@ -164,7 +164,13 @@ pub async fn plan_statement(
     if crate::timestamps::references_timestamp_columns(&plan)? {
         check_statement_intervals(std::slice::from_ref(statement))?;
     }
-    ctx.execute_logical_plan(plan).await
+    // The policies of new shapes verify intervals on the SQL text (crate::guard).
+    let intervals = crate::guard::WrittenIntervals::of(statement);
+    let (mut state, plan) = ctx.execute_logical_plan(plan).await?.into_parts();
+    state
+        .config_mut()
+        .set_extension(std::sync::Arc::new(intervals));
+    Ok(datafusion::prelude::DataFrame::new(state, plan))
 }
 
 /// For a statement that reads `interval` as a name (`sql_dialect::check_interval_names`, which
@@ -238,7 +244,12 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
         state
             .analyzer()
             .execute_and_check(query.clone(), state.config_options(), |_, _| {})?;
-    let mut decisions = crate::guard::decide(&query, &coerced);
+    let intervals = state
+        .config()
+        .get_extension::<crate::guard::WrittenIntervals>()
+        .map(|i| *i)
+        .unwrap_or_default();
+    let decisions = crate::guard::decide(&query, &coerced, intervals);
     let plan = match written {
         LogicalPlan::Explain(_) => state.optimize(&written)?,
         _ => state.optimizer().optimize(coerced, &state, |_, _| {})?,
@@ -246,7 +257,7 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
     // framework r2 #1).
     let plan = crate::timestamps::lower_timestamps(plan)?;
-    crate::guard::check_shapes(&plan, &mut decisions)?;
+    crate::guard::check_shapes(&plan, &decisions)?;
     check_plan(&plan, Pass::Optimized)?;
     Ok(plan)
 }

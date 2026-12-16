@@ -90,11 +90,13 @@ const RULES: [&str; 3] = ["L1", "L2", "L3"];
 pub struct L2Types {
     columns: HashMap<String, Vec<String>>,
     tables: HashMap<String, HashMap<String, DataType>>,
-    /// The source types of every column: table name -> column name -> DuckDB type (uppercase).
-    /// The server advertises DOUBLE and loader-converted (rule L1) DECIMAL columns as
-    /// DECIMAL(15, 2) whatever their source type, so the policies of new shapes read the source
-    /// type from the planning schema ([`crate::guard::SOURCE_TYPE_KEY`]), and only it.
-    sources: HashMap<String, HashMap<String, String>>,
+    /// The source of every column: table name -> column name -> (DuckDB type (uppercase), load
+    /// rule (`L1`, `L2`, `L3` or `none`), GQE type (uppercase)). The server advertises DOUBLE and
+    /// loader-converted (rule L1) DECIMAL columns as DECIMAL(15, 2) whatever their source type, so
+    /// the policies of new shapes read the source from the planning schema
+    /// ([`crate::guard::SOURCE_TYPE_KEY`], [`crate::guard::LOAD_RULE_KEY`],
+    /// [`crate::guard::GQE_TYPE_KEY`]), and only it.
+    sources: HashMap<String, HashMap<String, (String, String, String)>>,
 }
 
 impl L2Types {
@@ -242,11 +244,14 @@ impl L2Types {
                 // Every column carries its source type: the policies of new shapes read only it
                 // (GQE stores DOUBLE and rule-L1 DECIMAL columns as FLOAT64, which the server
                 // advertises as DECIMAL(15, 2); Codex framework r2).
-                types
-                    .sources
-                    .entry(name.to_string())
-                    .or_default()
-                    .insert(column_name.to_string(), source.clone());
+                types.sources.entry(name.to_string()).or_default().insert(
+                    column_name.to_string(),
+                    (
+                        source.clone(),
+                        rule.unwrap_or("none").to_string(),
+                        text("gqe_type").unwrap_or("").to_ascii_uppercase(),
+                    ),
+                );
                 let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
                 match (rule, timestamp) {
                     (Some("L2"), Some(data_type)) => {
@@ -405,9 +410,11 @@ impl L2Types {
                     None => f.as_ref().clone(),
                 };
                 match sources.and_then(|s| s.get(f.name())) {
-                    Some(source) => {
+                    Some((source, rule, gqe_type)) => {
                         let mut metadata = field.metadata().clone();
                         metadata.insert(crate::guard::SOURCE_TYPE_KEY.to_string(), source.clone());
+                        metadata.insert(crate::guard::LOAD_RULE_KEY.to_string(), rule.clone());
+                        metadata.insert(crate::guard::GQE_TYPE_KEY.to_string(), gqe_type.clone());
                         field.with_metadata(metadata)
                     }
                     None => field,
@@ -503,7 +510,7 @@ mod tests {
     /// FLOAT64 columns as DECIMAL(15, 2), whatever their source (Codex F13 r3, framework r2).
     #[test]
     fn l1_columns_carry_their_source_types() {
-        use crate::guard::SOURCE_TYPE_KEY;
+        use crate::guard::{GQE_TYPE_KEY, LOAD_RULE_KEY, SOURCE_TYPE_KEY};
         let manifest = r#"{"format": "gqe-x/load_manifest/3", "tables": [
             {"gqe_name": "sales", "columns": [
                 {"name": "price", "duckdb_type": "DECIMAL(18,2)", "gqe_type": "DOUBLE", "rule": "L1"},
@@ -523,6 +530,11 @@ mod tests {
         assert_eq!(source(1).as_deref(), Some("HUGEINT"));
         assert_eq!(source(2).as_deref(), Some("DOUBLE"));
         assert_eq!(source(3).as_deref(), Some("BIGINT"));
+        let key = |i: usize, key: &str| planned.field(i).metadata().get(key).cloned();
+        assert_eq!(key(0, LOAD_RULE_KEY).as_deref(), Some("L1"));
+        assert_eq!(key(0, GQE_TYPE_KEY).as_deref(), Some("DOUBLE"));
+        assert_eq!(key(3, LOAD_RULE_KEY).as_deref(), Some("none"));
+        assert_eq!(key(3, GQE_TYPE_KEY).as_deref(), Some("BIGINT"));
         assert_eq!(planned.field(0).data_type(), &DataType::Decimal128(15, 2));
         // A table that the manifest does not list is unchanged.
         let other = schema(&[("time", DataType::Int64)]);

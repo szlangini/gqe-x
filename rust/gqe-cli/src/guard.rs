@@ -6,43 +6,59 @@
 //! A fix that lets GQE execute a new shape (a computed sort key, a FULL OUTER join, `round`, a
 //! partition-only AVG/MIN/MAX window) must not expose a value that GQE computes in another
 //! numeric domain than DuckDB (KNOWN-GQE-LIMITS B-28). Each such fix has a [`Policy`], decided
-//! once per query and never inside the plan, by a positive whitelist (r3, after Codex framework
-//! r2): a candidate is accepted only if its whole lineage, in the written and in the coerced
-//! plan, lies in a small closed grammar sized to the targets (Prod-DS query_84, query_27,
-//! query_56, query_88, SNB bi-2a/2b, bi-8a/8b):
+//! once per query and never inside the plan, by a positive whitelist: a candidate is accepted
+//! only if its whole lineage, in the written and in the coerced plan, lies in a small closed
+//! grammar sized to the targets (Prod-DS query_84, query_27, query_88, SNB bi-2a/2b, bi-8a/8b).
 //!
-//! - a source column whose load-manifest source type ([`SOURCE_TYPE_KEY`], never the type the
-//!   server advertises) is an integer type, DOUBLE, DATE, TIMESTAMP (rule L2) or VARCHAR, or a
-//!   DECIMAL of at most 15 digits that GQE stores as FLOAT64 (only where the policy accepts
-//!   stored DECIMALs: Round and WindowArgument);
-//! - `+`, `-`, `*` of integers; `/` of DOUBLE values; `CAST(<grammar> AS DOUBLE)`;
-//! - SUM (of integers or stored DECIMALs), MIN, MAX, AVG (of stored DECIMALs) and COUNT,
-//!   without DISTINCT, FILTER or ORDER BY, and the same as partition-only window functions;
-//! - `abs` of an integer, `coalesce` of values of one kind (integer literals only with
-//!   integers);
-//! - `CASE WHEN <predicate> THEN a ELSE b END` with one branch pair, where a and b are grammar
-//!   values, NULL, or integer literals of an integer CASE, and the predicate is `<VARCHAR> =
-//!   '<text>'`, `<value> IS [NOT] NULL`, or a comparison of a DATE or TIMESTAMP value with a
-//!   DATE literal plus or minus whole days;
-//! - for `round`: literal integer places within INTEGER (in the coerced plan also the
+//! The grammar (r4, after Codex framework r3):
+//!
+//! - **Sources.** A column of a load-manifest table whose manifest source, load rule and GQE type
+//!   ([`SOURCE_TYPE_KEY`], [`LOAD_RULE_KEY`], [`GQE_TYPE_KEY`], never the type the server
+//!   advertises) and planning type agree: TINYINT to BIGINT and UTINYINT to UINTEGER planned as
+//!   exactly that integer type; DOUBLE; DATE; TIMESTAMP (rule L2); VARCHAR; and DECIMAL(p, s)
+//!   with 0 <= s <= p <= 15, rule L1, stored as FLOAT64 (a stored DECIMAL, accepted only where
+//!   the policy accepts it: Round and WindowArgument). A query any of whose relations is not a
+//!   scan of such a table (VALUES, a FROM-less SELECT, a table without the manifest) has every
+//!   policy off.
+//! - **Operators.** `+` and `-` of integers (no literals; an overflow of these over SUM or COUNT
+//!   wraps in INT64 where DuckDB widens, which is the base SUM's INT64 domain, class B); `/` of
+//!   DOUBLE values; `CAST(<numeric> AS DOUBLE)`. No other operator or cast.
+//! - **Aggregates and window values** (without DISTINCT, FILTER, ORDER BY or a null treatment;
+//!   windows partition-only): COUNT; SUM of integers or stored DECIMALs; MIN and MAX; AVG of
+//!   stored DECIMALs, whose result is a DOUBLE (with the stored-DECIMAL provenance). A DOUBLE
+//!   result of an aggregate is not summed, rounded or used as a key. The GROUP BY keys of every
+//!   aggregate, the PARTITION BY keys of every window and the columns of every DISTINCT that a
+//!   value passes through are keys themselves: integer, DATE, TIMESTAMP or VARCHAR values of the
+//!   grammar, without stored DECIMALs.
+//! - **Functions.** `abs` of an integer; `coalesce` of values of one kind (integer literals only
+//!   among integers).
+//! - **CASE** with one `WHEN`, no operand, branches of one kind (NULL, or integer literals of an
+//!   integer CASE) and the predicate `<VARCHAR> = | <> '<text>'`, `<value> IS [NOT] NULL`, or a
+//!   comparison of a DATE or TIMESTAMP value with `DATE '<yyyy-mm-dd>' +|- INTERVAL`, where every
+//!   interval of the statement is written as `INTERVAL '<n> day[s]'` or `INTERVAL <n> DAY`
+//!   ([`WrittenIntervals`], checked on the SQL text). The predicate's provenance (a stored
+//!   DECIMAL tested for NULL) is the CASE's provenance; COUNT keeps its argument's.
+//! - **round** with literal integer places within INTEGER (in the coerced plan also the
 //!   analyzer's cast of that literal to INTEGER).
 //!
-//! Anything else (other functions, literals in arithmetic, other casts, implicit numeric
-//! coercions, VALUES, grouping sets, other window functions) is outside the grammar.
+//! Policies: a computed sort key, a FULL join operand and a window partition key must be a key;
+//! `round` takes a DOUBLE value (stored DECIMALs accepted, no DOUBLE aggregate); a new window is
+//! AVG of a stored DECIMAL or MIN/MAX of an integer or a stored DECIMAL (no DOUBLE: NaN, -0.0
+//! and infinities order and compare differently, r4).
 //!
 //! 1. [`decide`], on the written and the coerced plan: every candidate of an active policy in the
-//!    query (every sort key, every FULL join condition, every `round` call, every argument and
-//!    partition key of a partition-only AVG/MIN/MAX window), including those the optimizer will
-//!    remove, must be in the grammar in both plans. Any candidate outside it, a column without a
-//!    manifest source type, or an exhausted budget turns its policy off for the whole query.
-//! 2. [`check_shapes`], on the plan after timestamp lowering: a new shape of a policy that is off
-//!    fails the query with the reason (the base engine fails on it too); a shape that the
-//!    optimizer or the lowering reduced to a base shape (a bare-column sort key, a FULL join turned
-//!    INNER, a folded `round`, a pruned window) plans as on the base. No marker enters the plan.
+//!    query, including those the optimizer will remove, must be in the grammar in both plans.
+//!    Any candidate outside it turns its policy off for the whole query; a query without the
+//!    manifest or beyond the budget turns every policy off.
+//! 2. [`check_shapes`], on the plan after timestamp lowering: a surviving new shape of a policy
+//!    that is off fails the query with the reason (the base engine fails on it too). It traces
+//!    nothing and has no budget: a query whose new shapes the optimizer or the lowering reduced
+//!    to base shapes (a bare-column sort key, a FULL join turned INNER, a folded `round`, a pruned
+//!    window) plans as on the base, also when its verification was exhausted.
 //!
-//! One budget per query charges every plan node, expression node and plan column of both phases
-//! and of the final traversal (P2); a query that does not fit turns every active policy off, and
-//! its new shapes fail. Every diagnostic is bounded where it is built.
+//! One budget of [`MAX_VISITS`] per query charges every plan node, expression node, alternative,
+//! join conjunct and plan column of both phases, and [`MAX_DEPTH`] bounds the plan and expression
+//! nesting together. Every diagnostic is rendered by a bounded renderer, suffix included.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -56,16 +72,16 @@ use datafusion::logical_expr::{BinaryExpr, Case, Expr, LogicalPlan, Operator};
 /// A newly supported shape and the values it accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Policy {
-    /// F9: computed sort keys of grammar values without stored DECIMALs.
+    /// F9: computed sort keys that are grammar keys (integers, DATE, TIMESTAMP, VARCHAR).
     SortKey,
-    /// F9: FULL OUTER joins on equalities of grammar values (integers, DATE, TIMESTAMP, VARCHAR).
+    /// F9: FULL OUTER joins on equalities of grammar keys (integers, DATE, TIMESTAMP, VARCHAR).
     FullJoin,
     /// F13: `round` of DOUBLE grammar values (stored DECIMALs accepted) with literal places.
     Round,
-    /// F4'a: partition-only AVG (of stored DECIMALs) and MIN/MAX windows.
+    /// F4'a: partition-only AVG (of stored DECIMALs) and MIN/MAX (of integers or stored DECIMALs)
+    /// windows.
     WindowArgument,
-    /// F4'a: partition keys of partition-only AVG/MIN/MAX windows (integers, DATE, TIMESTAMP,
-    /// VARCHAR).
+    /// F4'a: partition keys of partition-only AVG/MIN/MAX windows (grammar keys).
     WindowKey,
 }
 
@@ -116,21 +132,50 @@ pub fn any_active() -> bool {
 // ------------------------------------------------------------------------------------------------
 // Bounded diagnostics.
 
-/// The most characters of a value that a diagnostic shows (Codex framework r1 #6).
+/// The most characters of a value that a diagnostic shows, suffix included (Codex framework r1
+/// #6).
 const SHOWN: usize = 200;
 
-/// The most characters of any diagnostic (Codex framework r2 #8).
+/// The most characters of any diagnostic, suffix included (Codex framework r2 #8, r3).
 const REASON: usize = 600;
 
-/// A `fmt::Write` that keeps the first `limit` characters and then stops the formatter.
+/// The suffix of a cut diagnostic.
+const CUT: &str = " ...";
+
+/// The deepest expression that [`render`] renders.
+const RENDER_DEPTH: usize = 16;
+
+/// A `fmt::Write` that keeps at most `limit` characters including [`CUT`], and then stops the
+/// formatter.
 struct Bounded {
     text: String,
     limit: usize,
+    cut: bool,
+}
+
+impl Bounded {
+    fn new(limit: usize) -> Bounded {
+        Bounded {
+            text: String::new(),
+            limit,
+            cut: false,
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.cut {
+            self.text.push_str(CUT);
+        }
+        self.text
+    }
 }
 
 impl std::fmt::Write for Bounded {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let room = self.limit.saturating_sub(self.text.len());
+        if self.cut {
+            return Err(std::fmt::Error);
+        }
+        let room = self.limit.saturating_sub(CUT.len() + self.text.len());
         if s.len() <= room {
             self.text.push_str(s);
             return Ok(());
@@ -140,27 +185,176 @@ impl std::fmt::Write for Bounded {
             end -= 1;
         }
         self.text.push_str(&s[..end]);
+        self.cut = true;
         Err(std::fmt::Error)
     }
 }
 
 fn bounded(args: std::fmt::Arguments<'_>, limit: usize) -> String {
-    let mut out = Bounded {
-        text: String::new(),
-        limit,
-    };
-    if out.write_fmt(args).is_err() {
-        out.text.push_str(" ...");
-    }
-    out.text
+    let mut out = Bounded::new(limit);
+    let _ = out.write_fmt(args);
+    out.finish()
 }
 
-/// `value` displayed, cut after [`SHOWN`] characters without formatting the rest.
+/// A short value (a name, a type) displayed, cut after [`SHOWN`] characters.
 fn show(value: &impl std::fmt::Display) -> String {
     bounded(format_args!("{value}"), SHOWN)
 }
 
-/// Every diagnostic is built with `why!`: at most [`REASON`] characters.
+/// `e` rendered by the bounded renderer: at most [`SHOWN`] characters and [`RENDER_DEPTH`]
+/// levels, without DataFusion's `Display` of nested expressions (which formats every argument
+/// before it writes, Codex framework r3).
+fn render(e: &Expr) -> String {
+    let mut out = Bounded::new(SHOWN);
+    put(e, &mut out, 0);
+    out.finish()
+}
+
+fn put(e: &Expr, out: &mut Bounded, depth: usize) {
+    if out.cut {
+        return;
+    }
+    if depth > RENDER_DEPTH {
+        let _ = out.write_str("...");
+        return;
+    }
+    let list = |args: &[Expr], out: &mut Bounded| {
+        for (i, arg) in args.iter().enumerate() {
+            if out.cut {
+                return;
+            }
+            if i > 0 {
+                let _ = out.write_str(", ");
+            }
+            put(arg, out, depth + 1);
+        }
+    };
+    let _ = match e {
+        Expr::Column(column) => {
+            if let Some(relation) = &column.relation {
+                let _ = write!(out, "{}.", relation.table());
+            }
+            out.write_str(&column.name)
+        }
+        Expr::Literal(value, _) => match value {
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::Utf8View(Some(s))
+            | ScalarValue::LargeUtf8(Some(s)) => write!(out, "'{s}'"),
+            v if v.data_type().is_nested()
+                || matches!(
+                    v,
+                    ScalarValue::Binary(_)
+                        | ScalarValue::LargeBinary(_)
+                        | ScalarValue::BinaryView(_)
+                        | ScalarValue::FixedSizeBinary(..)
+                ) =>
+            {
+                write!(out, "<{} literal>", v.data_type())
+            }
+            v => write!(out, "{v}"),
+        },
+        Expr::Alias(alias) => {
+            put(&alias.expr, out, depth + 1);
+            write!(out, " AS {}", alias.name)
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let _ = out.write_str("(");
+            put(left, out, depth + 1);
+            let _ = write!(out, " {op} ");
+            put(right, out, depth + 1);
+            out.write_str(")")
+        }
+        Expr::Cast(cast) => {
+            let _ = out.write_str("CAST(");
+            put(&cast.expr, out, depth + 1);
+            write!(out, " AS {})", cast.data_type)
+        }
+        Expr::TryCast(cast) => {
+            let _ = out.write_str("TRY_CAST(");
+            put(&cast.expr, out, depth + 1);
+            write!(out, " AS {})", cast.data_type)
+        }
+        Expr::ScalarFunction(function) => {
+            let _ = write!(out, "{}(", function.name());
+            list(&function.args, out);
+            out.write_str(")")
+        }
+        Expr::AggregateFunction(function) => {
+            let _ = write!(out, "{}(", function.func.name());
+            list(&function.params.args, out);
+            out.write_str(")")
+        }
+        Expr::WindowFunction(function) => {
+            let _ = write!(out, "{}(", function.fun.name());
+            list(&function.params.args, out);
+            let _ = out.write_str(") OVER (PARTITION BY ");
+            list(&function.params.partition_by, out);
+            out.write_str(")")
+        }
+        Expr::Case(case) => {
+            let _ = out.write_str("CASE");
+            for (when, then) in &case.when_then_expr {
+                if out.cut {
+                    break;
+                }
+                let _ = out.write_str(" WHEN ");
+                put(when, out, depth + 1);
+                let _ = out.write_str(" THEN ");
+                put(then, out, depth + 1);
+            }
+            if let Some(otherwise) = &case.else_expr {
+                let _ = out.write_str(" ELSE ");
+                put(otherwise, out, depth + 1);
+            }
+            out.write_str(" END")
+        }
+        Expr::IsNull(value) => {
+            put(value, out, depth + 1);
+            out.write_str(" IS NULL")
+        }
+        Expr::IsNotNull(value) => {
+            put(value, out, depth + 1);
+            out.write_str(" IS NOT NULL")
+        }
+        Expr::Not(value) => {
+            let _ = out.write_str("NOT ");
+            put(value, out, depth + 1);
+            Ok(())
+        }
+        Expr::Negative(value) => {
+            let _ = out.write_str("-");
+            put(value, out, depth + 1);
+            Ok(())
+        }
+        other => write!(out, "<{}>", other.variant_name()),
+    };
+}
+
+/// The kind of a plan node, for diagnostics (never its expressions).
+fn node_name(plan: &LogicalPlan) -> &'static str {
+    match plan {
+        LogicalPlan::Projection(_) => "projection",
+        LogicalPlan::Filter(_) => "filter",
+        LogicalPlan::Window(_) => "window",
+        LogicalPlan::Aggregate(_) => "aggregate",
+        LogicalPlan::Sort(_) => "sort",
+        LogicalPlan::Join(_) => "join",
+        LogicalPlan::Repartition(_) => "repartition",
+        LogicalPlan::Union(_) => "union",
+        LogicalPlan::TableScan(_) => "table scan",
+        LogicalPlan::EmptyRelation(_) => "FROM-less relation",
+        LogicalPlan::Subquery(_) => "subquery",
+        LogicalPlan::SubqueryAlias(_) => "subquery alias",
+        LogicalPlan::Limit(_) => "limit",
+        LogicalPlan::Values(_) => "VALUES",
+        LogicalPlan::Distinct(_) => "DISTINCT",
+        LogicalPlan::Unnest(_) => "unnest",
+        LogicalPlan::RecursiveQuery(_) => "recursive query",
+        _ => "plan",
+    }
+}
+
+/// Every diagnostic is built with `why!`: at most [`REASON`] characters, suffix included.
 macro_rules! why {
     ($($arg:tt)*) => {
         bounded(format_args!($($arg)*), REASON)
@@ -168,40 +362,121 @@ macro_rules! why {
 }
 
 // ------------------------------------------------------------------------------------------------
+// The intervals of the statement.
+
+/// Whether every interval of the SQL statement is written as whole days, `INTERVAL '<n> day[s]'`
+/// or `INTERVAL <n> DAY` with at most six digits (Codex framework r3: `INTERVAL '0.5' MONTH`
+/// reaches the plan as 15 days, DuckDB adds nothing). Attached to the planned DataFrame's session
+/// by `validate::plan_statement`; without it no interval is verified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WrittenIntervals {
+    /// Every interval of the statement is whole days.
+    pub whole_days: bool,
+}
+
+impl WrittenIntervals {
+    /// The intervals of `statement`.
+    pub fn of(statement: &datafusion::sql::sqlparser::ast::Statement) -> WrittenIntervals {
+        use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, visit_expressions};
+        use std::ops::ControlFlow;
+        let found = visit_expressions(statement, |expr| match expr {
+            SqlExpr::Interval(interval) if !whole_day_interval(interval) => ControlFlow::Break(()),
+            // '1 day'::INTERVAL and INTERVAL-typed strings: not the written form.
+            SqlExpr::Cast { data_type, .. }
+                if data_type
+                    .to_string()
+                    .to_ascii_uppercase()
+                    .contains("INTERVAL") =>
+            {
+                ControlFlow::Break(())
+            }
+            SqlExpr::TypedString(typed)
+                if typed
+                    .data_type
+                    .to_string()
+                    .to_ascii_uppercase()
+                    .contains("INTERVAL") =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        WrittenIntervals {
+            whole_days: found.is_continue(),
+        }
+    }
+}
+
+/// One to six digits.
+fn day_count(text: &str) -> bool {
+    (1..=6).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn whole_day_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -> bool {
+    use datafusion::sql::sqlparser::ast::{DateTimeField, Expr as SqlExpr, Value};
+    if interval.leading_precision.is_some()
+        || interval.last_field.is_some()
+        || interval.fractional_seconds_precision.is_some()
+    {
+        return false;
+    }
+    let SqlExpr::Value(value) = interval.value.as_ref() else {
+        return false;
+    };
+    match (&value.value, &interval.leading_field) {
+        (Value::SingleQuotedString(text), None) => text.split_once(' ').is_some_and(|(n, unit)| {
+            day_count(n) && matches!(unit, "day" | "days" | "DAY" | "DAYS")
+        }),
+        (Value::SingleQuotedString(n) | Value::Number(n, false), Some(DateTimeField::Day)) => {
+            day_count(n)
+        }
+        _ => false,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // The grammar.
 
-/// The deepest expression or plan column chain that the tracer follows.
+/// The deepest plan and expression nesting (together) that the guard follows.
 const MAX_DEPTH: usize = 256;
 
-/// The visits of one query (plan nodes, expression nodes and plan columns of both phases and of
-/// the final traversal).
+/// The visits of one query: plan nodes, expression nodes, alternatives, join conjuncts and plan
+/// columns of both phases.
 const MAX_VISITS: usize = 100_000;
 
 /// The largest DECIMAL precision whose values GQE's FLOAT64 storage holds exactly.
-const STORED_DECIMAL_DIGITS: u8 = 15;
+const STORED_DECIMAL_DIGITS: u32 = 15;
 
 /// Field metadata of the planning schema: the load manifest's source type (`duckdb_type`) of the
-/// column ([`crate::l2::L2Types`]). A column without it is outside the grammar.
+/// column ([`crate::l2::L2Types`]).
 pub const SOURCE_TYPE_KEY: &str = "gqe_x.source_type";
+
+/// Field metadata: the column's load rule in the manifest (`L1`, `L2`, `L3` or `none`).
+pub const LOAD_RULE_KEY: &str = "gqe_x.load_rule";
+
+/// Field metadata: the column's GQE type in the manifest (`gqe_type`).
+pub const GQE_TYPE_KEY: &str = "gqe_x.gqe_type";
 
 /// What a grammar value is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Integer,
     Double,
-    /// A loader-converted DECIMAL of at most 15 digits (FLOAT64 in GQE), or a SUM, MIN, MAX or AVG
-    /// of one.
+    /// A loader-converted DECIMAL of at most 15 digits (FLOAT64 in GQE), or a SUM, MIN or MAX of
+    /// one.
     Decimal,
     Date,
     Timestamp,
     Varchar,
 }
 
-/// A grammar value: its class, and whether its lineage holds a stored DECIMAL.
+/// A grammar value: its class, whether its lineage holds a stored DECIMAL, and whether it holds
+/// a DOUBLE result of an aggregate (which depends on the order of the rows, Codex framework r3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Value {
     class: Class,
     stored: bool,
+    float_aggregate: bool,
 }
 
 impl Value {
@@ -209,7 +484,26 @@ impl Value {
         Value {
             class,
             stored: class == Class::Decimal,
+            float_aggregate: false,
         }
+    }
+
+    /// This value's class with the provenance of both.
+    fn with(self, other: Value) -> Value {
+        Value {
+            class: self.class,
+            stored: self.stored || other.stored,
+            float_aggregate: self.float_aggregate || other.float_aggregate,
+        }
+    }
+
+    /// A key: an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL or a DOUBLE
+    /// aggregate in its lineage.
+    fn is_key(self) -> bool {
+        use Class::*;
+        !self.stored
+            && !self.float_aggregate
+            && matches!(self.class, Integer | Date | Timestamp | Varchar)
     }
 }
 
@@ -222,56 +516,77 @@ enum Phase {
     Coerced,
 }
 
-fn is_integer(t: &DataType) -> bool {
-    use DataType::*;
-    matches!(
-        t,
-        Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
-    )
-}
-
-/// The precision of a DuckDB type name `DECIMAL(p, s)` / `NUMERIC(p, s)`, or `None`.
-fn decimal_precision(name: &str) -> Option<u8> {
-    let name = name.trim().to_ascii_uppercase();
+/// `DECIMAL(p,s)` / `NUMERIC(p,s)` fully parsed, or `None`.
+fn decimal_type(name: &str) -> Option<(u32, u32)> {
+    let name = name.trim();
     let rest = name
         .strip_prefix("DECIMAL")
         .or_else(|| name.strip_prefix("NUMERIC"))?;
-    let inner = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
-    inner.split(',').next()?.trim().parse().ok()
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let (p, s) = inner.split_once(',')?;
+    let digits = |t: &str| {
+        let t = t.trim();
+        (!t.is_empty() && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<u32>().ok())
+            .flatten()
+    };
+    Some((digits(p)?, digits(s)?))
 }
 
-/// The class of a source column, from its manifest source type only.
+/// The class of a source column, from its manifest metadata and its planning type, which must
+/// agree (Codex framework r3).
 fn source_value(field: &Field) -> Result<Value, String> {
-    let Some(source) = field.metadata().get(SOURCE_TYPE_KEY) else {
+    let metadata = field.metadata();
+    let (Some(source), Some(rule), Some(gqe)) = (
+        metadata.get(SOURCE_TYPE_KEY),
+        metadata.get(LOAD_RULE_KEY),
+        metadata.get(GQE_TYPE_KEY),
+    ) else {
         return Err(why!(
             "the column {} without a source type in the load manifest",
             show(&field.name())
         ));
     };
-    let source = source.trim().to_ascii_uppercase();
     let t = field.data_type();
-    // GQE stores DOUBLE and rule-L1 DECIMAL columns as FLOAT64 and advertises DECIMAL(15, 2).
-    let stored = *t == DataType::Float64 || *t == DataType::Decimal128(15, 2);
-    let class = match source.as_str() {
-        "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "UTINYINT" | "USMALLINT" | "UINTEGER"
-            if is_integer(t) =>
-        {
-            Class::Integer
+    // GQE stores DOUBLE and rule-L1 DECIMAL columns as FLOAT64 and the server advertises them as
+    // DECIMAL(15, 2).
+    let float64 = *t == DataType::Float64 || *t == DataType::Decimal128(15, 2);
+    let integer = match source.as_str() {
+        "TINYINT" => Some(DataType::Int8),
+        "SMALLINT" => Some(DataType::Int16),
+        "INTEGER" => Some(DataType::Int32),
+        "BIGINT" => Some(DataType::Int64),
+        "UTINYINT" => Some(DataType::UInt8),
+        "USMALLINT" => Some(DataType::UInt16),
+        "UINTEGER" => Some(DataType::UInt32),
+        _ => None,
+    };
+    let class = match (source.as_str(), rule.as_str(), gqe.as_str()) {
+        (s, "none", g) if integer.as_ref() == Some(t) && g == s => Class::Integer,
+        ("DOUBLE", "none", "DOUBLE") if float64 => Class::Double,
+        ("DATE", "none", "DATE") if *t == DataType::Date32 => Class::Date,
+        ("TIMESTAMP", "L2", "BIGINT") if *t == DataType::Timestamp(TimeUnit::Microsecond, None) => {
+            Class::Timestamp
         }
-        "DOUBLE" if stored => Class::Double,
-        "DATE" if *t == DataType::Date32 => Class::Date,
-        "TIMESTAMP" if *t == DataType::Timestamp(TimeUnit::Microsecond, None) => Class::Timestamp,
-        "VARCHAR" if matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8) => {
+        ("VARCHAR", "none", "VARCHAR")
+            if matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8) =>
+        {
             Class::Varchar
         }
-        s if stored && decimal_precision(s).is_some_and(|p| p <= STORED_DECIMAL_DIGITS) => {
+        (s, "L1", "DOUBLE")
+            if float64
+                && decimal_type(s)
+                    .is_some_and(|(p, s)| 1 <= p && s <= p && p <= STORED_DECIMAL_DIGITS) =>
+        {
             Class::Decimal
         }
         _ => {
             return Err(why!(
-                "the column {} of source type {} (planned as {t})",
+                "the column {} of source type {} (rule {}, GQE type {}, planned as {t})",
                 show(&field.name()),
-                show(&source)
+                show(source),
+                show(rule),
+                show(gqe)
             ));
         }
     };
@@ -344,7 +659,7 @@ fn date_literal(value: &Expr) -> bool {
     }
 }
 
-/// An interval of whole days (Codex framework r2 #2: `INTERVAL '1 hour'` is not).
+/// An interval literal of whole days.
 fn whole_days(value: &Expr) -> bool {
     match value {
         Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => {
@@ -355,8 +670,9 @@ fn whole_days(value: &Expr) -> bool {
     }
 }
 
-/// A DATE literal plus or minus whole days; in the coerced plan possibly cast to a timestamp.
-fn date_days(value: &Expr, phase: Phase) -> bool {
+/// A DATE literal, or one plus or minus whole days if the statement wrote every interval as
+/// whole days; in the coerced plan possibly cast to a timestamp.
+fn date_days(value: &Expr, phase: Phase, intervals: WrittenIntervals) -> bool {
     let value = match value {
         Expr::Cast(cast)
             if phase == Phase::Coerced
@@ -371,7 +687,7 @@ fn date_days(value: &Expr, phase: Phase) -> bool {
             left,
             op: Operator::Plus | Operator::Minus,
             right,
-        }) => date_literal(left) && whole_days(right),
+        }) => intervals.whole_days && date_literal(left) && whole_days(right),
         value => date_literal(value),
     }
 }
@@ -380,6 +696,16 @@ fn date_days(value: &Expr, phase: Phase) -> bool {
 /// COUNT and ordered windows keep the base behavior (Codex F4'a r5).
 fn is_new_window(function: &WindowFunction) -> bool {
     matches!(function.fun.name(), "avg" | "min" | "max") && function.params.order_by.is_empty()
+}
+
+/// The frame of a window over its whole partition (`UNBOUNDED PRECEDING` to `UNBOUNDED
+/// FOLLOWING`, the default without ORDER BY): a bounded frame without an order depends on the
+/// order of the rows (r4).
+fn whole_partition(function: &WindowFunction) -> bool {
+    use datafusion::logical_expr::WindowFrameBound;
+    let frame = &function.params.window_frame;
+    matches!(&frame.start_bound, WindowFrameBound::Preceding(v) if v.is_null())
+        && matches!(&frame.end_bound, WindowFrameBound::Following(v) if v.is_null())
 }
 
 fn strip_alias(e: &Expr) -> &Expr {
@@ -399,13 +725,35 @@ fn expression_plan(node: &LogicalPlan) -> &LogicalPlan {
     }
 }
 
-fn children(e: &Expr) -> Vec<&Expr> {
-    let mut children = vec![];
+/// Runs `f` on each child of `e` until it fails (children are not collected first).
+fn each_child(e: &Expr, mut f: impl FnMut(&Expr) -> Result<(), String>) -> Result<(), String> {
+    let mut failure = Ok(());
     let _ = e.apply_children(|c| {
-        children.push(c);
-        Ok(TreeNodeRecursion::Continue)
+        failure = f(c);
+        Ok(if failure.is_err() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
     });
-    children
+    failure
+}
+
+/// Runs `f` on each expression of `plan` until it fails.
+fn each_expression(
+    plan: &LogicalPlan,
+    mut f: impl FnMut(&Expr) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut failure = Ok(());
+    let _ = plan.apply_expressions(|e| {
+        failure = f(e);
+        Ok(if failure.is_err() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    failure
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -419,6 +767,7 @@ type ColumnKey = (*const LogicalPlan, usize);
 struct Tracer {
     visits: usize,
     exhausted: bool,
+    intervals: WrittenIntervals,
     columns: HashMap<(ColumnKey, Phase), Result<Value, String>>,
 }
 
@@ -427,8 +776,12 @@ enum Definition<'a> {
     Source(&'a Field),
     /// An expression over a plan.
     Expr(&'a Expr, &'a LogicalPlan),
+    /// An aggregate value over a plan, with the GROUP BY keys it depends on.
+    Aggregate(&'a Expr, &'a LogicalPlan, &'a [Expr]),
     /// Each of these input columns (one, or one per UNION input).
     Columns(Vec<(&'a LogicalPlan, usize)>),
+    /// An input column of a DISTINCT, all of whose input columns must be keys.
+    Distinct(&'a LogicalPlan, usize),
 }
 
 impl Tracer {
@@ -439,7 +792,8 @@ impl Tracer {
             return Err("a query too large to verify".into());
         }
         if depth > MAX_DEPTH {
-            return Err("a value nested too deeply to verify".into());
+            self.exhausted = true;
+            return Err("a query nested too deeply to verify".into());
         }
         Ok(())
     }
@@ -450,7 +804,7 @@ impl Tracer {
         if index >= plan.schema().fields().len() {
             return Err(why!(
                 "a column beyond the output of a {} node",
-                show(&plan.display())
+                node_name(plan)
             ));
         }
         Ok(match plan {
@@ -464,10 +818,8 @@ impl Tracer {
             | LogicalPlan::Sort(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Repartition(_)
-            | LogicalPlan::SubqueryAlias(_)
-            | LogicalPlan::Distinct(Distinct::All(_)) => {
-                Definition::Columns(vec![(plan.inputs()[0], index)])
-            }
+            | LogicalPlan::SubqueryAlias(_) => Definition::Columns(vec![(plan.inputs()[0], index)]),
+            LogicalPlan::Distinct(Distinct::All(input)) => Definition::Distinct(input, index),
             LogicalPlan::Join(j) => {
                 let left = j.left.schema().fields().len();
                 let right = j.right.schema().fields().len();
@@ -493,7 +845,7 @@ impl Tracer {
                     Definition::Expr(&a.group_expr[index], &a.input)
                 } else {
                     match a.aggr_expr.get(index - groups) {
-                        Some(e) => Definition::Expr(e, &a.input),
+                        Some(e) => Definition::Aggregate(e, &a.input, &a.group_expr),
                         None => return Err("an untraceable aggregate output".into()),
                     }
                 }
@@ -512,7 +864,7 @@ impl Tracer {
             LogicalPlan::Union(u) => {
                 Definition::Columns(u.inputs.iter().map(|i| (i.as_ref(), index)).collect())
             }
-            other => return Err(why!("the output of a {} node", show(&other.display()))),
+            other => return Err(why!("the output of a {} node", node_name(other))),
         })
     }
 
@@ -533,9 +885,26 @@ impl Tracer {
             Err(why) => Err(why),
             Ok(Definition::Source(field)) => source_value(field),
             Ok(Definition::Expr(e, input)) => self.value(e, input, phase, depth + 1),
+            // The GROUP BY keys decide the value (Codex framework r3).
+            Ok(Definition::Aggregate(e, input, groups)) => groups
+                .iter()
+                .try_for_each(|key| self.key(key, input, phase, depth + 1))
+                .and_then(|()| self.value(e, input, phase, depth + 1)),
             Ok(Definition::Columns(columns)) => self.union(columns, phase, depth),
+            Ok(Definition::Distinct(input, index)) => {
+                let width = input.schema().fields().len();
+                (0..width)
+                    .try_for_each(|i| match self.column(input, i, phase, depth + 1)? {
+                        v if v.is_key() => Ok(()),
+                        _ => Err("a DISTINCT over a column that is not a key".to_string()),
+                    })
+                    .and_then(|()| self.column(input, index, phase, depth + 1))
+            }
         };
-        self.columns.insert(key, result.clone());
+        // An exhausted budget fails the whole query; nothing more is traced.
+        if !self.exhausted {
+            self.columns.insert(key, result.clone());
+        }
         result
     }
 
@@ -551,14 +920,29 @@ impl Tracer {
             let v = self.column(input, i, phase, depth + 1)?;
             value = match value {
                 None => Some(v),
-                Some(w) if v.class == w.class => Some(Value {
-                    class: v.class,
-                    stored: v.stored || w.stored,
-                }),
+                Some(w) if v.class == w.class => Some(v.with(w)),
                 Some(_) => return Err("UNION inputs of different kinds".into()),
             };
         }
         value.ok_or_else(|| "an empty UNION".to_string())
+    }
+
+    /// `e` is a key of the grammar ([`Value::is_key`]).
+    fn key(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        phase: Phase,
+        depth: usize,
+    ) -> Result<(), String> {
+        match self.value(e, plan, phase, depth)? {
+            v if v.is_key() => Ok(()),
+            _ => Err(why!(
+                "the key {}, not an integer, DATE, TIMESTAMP or VARCHAR value without a stored \
+                 DECIMAL",
+                render(e)
+            )),
+        }
     }
 
     /// The value of `e` over `plan`, or why it is outside the grammar.
@@ -584,41 +968,39 @@ impl Tracer {
                 let l = self.value(left, plan, phase, depth + 1)?;
                 let r = self.value(right, plan, phase, depth + 1)?;
                 match op {
-                    Operator::Plus | Operator::Minus | Operator::Multiply
+                    // An overflow wraps in INT64 where DuckDB widens: the base SUM's INT64 domain
+                    // (class B, Codex framework r3).
+                    Operator::Plus | Operator::Minus
                         if l.class == Integer && r.class == Integer =>
                     {
-                        Ok(Value::of(Integer))
+                        Ok(Value::of(Integer).with(l).with(r))
                     }
-                    Operator::Divide if l.class == Double && r.class == Double => Ok(Value {
-                        class: Double,
-                        stored: l.stored || r.stored,
-                    }),
+                    Operator::Divide if l.class == Double && r.class == Double => {
+                        Ok(Value::of(Double).with(l).with(r))
+                    }
                     _ => Err(why!(
-                        "the operation {}, not +, -, * of integers or / of DOUBLE values",
-                        show(e)
+                        "the operation {}, not + or - of integers or / of DOUBLE values",
+                        render(e)
                     )),
                 }
             }
             Expr::Cast(cast) if cast.data_type == DataType::Float64 => {
                 let inner = self.value(&cast.expr, plan, phase, depth + 1)?;
                 match inner.class {
-                    Integer | Double | Decimal => Ok(Value {
-                        class: Double,
-                        stored: inner.stored,
-                    }),
-                    _ => Err(why!("the cast {} of a non-numeric value", show(e))),
+                    Integer | Double | Decimal => Ok(Value::of(Double).with(inner)),
+                    _ => Err(why!("the cast {} of a non-numeric value", render(e))),
                 }
             }
             Expr::Case(case) => self.case(case, e, plan, phase, depth),
             Expr::ScalarFunction(function) => match (function.name(), function.args.as_slice()) {
                 ("abs", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
                     v if v.class == Integer => Ok(v),
-                    _ => Err(why!("{}, abs of a non-integer value", show(e))),
+                    _ => Err(why!("{}, abs of a non-integer value", render(e))),
                 },
                 ("coalesce", arguments) => {
-                    self.alternatives(arguments.iter(), e, plan, phase, depth)
+                    self.alternatives(arguments.iter(), None, e, plan, phase, depth)
                 }
-                _ => Err(why!("the function call {}", show(e))),
+                _ => Err(why!("the function call {}", render(e))),
             },
             Expr::AggregateFunction(function) => {
                 let params = &function.params;
@@ -629,7 +1011,7 @@ impl Tracer {
                 {
                     return Err(why!(
                         "the aggregate {} with DISTINCT, FILTER, ORDER BY or a null treatment",
-                        show(e)
+                        render(e)
                     ));
                 }
                 self.aggregate(function.func.name(), &params.args, e, plan, phase, depth)
@@ -638,15 +1020,20 @@ impl Tracer {
                 let params = &function.params;
                 if !matches!(function.fun.name(), "avg" | "min" | "max" | "sum" | "count")
                     || !params.order_by.is_empty()
+                    || !whole_partition(function)
                     || params.distinct
                     || params.filter.is_some()
                     || params.null_treatment.is_some()
                 {
-                    return Err(why!("the window function {}", show(e)));
+                    return Err(why!("the window function {}", render(e)));
+                }
+                // The partition keys decide the value (Codex framework r3).
+                for key in &params.partition_by {
+                    self.key(key, plan, phase, depth + 1)?;
                 }
                 self.aggregate(function.fun.name(), &params.args, e, plan, phase, depth)
             }
-            _ => Err(why!("{}, outside the verified grammar", show(e))),
+            _ => Err(why!("{}, outside the verified grammar", render(e))),
         }
     }
 
@@ -660,41 +1047,60 @@ impl Tracer {
         depth: usize,
     ) -> Result<Value, String> {
         use Class::*;
-        match (name, args) {
-            ("count", []) => Ok(Value::of(Integer)),
-            ("count", [Expr::Literal(v, _)]) if !v.is_null() => Ok(Value::of(Integer)),
+        let result = match (name, args) {
+            ("count", []) => Value::of(Integer),
+            ("count", [Expr::Literal(v, _)]) if !v.is_null() => {
+                self.visit(depth + 1)?;
+                Value::of(Integer)
+            }
+            // COUNT keeps its argument's provenance (Codex framework r3).
             ("count", [argument]) => {
-                self.value(argument, plan, phase, depth + 1)?;
-                Ok(Value::of(Integer))
+                let v = self.value(argument, plan, phase, depth + 1)?;
+                Value {
+                    class: Integer,
+                    stored: v.stored,
+                    float_aggregate: v.float_aggregate,
+                }
             }
             // A sum of DOUBLE values depends on the order of the rows.
             ("sum", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
-                v if matches!(v.class, Integer | Decimal) => Ok(v),
-                _ => Err(why!(
-                    "{}, a sum of a value that is not an integer or a stored DECIMAL",
-                    show(e)
-                )),
+                v if matches!(v.class, Integer | Decimal) && !v.float_aggregate => v,
+                _ => {
+                    return Err(why!(
+                        "{}, a sum of a value that is not an integer or a stored DECIMAL",
+                        render(e)
+                    ));
+                }
             },
-            ("min" | "max", [argument]) => self.value(argument, plan, phase, depth + 1),
+            ("min" | "max", [argument]) => self.value(argument, plan, phase, depth + 1)?,
             // DuckDB averages integers exactly (HUGEINT sums), GQE in FLOAT64 (Codex F13 r2 #3);
             // an average of DOUBLE values depends on the order of the rows (Codex F4'a r4 #4).
+            // The average of a stored DECIMAL is a DOUBLE (Codex framework r3).
             ("avg", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
-                v if v.class == Decimal => Ok(v),
-                _ => Err(why!(
-                    "{}, an average of a value that is not a stored DECIMAL",
-                    show(e)
-                )),
+                v if v.class == Decimal && !v.float_aggregate => Value::of(Double).with(v),
+                _ => {
+                    return Err(why!(
+                        "{}, an average of a value that is not a stored DECIMAL",
+                        render(e)
+                    ));
+                }
             },
-            _ => Err(why!("the aggregate {}", show(e))),
-        }
+            _ => return Err(why!("the aggregate {}", render(e))),
+        };
+        Ok(Value {
+            float_aggregate: result.float_aggregate || result.class == Double,
+            ..result
+        })
     }
 
     /// `coalesce` arguments or CASE branches: grammar values of one class, NULLs, and integer
     /// literals only among integers (or as the branches of an integer CASE); at least one value
-    /// or, for a CASE, its predicate.
+    /// or, for a CASE, its predicate (`predicate`, with the predicate's provenance). Every
+    /// alternative is charged.
     fn alternatives<'e>(
         &mut self,
         alternatives: impl Iterator<Item = &'e Expr>,
+        predicate: Option<Value>,
         e: &Expr,
         plan: &LogicalPlan,
         phase: Phase,
@@ -703,6 +1109,7 @@ impl Tracer {
         let mut value: Option<Value> = None;
         let mut literal = false;
         for alternative in alternatives {
+            self.visit(depth + 1)?;
             if is_null(alternative) {
                 continue;
             }
@@ -713,22 +1120,25 @@ impl Tracer {
             let v = self.value(alternative, plan, phase, depth + 1)?;
             value = match value {
                 None => Some(v),
-                Some(w) if w.class == v.class => Some(Value {
-                    class: v.class,
-                    stored: v.stored || w.stored,
-                }),
-                Some(_) => return Err(why!("{}, alternatives of different kinds", show(e))),
+                Some(w) if w.class == v.class => Some(v.with(w)),
+                Some(_) => return Err(why!("{}, alternatives of different kinds", render(e))),
             };
         }
-        match (value, literal) {
-            (Some(v), false) => Ok(v),
-            (Some(v), true) if v.class == Class::Integer => Ok(v),
-            (None, true) if matches!(e, Expr::Case(_)) => Ok(Value::of(Class::Integer)),
-            _ => Err(why!(
-                "{}, without a value of the query or with a literal of another kind",
-                show(e)
-            )),
-        }
+        let value = match (value, literal, predicate) {
+            (Some(v), false, _) => v,
+            (Some(v), true, _) if v.class == Class::Integer => v,
+            (None, true, Some(_)) => Value::of(Class::Integer),
+            _ => {
+                return Err(why!(
+                    "{}, without a value of the query or with a literal of another kind",
+                    render(e)
+                ));
+            }
+        };
+        Ok(match predicate {
+            Some(p) => value.with(p),
+            None => value,
+        })
     }
 
     fn case(
@@ -740,51 +1150,55 @@ impl Tracer {
         depth: usize,
     ) -> Result<Value, String> {
         let [(when, then)] = case.when_then_expr.as_slice() else {
-            return Err(why!("the CASE {} with more than one WHEN", show(e)));
+            return Err(why!("the CASE {} with more than one WHEN", render(e)));
         };
         if case.expr.is_some() {
-            return Err(why!("the CASE {} with an operand", show(e)));
+            return Err(why!("the CASE {} with an operand", render(e)));
         }
-        self.predicate(when, plan, phase, depth + 1)
-            .map_err(|why| why!("the CASE {} whose predicate holds {why}", show(e)))?;
+        let predicate = self
+            .predicate(when, plan, phase, depth + 1)
+            .map_err(|why| why!("the CASE {} whose predicate holds {why}", render(e)))?;
         let branches = std::iter::once(then.as_ref()).chain(case.else_expr.as_deref());
-        self.alternatives(branches, e, plan, phase, depth)
+        self.alternatives(branches, Some(predicate), e, plan, phase, depth)
     }
 
     /// A CASE predicate: `<VARCHAR> = '<text>'` (or `<>`), `<value> IS [NOT] NULL`, or a
-    /// comparison of a DATE or TIMESTAMP value with a DATE literal plus or minus whole days.
+    /// comparison of a DATE or TIMESTAMP value with a DATE literal plus or minus whole days. The
+    /// value tested, for its provenance.
     fn predicate(
         &mut self,
         p: &Expr,
         plan: &LogicalPlan,
         phase: Phase,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         use Operator::*;
         self.visit(depth)?;
         match p {
             Expr::IsNull(value) | Expr::IsNotNull(value) => {
-                self.value(value, plan, phase, depth + 1).map(|_| ())
+                self.value(value, plan, phase, depth + 1)
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 for (value, literal) in [(left, right), (right, left)] {
+                    self.visit(depth + 1)?;
                     if matches!(op, Eq | NotEq) && string_literal(literal) {
-                        return match self.value(value, plan, phase, depth + 1)?.class {
-                            Class::Varchar => Ok(()),
+                        return match self.value(value, plan, phase, depth + 1)? {
+                            v if v.class == Class::Varchar => Ok(v),
                             _ => Err(why!(
                                 "{}, a text literal compared with a non-text value",
-                                show(p)
+                                render(p)
                             )),
                         };
                     }
-                    if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) && date_days(literal, phase)
+                    if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+                        && date_days(literal, phase, self.intervals)
                     {
                         return self.temporal(value, plan, phase, depth + 1);
                     }
                 }
-                Err(why!("the predicate {}", show(p)))
+                Err(why!("the predicate {}", render(p)))
             }
-            _ => Err(why!("the predicate {}", show(p))),
+            _ => Err(why!("the predicate {}", render(p))),
         }
     }
 
@@ -796,7 +1210,7 @@ impl Tracer {
         plan: &LogicalPlan,
         phase: Phase,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         let (inner, cast) = match e {
             Expr::Cast(cast)
                 if phase == Phase::Coerced
@@ -806,10 +1220,10 @@ impl Tracer {
             }
             e => (e, false),
         };
-        match self.value(inner, plan, phase, depth + 1)?.class {
-            Class::Timestamp => Ok(()),
-            Class::Date if !cast => Ok(()),
-            _ => Err(why!("{}, not a DATE or TIMESTAMP value", show(e))),
+        match self.value(inner, plan, phase, depth + 1)? {
+            v if v.class == Class::Timestamp => Ok(v),
+            v if v.class == Class::Date && !cast => Ok(v),
+            _ => Err(why!("{}, not a DATE or TIMESTAMP value", render(e))),
         }
     }
 }
@@ -817,16 +1231,10 @@ impl Tracer {
 // ------------------------------------------------------------------------------------------------
 // Phase 1: decide the policies of a query.
 
-/// The decisions of one query: the active policies it turned off, with the reason, and the budget
-/// that [`check_shapes`] continues.
+/// The decisions of one query: the active policies it turned off, with the reason.
 #[derive(Default)]
 pub struct Decisions {
     off: Vec<(Policy, String)>,
-    tracer: Tracer,
-    /// Whether the written or coerced plan has a `round` call.
-    rounds: bool,
-    /// Whether every node of both plans was visited.
-    complete: bool,
 }
 
 impl Decisions {
@@ -846,57 +1254,135 @@ impl Decisions {
             self.off.push((policy, why));
         }
     }
+
+    fn turn_all_off(&mut self, why: &str) {
+        for policy in Policy::ALL {
+            self.turn_off(policy, why.to_string());
+        }
+    }
 }
 
 /// The grammar in one line, for diagnostics.
-const GRAMMAR: &str = "+, -, * of integers, / of DOUBLE values, casts to DOUBLE, \
+const GRAMMAR: &str = "+ and - of integers, / of DOUBLE values, casts to DOUBLE, \
                        SUM/MIN/MAX/AVG/COUNT, abs, coalesce and one-branch CASE over columns with \
                        a load-manifest source type";
 
-/// Decides every active policy for the query with the `written` and `coerced` (analyzed) plans:
-/// a policy is off if any of its candidates in either plan is outside the grammar, or if the
-/// query exceeds the budget.
-pub fn decide(written: &LogicalPlan, coerced: &LogicalPlan) -> Decisions {
-    let mut decisions = Decisions {
-        complete: true,
-        ..Decisions::default()
-    };
+/// Decides every active policy for the query with the `written` and `coerced` (analyzed) plans,
+/// whose statement wrote `intervals`: a policy is off if any of its candidates in either plan is
+/// outside the grammar; every policy is off if a relation of the query is not a scan of a
+/// load-manifest table, or if the query exceeds the budget.
+pub fn decide(
+    written: &LogicalPlan,
+    coerced: &LogicalPlan,
+    intervals: WrittenIntervals,
+) -> Decisions {
+    let mut decisions = Decisions::default();
     if !any_active() {
         return decisions;
     }
+    let mut tracer = Tracer {
+        intervals,
+        ..Tracer::default()
+    };
+    // The manifest first, whatever the tracer reaches (Codex framework r3).
+    if let Err(why) = manifest_relations(written, &mut tracer) {
+        decisions.turn_all_off(&match tracer.exhausted {
+            true => why!("GQE cannot verify the new shapes of {why}"),
+            false => why!("GQE verifies new shapes only over load-manifest tables: {why}"),
+        });
+        return decisions;
+    }
     for (plan, phase) in [(written, Phase::Written), (coerced, Phase::Coerced)] {
-        if let Err(why) = discover(plan, phase, &mut decisions) {
-            decisions.complete = false;
-            for policy in Policy::ALL {
-                decisions.turn_off(policy, why!("GQE cannot verify the new shapes of {why}"));
-            }
+        if let Err(why) = discover(plan, phase, &mut decisions, &mut tracer, 0) {
+            decisions.turn_all_off(&why!("GQE cannot verify the new shapes of {why}"));
             break;
         }
     }
     decisions
 }
 
-/// Every plan node and expression node of `plan` (subqueries included), charged; each candidate
-/// is checked where it is found, without copying it.
-fn discover(plan: &LogicalPlan, phase: Phase, decisions: &mut Decisions) -> Result<(), String> {
-    decisions.tracer.visit(0)?;
-    decide_node(plan, phase, decisions);
-    if decisions.tracer.exhausted {
+/// Every leaf relation of `plan` (subqueries included) is a scan of a table whose every column
+/// carries its manifest source; the plan has at least one.
+fn manifest_relations(plan: &LogicalPlan, tracer: &mut Tracer) -> Result<(), String> {
+    fn walk(
+        plan: &LogicalPlan,
+        tracer: &mut Tracer,
+        depth: usize,
+        scans: &mut usize,
+    ) -> Result<(), String> {
+        tracer.visit(depth)?;
+        match plan {
+            LogicalPlan::TableScan(scan) => {
+                *scans += 1;
+                for field in scan.source.schema().fields() {
+                    tracer.visit(depth + 1)?;
+                    if !field.metadata().contains_key(SOURCE_TYPE_KEY) {
+                        return Err(why!(
+                            "the column {} of {} without a source type in the load manifest",
+                            show(field.name()),
+                            show(&scan.table_name)
+                        ));
+                    }
+                }
+            }
+            // An empty input that the planner put for a false condition.
+            LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row => {}
+            LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => {
+                return Err(why!("a {} without a load-manifest table", node_name(plan)));
+            }
+            _ => {}
+        }
+        each_expression(plan, |e| subqueries(e, tracer, depth + 1, scans))?;
+        for child in plan.inputs() {
+            walk(child, tracer, depth + 1, scans)?;
+        }
+        Ok(())
+    }
+    fn subqueries(
+        e: &Expr,
+        tracer: &mut Tracer,
+        depth: usize,
+        scans: &mut usize,
+    ) -> Result<(), String> {
+        tracer.visit(depth)?;
+        match e {
+            Expr::ScalarSubquery(subquery) => walk(&subquery.subquery, tracer, depth + 1, scans)?,
+            Expr::Exists(exists) => walk(&exists.subquery.subquery, tracer, depth + 1, scans)?,
+            Expr::InSubquery(in_subquery) => {
+                walk(&in_subquery.subquery.subquery, tracer, depth + 1, scans)?
+            }
+            _ => {}
+        }
+        each_child(e, |c| subqueries(c, tracer, depth + 1, scans))
+    }
+    let mut scans = 0;
+    walk(plan, tracer, 0, &mut scans)?;
+    match scans {
+        0 => Err("a query without a table".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Every plan node and expression node of `plan` (subqueries included), charged at its depth;
+/// each candidate is checked where it is found, without copying it.
+fn discover(
+    plan: &LogicalPlan,
+    phase: Phase,
+    decisions: &mut Decisions,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    tracer.visit(depth)?;
+    decide_node(plan, phase, decisions, tracer, depth);
+    if tracer.exhausted {
         return Err("a query too large to verify".into());
     }
     let input = expression_plan(plan);
-    let mut failure = Ok(());
-    let _ = plan.apply_expressions(|e| {
-        failure = discover_expr(e, input, phase, decisions, 0);
-        Ok(if failure.is_err() {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    });
-    failure?;
+    each_expression(plan, |e| {
+        discover_expr(e, input, phase, decisions, tracer, depth + 1)
+    })?;
     for child in plan.inputs() {
-        discover(child, phase, decisions)?;
+        discover(child, phase, decisions, tracer, depth + 1)?;
     }
     Ok(())
 }
@@ -906,51 +1392,53 @@ fn discover_expr(
     input: &LogicalPlan,
     phase: Phase,
     decisions: &mut Decisions,
+    tracer: &mut Tracer,
     depth: usize,
 ) -> Result<(), String> {
-    decisions.tracer.visit(depth)?;
+    tracer.visit(depth)?;
     match e {
         Expr::ScalarFunction(function) if function.name() == "round" => {
-            decisions.rounds = true;
             if decisions.is_on(Policy::Round)
-                && let Some(why) =
-                    unverified_round(&function.args, e, input, phase, &mut decisions.tracer)
+                && let Some(why) = unverified_round(&function.args, e, input, phase, tracer, depth)
             {
                 decisions.turn_off(Policy::Round, why);
             }
-            if decisions.tracer.exhausted {
+            if tracer.exhausted {
                 return Err("a query too large to verify".into());
             }
         }
-        Expr::ScalarSubquery(subquery) => discover(&subquery.subquery, phase, decisions)?,
-        Expr::Exists(exists) => discover(&exists.subquery.subquery, phase, decisions)?,
-        Expr::InSubquery(in_subquery) => {
-            discover(&in_subquery.subquery.subquery, phase, decisions)?
+        Expr::ScalarSubquery(subquery) => {
+            discover(&subquery.subquery, phase, decisions, tracer, depth + 1)?
         }
+        Expr::Exists(exists) => discover(
+            &exists.subquery.subquery,
+            phase,
+            decisions,
+            tracer,
+            depth + 1,
+        )?,
+        Expr::InSubquery(in_subquery) => discover(
+            &in_subquery.subquery.subquery,
+            phase,
+            decisions,
+            tracer,
+            depth + 1,
+        )?,
         _ => {}
     }
-    for child in children(e) {
-        discover_expr(child, input, phase, decisions, depth + 1)?;
-    }
-    Ok(())
-}
-
-/// An equality operand of a FULL join or a window partition key: a grammar value of a class that
-/// both engines compare exactly.
-fn key_value(tracer: &mut Tracer, e: &Expr, plan: &LogicalPlan, phase: Phase) -> Option<String> {
-    use Class::*;
-    match tracer.value(e, plan, phase, 0) {
-        Ok(v) if !v.stored && matches!(v.class, Integer | Date | Timestamp | Varchar) => None,
-        Ok(_) => Some(why!(
-            "{}, not an integer, DATE, TIMESTAMP or VARCHAR value",
-            show(e)
-        )),
-        Err(why) => Some(why),
-    }
+    each_child(e, |c| {
+        discover_expr(c, input, phase, decisions, tracer, depth + 1)
+    })
 }
 
 /// The sort keys, FULL join conditions and partition-only AVG/MIN/MAX windows of `node`.
-fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
+fn decide_node(
+    node: &LogicalPlan,
+    phase: Phase,
+    decisions: &mut Decisions,
+    tracer: &mut Tracer,
+    depth: usize,
+) {
     let mut off: Vec<(Policy, String)> = vec![];
     let [sort_key, full_join, window_argument, window_key] = [
         Policy::SortKey,
@@ -959,16 +1447,21 @@ fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
         Policy::WindowKey,
     ]
     .map(|p| decisions.is_on(p));
-    let tracer = &mut decisions.tracer;
+    let depth = depth + 1;
     match node {
         // Every sort key, also a bare column: the optimizer can inline a computed column.
         LogicalPlan::Sort(sort) if sort_key => {
             for key in &sort.expr {
                 let checked = tracer
-                    .value(&key.expr, &sort.input, phase, 0)
-                    .and_then(|v| match v.stored {
-                        true => Err(why!("the stored DECIMAL value {}", show(&key.expr))),
-                        false => Ok(()),
+                    .value(&key.expr, &sort.input, phase, depth)
+                    // Keys only: no DOUBLE (NaN, -0.0 and infinite orders, r4).
+                    .and_then(|v| match v.is_key() {
+                        false => Err(why!(
+                            "the value {}, not an integer, DATE, TIMESTAMP or VARCHAR value \
+                             without a stored DECIMAL",
+                            render(&key.expr)
+                        )),
+                        true => Ok(()),
                     });
                 if let Err(why) = checked {
                     off.push((
@@ -991,6 +1484,10 @@ fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
             // ON conditions before the optimizer extracts the equijoin keys: equalities only.
             let mut conjuncts: Vec<&Expr> = join.filter.iter().collect();
             while let Some(conjunct) = conjuncts.pop() {
+                if let Err(exhausted) = tracer.visit(depth) {
+                    why = Some(exhausted);
+                    break;
+                }
                 match conjunct {
                     Expr::BinaryExpr(BinaryExpr {
                         left,
@@ -1009,7 +1506,7 @@ fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
                         operands.push((right, node));
                     }
                     other => {
-                        why = Some(why!("the condition {}, not an equality", show(other)));
+                        why = Some(why!("the condition {}, not an equality", render(other)));
                         break;
                     }
                 }
@@ -1018,7 +1515,7 @@ fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
                 if why.is_some() {
                     break;
                 }
-                why = key_value(tracer, operand, input, phase);
+                why = tracer.key(operand, input, phase, depth).err();
             }
             if let Some(why) = why {
                 off.push((
@@ -1038,7 +1535,7 @@ fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
                 let name = function.fun.name();
                 let params = &function.params;
                 for key in params.partition_by.iter().filter(|_| window_key) {
-                    if let Some(why) = key_value(tracer, key, &window.input, phase) {
+                    if let Err(why) = tracer.key(key, &window.input, phase, depth) {
                         off.push((
                             Policy::WindowKey,
                             why!(
@@ -1051,33 +1548,38 @@ fn decide_node(node: &LogicalPlan, phase: Phase, decisions: &mut Decisions) {
                 }
                 let why = match params.args.as_slice() {
                     _ if !window_argument => None,
+                    _ if !whole_partition(function) => {
+                        Some(why!("{} over a bounded frame", render(expr)))
+                    }
                     _ if params.distinct
                         || params.filter.is_some()
                         || params.null_treatment.is_some() =>
                     {
                         Some(why!(
                             "{} with DISTINCT, FILTER or a null treatment",
-                            show(expr)
+                            render(expr)
                         ))
                     }
-                    [argument] => match tracer.value(argument, &window.input, phase, 0) {
+                    [argument] => match tracer.value(argument, &window.input, phase, depth) {
+                        Ok(v) if v.float_aggregate => Some(why!(
+                            "{}, a DOUBLE result of an aggregate",
+                            render(argument)
+                        )),
                         Ok(v) if name == "avg" && v.class == Class::Decimal => None,
+                        // No DOUBLE: NaN is the largest value in DuckDB (r4).
                         Ok(v)
                             if name != "avg"
-                                && matches!(
-                                    v.class,
-                                    Class::Integer | Class::Double | Class::Decimal
-                                ) =>
+                                && matches!(v.class, Class::Integer | Class::Decimal) =>
                         {
                             None
                         }
                         Ok(_) => Some(why!(
                             "{}, not a value that {name} computes as DuckDB does",
-                            show(argument)
+                            render(argument)
                         )),
                         Err(why) => Some(why),
                     },
-                    _ => Some(show(expr)),
+                    _ => Some(render(expr)),
                 };
                 if let Some(why) = why {
                     off.push((
@@ -1104,6 +1606,7 @@ fn unverified_round(
     plan: &LogicalPlan,
     phase: Phase,
     tracer: &mut Tracer,
+    depth: usize,
 ) -> Option<String> {
     let (argument, places) = match args {
         [argument] => (argument, None),
@@ -1111,7 +1614,7 @@ fn unverified_round(
         _ => {
             return Some(why!(
                 "GQE supports round only with one or two arguments: {}",
-                show(e)
+                render(e)
             ));
         }
     };
@@ -1127,21 +1630,21 @@ fn unverified_round(
         if !literal.is_some_and(|p| i32::try_from(p).is_ok()) {
             return Some(why!(
                 "GQE supports round only with literal integer places within INTEGER: {}",
-                show(e)
+                render(e)
             ));
         }
     }
-    match tracer.value(argument, plan, phase, 0) {
-        Ok(v) if v.class == Class::Double => None,
+    match tracer.value(argument, plan, phase, depth + 1) {
+        Ok(v) if v.class == Class::Double && !v.float_aggregate => None,
         Ok(_) => Some(why!(
             "GQE supports round only of DOUBLE values in the verified grammar: {} is not a DOUBLE \
-             value",
-            show(argument)
+             value or holds a DOUBLE result of an aggregate",
+            render(argument)
         )),
         Err(why) => Some(why!(
             "GQE supports round only of DOUBLE values in the verified grammar ({GRAMMAR}): {} \
              holds {why}",
-            show(argument)
+            render(argument)
         )),
     }
 }
@@ -1150,71 +1653,41 @@ fn unverified_round(
 // Phase 2: the shapes of the lowered plan.
 
 /// Fails if the final `plan` (after timestamp lowering) holds a new shape of a policy that
-/// `decisions` turned off. The traversal continues the query's budget; a query that exhausts it
-/// fails.
-pub fn check_shapes(plan: &LogicalPlan, decisions: &mut Decisions) -> Result<()> {
+/// `decisions` turned off. It traces nothing and has no budget (Codex framework r3): a plan
+/// without a surviving new shape always plans.
+pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
     if decisions.off.is_empty() {
         return Ok(());
     }
-    // A round can survive only if the query has one (or was not visited completely).
-    let rounds =
-        decisions.reason(Policy::Round).is_some() && (decisions.rounds || !decisions.complete);
-    match shapes(plan, decisions, rounds) {
-        Ok(()) => Ok(()),
-        Err(why) => plan_err!("{why}"),
-    }
-}
-
-fn shapes(plan: &LogicalPlan, decisions: &mut Decisions, rounds: bool) -> Result<(), String> {
-    decisions
-        .tracer
-        .visit(0)
-        .map_err(|why| why!("GQE cannot verify the new shapes of the plan: {why}"))?;
-    if let Some(why) = shape_failure(plan, decisions) {
-        return Err(why);
-    }
-    let mut failure = Ok(());
-    let _ = plan.apply_expressions(|e| {
-        failure = shapes_expr(e, decisions, rounds, 0);
-        Ok(if failure.is_err() {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    });
-    failure?;
-    for child in plan.inputs() {
-        shapes(child, decisions, rounds)?;
-    }
-    Ok(())
-}
-
-fn shapes_expr(
-    e: &Expr,
-    decisions: &mut Decisions,
-    rounds: bool,
-    depth: usize,
-) -> Result<(), String> {
-    decisions
-        .tracer
-        .visit(depth)
-        .map_err(|why| why!("GQE cannot verify the new shapes of the plan: {why}"))?;
-    match e {
-        Expr::ScalarFunction(function) if rounds && function.name() == "round" => {
-            return Err(decisions
-                .reason(Policy::Round)
-                .unwrap_or("GQE supports round only where the query verifies it")
-                .to_string());
+    let round = decisions.reason(Policy::Round);
+    let mut failure: Option<String> = None;
+    plan.apply_with_subqueries(|node| {
+        if let Some(why) = shape_failure(node, decisions) {
+            failure = Some(why);
+            return Ok(TreeNodeRecursion::Stop);
         }
-        Expr::ScalarSubquery(subquery) => shapes(&subquery.subquery, decisions, rounds)?,
-        Expr::Exists(exists) => shapes(&exists.subquery.subquery, decisions, rounds)?,
-        Expr::InSubquery(in_subquery) => shapes(&in_subquery.subquery.subquery, decisions, rounds)?,
-        _ => {}
+        if let Some(why) = round {
+            node.apply_expressions(|e| {
+                e.apply(|e| {
+                    Ok(match e {
+                        Expr::ScalarFunction(function) if function.name() == "round" => {
+                            failure = Some(why.to_string());
+                            TreeNodeRecursion::Stop
+                        }
+                        _ => TreeNodeRecursion::Continue,
+                    })
+                })
+            })?;
+            if failure.is_some() {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match failure {
+        Some(why) => plan_err!("{why}"),
+        None => Ok(()),
     }
-    for child in children(e) {
-        shapes_expr(child, decisions, rounds, depth + 1)?;
-    }
-    Ok(())
 }
 
 fn shape_failure(node: &LogicalPlan, decisions: &Decisions) -> Option<String> {
@@ -1249,12 +1722,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decimal_precisions() {
-        assert_eq!(decimal_precision("DECIMAL(7,2)"), Some(7));
-        assert_eq!(decimal_precision("decimal(18, 2)"), Some(18));
-        assert_eq!(decimal_precision("NUMERIC(15,5)"), Some(15));
-        assert_eq!(decimal_precision("HUGEINT"), None);
-        assert_eq!(decimal_precision("DOUBLE"), None);
+    fn decimal_types() {
+        assert_eq!(decimal_type("DECIMAL(7,2)"), Some((7, 2)));
+        assert_eq!(decimal_type("DECIMAL(18, 2)"), Some((18, 2)));
+        assert_eq!(decimal_type("NUMERIC(15,5)"), Some((15, 5)));
+        assert_eq!(decimal_type("DECIMAL(7,200)"), Some((7, 200)));
+        assert_eq!(decimal_type("DECIMAL(7,foo)"), None);
+        assert_eq!(decimal_type("DECIMAL(7)"), None);
+        assert_eq!(decimal_type("HUGEINT"), None);
+        assert_eq!(decimal_type("DOUBLE"), None);
     }
 
     #[test]
@@ -1268,7 +1744,39 @@ mod tests {
     #[test]
     fn diagnostics_are_bounded() {
         let long = "x".repeat(10_000);
-        assert!(why!("{long}").len() <= REASON + 4);
-        assert!(show(&long).len() <= SHOWN + 4);
+        assert!(why!("{long}").len() <= REASON);
+        assert!(show(&long).len() <= SHOWN);
+        assert!(why!("{}", "y".repeat(REASON)).ends_with(CUT));
+        assert_eq!(why!("short"), "short");
+        // A wide call renders only its first arguments.
+        let wide = Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+            datafusion::functions::core::coalesce(),
+            (0..100_000)
+                .map(|i| Expr::Literal(ScalarValue::Int64(Some(i)), None))
+                .collect(),
+        ));
+        assert!(render(&wide).len() <= SHOWN);
+    }
+
+    #[test]
+    fn written_intervals() {
+        use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+        let of = |sql: &str| {
+            let statement = Parser::parse_sql(&GenericDialect {}, sql)
+                .unwrap()
+                .remove(0);
+            WrittenIntervals::of(&statement).whole_days
+        };
+        assert!(of("SELECT DATE '2010-01-01' + INTERVAL '100 days'"));
+        assert!(of("SELECT DATE '2010-01-01' + INTERVAL '1 day'"));
+        assert!(of("SELECT DATE '2010-01-01' + INTERVAL 30 DAY"));
+        assert!(of("SELECT 1"));
+        assert!(!of("SELECT DATE '2010-01-01' + INTERVAL '0.5' MONTH"));
+        assert!(!of("SELECT DATE '2010-01-01' + INTERVAL '1 hour'"));
+        assert!(!of("SELECT DATE '2010-01-01' + INTERVAL '1.5 days'"));
+        assert!(!of("SELECT DATE '2010-01-01' + INTERVAL '1 month'"));
+        assert!(!of("SELECT DATE '2010-01-01' + '1 day'::INTERVAL"));
+        assert!(!of("SELECT DATE '2010-01-01' + INTERVAL '1  day'"));
+        assert!(!of("SELECT DATE '2010-01-01' + INTERVAL '-1 day'"));
     }
 }
