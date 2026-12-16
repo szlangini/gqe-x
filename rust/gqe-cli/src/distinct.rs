@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 61] = [
+    const REJECTED: [(&str, &str); 62] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1221,8 +1221,14 @@ mod tests {
         ),
         // r5: grouping sets emit an internal grouping id, which the AVG tracer does not map. This
         // panicked in r5.
+        // F13 r8: a HAVING over ROLLUP is refused first; the AVG tracer over the grouping id is
+        // still reached by the comparison in SELECT.
         (
             "SELECT k1, sum(d) FROM t GROUP BY ROLLUP(k1) HAVING sum(d) > avg(v) / 10",
+            "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
+        ),
+        (
+            "SELECT k1, sum(d) > avg(v) / 10 AS b FROM t GROUP BY ROLLUP(k1)",
             "GQE does not support a cast from Float64",
         ),
         // r5 M1: DuckDB 1.5.6 returns two groups for x = 9007199254740992, 9007199254740993 with

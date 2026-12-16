@@ -231,7 +231,10 @@ pub async fn plan_sql(
 /// on the written and the analyzed plan; a new shape of a policy that the query turned off fails.
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     if !crate::guard::any_active() {
-        let plan = crate::timestamps::lower_timestamps(df.into_optimized_plan()?)?;
+        let written = df.logical_plan().clone();
+        let optimized = df.into_optimized_plan()?;
+        crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
+        let plan = crate::timestamps::lower_timestamps(optimized)?;
         check_plan(&plan, Pass::Optimized)?;
         return Ok(plan);
     }
@@ -255,6 +258,7 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
         LogicalPlan::Explain(_) => state.optimize(&written)?,
         _ => state.optimizer().optimize(coerced, &state, |_, _| {})?,
     };
+    crate::grouping_sets::check_expanded_plan(&query, &plan)?;
     // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
     // framework r2 #1).
     let plan = crate::timestamps::lower_timestamps(plan)?;
@@ -861,6 +865,23 @@ fn check_grouping_set_columns(plan: &LogicalPlan) -> Result<()> {
                         "GQE does not support a subquery in an aggregate over grouping sets: the \
                          expansion reads it once per grouping set, and the sets could see \
                          different rows"
+                    );
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    // F13 r8 (Codex F12 r7): a HAVING over several grouping sets. DataFusion moves a predicate
+    // that is constant per branch below the branch's aggregate, also one that it does not prove
+    // false (KNOWN-GQE-LIMITS B-31), so it is refused as a whole.
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Filter(filter) = node {
+            if let LogicalPlan::Aggregate(a) = filter.input.as_ref() {
+                if crate::grouping_sets::expands(a) {
+                    return plan_err!(
+                        "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets: \
+                         DataFusion may move it below the aggregate of a grouping set, where it \
+                         can keep a row that SQL filters out"
                     );
                 }
             }

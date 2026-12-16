@@ -323,6 +323,52 @@ fn is_constant_key(key: &Expr) -> bool {
             .unwrap_or(true)
 }
 
+/// Whether `aggregate` is expanded into several branches: grouping sets other than one explicit
+/// set (a ROLLUP, a CUBE, several sets, or a grouping set mixed with other keys).
+pub fn expands(aggregate: &Aggregate) -> bool {
+    match aggregate.group_expr.as_slice() {
+        [Expr::GroupingSet(set)] => set_count(set).is_none_or(|n| n > 1),
+        keys => keys.iter().any(|key| matches!(key, Expr::GroupingSet(_))),
+    }
+}
+
+/// The most UNION inputs and table reads of a final plan that had an expansion (F13 r8, Codex
+/// F12 r7): rewrites after the expansion (the DISTINCT rewrite) may copy its branches again.
+/// Prod-DS query_90 needs 105 reads and 5 inputs, query_98 39 and 30.
+pub const MAX_EXPANDED_UNION_INPUTS: usize = 64;
+pub const MAX_EXPANDED_TABLE_READS: usize = 256;
+
+/// Refuses a final plan `optimized` whose plan before optimization `before` expands grouping sets
+/// and which has more than [`MAX_EXPANDED_UNION_INPUTS`] UNION inputs or
+/// [`MAX_EXPANDED_TABLE_READS`] table reads in total (with subqueries), after all rewrites.
+pub fn check_expanded_plan(before: &LogicalPlan, optimized: &LogicalPlan) -> Result<()> {
+    let mut expanded = false;
+    before.apply_with_subqueries(|node| {
+        expanded = matches!(node, LogicalPlan::Aggregate(a) if expands(a));
+        Ok(if expanded { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    if !expanded {
+        return Ok(());
+    }
+    let (mut inputs, mut reads) = (0usize, 0usize);
+    optimized.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::Union(union) => inputs += union.inputs.len(),
+            LogicalPlan::TableScan(_) => reads += 1,
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if inputs > MAX_EXPANDED_UNION_INPUTS || reads > MAX_EXPANDED_TABLE_READS {
+        return plan_err!(
+            "GQE expands at most {MAX_EXPANDED_UNION_INPUTS} UNION inputs and \
+             {MAX_EXPANDED_TABLE_READS} table reads per query with grouping sets, after all \
+             rewrites; this query has {inputs} and {reads}"
+        );
+    }
+    Ok(())
+}
+
 /// The grouping set of an aggregate over grouping sets.
 fn grouping_set(plan: &LogicalPlan) -> Option<&GroupingSet> {
     match plan {
@@ -498,6 +544,21 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
             "GQE does not support the empty grouping set () without aggregates: DataFusion plans \
              it as a one-row virtual table, which GQE does not read"
         );
+    }
+    // F13 r8 (Codex F12 r7): a window function below the expansion; each branch would compute
+    // it again, and an unordered one (row_number() OVER ()) could select different rows.
+    if sets.len() > 1 {
+        let mut window = false;
+        aggregate.input.apply_with_subqueries(|node| {
+            window = matches!(node, LogicalPlan::Window(_));
+            Ok(if window { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+        if window {
+            return plan_err!(
+                "GQE does not support grouping sets over a window function: the expansion reads \
+                 the input once per grouping set, and the sets could see different rows"
+            );
+        }
     }
     if sets.len() > 1 {
         use crate::distinct::Unrepeatable;
