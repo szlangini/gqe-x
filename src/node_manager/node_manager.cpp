@@ -38,6 +38,7 @@
 #include <gqe/rpc/serialization/storage.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
+#include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/fault_injection.hpp>
 #include <gqe/utility/logger.hpp>
@@ -826,7 +827,9 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 
   if (partial_results.empty()) { return {nullptr, write_stats}; }
 
-  auto table    = arrow::Table::FromRecordBatches(partial_results).ValueOrDie();
+  // The ranks' partitions can differ in null-mask presence, hence in the nullable flags.
+  partial_results = utility::with_common_nullability(std::move(partial_results));
+  auto table      = arrow::Table::FromRecordBatches(partial_results).ValueOrDie();
   auto combined = table->CombineChunks().ValueOrDie();
   auto reader   = std::make_shared<arrow::TableBatchReader>(*combined);
   std::shared_ptr<arrow::RecordBatch> batch;

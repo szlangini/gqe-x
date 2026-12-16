@@ -176,8 +176,11 @@ std::string describe(termination const& ended)
   if (ended.exited_before_terminate) {
     text += " before it was terminated";
   } else if (ended.killed) {
-    // A process that was already dying keeps its own signal; SIGKILL here may also be ours.
-    text += " after the node manager's SIGKILL";
+    // The SIGKILL was sent; it ended the process only if the wait reports that signal.
+    bool const by_kill =
+      ended.status_known && ended.kind == exit_kind::signaled && ended.code == SIGKILL;
+    text += by_kill ? ", ended by the node manager's SIGKILL"
+                    : " after the node manager's SIGKILL was sent";
   } else {
     text += " after SIGTERM";
   }
@@ -213,6 +216,9 @@ std::vector<termination> process_group::terminate_all(std::chrono::seconds timeo
       if (waited.returned != 0) { break; }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    // An earlier process may have used up the deadline: one last look before the SIGKILL, so that
+    // a process that has ended meanwhile is not reported as killed.
+    if (waited.returned == 0) { waited = wait_for(pid, WNOHANG); }
     bool const killed = waited.returned == 0;
     if (killed) {
       GQE_LOG_WARN("Child process pid {} did not exit in time, sending SIGKILL", pid);

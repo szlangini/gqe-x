@@ -84,6 +84,48 @@ std::shared_ptr<arrow::Schema> build_arrow_schema(std::vector<std::string> const
   return arrow::schema(std::move(fields));
 }
 
+std::vector<std::shared_ptr<arrow::RecordBatch>> with_common_nullability(
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches)
+{
+  if (batches.size() < 2) { return batches; }
+  auto const& first = batches.front()->schema();
+  std::vector<bool> nullable(static_cast<std::size_t>(first->num_fields()));
+  bool same = true;
+  for (auto const& batch : batches) {
+    auto const& schema = batch->schema();
+    if (schema->Equals(*first, /*check_metadata=*/false)) {
+      for (int i = 0; i < first->num_fields(); ++i) {
+        nullable[i] = nullable[i] || first->field(i)->nullable();
+      }
+      continue;
+    }
+    same = false;
+    if (schema->num_fields() != first->num_fields()) { return batches; }
+    for (int i = 0; i < first->num_fields(); ++i) {
+      auto const& field = schema->field(i);
+      if (field->name() != first->field(i)->name() ||
+          !field->type()->Equals(*first->field(i)->type())) {
+        return batches;
+      }
+      nullable[i] = nullable[i] || field->nullable();
+    }
+  }
+  if (same) { return batches; }
+
+  arrow::FieldVector fields;
+  fields.reserve(nullable.size());
+  for (int i = 0; i < first->num_fields(); ++i) {
+    fields.push_back(first->field(i)->WithNullable(nullable[i]));
+  }
+  auto const common = arrow::schema(std::move(fields), first->metadata());
+  for (auto& batch : batches) {
+    if (!batch->schema()->Equals(*common, /*check_metadata=*/false)) {
+      batch = arrow::RecordBatch::Make(common, batch->num_rows(), batch->columns());
+    }
+  }
+  return batches;
+}
+
 std::shared_ptr<arrow::RecordBatch> cudf_table_to_arrow(std::span<cudf::table_view const> views,
                                                         std::span<std::string const> column_names,
                                                         cuda::stream_ref stream,
@@ -129,7 +171,9 @@ std::shared_ptr<arrow::RecordBatch> cudf_table_to_arrow(std::span<cudf::table_vi
     batches.push_back(batch_result.ValueOrDie());
   }
 
-  // Concatenate all partitions into a single RecordBatch
+  // Concatenate all partitions into a single RecordBatch. Partitions can differ in null-mask
+  // presence, hence in the nullable flags (Codex F15 r2).
+  batches           = with_common_nullability(std::move(batches));
   auto table_result = arrow::Table::FromRecordBatches(batches);
   if (!table_result.ok()) {
     throw std::runtime_error(

@@ -67,8 +67,10 @@ struct termination {
 
 /**
  * @brief The text of @p ended for the log, for example "was killed by signal 11 (Segmentation
- * fault) before it was terminated", "exited with status 0 after SIGTERM" or "ended with status
- * unknown: waitpid failed with errno 10 (No child processes) after SIGTERM".
+ * fault) before it was terminated", "exited with status 0 after SIGTERM", "was killed by signal 9
+ * (Killed), ended by the node manager's SIGKILL" (the wait confirms the signal), "exited with
+ * status 0 after the node manager's SIGKILL was sent" (sent, but not what ended it) or "ended with
+ * status unknown: waitpid failed with errno 10 (No child processes) after SIGTERM".
  */
 [[nodiscard]] std::string describe(termination const& ended);
 

@@ -55,6 +55,17 @@ namespace gqe::utility {
   rmm::device_async_resource_ref mr         = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief @p batches with one schema: if their schemas differ only in the nullable flags, every
+ * batch gets the union of the flags (a field is nullable if it is in any batch).
+ *
+ * cuDF exports a column's null-mask presence as the flag, so partitions of one result can differ
+ * there, and `arrow::Table::FromRecordBatches` rejects such batches. Batches with one schema, or
+ * whose names or types differ, are returned unchanged (the latter then fail loudly when joined).
+ */
+[[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> with_common_nullability(
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches);
+
+/**
  * @brief Build an Arrow Schema from column names and cudf data types.
  *
  * Convenience wrapper around `cudf_schema_to_arrow` that constructs an empty
