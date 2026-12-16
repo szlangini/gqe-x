@@ -427,6 +427,48 @@ async fn grouping_function_is_a_literal_per_set() {
 #[tokio::test]
 async fn unsupported_grouping_functions_are_refused() {
     for (sql, message) in [
+        // Codex F12 r5: GROUPING() only in an expansion of several sets. A plain GROUP BY and a
+        // single explicit set keep the base shape and refuse it (with a computed key, a computed
+        // sort key, a user column named __grouping_id; DuckDB returns 0 for each).
+        (
+            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k",
+            "GQE supports GROUPING()",
+        ),
+        (
+            "SELECT k, count(*) AS c FROM t GROUP BY k HAVING grouping(k) = 0",
+            "GQE supports GROUPING()",
+        ),
+        (
+            "SELECT k + 1 AS k1, grouping(k + 1) AS g, count(*) AS c FROM t GROUP BY k + 1 \
+             ORDER BY k1",
+            "GQE supports GROUPING()",
+        ),
+        (
+            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k ORDER BY abs(k)",
+            "GQE supports GROUPING()",
+        ),
+        (
+            "SELECT x.__grouping_id, grouping(x.__grouping_id) AS g, count(*) AS c \
+             FROM (SELECT k AS __grouping_id FROM t) AS x GROUP BY x.__grouping_id",
+            "GQE supports GROUPING()",
+        ),
+        (
+            "SELECT k + 1 AS k1, grouping(k + 1) AS g FROM t GROUP BY GROUPING SETS ((k + 1))",
+            "GQE supports GROUPING()",
+        ),
+        (
+            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY GROUPING SETS ((k))",
+            "GQE supports GROUPING()",
+        ),
+        // A computed GROUPING() argument in an expansion: not a key, or a computed key.
+        (
+            "SELECT k, grouping(k + 1) AS g, count(*) AS c FROM t GROUP BY ROLLUP(k)",
+            "GQE supports GROUPING() only of grouping keys",
+        ),
+        (
+            "SELECT k + 1 AS k1, grouping(k + 1) AS g, count(*) AS c FROM t GROUP BY ROLLUP(k + 1)",
+            "GQE supports only columns as grouping keys of grouping sets",
+        ),
         // The empty set with GROUPING() as its only measure has no aggregate (F12 r2 #3).
         (
             "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
@@ -461,45 +503,9 @@ async fn unsupported_grouping_functions_are_refused() {
     }
 }
 
-/// Codex F12 r2 #2: GROUPING() of a plain GROUP BY is 0, as DataFusion resolves it (DuckDB
-/// 1.5.6 returns the same rows). Codex F12 r2 #3: a mixed CUBE with exactly 64 sets plans.
+/// Codex F12 r2 #3: a mixed CUBE with exactly 64 sets plans.
 #[tokio::test]
 async fn plain_grouping_and_64_mixed_sets_are_planned() {
-    for (sql, expected) in [
-        (
-            "SELECT k, count(*) AS c FROM t GROUP BY k HAVING grouping(k) = 0",
-            vec!["1|2", "2|1", "NULL|1"],
-        ),
-        (
-            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k",
-            vec!["1|0|2", "2|0|1", "NULL|0|1"],
-        ),
-    ] {
-        let ctx = context();
-        let plan =
-            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        let batches = ctx
-            .execute_logical_plan(plan)
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(rows(&batches), expected, "{sql}");
-        // Codex F12 r4 B: BIGINT as in DuckDB 1.5.6, also without grouping sets.
-        if let Some(index) = batches[0]
-            .schema()
-            .fields()
-            .iter()
-            .position(|f| f.name() == "g")
-        {
-            assert_eq!(
-                batches[0].schema().field(index).data_type(),
-                &DataType::Int64,
-                "{sql}"
-            );
-        }
-    }
     let sql = "SELECT x.s, count(*) AS c FROM t AS x, t AS y, t AS z \
                GROUP BY x.s, CUBE(x.k, x.v, y.k, y.s, y.v), ROLLUP(z.k)";
     let ctx = context();
@@ -519,9 +525,21 @@ async fn plain_grouping_and_64_mixed_sets_are_planned() {
 /// Codex F12 r1 #5: a user column named `__grouping_id` is not GROUPING().
 #[tokio::test]
 async fn user_column_named_grouping_id_is_planned() {
-    for sql in [
-        "SELECT z.__grouping_id FROM (SELECT k AS __grouping_id FROM t) z",
-        "SELECT __grouping_id FROM (SELECT k AS __grouping_id FROM t) z",
+    for (sql, expected) in [
+        (
+            "SELECT z.__grouping_id FROM (SELECT k AS __grouping_id FROM t) z",
+            &["1", "1", "2", "NULL"][..],
+        ),
+        (
+            "SELECT __grouping_id FROM (SELECT k AS __grouping_id FROM t) z",
+            &["1", "1", "2", "NULL"],
+        ),
+        // Codex F12 r5: grouped by the user column, without GROUPING(), as in the base.
+        (
+            "SELECT x.__grouping_id, count(*) AS c FROM (SELECT k AS __grouping_id FROM t) AS x \
+             GROUP BY x.__grouping_id",
+            &["1|2", "2|1", "NULL|1"],
+        ),
     ] {
         let ctx = context();
         let plan =
@@ -533,7 +551,7 @@ async fn user_column_named_grouping_id_is_planned() {
             .collect()
             .await
             .unwrap();
-        assert_eq!(rows(&batches), ["1", "1", "2", "NULL"], "{sql}");
+        assert_eq!(rows(&batches), expected, "{sql}");
     }
 }
 
