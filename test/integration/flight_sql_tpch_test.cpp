@@ -801,7 +801,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesRound)
 {
-  constexpr std::array<exact_case, 3> cases{{
+  constexpr std::array<exact_case, 4> cases{{
     // round_halves: halves (13/2 at 0 places, 1/2 at 1 place), round without places, -1 places,
     // negative values and -0.0
     {"SELECT c_custkey, round(CAST(c_nationkey AS DOUBLE) / CAST(c_custkey AS DOUBLE)) AS r0, "
@@ -896,6 +896,20 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRound)
      "| 23 | 0.29  | 208.143 |\n"
      "| 24 | 0.28  | 149.3   |\n"
      "+----+-------+---------+\n"},
+    // round_where: round in a WHERE predicate; the Flight client also pushes it into the scan,
+    // where the zone map ignores it instead of failing the query (Codex policies r1)
+    {"SELECT n_nationkey, n_name FROM nation WHERE round(CAST(n_nationkey AS DOUBLE), -1) = 0 "
+     "ORDER BY n_nationkey",
+     "Results (5 rows):\n"
+     "+-------------+-----------+\n"
+     "| n_nationkey | n_name    |\n"
+     "+-------------+-----------+\n"
+     "| 0           | ALGERIA   |\n"
+     "| 1           | ARGENTINA |\n"
+     "| 2           | BRAZIL    |\n"
+     "| 3           | CANADA    |\n"
+     "| 4           | EGYPT     |\n"
+     "+-------------+-----------+\n"},
   }};
   expect_exact_results(cases);
 }
