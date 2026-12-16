@@ -223,28 +223,30 @@ pub async fn plan_sql(
 /// optimizer run as in `DataFrame::into_optimized_plan`, and the policies are decided between them
 /// on the written and the analyzed plan; a new shape of a policy that the query turned off fails.
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
-    let plan = if crate::guard::any_active() {
-        let (state, written) = df.into_parts();
-        // An EXPLAIN plans its input inside `optimize`; its policies are decided on that input.
-        let query = match &written {
-            LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
-            _ => written.clone(),
-        };
-        let coerced =
-            state
-                .analyzer()
-                .execute_and_check(query.clone(), state.config_options(), |_, _| {})?;
-        let decisions = crate::guard::decide(&query, &coerced);
-        let plan = match written {
-            LogicalPlan::Explain(_) => state.optimize(&written)?,
-            _ => state.optimizer().optimize(coerced, &state, |_, _| {})?,
-        };
-        crate::guard::check_shapes(&plan, &decisions)?;
-        plan
-    } else {
-        df.into_optimized_plan()?
+    if !crate::guard::any_active() {
+        let plan = crate::timestamps::lower_timestamps(df.into_optimized_plan()?)?;
+        check_plan(&plan, Pass::Optimized)?;
+        return Ok(plan);
+    }
+    let (state, written) = df.into_parts();
+    // An EXPLAIN plans its input inside `optimize`; its policies are decided on that input.
+    let query = match &written {
+        LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
+        _ => written.clone(),
     };
+    let coerced =
+        state
+            .analyzer()
+            .execute_and_check(query.clone(), state.config_options(), |_, _| {})?;
+    let mut decisions = crate::guard::decide(&query, &coerced);
+    let plan = match written {
+        LogicalPlan::Explain(_) => state.optimize(&written)?,
+        _ => state.optimizer().optimize(coerced, &state, |_, _| {})?,
+    };
+    // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
+    // framework r2 #1).
     let plan = crate::timestamps::lower_timestamps(plan)?;
+    crate::guard::check_shapes(&plan, &mut decisions)?;
     check_plan(&plan, Pass::Optimized)?;
     Ok(plan)
 }

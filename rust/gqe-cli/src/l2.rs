@@ -90,10 +90,10 @@ const RULES: [&str; 3] = ["L1", "L2", "L3"];
 pub struct L2Types {
     columns: HashMap<String, Vec<String>>,
     tables: HashMap<String, HashMap<String, DataType>>,
-    /// The source types of the columns that GQE stores as FLOAT64 (DOUBLE columns and the
-    /// loader-converted, rule L1, DECIMAL columns): table name -> column name -> DuckDB type. The
-    /// server advertises each as DECIMAL(15, 2) whatever its source type, so the guards of new
-    /// shapes read it from the planning schema ([`crate::guard::SOURCE_TYPE_KEY`]).
+    /// The source types of every column: table name -> column name -> DuckDB type (uppercase).
+    /// The server advertises DOUBLE and loader-converted (rule L1) DECIMAL columns as
+    /// DECIMAL(15, 2) whatever their source type, so the policies of new shapes read the source
+    /// type from the planning schema ([`crate::guard::SOURCE_TYPE_KEY`]), and only it.
     sources: HashMap<String, HashMap<String, String>>,
 }
 
@@ -239,14 +239,14 @@ impl L2Types {
                     );
                 }
                 let quoted = format!("\"{}\"", source_name.replace('"', "\"\""));
-                // GQE stores both as FLOAT64, which the server advertises as DECIMAL(15, 2).
-                if rule == Some("L1") || text("gqe_type") == Some("DOUBLE") {
-                    types
-                        .sources
-                        .entry(name.to_string())
-                        .or_default()
-                        .insert(column_name.to_string(), source.clone());
-                }
+                // Every column carries its source type: the policies of new shapes read only it
+                // (GQE stores DOUBLE and rule-L1 DECIMAL columns as FLOAT64, which the server
+                // advertises as DECIMAL(15, 2); Codex framework r2).
+                types
+                    .sources
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(column_name.to_string(), source.clone());
                 let temporal = source.starts_with("TIME") || source.starts_with("INTERVAL");
                 match (rule, timestamp) {
                     (Some("L2"), Some(data_type)) => {
@@ -499,8 +499,8 @@ mod tests {
         assert_eq!(types.planning_schema("tags", &other).unwrap().as_ref(), &other);
     }
 
-    /// Columns that GQE stores as FLOAT64 carry their manifest source type as field metadata: the
-    /// server advertises each as DECIMAL(15, 2), whatever its source (Codex F13 r3).
+    /// Every column carries its manifest source type as field metadata: the server advertises
+    /// FLOAT64 columns as DECIMAL(15, 2), whatever their source (Codex F13 r3, framework r2).
     #[test]
     fn l1_columns_carry_their_source_types() {
         use crate::guard::SOURCE_TYPE_KEY;
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(source(0).as_deref(), Some("DECIMAL(18,2)"));
         assert_eq!(source(1).as_deref(), Some("HUGEINT"));
         assert_eq!(source(2).as_deref(), Some("DOUBLE"));
-        assert_eq!(source(3), None);
+        assert_eq!(source(3).as_deref(), Some("BIGINT"));
         assert_eq!(planned.field(0).data_type(), &DataType::Decimal128(15, 2));
         // A table that the manifest does not list is unchanged.
         let other = schema(&[("time", DataType::Int64)]);
