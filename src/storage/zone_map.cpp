@@ -230,7 +230,12 @@ void gqe::zone_map_expression_transformer::visit(const binary_op_expression* exp
       break;
     case cudf::binary_operator::NULL_LOGICAL_AND: visitAndExpression(expression, lhs, rhs); break;
     case cudf::binary_operator::NULL_LOGICAL_OR: visitOrExpression(expression, lhs, rhs); break;
-    default: expression_visitor::visit(expression);
+    default:
+      // DataFusion pushes WHERE clauses into the scan, so arithmetic (column - 1 > 0) reaches here.
+      // A partition's MIN and MAX are not mapped through the operator; ignoring the expression only
+      // keeps partitions; the filter relation above the scan still filters the rows (build-055).
+      GQE_LOG_DEBUG("Ignoring binary_op_expression during zone map filter transformation");
+      _transformation_map.emplace(expression, std::nullopt);
   }
 }
 
