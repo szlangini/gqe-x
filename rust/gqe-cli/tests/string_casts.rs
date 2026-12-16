@@ -88,7 +88,6 @@ async fn other_casts_to_string_are_refused() {
         "SELECT CAST(m AS VARCHAR) AS x FROM u",
         "SELECT CAST(dt AS VARCHAR) AS x FROM u",
         "SELECT CAST(f AS VARCHAR) AS x FROM u",
-        "SELECT CAST(ts AS VARCHAR) AS x FROM u",
         "SELECT CAST(ui AS VARCHAR) AS x FROM u",
         "SELECT LENGTH(CAST(d AS VARCHAR)) AS x FROM u",
         // Implicit: a UNION of VARCHAR and DOUBLE, a concatenation with a DATE.
@@ -107,4 +106,14 @@ async fn other_casts_to_string_are_refused() {
             "{sql}: {error}"
         );
     }
+    // A timestamp keeps the timestamp checks' own reason (in the coerced plan, before F14's).
+    let sql = "SELECT CAST(ts AS VARCHAR) AS x FROM u";
+    let error = outcome(sql)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("planned: {sql}"));
+    assert!(
+        error.contains("GQE does not convert a timestamp to Utf8View"),
+        "{sql}: {error}"
+    );
 }
