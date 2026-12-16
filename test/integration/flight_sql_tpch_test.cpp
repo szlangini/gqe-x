@@ -1149,7 +1149,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesGroupingSets)
  */
 TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
 {
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 10> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 11> cases{{
     // Codex F12 r2: a key that the optimizer folds to a constant, a BOOLEAN key (no NULL
     // literal), a HAVING (refused over several sets, F13 r8).
     {"SELECT n_regionkey, count(*) AS c FROM nation WHERE n_nationkey < 0 GROUP BY GROUPING SETS "
@@ -1168,6 +1168,10 @@ TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
     {"SELECT n_regionkey, count(*) AS c FROM nation GROUP BY ROLLUP(n_regionkey) HAVING "
      "n_regionkey IS NOT NULL",
      "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets"},
+    // F13 r9: a filter above ROLLUP that DataFusion pushes into the branch of ().
+    {"SELECT * FROM (SELECT n_regionkey AS k, grouping(n_regionkey) AS g, count(*) AS c FROM "
+     "nation GROUP BY ROLLUP(n_regionkey)) AS x WHERE coalesce(k, 0) = g",
+     "filter pushed into a grouping-set branch"},
     // F13 r8: a window function below the expansion (the branches could see different rows).
     {"SELECT s, count(*) AS c FROM (SELECT n_name AS s, row_number() OVER () AS rn FROM nation) "
      "AS x WHERE rn = 1 GROUP BY ROLLUP(s)",

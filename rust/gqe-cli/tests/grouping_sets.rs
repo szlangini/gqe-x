@@ -282,10 +282,11 @@ fn ordered_rows(batches: &[RecordBatch]) -> Vec<String> {
 }
 
 /// F13: GROUPING() as in DuckDB 1.5.6 (BIGINT; GROUPING(a, b) has a as the most significant bit,
-/// set when a is outside the grouping set), in SELECT, HAVING and ORDER BY, over ROLLUP, CUBE and
-/// explicit sets. Each branch of the expansion carries its value as a literal: the plan that GQE
-/// receives has no grouping id and no bit operations. Expected rows from DuckDB over the same
-/// table and SQL; `true` marks an ORDER BY whose order is checked.
+/// set when a is outside the grouping set), in SELECT and ORDER BY, over ROLLUP, CUBE and explicit
+/// sets (HAVING over several sets is refused since F13 r8, see
+/// `unsupported_grouping_functions_are_refused`). Each branch of the expansion carries its value as
+/// a literal: the plan that GQE receives has no grouping id and no bit operations. Expected rows
+/// from DuckDB over the same table and SQL; `true` marks an ORDER BY whose order is checked.
 const GROUPING_CASES: &[(&str, bool, &[&str])] = &[
     (
         "SELECT k, s, grouping(k) AS gk, grouping(s) AS gs, grouping(k, s) AS gks, \
@@ -747,6 +748,14 @@ async fn unsupported_grouping_sets_are_refused() {
             "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING k = 2",
             "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets",
         ),
+        // F13 r9 (Codex F12 r8, class B closed): a filter above the expansion that DataFusion
+        // pushes into a branch, where the padded key and GROUPING() are literals (a constant
+        // predicate below the aggregate of (); DuckDB 1.5.6 returns only NULL|0|30).
+        (
+            "SELECT * FROM (SELECT k, grouping(k) AS g, sum(v) AS sv FROM t GROUP BY ROLLUP(k)) \
+             AS x WHERE coalesce(k, 0) = g",
+            "filter pushed into a grouping-set branch",
+        ),
         // F13 r8 (Codex F12 r7): a window function below the expansion; each branch would
         // number the rows again.
         (
@@ -811,6 +820,29 @@ async fn single_grouping_set_takes_the_plain_path() {
             .unwrap();
         assert_eq!(rows(&batches), expected, "{sql}");
     }
+}
+
+/// Codex F12 r8 (major): a single explicit grouping set is not an expansion and does not count
+/// against the budget of [`gqe_cli::grouping_sets::MAX_BRANCHES`]. Six CTEs, each joining its
+/// predecessor with itself, read the aggregate over `GROUPING SETS ((k))` 65 times; the base plans
+/// it (65 aggregates, no UNION), as the plain GROUP BY.
+#[tokio::test]
+async fn single_grouping_sets_do_not_count_against_the_budget() {
+    let ctes = "WITH a0 AS (SELECT k FROM t GROUP BY GROUPING SETS ((k))), \
+                a1 AS (SELECT x.k FROM a0 AS x JOIN a0 AS y ON x.k = y.k), \
+                a2 AS (SELECT x.k FROM a1 AS x JOIN a1 AS y ON x.k = y.k), \
+                a3 AS (SELECT x.k FROM a2 AS x JOIN a2 AS y ON x.k = y.k), \
+                a4 AS (SELECT x.k FROM a3 AS x JOIN a3 AS y ON x.k = y.k), \
+                a5 AS (SELECT x.k FROM a4 AS x JOIN a4 AS y ON x.k = y.k), \
+                a6 AS (SELECT x.k FROM a5 AS x JOIN a5 AS y ON x.k = y.k) ";
+    let sql = format!("{ctes}SELECT a6.k FROM a6 JOIN a0 ON a6.k = a0.k");
+    let ctx = context();
+    let plan =
+        gqe_plan(plan_sql(&ctx, &sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert!(!has_grouping_sets(&plan), "{sql}:\n{plan}");
+    let plain = sql.replace("GROUP BY GROUPING SETS ((k))", "GROUP BY k");
+    let ctx = context();
+    gqe_plan(plan_sql(&ctx, &plain).await.unwrap()).unwrap_or_else(|e| panic!("{plain}: {e}"));
 }
 
 /// Codex F12 r4 #1: the padding tracer visits each (plan node, column) once. 32 layers of
