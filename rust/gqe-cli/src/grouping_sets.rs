@@ -62,10 +62,10 @@
 //! original output). The expansion computes it per branch and projects it as an Int64 literal; the
 //! branch aggregate does not compute it. So GQE evaluates no grouping id and no bit operation. A
 //! user column named `__grouping_id` is an ordinary column. The expansion's literal id is pruned
-//! with the unused column. `GROUPING()` of a plain `GROUP BY` is 0, as SQL says (Codex F12 r2
-//! #2), and BIGINT as in DuckDB (Codex F12 r4 B; DataFusion would resolve it to an Int32 0): the
-//! rule makes such a `GROUP BY` its single grouping set, whose `GROUPING()` is the literal 0. A
-//! `GROUPING()` that is not a measure of an aggregate is refused.
+//! with the unused column. `GROUPING()` is supported only in an expansion of several sets, whose
+//! keys are bare columns, so every argument is found among them (Codex F12 r5). A plain `GROUP BY`
+//! and a single explicit grouping set keep the base shape and refuse `GROUPING()`, as does a
+//! `GROUPING()` that is not a measure of an aggregate.
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -431,9 +431,14 @@ fn grouping_arguments(measure: &Expr) -> Option<&[Expr]> {
 
 /// The value of `GROUPING(arguments)` for the grouping set `keys`, as in DuckDB: the first
 /// argument is the most significant bit, set when the argument is outside the set.
-fn grouping_value(arguments: &[Expr], keys: &[&Expr]) -> Result<Expr> {
+/// Every argument must be one of the aggregate's (column) keys `distinct`, so that a key that the
+/// optimizer rewrote differently from the argument is refused, not reported as excluded.
+fn grouping_value(arguments: &[Expr], keys: &[&Expr], distinct: &[&Expr]) -> Result<Expr> {
     if arguments.is_empty() || arguments.len() > 63 {
         return plan_err!("GQE supports GROUPING() of 1 to 63 grouping keys");
+    }
+    if !arguments.iter().all(|a| matches!(a, Expr::Column(_)) && distinct.contains(&a)) {
+        return plan_err!("GQE supports GROUPING() only of grouping keys that are columns");
     }
     let mut value = 0i64;
     for argument in arguments {
@@ -581,7 +586,7 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         let mut computed = included.len();
         for measure in &aggregate.aggr_expr {
             match grouping_arguments(measure) {
-                Some(arguments) => exprs.push(grouping_value(arguments, &keys)?),
+                Some(arguments) => exprs.push(grouping_value(arguments, &keys, &distinct)?),
                 None => {
                     exprs.push(column(&branch_schema, computed));
                     computed += 1;
@@ -629,9 +634,9 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
 #[derive(Debug, Default)]
 pub struct ResolveGroupingPerSet;
 
-/// Whether `plan` is an aggregate with grouping keys that calls `GROUPING()`.
+/// Whether `plan` is an aggregate that calls `GROUPING()`.
 fn calls_grouping(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Aggregate(a) if !a.group_expr.is_empty())
+    matches!(plan, LogicalPlan::Aggregate(_))
         && plan.expressions().iter().any(|e| {
             e.exists(|e| Ok(matches!(e, Expr::AggregateFunction(f) if f.func.name() == "grouping")))
                 .unwrap_or(false)
@@ -708,20 +713,14 @@ impl AnalyzerRule for ResolveGroupingPerSet {
                 let LogicalPlan::Aggregate(aggregate) = &node else {
                     unreachable!("calls_grouping holds only for an aggregate");
                 };
-                // A plain GROUP BY is its single grouping set, so that GROUPING() is the BIGINT
-                // literal 0 as in DuckDB (Codex F12 r4 B; DataFusion's is Int32).
+                // Only an expansion of several sets computes GROUPING() (Codex F12 r5): a plain
+                // GROUP BY and a single set keep the base shape.
                 let set = match grouping_set(&node) {
-                    Some(set) => set.clone(),
-                    None if aggregate
-                        .group_expr
-                        .iter()
-                        .all(|key| !matches!(key, Expr::GroupingSet(_))) =>
-                    {
-                        GroupingSet::GroupingSets(vec![aggregate.group_expr.clone()])
-                    }
-                    None => {
+                    Some(set) if set_count(set).is_some_and(|n| n > 1) => set.clone(),
+                    _ => {
                         return plan_err!(
-                            "GQE expects a grouping set to be the only grouping expression"
+                            "GQE supports GROUPING() only with ROLLUP, CUBE or several grouping \
+                             sets, not with a plain GROUP BY or a single grouping set"
                         );
                     }
                 };
