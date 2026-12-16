@@ -1050,12 +1050,18 @@ TEST_F(QepFlightSqlTpchTest, RejectsGroupingFunction)
  */
 TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
 {
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 7> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 9> cases{{
     // Codex F12 r2: a key that the optimizer folds to a constant, a BOOLEAN key (no NULL
     // literal), a HAVING predicate that DataFusion moves below the aggregate of ().
     {"SELECT n_regionkey, count(*) AS c FROM nation WHERE n_nationkey < 0 GROUP BY GROUPING SETS "
      "((n_regionkey), (CASE WHEN FALSE THEN n_nationkey ELSE 1 END))",
-     "GQE does not support grouping by constants only"},
+     "GQE supports only columns as grouping keys of grouping sets"},
+    // Codex F12 r3: a computed key (INT32 in DataFusion, INT64 in GQE) and a key twice in a set.
+    {"SELECT n_nationkey + n_regionkey AS s, count(*) AS c FROM nation GROUP BY "
+     "ROLLUP(n_nationkey + n_regionkey)",
+     "GQE supports only columns as grouping keys of grouping sets"},
+    {"SELECT n_regionkey, count(*) AS c FROM nation GROUP BY n_regionkey, ROLLUP(n_regionkey)",
+     "the same grouping key twice"},
     {"SELECT b, count(*) AS c FROM (SELECT n_nationkey > 10 AS b FROM nation) AS x GROUP BY "
      "ROLLUP(b)",
      "GQE has no NULL literal of type Boolean"},

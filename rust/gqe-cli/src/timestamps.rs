@@ -1966,7 +1966,14 @@ mod tests {
                     r#"SELECT "UserID", time_bucket(INTERVAL '1 hour', "ClientEventTime"), m FROM (SELECT "UserID", "ClientEventTime", MIN("EventTime") AS m FROM hits WHERE {range} GROUP BY {grouping}) AS s"#
                 );
                 let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
-                assert!(error.contains("stays in range"), "{sql}: {error}");
+                // F12 r4: ROLLUP and CUBE pad the timestamp key with a NULL, which GQE has no
+                // literal for (before lowering); a single set pads nothing.
+                let expected = if grouping.starts_with("GROUPING SETS") {
+                    "stays in range"
+                } else {
+                    "GQE has no NULL literal of type Timestamp"
+                };
+                assert!(error.contains(expected), "{sql}: {error}");
                 // Also a key bounded by the filters. F12 expands grouping sets: a single set is a
                 // plain aggregate, where the bound is proven; ROLLUP and CUBE contain the empty set
                 // (), which without measures is refused (F12 r2) before the proof, and which the
@@ -1985,7 +1992,7 @@ mod tests {
                         .replace(r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime") FROM"#, r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime"), c FROM"#)
                         .replace(r#"SELECT "UserID", "EventTime" FROM"#, r#"SELECT "UserID", "EventTime", count(*) AS c FROM"#);
                     let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
-                    assert!(error.contains("stays in range"), "{sql}: {error}");
+                    assert!(error.contains("GQE has no NULL literal of type Timestamp"), "{sql}: {error}");
                 }
             }
             // The same query with an ordinary GROUP BY: rejected (ClientEventTime is unbounded),

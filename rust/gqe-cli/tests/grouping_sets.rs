@@ -200,10 +200,24 @@ const CASES: &[(&str, &[&str])] = &[
         "SELECT k, sum(v) AS sv FROM t GROUP BY GROUPING SETS ((k))",
         &["1|30", "2|40", "NULL|30"],
     ),
-    // A computed grouping key.
+    // Codex F12 r3: a BOOLEAN key in every set is never padded (DuckDB 1.5.6 rows).
     (
-        "SELECT k + 1 AS k1, sum(v) AS sv FROM t GROUP BY ROLLUP(k + 1)",
-        &["2|30", "3|40", "NULL|100", "NULL|30"],
+        "SELECT b, k, count(*) AS c FROM (SELECT v > 15 AS b, k FROM t) AS x \
+         GROUP BY b, ROLLUP(k)",
+        &[
+            "false|1|1",
+            "false|NULL|1",
+            "true|1|1",
+            "true|2|1",
+            "true|NULL|1",
+            "true|NULL|3",
+        ],
+    ),
+    // A string key computed in a subquery (Prod-DS query_6/98 'store' || store_id): a string
+    // has one GQE type.
+    (
+        "SELECT id, sum(v) AS sv FROM (SELECT 'x' || s AS id, v FROM t) AS x GROUP BY ROLLUP(id)",
+        &["NULL|100", "NULL|20", "xa|50", "xb|30"],
     ),
 ];
 
@@ -289,8 +303,8 @@ async fn plain_grouping_and_64_mixed_sets_are_planned() {
             .unwrap();
         assert_eq!(rows(&batches), expected, "{sql}");
     }
-    let sql =
-        "SELECT s, k, count(*) AS c FROM t GROUP BY s, CUBE(k, v, k + 1, k + 2, k + 3, k + 4)";
+    let sql = "SELECT x.s, count(*) AS c FROM t AS x, t AS y, t AS z \
+               GROUP BY x.s, CUBE(x.k, x.v, y.k, y.s, y.v), ROLLUP(z.k)";
     let ctx = context();
     let plan =
         gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -301,8 +315,8 @@ async fn plain_grouping_and_64_mixed_sets_are_planned() {
         .collect()
         .await
         .unwrap();
-    // DuckDB 1.5.6: 255 rows.
-    assert_eq!(rows(&batches).len(), 255, "{sql}");
+    // DuckDB 1.5.6: 1620 rows (1 x 32 x 2 = 64 sets of bare columns).
+    assert_eq!(rows(&batches).len(), 1620, "{sql}");
 }
 
 /// Codex F12 r1 #5: a user column named `__grouping_id` is not GROUPING().
@@ -333,8 +347,8 @@ async fn unsupported_grouping_sets_are_refused() {
     // CUBE over 7 keys: 128 grouping sets.
     let cube7 = "SELECT count(*) AS c FROM t GROUP BY CUBE(k, s, v, k + 1, k + 2, k + 3, k + 4)";
     // 2 x 64 branches: a ROLLUP over an input that filters by a CUBE of 6 keys.
-    let nested = "SELECT s, count(*) AS c FROM t WHERE v IN (SELECT count(*) FROM t \
-                  GROUP BY CUBE(k, s, v, k + 1, k + 2, k + 3)) GROUP BY ROLLUP(s)";
+    let nested = "SELECT s, count(*) AS c FROM t WHERE v IN (SELECT count(*) FROM t AS x, t AS y \
+                  GROUP BY CUBE(x.k, x.s, x.v, y.k, y.s, y.v)) GROUP BY ROLLUP(s)";
     let cases: &[(&str, &str)] = &[
         // #1: DuckDB returns no row over empty input; a constant-only set would return one.
         (
@@ -378,20 +392,27 @@ async fn unsupported_grouping_sets_are_refused() {
         // #4: at most 64 aggregates per query after the expansion.
         (cube7, "at most 64 grouping sets"),
         (nested, "at most 64 grouping sets"),
-        // Codex F12 r2 #1: keys that the optimizer folds to constants (CASE WHEN FALSE ...).
+        // Codex F12 r2 #1: keys that the optimizer folds to constants (CASE WHEN FALSE ...); F12
+        // r4 refuses them as computed keys. A constant subquery column stays a column (no
+        // dropped key); its padding is refused as computed below the aggregate (F12 r4).
+        (
+            "SELECT k, c1, count(*) AS c FROM (SELECT k, 1 AS c1 FROM t WHERE v < 0) AS x \
+             GROUP BY GROUPING SETS ((k), (c1))",
+            "computed below the aggregate",
+        ),
         (
             "SELECT k, count(*) AS c FROM t WHERE v < 0 \
              GROUP BY GROUPING SETS ((k), (CASE WHEN FALSE THEN v ELSE 1 END))",
-            "GQE does not support grouping by constants only",
+            "GQE supports only columns as grouping keys of grouping sets",
         ),
         (
             "SELECT k, count(*) AS c FROM t WHERE v < 0 \
              GROUP BY ROLLUP(CASE WHEN FALSE THEN v ELSE 1 END, k)",
-            "GQE does not support grouping by constants only",
+            "GQE supports only columns as grouping keys of grouping sets",
         ),
         (
             "SELECT k, count(*) AS c FROM t GROUP BY CUBE(k, CASE WHEN FALSE THEN v ELSE 1 END)",
-            "GQE does not support grouping by constants only",
+            "GQE supports only columns as grouping keys of grouping sets",
         ),
         // Codex F12 r2 #3: a CUBE mixed with other grouping expressions is bounded on the SQL
         // text, before DataFusion enumerates its sets (here 128).
@@ -404,6 +425,46 @@ async fn unsupported_grouping_sets_are_refused() {
             "SELECT s, count(*) AS c FROM t GROUP BY ROLLUP(s, k), CUBE(v, k + 1, k + 2, k + 3, \
              k + 4)",
             "at most 64 grouping sets",
+        ),
+        // Codex F12 r3 / F12 r4 whitelist: a grouping key of grouping sets is a bare column.
+        (
+            "SELECT k + v AS kv, count(*) AS c FROM t GROUP BY ROLLUP(k + v)",
+            "GQE supports only columns as grouping keys of grouping sets",
+        ),
+        (
+            "SELECT k + 1 AS k1, sum(v) AS sv FROM t GROUP BY ROLLUP(k + 1)",
+            "GQE supports only columns as grouping keys of grouping sets",
+        ),
+        (
+            "SELECT CAST(k AS BIGINT) AS kb, count(*) AS c FROM t GROUP BY ROLLUP(CAST(k AS BIGINT))",
+            "GQE supports only columns as grouping keys of grouping sets",
+        ),
+        // Codex F12 r3 B: an ordinal inside explicit sets stays a literal in DataFusion.
+        (
+            "SELECT s, k, count(*) AS c FROM t GROUP BY GROUPING SETS ((s), (k, 1))",
+            "GQE supports only columns as grouping keys of grouping sets",
+        ),
+        // A column computed below the aggregate may have another type in GQE than in DataFusion
+        // (k + v: INT64 in GQE, Int32 here), so its NULL padding could differ from the branch.
+        (
+            "SELECT kv, count(*) AS c FROM (SELECT k + v AS kv FROM t) AS x GROUP BY ROLLUP(kv)",
+            "computed below the aggregate",
+        ),
+        // Codex F12 r3: the same key twice in a set (the BOOLEAN b is padded in the second).
+        (
+            "SELECT b, k, count(*) AS c FROM (SELECT v > 15 AS b, k FROM t) AS x \
+             GROUP BY GROUPING SETS ((b, k), (k, k))",
+            "the same grouping key twice",
+        ),
+        (
+            "SELECT k, count(*) AS c FROM t GROUP BY k, ROLLUP(k)",
+            "the same grouping key twice",
+        ),
+        // Codex F12 r3: a timestamp padding that is not lowered.
+        (
+            "SELECT ts, count(*) AS c FROM (SELECT to_timestamp(v) AS ts FROM t) AS x \
+             GROUP BY ROLLUP(ts)",
+            "GQE has no NULL literal of type Timestamp",
         ),
         // Codex F12 r2 B: GQE has no NULL literal of BOOLEAN or SMALLINT for an excluded key.
         (
