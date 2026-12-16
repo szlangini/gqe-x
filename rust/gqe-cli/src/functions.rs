@@ -211,10 +211,11 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         let mut builder = SessionStateBuilder::new_from_existing(state.clone());
         if let Some(analyzer) = builder.analyzer() {
             analyzer.rules.insert(0, Arc::new(RejectUnsupportedModifiers::written()));
+            // GROUPING() is refused before DataFusion's analyzer resolves it.
+            analyzer.rules.insert(0, Arc::new(RejectGroupingFunction));
         }
         *state = builder.build();
     }
-    ctx.add_analyzer_rule(Arc::new(RejectGroupingFunction));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));

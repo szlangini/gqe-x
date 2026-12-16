@@ -1968,8 +1968,9 @@ mod tests {
                 let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
                 assert!(error.contains("stays in range"), "{sql}: {error}");
                 // Also a key bounded by the filters. F12 expands grouping sets: a single set is a
-                // plain aggregate, where the bound is proven; several sets are a UNION ALL, which
-                // the proof does not follow (conservative).
+                // plain aggregate, where the bound is proven; ROLLUP and CUBE contain the empty set
+                // (), which without measures is refused (F12 r2) before the proof, and which the
+                // proof would not follow through the UNION ALL either (conservative).
                 let sql = format!(
                     r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime") FROM (SELECT "UserID", "EventTime" FROM hits WHERE {range} GROUP BY {})"#,
                     grouping.replace("ClientEventTime", "EventTime")
@@ -1977,6 +1978,12 @@ mod tests {
                 if grouping.starts_with("GROUPING SETS") {
                     plan(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
                 } else {
+                    let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
+                    assert!(error.contains("the empty grouping set ()"), "{sql}: {error}");
+                    // With a measure that the query reads: the proof does not follow the UNION ALL.
+                    let sql = sql
+                        .replace(r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime") FROM"#, r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime"), c FROM"#)
+                        .replace(r#"SELECT "UserID", "EventTime" FROM"#, r#"SELECT "UserID", "EventTime", count(*) AS c FROM"#);
                     let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
                     assert!(error.contains("stays in range"), "{sql}: {error}");
                 }

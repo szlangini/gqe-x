@@ -32,18 +32,30 @@
 //! - A duplicate grouping set is a duplicate branch, so its rows appear twice (SQL, DuckDB).
 //! - The empty grouping set `()` is an aggregate without keys, which returns one row over empty
 //!   input (COUNT 0, other measures NULL); Flight ExecutesKeylessAggregatesOverEmptyInput shows that
-//!   GQE does. An empty set without measures is given `count(*)`, which the projection drops, so
-//!   that it is not an aggregate without keys and measures.
+//!   GQE does.
 //!
-//! `GROUPING()` needs the grouping set id of each row, which DataFusion's analyzer computes from the
-//! column `__grouping_id`. The analyzer rule [`RejectGroupingFunction`] refuses every analyzed plan
-//! that refers to that column ("GQE does not support GROUPING()"), so no id reaches GQE; the
-//! expansion's literal id is pruned with the unused column.
+//! Refused before the expansion, each with its reason (Codex F12 r1):
+//! - a constant-only grouping set (`GROUPING SETS ((k), ('x'))`), by the written-plan check
+//!   `check_constant_grouping` (validate.rs), which checks every non-empty set;
+//! - an input that the branches could read differently (a LIMIT, a volatile expression) or
+//!   volatile keys or measures, as for the DISTINCT rewrite ([`crate::distinct::unrepeatable`]):
+//!   each branch reads the input again. A floating-point aggregate below is not refused (unlike
+//!   for the DISTINCT rewrite, which joins its branches on such values): the branches are not
+//!   joined, and each output row comes from one read of the input, as without the expansion;
+//! - the empty set `()` without measures: DataFusion makes an aggregate without keys and measures
+//!   a one-row `EmptyRelation`, a Substrait virtual table that GQE does not read;
+//! - more than [`MAX_BRANCHES`] aggregates in the expanded plan, counted over the whole plan with
+//!   nested expansions multiplied, before any set is enumerated.
+//!
+//! `GROUPING()` needs the grouping set id of each row, which GQE does not compute. The analyzer
+//! rule [`RejectGroupingFunction`] runs first, before DataFusion resolves `GROUPING()` into
+//! expressions over its internal `__grouping_id` column, and refuses every call of the aggregate
+//! function `grouping` ("GQE does not support GROUPING()"). A user column named `__grouping_id` is
+//! an ordinary column. The expansion's literal id is pruned with the unused column.
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, Result, ScalarValue, plan_err};
-use datafusion::functions_aggregate::count::count_all;
 use datafusion::logical_expr::expr::GroupingSet;
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection, Union};
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -61,17 +73,67 @@ impl ExpandGroupingSets {
     }
 }
 
-/// The grouping sets of `set`, each as the expressions it groups by, in DataFusion's order.
+/// The most aggregates that the expansion of one plan may produce (Codex F12 r1 #4). Prod-DS
+/// query_55, query_6 and query_78 need at most 5.
+pub const MAX_BRANCHES: usize = 64;
+
+/// The number of grouping sets of `set`, or `None` if it does not fit in `usize`.
+fn set_count(set: &GroupingSet) -> Option<usize> {
+    match set {
+        GroupingSet::Rollup(keys) => keys.len().checked_add(1),
+        GroupingSet::Cube(keys) => {
+            u32::try_from(keys.len()).ok().and_then(|n| 1usize.checked_shl(n))
+        }
+        GroupingSet::GroupingSets(sets) => Some(sets.len()),
+    }
+}
+
+/// The grouping set of an aggregate over grouping sets.
+fn grouping_set(plan: &LogicalPlan) -> Option<&GroupingSet> {
+    match plan {
+        LogicalPlan::Aggregate(aggregate) => match aggregate.group_expr.as_slice() {
+            [Expr::GroupingSet(set)] => Some(set),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The number of aggregates that expanding every grouping set in `plan` produces, where each copy
+/// of an expanded input counts (`copies`: the product of the set counts of the enclosing
+/// aggregates over grouping sets), or `None` if it overflows.
+fn branches(plan: &LogicalPlan, copies: usize) -> Option<usize> {
+    let (copies, own) = match grouping_set(plan) {
+        Some(set) => {
+            let copies = copies.checked_mul(set_count(set)?)?;
+            (copies, copies)
+        }
+        None => (copies, 0),
+    };
+    let mut total = Some(own);
+    for input in plan.inputs() {
+        total = total.and_then(|t| t.checked_add(branches(input, copies)?));
+    }
+    plan.apply_subqueries(|subquery| {
+        total = total.and_then(|t| t.checked_add(branches(subquery, copies)?));
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    total
+}
+
+/// The grouping sets of `set`, each as the expressions it groups by, in DataFusion's order. The
+/// caller has bounded the count ([`MAX_BRANCHES`]).
 fn grouping_sets(set: &GroupingSet) -> Vec<Vec<&Expr>> {
     match set {
         GroupingSet::Rollup(keys) => {
             (0..=keys.len()).rev().map(|n| keys[..n].iter().collect()).collect()
         }
-        GroupingSet::Cube(keys) => (0..1usize << keys.len())
+        GroupingSet::Cube(keys) => (0..set_count(set).unwrap_or(0))
             .map(|mask| {
                 keys.iter()
                     .enumerate()
-                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .filter(|(i, _)| (mask >> i) & 1 == 1)
                     .map(|(_, key)| key)
                     .collect()
             })
@@ -117,19 +179,37 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         return plan_err!("GQE expects the keys, __grouping_id and the measures of a grouping set");
     }
     let id_type = schema.field(id_index).data_type();
+    let sets = grouping_sets(set);
+    if aggregate.aggr_expr.is_empty() && sets.iter().any(|keys| keys.is_empty()) {
+        return plan_err!(
+            "GQE does not support the empty grouping set () without aggregates: DataFusion plans \
+             it as a one-row virtual table, which GQE does not read"
+        );
+    }
+    if sets.len() > 1 {
+        use crate::distinct::Unrepeatable;
+        let what = match crate::distinct::unrepeatable(aggregate, false)? {
+            None => None,
+            Some(Unrepeatable::Key) => Some("volatile grouping keys"),
+            Some(Unrepeatable::Argument) => Some("volatile aggregate arguments"),
+            Some(Unrepeatable::Input(what)) => Some(what),
+        };
+        if let Some(what) = what {
+            return plan_err!(
+                "GQE does not support grouping sets with {what}: the expansion reads the input \
+                 once per grouping set, and the sets could see different rows"
+            );
+        }
+    }
     let mut branches = Vec::new();
-    for keys in grouping_sets(set) {
+    for keys in sets {
         // The keys of this set, each once, in the order of the distinct keys.
         let included: Vec<&Expr> =
             distinct.iter().copied().filter(|key| keys.contains(key)).collect();
-        let mut measures = aggregate.aggr_expr.clone();
-        if included.is_empty() && measures.is_empty() {
-            measures.push(count_all());
-        }
         let branch = Aggregate::try_new(
             Arc::clone(&aggregate.input),
             included.iter().map(|key| (*key).clone()).collect(),
-            measures,
+            aggregate.aggr_expr.clone(),
         )?;
         let branch_schema = Arc::clone(&branch.schema);
         let mut excluded = 0u64;
@@ -184,9 +264,8 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     )?)))
 }
 
-/// The analyzer rule that refuses `GROUPING()` (module documentation). It runs after DataFusion's
-/// analyzer has resolved `GROUPING()` into expressions over the column `__grouping_id`, and before
-/// the optimizer, where [`ExpandGroupingSets`] itself projects that column.
+/// The analyzer rule that refuses `GROUPING()` (module documentation). Registered first, before
+/// DataFusion's analyzer resolves `GROUPING()` into expressions over `__grouping_id`.
 #[derive(Debug, Default)]
 pub struct RejectGroupingFunction;
 
@@ -195,7 +274,7 @@ impl AnalyzerRule for RejectGroupingFunction {
         plan.apply_with_subqueries(|node| {
             node.apply_expressions(|expr| {
                 expr.apply(|e| match e {
-                    Expr::Column(column) if column.name == Aggregate::INTERNAL_GROUPING_ID => {
+                    Expr::AggregateFunction(function) if function.func.name() == "grouping" => {
                         plan_err!(
                             "GQE does not support GROUPING(): it needs the grouping set id of \
                              each row, which GQE does not compute"
@@ -218,8 +297,9 @@ impl OptimizerRule for ExpandGroupingSets {
         "gqe_expand_grouping_sets"
     }
 
+    /// The rule visits the whole plan itself, to bound the expansion before it starts.
     fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
+        None
     }
 
     fn supports_rewrite(&self) -> bool {
@@ -231,12 +311,24 @@ impl OptimizerRule for ExpandGroupingSets {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let LogicalPlan::Aggregate(aggregate) = &plan else {
-            return Ok(Transformed::no(plan));
-        };
-        match expand(aggregate)? {
-            Some(expanded) => Ok(Transformed::yes(expanded)),
-            None => Ok(Transformed::no(plan)),
+        match branches(&plan, 1) {
+            Some(0) => return Ok(Transformed::no(plan)),
+            Some(n) if n <= MAX_BRANCHES => {}
+            _ => {
+                return plan_err!(
+                    "GQE expands at most {MAX_BRANCHES} grouping sets per query (nested expansions \
+                     multiplied); this query has more"
+                );
+            }
         }
+        plan.transform_up_with_subqueries(|node| {
+            let LogicalPlan::Aggregate(aggregate) = &node else {
+                return Ok(Transformed::no(node));
+            };
+            match expand(aggregate)? {
+                Some(expanded) => Ok(Transformed::yes(expanded)),
+                None => Ok(Transformed::no(node)),
+            }
+        })
     }
 }

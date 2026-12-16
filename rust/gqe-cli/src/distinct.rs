@@ -448,18 +448,36 @@ pub(crate) fn is_exact_in_float64(from: &DataType) -> bool {
     }
 }
 
-/// Rejects an aggregate whose input the branches could read differently.
-fn check_repeatable(aggregate: &Aggregate) -> Result<()> {
+/// Why an aggregate rewritten into branches that each read its input could see different rows.
+pub(crate) enum Unrepeatable {
+    /// A volatile grouping key.
+    Key,
+    /// A volatile aggregate argument.
+    Argument,
+    /// The input has this (a LIMIT, a volatile expression, a floating-point aggregate).
+    Input(&'static str),
+}
+
+/// What makes `aggregate` unrepeatable for a rewrite that reads its input once per branch: the
+/// DISTINCT rewrite here and the grouping-set expansion ([`crate::grouping_sets`]).
+///
+/// `floating` also counts a floating-point aggregate below (accumulation order): the DISTINCT
+/// rewrite joins its branches on the keys, so values that differ in the last bit lose rows. The
+/// grouping-set branches are not joined; each output row comes from one read of the input.
+pub(crate) fn unrepeatable(
+    aggregate: &Aggregate,
+    floating: bool,
+) -> Result<Option<Unrepeatable>> {
     if aggregate.group_expr.iter().any(Expr::is_volatile) {
-        return plan_err!("GQE does not support DISTINCT aggregates over volatile grouping keys");
+        return Ok(Some(Unrepeatable::Key));
     }
     if aggregate.aggr_expr.iter().any(Expr::is_volatile) {
-        return plan_err!("GQE does not support DISTINCT aggregates with volatile arguments");
+        return Ok(Some(Unrepeatable::Argument));
     }
     let mut problem: Option<&'static str> = None;
     aggregate.input.apply_with_subqueries(|node| {
         let found = match node {
-            _ if has_floating_aggregate(node) => Some("a floating-point aggregate"),
+            _ if floating && has_floating_aggregate(node) => Some("a floating-point aggregate"),
             LogicalPlan::Limit(_) => Some("a LIMIT"),
             LogicalPlan::Sort(sort) if sort.fetch.is_some() => Some("a LIMIT"),
             LogicalPlan::TableScan(scan) if scan.fetch.is_some() => Some("a LIMIT"),
@@ -474,8 +492,19 @@ fn check_repeatable(aggregate: &Aggregate) -> Result<()> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    match problem {
-        Some(what) => plan_err!(
+    Ok(problem.map(Unrepeatable::Input))
+}
+
+/// Rejects an aggregate whose input the branches could read differently.
+fn check_repeatable(aggregate: &Aggregate) -> Result<()> {
+    match unrepeatable(aggregate, true)? {
+        Some(Unrepeatable::Key) => {
+            plan_err!("GQE does not support DISTINCT aggregates over volatile grouping keys")
+        }
+        Some(Unrepeatable::Argument) => {
+            plan_err!("GQE does not support DISTINCT aggregates with volatile arguments")
+        }
+        Some(Unrepeatable::Input(what)) => plan_err!(
             "GQE does not support DISTINCT aggregates over an input with {what}: the rewrite reads \
              the input once per DISTINCT argument and could see different rows"
         ),

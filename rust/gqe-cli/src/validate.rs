@@ -50,7 +50,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, Result, plan_err};
 use datafusion::logical_expr::ExprSchemable;
-use datafusion::logical_expr::expr::{NullTreatment, WindowFunction};
+use datafusion::logical_expr::expr::{GroupingSet, NullTreatment, WindowFunction};
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -769,19 +769,36 @@ fn is_string_type(t: &DataType) -> bool {
 /// Rejects an aggregate whose grouping keys are all constants (`GROUP BY 1 + 1`). DataFusion
 /// drops such keys, so an empty input returns one row (`count` 0) where SQL returns none. A
 /// numeric `GROUP BY` ordinal is a column by this point.
+///
+/// With grouping sets, every non-empty set is checked (F12, Codex F12 r1 #1): the expansion
+/// ([`crate::grouping_sets`]) makes each set an aggregate of its own, so `GROUPING SETS ((k),
+/// ('x'))` would return a row for `('x')` over empty input. The sets are not enumerated: a
+/// ROLLUP has a constant-only set if its first key is constant, a CUBE if any key is.
 fn check_constant_grouping(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::Aggregate(a) = node {
             let mut budget = MAX_AVG_TRACE;
-            let keys: Vec<&Expr> = a
-                .group_expr
-                .iter()
-                .flat_map(|g| match g {
-                    Expr::GroupingSet(set) => set.distinct_expr(),
-                    key => vec![key],
-                })
-                .collect();
-            if !keys.is_empty() && keys.iter().all(|key| is_constant(key, None, &mut budget)) {
+            let mut constant = |key: &Expr| is_constant(key, None, &mut budget);
+            let constant_set = match a.group_expr.as_slice() {
+                [Expr::GroupingSet(GroupingSet::Rollup(keys))] => {
+                    keys.first().is_some_and(&mut constant)
+                }
+                [Expr::GroupingSet(GroupingSet::Cube(keys))] => keys.iter().any(&mut constant),
+                [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] => sets
+                    .iter()
+                    .any(|set| !set.is_empty() && set.iter().all(&mut constant)),
+                keys => {
+                    let keys: Vec<&Expr> = keys
+                        .iter()
+                        .flat_map(|g| match g {
+                            Expr::GroupingSet(set) => set.distinct_expr(),
+                            key => vec![key],
+                        })
+                        .collect();
+                    !keys.is_empty() && keys.into_iter().all(&mut constant)
+                }
+            };
+            if constant_set {
                 return plan_err!(
                     "GQE does not support grouping by constants only: DataFusion drops the keys, \
                      so an empty input returns one row where SQL returns none"
