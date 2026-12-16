@@ -272,6 +272,8 @@ class FlightSqlQueryIdTest : public ::testing::Test {
     ASSERT_TRUE(_backend->is_set()) << _backend->error_output();
     // gqe-cli prints the reply's query id (rust/gqe-cli/src/client.rs, report_query_id).
     setenv("GQE_CLI_PRINT_QUERY_ID", "1", /*overwrite=*/1);
+    // gqe-cli prints how many record batches (Flight messages) the reply had (F15).
+    setenv("GQE_CLI_PRINT_RESULT_BATCHES", "1", /*overwrite=*/1);
   }
 
   void TearDown() override { _backend.reset(); }
@@ -279,9 +281,12 @@ class FlightSqlQueryIdTest : public ::testing::Test {
   /**
    * @brief Run @p sql alone and check that the evidence after it is exactly one pair with the
    * reply's id; return the id. @p expected is the result table of a successful query (header
-   * first); empty for a query that must fail.
+   * first); empty for a query that must fail. A successful reply arrives in at least
+   * @p min_batches record batches (Flight messages; F15).
    */
-  std::string checked_query_id(std::string_view sql, table const& expected = {})
+  std::string checked_query_id(std::string_view sql,
+                               table const& expected = {},
+                               long min_batches      = 0)
   {
     auto const offset        = drained_log_size();
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
@@ -292,6 +297,9 @@ class FlightSqlQueryIdTest : public ::testing::Test {
       EXPECT_NE(output.find(std::format("Results ({} rows):", expected.size() - 1)), std::string::npos)
         << output;
       EXPECT_EQ(result_table(output), expected) << output;
+      auto const batches = line_after(output, "gqe_result_batches: ");
+      EXPECT_TRUE(batches.has_value()) << output;
+      if (batches) { EXPECT_GE(std::stol(*batches), min_batches) << output; }
       EXPECT_EQ(exit_code, 0) << sql << " failed. Output:\n" << output;
       auto const metadata = line_after(output, "gqe_query_id_metadata: ");
       EXPECT_TRUE(metadata.has_value()) << "No app_metadata. Output:\n" << output;
@@ -331,6 +339,40 @@ TEST_F(FlightSqlQueryIdTest, ReplyCarriesTheUuidOfTheQueryMarks)
   ASSERT_FALSE(first.empty());
   ASSERT_FALSE(second.empty());
   EXPECT_NE(first, second);
+}
+
+/**
+ * F15: a reply in several Flight messages (the test harness sets the node manager's slice hook to
+ * 1024 bytes) carries the same `app_metadata` id as the query's evidence marks, and its rows arrive
+ * complete and in order (DuckDB 1.5.6 over the fixture's customer table).
+ */
+TEST_F(FlightSqlQueryIdTest, MultiMessageReplyCarriesTheUuidOfTheQueryMarks)
+{
+  auto const id = checked_query_id(
+    "SELECT c_name, c_nationkey FROM customer WHERE c_custkey <= 60 ORDER BY c_custkey",
+    table{{"c_name", "c_nationkey"},    {"Customer#000000001", "15"}, {"Customer#000000002", "13"},
+          {"Customer#000000003", "1"},  {"Customer#000000004", "4"},  {"Customer#000000005", "3"},
+          {"Customer#000000006", "20"}, {"Customer#000000007", "18"}, {"Customer#000000008", "17"},
+          {"Customer#000000009", "8"},  {"Customer#000000010", "5"},  {"Customer#000000011", "23"},
+          {"Customer#000000012", "13"}, {"Customer#000000013", "3"},  {"Customer#000000014", "1"},
+          {"Customer#000000015", "23"}, {"Customer#000000016", "10"}, {"Customer#000000017", "2"},
+          {"Customer#000000018", "6"},  {"Customer#000000019", "18"}, {"Customer#000000020", "22"},
+          {"Customer#000000021", "8"},  {"Customer#000000022", "3"},  {"Customer#000000023", "3"},
+          {"Customer#000000024", "13"}, {"Customer#000000025", "12"}, {"Customer#000000026", "22"},
+          {"Customer#000000027", "3"},  {"Customer#000000028", "8"},  {"Customer#000000029", "0"},
+          {"Customer#000000030", "1"},  {"Customer#000000031", "23"}, {"Customer#000000032", "15"},
+          {"Customer#000000033", "17"}, {"Customer#000000034", "15"}, {"Customer#000000035", "17"},
+          {"Customer#000000036", "21"}, {"Customer#000000037", "8"},  {"Customer#000000038", "12"},
+          {"Customer#000000039", "2"},  {"Customer#000000040", "3"},  {"Customer#000000041", "10"},
+          {"Customer#000000042", "5"},  {"Customer#000000043", "19"}, {"Customer#000000044", "16"},
+          {"Customer#000000045", "9"},  {"Customer#000000046", "6"},  {"Customer#000000047", "2"},
+          {"Customer#000000048", "0"},  {"Customer#000000049", "10"}, {"Customer#000000050", "6"},
+          {"Customer#000000051", "12"}, {"Customer#000000052", "11"}, {"Customer#000000053", "15"},
+          {"Customer#000000054", "4"},  {"Customer#000000055", "10"}, {"Customer#000000056", "10"},
+          {"Customer#000000057", "21"}, {"Customer#000000058", "13"}, {"Customer#000000059", "1"},
+          {"Customer#000000060", "12"}},
+    2);
+  EXPECT_FALSE(id.empty());
 }
 
 TEST_F(FlightSqlQueryIdTest, ErrorTrailerCarriesTheUuidOfTheQueryMarks)

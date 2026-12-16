@@ -112,6 +112,9 @@ bool ServerInstance::start(ServerConfiguration const& config,
   if (server_pid_ == 0) {
     setenv("GQE_MAX_QUERY_MEMORY", "1073741824", /*overwrite=*/0);
     setenv("GQE_MAX_TASK_MANAGER_MEMORY", "1073741824", /*overwrite=*/0);
+    // F15: the node manager's internal test hook for the size of a result message (DoGet
+    // slices), so that small fixture results arrive in several Flight messages.
+    setenv("GQE_TEST_RESULT_SLICE_BYTES", "1024", /*overwrite=*/0);
     auto port_str     = std::to_string(port_);
     auto num_gpus_str = std::to_string(config.num_gpus);
     execl(node_manager_bin,

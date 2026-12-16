@@ -23,10 +23,14 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -786,6 +790,209 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
   std::ranges::sort(rows);
   std::ranges::sort(expected_rows);
   EXPECT_EQ(rows, expected_rows) << output;
+}
+
+namespace {
+
+/** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */
+class scoped_client_env {
+ public:
+  explicit scoped_client_env(char const* name) : _name(name) { setenv(_name, "1", 1); }
+  ~scoped_client_env() { unsetenv(_name); }
+  scoped_client_env(scoped_client_env const&)            = delete;
+  scoped_client_env& operator=(scoped_client_env const&) = delete;
+
+ private:
+  char const* _name;
+};
+
+/** @brief The record batch count that gqe-cli printed (`gqe_result_batches: <n>`), or -1. */
+[[nodiscard]] long result_batches(std::string const& output)
+{
+  constexpr std::string_view prefix = "gqe_result_batches: ";
+  auto const at                     = output.find(prefix);
+  if (at == std::string::npos) { return -1; }
+  long count       = -1;
+  auto const first = output.data() + at + prefix.size();
+  std::from_chars(first, output.data() + output.size(), count);
+  return count;
+}
+
+/** @brief The trimmed cells of gqe-cli's printed result rows (without the header row). */
+[[nodiscard]] std::vector<std::vector<std::string>> printed_rows(std::string const& output)
+{
+  std::vector<std::vector<std::string>> rows;
+  std::istringstream lines(output);
+  std::string line;
+  bool header = true;
+  while (std::getline(lines, line)) {
+    if (!line.starts_with('|')) { continue; }
+    if (header) {
+      header = false;
+      continue;
+    }
+    std::vector<std::string> cells;
+    std::istringstream parts(line.substr(1));
+    std::string cell;
+    while (std::getline(parts, cell, '|')) {
+      auto const first = cell.find_first_not_of(' ');
+      auto const last  = cell.find_last_not_of(' ');
+      cells.push_back(first == std::string::npos ? "" : cell.substr(first, last - first + 1));
+    }
+    rows.push_back(std::move(cells));
+  }
+  return rows;
+}
+
+}  // namespace
+
+/**
+ * F15: the node manager serves a result as zero-copy slices of the merged batch, one Flight
+ * message each, instead of one message (KNOWN-GQE-LIMITS B-17: J50/J100 exceeded the client's 512
+ * MiB). The test harness sets the internal hook GQE_TEST_RESULT_SLICE_BYTES=1024, so fixture
+ * results of a few KiB arrive in several messages; gqe-cli reports the count with
+ * GQE_CLI_PRINT_RESULT_BATCHES. Rows and order are exactly DuckDB 1.5.6's.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesResultsInSeveralMessages)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  scoped_client_env const print_batches("GQE_CLI_PRINT_RESULT_BATCHES");
+  struct sliced_case {
+    std::string_view sql;
+    std::string_view expected;
+    long min_batches;
+    long max_batches;
+  };
+  std::array<sliced_case, 3> const cases{{
+    // customer_multi: about 2.5 KiB, several messages
+    {"SELECT c_custkey, c_name, c_nationkey FROM customer WHERE c_custkey <= 60 ORDER BY "
+     "c_custkey",
+     "Results (60 rows):\n"
+     "+-----------+--------------------+-------------+\n"
+     "| c_custkey | c_name             | c_nationkey |\n"
+     "+-----------+--------------------+-------------+\n"
+     "| 1         | Customer#000000001 | 15          |\n"
+     "| 2         | Customer#000000002 | 13          |\n"
+     "| 3         | Customer#000000003 | 1           |\n"
+     "| 4         | Customer#000000004 | 4           |\n"
+     "| 5         | Customer#000000005 | 3           |\n"
+     "| 6         | Customer#000000006 | 20          |\n"
+     "| 7         | Customer#000000007 | 18          |\n"
+     "| 8         | Customer#000000008 | 17          |\n"
+     "| 9         | Customer#000000009 | 8           |\n"
+     "| 10        | Customer#000000010 | 5           |\n"
+     "| 11        | Customer#000000011 | 23          |\n"
+     "| 12        | Customer#000000012 | 13          |\n"
+     "| 13        | Customer#000000013 | 3           |\n"
+     "| 14        | Customer#000000014 | 1           |\n"
+     "| 15        | Customer#000000015 | 23          |\n"
+     "| 16        | Customer#000000016 | 10          |\n"
+     "| 17        | Customer#000000017 | 2           |\n"
+     "| 18        | Customer#000000018 | 6           |\n"
+     "| 19        | Customer#000000019 | 18          |\n"
+     "| 20        | Customer#000000020 | 22          |\n"
+     "| 21        | Customer#000000021 | 8           |\n"
+     "| 22        | Customer#000000022 | 3           |\n"
+     "| 23        | Customer#000000023 | 3           |\n"
+     "| 24        | Customer#000000024 | 13          |\n"
+     "| 25        | Customer#000000025 | 12          |\n"
+     "| 26        | Customer#000000026 | 22          |\n"
+     "| 27        | Customer#000000027 | 3           |\n"
+     "| 28        | Customer#000000028 | 8           |\n"
+     "| 29        | Customer#000000029 | 0           |\n"
+     "| 30        | Customer#000000030 | 1           |\n"
+     "| 31        | Customer#000000031 | 23          |\n"
+     "| 32        | Customer#000000032 | 15          |\n"
+     "| 33        | Customer#000000033 | 17          |\n"
+     "| 34        | Customer#000000034 | 15          |\n"
+     "| 35        | Customer#000000035 | 17          |\n"
+     "| 36        | Customer#000000036 | 21          |\n"
+     "| 37        | Customer#000000037 | 8           |\n"
+     "| 38        | Customer#000000038 | 12          |\n"
+     "| 39        | Customer#000000039 | 2           |\n"
+     "| 40        | Customer#000000040 | 3           |\n"
+     "| 41        | Customer#000000041 | 10          |\n"
+     "| 42        | Customer#000000042 | 5           |\n"
+     "| 43        | Customer#000000043 | 19          |\n"
+     "| 44        | Customer#000000044 | 16          |\n"
+     "| 45        | Customer#000000045 | 9           |\n"
+     "| 46        | Customer#000000046 | 6           |\n"
+     "| 47        | Customer#000000047 | 2           |\n"
+     "| 48        | Customer#000000048 | 0           |\n"
+     "| 49        | Customer#000000049 | 10          |\n"
+     "| 50        | Customer#000000050 | 6           |\n"
+     "| 51        | Customer#000000051 | 12          |\n"
+     "| 52        | Customer#000000052 | 11          |\n"
+     "| 53        | Customer#000000053 | 15          |\n"
+     "| 54        | Customer#000000054 | 4           |\n"
+     "| 55        | Customer#000000055 | 10          |\n"
+     "| 56        | Customer#000000056 | 10          |\n"
+     "| 57        | Customer#000000057 | 21          |\n"
+     "| 58        | Customer#000000058 | 13          |\n"
+     "| 59        | Customer#000000059 | 1           |\n"
+     "| 60        | Customer#000000060 | 12          |\n"
+     "+-----------+--------------------+-------------+\n",
+     2,
+     1000},
+    // region_single: under 1 KiB, one message
+    {"SELECT r_regionkey, r_name FROM region ORDER BY r_regionkey",
+     "Results (5 rows):\n"
+     "+-------------+-------------+\n"
+     "| r_regionkey | r_name      |\n"
+     "+-------------+-------------+\n"
+     "| 0           | AFRICA      |\n"
+     "| 1           | AMERICA     |\n"
+     "| 2           | ASIA        |\n"
+     "| 3           | EUROPE      |\n"
+     "| 4           | MIDDLE EAST |\n"
+     "+-------------+-------------+\n",
+     1,
+     1},
+    // empty: no rows (at most one message, which carries the schema)
+    {"SELECT n_nationkey, n_name FROM nation WHERE n_nationkey < 0", "Results (0 rows):\n", 0, 1},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+    if (exit_code != 0) { continue; }
+    EXPECT_NE(output.find(query.expected), std::string::npos)
+      << "Expected:\n"
+      << query.expected << "for: " << query.sql << "\nOutput:\n"
+      << output;
+    auto const batches = result_batches(output);
+    EXPECT_GE(batches, query.min_batches) << query.sql << "\nOutput:\n" << output;
+    EXPECT_LE(batches, query.max_batches) << query.sql << "\nOutput:\n" << output;
+  }
+
+  // All 15,000 orders (about 1 MiB) in hundreds of messages: count, order, sums and the first and
+  // last rows as in DuckDB 1.5.6 (count 15000, sum(o_orderkey) 449872500, sum(o_custkey)
+  // 11331746; o_orderkey is unique).
+  auto const sql = "SELECT o_orderkey, o_custkey, o_comment FROM orders ORDER BY o_orderkey";
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+  ASSERT_EQ(exit_code, 0) << output.substr(0, 2000);
+  EXPECT_NE(output.find("Results (15000 rows):"), std::string::npos) << output.substr(0, 2000);
+  EXPECT_GE(result_batches(output), 100) << output.substr(0, 2000);
+  auto const rows = printed_rows(output);
+  ASSERT_EQ(rows.size(), 15000u);
+  std::int64_t key_sum = 0, customer_sum = 0, previous = 0;
+  bool ordered = true;
+  for (auto const& row : rows) {
+    ASSERT_EQ(row.size(), 3u);
+    auto const key = std::stoll(row[0]);
+    ordered        = ordered && key > previous;
+    previous       = key;
+    key_sum += key;
+    customer_sum += std::stoll(row[1]);
+  }
+  EXPECT_TRUE(ordered);
+  EXPECT_EQ(key_sum, 449872500);
+  EXPECT_EQ(customer_sum, 11331746);
+  EXPECT_EQ(rows.front(),
+            (std::vector<std::string>{"1", "370", "ly express platelets. deposits acc"}));
+  EXPECT_EQ(rows[rows.size() - 2],
+            (std::vector<std::string>{"59975", "706", "auternes doze ruthlessly quickly expres"}));
+  EXPECT_EQ(rows.back(),
+            (std::vector<std::string>{"60000", "1426", "s affix furiously along the carefully b"}));
 }
 
 /**

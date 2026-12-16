@@ -104,6 +104,7 @@ async fn present_result(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match result {
         ExecuteResult::Query(batches) => {
+            report_result_batches(batches.len());
             if let Some(path) = parquet_output {
                 write_batches_to_parquet(batches, path).await?;
                 let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -119,6 +120,16 @@ async fn present_result(
         }
     }
     Ok(())
+}
+
+/// With `GQE_CLI_PRINT_RESULT_BATCHES` set, prints to stderr how many record batches (Flight
+/// messages) the server returned for a query, `gqe_result_batches: <n>`, before the result. The
+/// C++ Flight tests check that a large result arrives in several messages (F15). Without the
+/// variable gqe-cli's output does not change.
+fn report_result_batches(count: usize) {
+    if std::env::var_os("GQE_CLI_PRINT_RESULT_BATCHES").is_some() {
+        eprintln!("gqe_result_batches: {count}");
+    }
 }
 
 /// Result of executing SQL against a Flight SQL server.
