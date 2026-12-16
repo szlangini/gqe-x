@@ -207,6 +207,21 @@ TEST_F(SubstraitAggregateTest, ScalarFunctionParametersOfEveryIntegerWidthArePar
   }
 }
 
+// `round(x)` (DataFusion's `round/1`) rounds to 0 places, as DuckDB does.
+TEST_F(SubstraitAggregateTest, RoundWithoutPlacesRoundsToZeroPlaces)
+{
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const queries = parser.from_json(project_plan("round", call(key_argument, nullable_i64)));
+  ASSERT_EQ(queries.size(), 1u);
+  auto const* project =
+    dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+  ASSERT_NE(project, nullptr);
+  auto const* round =
+    dynamic_cast<gqe::round_expression const*>(project->output_expressions_unsafe().front());
+  ASSERT_NE(round, nullptr);
+  EXPECT_EQ(round->decimal_places(), 0);
+}
+
 TEST_F(SubstraitAggregateTest, NullScalarFunctionParametersAreRejected)
 {
   // SQL returns NULL for `SUBSTRING(s, 1, NULL)` and `ROUND(x, NULL)`, which a parameter baked

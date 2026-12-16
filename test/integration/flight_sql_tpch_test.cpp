@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace gqe_test {
@@ -785,6 +786,142 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
   std::ranges::sort(rows);
   std::ranges::sort(expected_rows);
   EXPECT_EQ(rows, expected_rows) << output;
+}
+
+/**
+ * F13: round(DOUBLE, n) as DuckDB 1.5.6 computes it: std::round(x * 10^n) / 10^n (n < 0:
+ * std::round(x / 10^-n) * 10^-n), halves away from zero. Prod-DS query_84 failed with "Unable to
+ * evaluate scalar_function_expression round". gqe-cli accepts round only under the guard
+ * framework's Round policy (rust/gqe-cli/src/guard.rs, experiment/design/NUMERIC-DOMAIN-POLICY.md):
+ * DOUBLE values of the verified grammar over load-manifest columns, literal places. The fixture's
+ * DECIMAL columns are native DECIMALs, outside the grammar, so the values are quotients and DOUBLE
+ * casts of BIGINT columns and of their SUM, MIN and MAX. Zero, positive and negative places,
+ * halves, negative values, -0.0 and NULLs. The expected tables come from the DuckDB oracle over the
+ * same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRound)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // round_halves: halves (13/2 at 0 places, 1/2 at 1 place), round without places, -1 places,
+    // negative values and -0.0
+    {"SELECT c_custkey, round(CAST(c_nationkey AS DOUBLE) / CAST(c_custkey AS DOUBLE)) AS r0, "
+     "round(CAST(c_nationkey AS DOUBLE) / CAST(c_custkey AS DOUBLE), 1) AS r1, "
+     "round(CAST(c_nationkey AS DOUBLE) / CAST(c_custkey AS DOUBLE), 2) AS r2, "
+     "round(CAST(c_custkey - c_nationkey AS DOUBLE) / CAST(c_custkey AS DOUBLE), 0) AS r_neg, "
+     "round(CAST(c_custkey + c_nationkey AS DOUBLE), -1) AS r_m1, round(CAST(c_custkey - "
+     "c_nationkey - c_nationkey AS DOUBLE) / CAST(c_nationkey + c_nationkey + c_nationkey + "
+     "c_custkey AS DOUBLE)) AS r_mz FROM customer WHERE c_custkey <= 12 ORDER BY c_custkey",
+     "Results (12 rows):\n"
+     "+-----------+------+------+------+-------+------+------+\n"
+     "| c_custkey | r0   | r1   | r2   | r_neg | r_m1 | r_mz |\n"
+     "+-----------+------+------+------+-------+------+------+\n"
+     "| 1         | 15.0 | 15.0 | 15.0 | -14.0 | 20.0 | -1.0 |\n"
+     "| 2         | 7.0  | 6.5  | 6.5  | -6.0  | 20.0 | -1.0 |\n"
+     "| 3         | 0.0  | 0.3  | 0.33 | 1.0   | 0.0  | 0.0  |\n"
+     "| 4         | 1.0  | 1.0  | 1.0  | 0.0   | 10.0 | -0.0 |\n"
+     "| 5         | 1.0  | 0.6  | 0.6  | 0.0   | 10.0 | -0.0 |\n"
+     "| 6         | 3.0  | 3.3  | 3.33 | -2.0  | 30.0 | -1.0 |\n"
+     "| 7         | 3.0  | 2.6  | 2.57 | -2.0  | 30.0 | -0.0 |\n"
+     "| 8         | 2.0  | 2.1  | 2.13 | -1.0  | 30.0 | -0.0 |\n"
+     "| 9         | 1.0  | 0.9  | 0.89 | 0.0   | 20.0 | -0.0 |\n"
+     "| 10        | 1.0  | 0.5  | 0.5  | 1.0   | 20.0 | 0.0  |\n"
+     "| 11        | 2.0  | 2.1  | 2.09 | -1.0  | 30.0 | -0.0 |\n"
+     "| 12        | 1.0  | 1.1  | 1.08 | -0.0  | 30.0 | -0.0 |\n"
+     "+-----------+------+------+------+-------+------+------+\n"},
+    // round_nulls: NULLs from a one-branch CASE on a VARCHAR, -1 places
+    {"SELECT c_custkey, round(CASE WHEN c_mktsegment = 'BUILDING' THEN NULL ELSE "
+     "CAST(c_custkey AS DOUBLE) / CAST(c_nationkey + c_custkey AS DOUBLE) END, 2) AS r_null, "
+     "round(CAST(c_custkey + c_nationkey AS DOUBLE), -1) AS r_m1 FROM customer WHERE c_custkey "
+     "<= 20 ORDER BY c_custkey",
+     "Results (20 rows):\n"
+     "+-----------+--------+------+\n"
+     "| c_custkey | r_null | r_m1 |\n"
+     "+-----------+--------+------+\n"
+     "| 1         |        | 20.0 |\n"
+     "| 2         | 0.13   | 20.0 |\n"
+     "| 3         | 0.75   | 0.0  |\n"
+     "| 4         | 0.5    | 10.0 |\n"
+     "| 5         | 0.63   | 10.0 |\n"
+     "| 6         | 0.23   | 30.0 |\n"
+     "| 7         | 0.28   | 30.0 |\n"
+     "| 8         |        | 30.0 |\n"
+     "| 9         | 0.53   | 20.0 |\n"
+     "| 10        | 0.67   | 20.0 |\n"
+     "| 11        |        | 30.0 |\n"
+     "| 12        | 0.48   | 30.0 |\n"
+     "| 13        |        | 20.0 |\n"
+     "| 14        | 0.93   | 20.0 |\n"
+     "| 15        | 0.39   | 40.0 |\n"
+     "| 16        | 0.62   | 30.0 |\n"
+     "| 17        | 0.89   | 20.0 |\n"
+     "| 18        |        | 20.0 |\n"
+     "| 19        | 0.51   | 40.0 |\n"
+     "| 20        | 0.48   | 40.0 |\n"
+     "+-----------+--------+------+\n"},
+    // round_query84_shape: query_84's shape: SUM of a CASE over a UNION ALL, MAX and MIN, cast to
+    // DOUBLE after the aggregate
+    {"WITH u AS (SELECT c_nationkey AS k, c_mktsegment AS seg, c_custkey AS p FROM customer "
+     "UNION ALL SELECT s_nationkey AS k, s_name AS seg, s_suppkey AS p FROM supplier), w AS "
+     "(SELECT k, sum(CASE WHEN seg = 'BUILDING' THEN p ELSE NULL END) AS s1, sum(p) AS s2, "
+     "max(p) AS hi, min(p) AS lo FROM u GROUP BY k) SELECT k, round(CAST(s1 AS DOUBLE) / "
+     "CAST(s2 AS DOUBLE), 2) AS ratio, round(CAST(hi AS DOUBLE) / CAST(lo AS DOUBLE), 3) AS "
+     "spread FROM w ORDER BY k",
+     "Results (25 rows):\n"
+     "+----+-------+---------+\n"
+     "| k  | ratio | spread  |\n"
+     "+----+-------+---------+\n"
+     "| 0  | 0.36  | 61.458  |\n"
+     "| 1  | 0.33  | 497.333 |\n"
+     "| 2  | 0.19  | 85.353  |\n"
+     "| 3  | 0.15  | 299.8   |\n"
+     "| 4  | 0.17  | 372.75  |\n"
+     "| 5  | 0.28  | 750.0   |\n"
+     "| 6  | 0.14  | 82.056  |\n"
+     "| 7  | 0.28  | 44.939  |\n"
+     "| 8  | 0.14  | 162.778 |\n"
+     "| 9  | 0.2   | 64.739  |\n"
+     "| 10 | 0.24  | 166.111 |\n"
+     "| 11 | 0.22  | 298.8   |\n"
+     "| 12 | 0.15  | 59.24   |\n"
+     "| 13 | 0.27  | 728.0   |\n"
+     "| 14 | 0.27  | 249.5   |\n"
+     "| 15 | 0.27  | 1428.0  |\n"
+     "| 16 | 0.2   | 82.167  |\n"
+     "| 17 | 0.27  | 1487.0  |\n"
+     "| 18 | 0.21  | 212.0   |\n"
+     "| 19 | 0.19  | 88.118  |\n"
+     "| 20 | 0.24  | 248.333 |\n"
+     "| 21 | 0.2   | 55.577  |\n"
+     "| 22 | 0.27  | 90.563  |\n"
+     "| 23 | 0.29  | 208.143 |\n"
+     "| 24 | 0.28  | 149.3   |\n"
+     "+----+-------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F13: round outside the guard framework's Round policy fails before execution with the policy's
+ * reason: a native DECIMAL column (not a load-manifest DOUBLE or rule-L1 source), `*`, a SUM of
+ * DOUBLE values (whose result depends on the order of the rows) and non-literal places.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRoundOutsideTheGrammar)
+{
+  constexpr std::string_view grammar =
+    "GQE supports round only of DOUBLE values in the verified grammar";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+    {"SELECT round(CAST(c_acctbal AS DOUBLE), 1) AS r FROM customer", grammar},
+    {"SELECT round(CAST(c_custkey AS DOUBLE) * CAST(c_custkey AS DOUBLE), -2) AS r FROM customer",
+     grammar},
+    {"SELECT round(sum(CAST(c_custkey AS DOUBLE)), 0) AS r FROM customer", grammar},
+    {"SELECT round(CAST(c_custkey AS DOUBLE), c_nationkey) AS r FROM customer",
+     "GQE supports round only with literal integer places within INTEGER"},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
 }
 
 namespace {

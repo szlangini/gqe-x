@@ -32,6 +32,7 @@
 #include <cudf/datetime.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/round.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/slice.hpp>
@@ -41,14 +42,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
-#include <string>
-#include <vector>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -518,6 +520,87 @@ void mark_expression_outcome_in_range(std::optional<std::uint64_t> const& ordina
 }
 
 namespace {
+
+/**
+ * @brief The cuDF calls of `round_like_duckdb`, in order, for the evidence plan.
+ */
+constexpr std::array<char const*, 5> round_dispatches{
+  "binary_operation", "round", "binary_operation", "compute_column", "copy_if_else"};
+
+/**
+ * @brief SQL `round(x, places)` of a FLOAT64 column as DuckDB 1.5.6 computes it.
+ *
+ * DuckDB (`RoundOperatorPrecision`) computes `std::round(x * 10^places) / 10^places`, and returns
+ * `x` if that is infinite or NaN; for negative `places` it computes `std::round(x / 10^-places) *
+ * 10^-places` and returns 0 if that is infinite or NaN. The binary value of `x * 10^places`
+ * decides halves: 2.675 * 100 is 267.5 in FLOAT64, so `round(2.675, 2)` is 2.68, while
+ * `round(1.005, 2)` is 1.0. `cudf::round` with places other than 0 computes
+ * `trunc(x) + round(frac(x) * 10^places) / 10^places` instead and differs (2.675 gives 2.67), so
+ * only its 0-places form, which is `::round` (half away from zero), is used, between the same
+ * IEEE multiplication and division. Each step rounds exactly as DuckDB's C++ does.
+ *
+ * @throws std::logic_error If `input` is not FLOAT64.
+ */
+std::unique_ptr<cudf::column> round_like_duckdb(cudf::column_view const& input,
+                                                cudf::size_type places,
+                                                cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(input.type().id() == cudf::type_id::FLOAT64,
+              "round() is supported for DOUBLE only, not for " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::logic_error);
+  bool const negative = places < 0;
+  auto const float64  = cudf::data_type{cudf::type_id::FLOAT64};
+  // DuckDB: `std::pow(10, double(places))`, or `std::pow(10, -double(places))` if negative.
+  cudf::numeric_scalar<double> const modifier{
+    std::pow(10.0, negative ? -static_cast<double>(places) : static_cast<double>(places)),
+    true,
+    stream,
+    mr};
+  // Every allocation uses `mr`; each intermediate is released once its consumer has run.
+  utility::evidence_expr_dispatch(round_dispatches[0]);
+  auto scaled =
+    cudf::binary_operation(input,
+                           modifier,
+                           negative ? cudf::binary_operator::DIV : cudf::binary_operator::MUL,
+                           float64,
+                           stream,
+                           mr);
+  utility::evidence_expr_dispatch(round_dispatches[1]);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  // Deprecated for floating point in cuDF 26.10 (`round_decimal` takes integers and fixed point
+  // only); the 0-places HALF_UP form is `::round`, which DuckDB uses.
+  auto rounded = cudf::round(scaled->view(), 0, cudf::rounding_method::HALF_UP, stream, mr);
+#pragma GCC diagnostic pop
+  scaled.reset();
+  utility::evidence_expr_dispatch(round_dispatches[2]);
+  auto const result =
+    cudf::binary_operation(rounded->view(),
+                           modifier,
+                           negative ? cudf::binary_operator::MUL : cudf::binary_operator::DIV,
+                           float64,
+                           stream,
+                           mr);
+  rounded.reset();
+  // `r - r` is 0 for a finite `r` and NaN for an infinite or NaN one, which compares unequal to 0;
+  // a NULL `r` gives a NULL mask entry, which selects the (NULL) result below.
+  cudf::ast::tree tree;
+  auto const& value = tree.push(cudf::ast::column_reference{0});
+  auto const& difference =
+    tree.push(cudf::ast::operation{cudf::ast::ast_operator::SUB, value, value});
+  cudf::numeric_scalar<double> zero{0.0, true, stream, mr};  // non-const for `cudf::ast::literal`
+  auto const& zero_literal = tree.push(cudf::ast::literal{zero});
+  auto const& non_finite =
+    tree.push(cudf::ast::operation{cudf::ast::ast_operator::NOT_EQUAL, difference, zero_literal});
+  utility::evidence_expr_dispatch(round_dispatches[3]);
+  auto const mask =
+    cudf::compute_column(cudf::table_view{{result->view()}}, non_finite, stream, mr);
+  utility::evidence_expr_dispatch(round_dispatches[4]);
+  if (negative) { return cudf::copy_if_else(zero, result->view(), mask->view(), stream, mr); }
+  return cudf::copy_if_else(input, result->view(), mask->view(), stream, mr);
+}
 
 /** @brief The nanoseconds of one tick of a timestamp type, or nullopt for another type. */
 [[nodiscard]] std::optional<std::int64_t> nanoseconds_per_tick(cudf::type_id id)
@@ -1014,6 +1097,14 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 table.column(col_ref->column_idx()), dp_expr->component(), _stream, output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::round: {
+              auto const round_expr = dynamic_cast<gqe::round_expression*>(scalar_func);
+              append_result(round_like_duckdb(table.column(col_ref->column_idx()),
+                                              round_expr->decimal_places(),
+                                              _stream,
+                                              output_mr));
+              break;
+            }
             default:
               throw std::logic_error("Unable to evaluate `scalar_function_expression` " +
                                      expression->to_string());
@@ -1103,6 +1194,9 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               break;
             case gqe::scalar_function_expression::function_kind::datepart:
               plan.push_back("extract_datetime_component");
+              break;
+            case gqe::scalar_function_expression::function_kind::round:
+              plan.insert(plan.end(), round_dispatches.begin(), round_dispatches.end());
               break;
             default: plan.push_back("unsupported"); break;
           }

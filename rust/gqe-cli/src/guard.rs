@@ -97,8 +97,8 @@ impl Policy {
 }
 
 /// The policies that the planner enforces. The policy framework activates none; each fix that
-/// adds a shape activates its policy with the shape.
-const ACTIVE: &[Policy] = &[];
+/// adds a shape activates its policy with the shape: F13 (`round` on the GPU) activates Round.
+const ACTIVE: &[Policy] = &[Policy::Round];
 
 #[cfg(test)]
 thread_local! {

@@ -848,12 +848,13 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
           std::move(input), pattern, escape_char, function_name == "ilike" ? true : false);
       }
       case gqe::scalar_function_expression::function_kind::round: {
-        GQE_EXPECTS(nargs == 2,
-                    "round() currently only supports 2 arguments. Got " + std::to_string(nargs) +
-                      " arguments",
+        GQE_EXPECTS(nargs == 1 || nargs == 2,
+                    "round() expects 1 or 2 arguments. Got " + std::to_string(nargs) + " arguments",
                     std::invalid_argument);
-        auto input          = parsed_arguments[0];
-        auto decimal_places = try_get_literal_value<std::int64_t>(parsed_arguments[1]);
+        auto input = parsed_arguments[0];
+        // `round(x)` rounds to 0 places (DuckDB, DataFusion).
+        auto decimal_places =
+          nargs == 1 ? std::int64_t{0} : try_get_literal_value<std::int64_t>(parsed_arguments[1]);
         GQE_EXPECTS(decimal_places >= std::numeric_limits<cudf::size_type>::min() &&
                       decimal_places <= std::numeric_limits<cudf::size_type>::max(),
                     "round() precision " + std::to_string(decimal_places) + " is out of range",

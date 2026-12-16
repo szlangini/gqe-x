@@ -19,6 +19,8 @@
 
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/scalar_function.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/utility/error.hpp>
 
@@ -39,6 +41,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -187,6 +190,63 @@ TEST_P(EvalExpressionsTest, LogicalBindingRejectsDuplicatesAndMissingReferences)
   EXPECT_THROW(
     std::ignore = gqe::evaluate_expressions(optimization_params, missing_input, expressions),
     std::out_of_range);
+}
+
+// `round` computes DuckDB 1.5.6's round(DOUBLE, n) bit for bit: `round(x * 10^n) / 10^n`, so the
+// binary value decides halves (2.675 * 100 is 267.5: 2.68; 1.005 * 100 is 100.49999999999999:
+// 1.0), halves of negative values round away from zero, the input is kept where `x * 10^n`
+// overflows (1.7e308) and for infinity, and with negative places infinity and NaN give 0. The
+// expected values are DuckDB's.
+TEST_P(EvalExpressionsTest, RoundFollowsDuckDB)
+{
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+  auto values   = column_wrapper<double>({2.675, 1.005, -2.5, 0.5, 0.0, 1.7e308, inf, -0.4, 1e300},
+                                         {true, true, true, true, false, true, true, true, true});
+  auto with_nan = column_wrapper<double>({2.675, -2.5, inf, nan, -0.4});
+  struct round_case {
+    cudf::column_view input;
+    cudf::size_type places;
+    cudf::test::fixed_width_column_wrapper<double> expected;
+  };
+  std::vector<round_case> cases;
+  cases.push_back(
+    {values,
+     2,
+     column_wrapper<double>({2.68, 1.0, -2.5, 0.5, 0.0, 1.7e308, inf, -0.4, 1e300},
+                            {true, true, true, true, false, true, true, true, true})});
+  cases.push_back(
+    {values,
+     0,
+     column_wrapper<double>({3.0, 1.0, -3.0, 1.0, 0.0, 1.7e308, inf, -0.0, 1e300},
+                            {true, true, true, true, false, true, true, true, true})});
+  cases.push_back(
+    {values,
+     -1,
+     column_wrapper<double>({0.0, 0.0, -0.0, 0.0, 0.0, 1.7e308, 0.0, -0.0, 1e300},
+                            {true, true, true, true, false, true, true, true, true})});
+  cases.push_back({with_nan, -1, column_wrapper<double>({0.0, -0.0, 0.0, 0.0, -0.0})});
+  for (auto& [input, places, expected] : cases) {
+    auto table = cudf::table_view{{input}};
+    auto round =
+      gqe::round_expression(std::make_shared<gqe::column_reference_expression>(0), places);
+    std::vector<gqe::expression const*> const expressions{&round};
+    auto evaluated =
+      gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
+  }
+}
+
+// `round` over another type than DOUBLE fails loudly (DataFusion casts integers to DOUBLE).
+TEST_P(EvalExpressionsTest, RoundOfANonDoubleFailsLoudly)
+{
+  auto values = column_wrapper<float>{2.675F};
+  auto table  = cudf::table_view{{values}};
+  auto round  = gqe::round_expression(std::make_shared<gqe::column_reference_expression>(0), 2);
+  std::vector<gqe::expression const*> const expressions{&round};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 optimization_params, gqe::expression_input(table), expressions),
+               std::logic_error);
 }
 
 TEST_P(EvalExpressionsTest, EvaluatedAndOwnedResultsArePositional)
