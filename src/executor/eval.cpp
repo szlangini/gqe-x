@@ -962,16 +962,26 @@ expression_evaluator::evaluate(bool use_like_shift_and,
         case gqe::expression::expression_type::literal: {
           // expand literal to a column
           utility::evidence_expr_dispatch("fill");
-          // Opt-in evidence: `gqe_evidence:expr_fill:<task label>:<ordinal>:<null|valid>:<rows>`
-          // ties the literal's NULL flag and the filled row count to this expression range. A NULL
-          // fill launches no kernel: cuDF builds an all-null mask with a memset (the NULL columns
-          // of the FULL join expansion, SNB bi-8). Inert when evidence is disabled.
+          // Opt-in evidence: the mark
+          //   gqe_evidence:expr_fill:<task label>:<ordinal>:<null|valid>:<class>:<rows>
+          // with <class> fixed, string or other ties the literal's NULL flag, its type class and
+          // the filled row count to this expression range (the NULL columns of the FULL join
+          // expansion, SNB bi-8). Only a NULL fixed-width fill launches no kernel: cuDF sets its
+          // all-null mask with a memset. A NULL STRING fill still fills its offsets with
+          // copy_range_kernel, and a valid fill runs a fill kernel (as `evidence_open_fill` in
+          // reduce_aggregate.cpp). The NULL flag was recorded host-side when the literal was
+          // visited. Inert when evidence is disabled.
           if (utility::evidence_enabled() && _evidence_ordinal.has_value()) {
+            auto const fill_type  = context->cudf_scalar.value()->type();
+            auto const type_class = cudf::is_fixed_width(fill_type)           ? "fixed"
+                                    : fill_type.id() == cudf::type_id::STRING ? "string"
+                                                                              : "other";
             utility::evidence_mark(
               "expr_fill",
               utility::evidence_current_task_label(),
               utility::evidence_number(*_evidence_ordinal),
               context->literal_is_null ? "null" : "valid",
+              type_class,
               utility::evidence_number(static_cast<std::uint64_t>(_input.row_count())));
           }
           append_result(cudf::make_column_from_scalar(
