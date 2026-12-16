@@ -1168,9 +1168,10 @@ TEST_F(QepFlightSqlTpchTest, RejectsUnsupportedGroupingSets)
     {"SELECT n_regionkey, count(*) AS c FROM nation GROUP BY ROLLUP(n_regionkey) HAVING "
      "n_regionkey IS NOT NULL",
      "GQE does not support HAVING over ROLLUP, CUBE or several grouping sets"},
-    // F13 r9: a filter above ROLLUP that DataFusion pushes into the branch of ().
+    // F13 r9/r10: a filter above ROLLUP that DataFusion pushes into the branch of () (the cast
+    // keeps the optimizer from proving the BIGINT predicate false; Codex F12 r9).
     {"SELECT * FROM (SELECT n_regionkey AS k, grouping(n_regionkey) AS g, count(*) AS c FROM "
-     "nation GROUP BY ROLLUP(n_regionkey)) AS x WHERE coalesce(k, 0) = g",
+     "nation GROUP BY ROLLUP(n_regionkey)) AS x WHERE coalesce(CAST(k AS INTEGER), 0) = g",
      "filter pushed into a grouping-set branch"},
     // F13 r8: a window function below the expansion (the branches could see different rows).
     {"SELECT s, count(*) AS c FROM (SELECT n_name AS s, row_number() OVER () AS rn FROM nation) "

@@ -756,6 +756,18 @@ async fn unsupported_grouping_sets_are_refused() {
              AS x WHERE coalesce(k, 0) = g",
             "filter pushed into a grouping-set branch",
         ),
+        // F13 r10 (Codex F12 r9): the pushed constant joins a filter of the input as a conjunct
+        // (`v > 0 AND <constant>`); each conjunct is checked.
+        (
+            "SELECT * FROM (SELECT k, grouping(k) AS g, sum(v) AS sv FROM \
+             (SELECT * FROM t WHERE v > 0) AS i GROUP BY ROLLUP(k)) AS x WHERE coalesce(k, 0) = g",
+            "filter pushed into a grouping-set branch",
+        ),
+        (
+            "SELECT * FROM (SELECT k, grouping(k) AS g, sum(v) AS sv FROM t WHERE v > 0 \
+             GROUP BY ROLLUP(k)) AS x WHERE coalesce(CAST(k AS INTEGER), 0) = g",
+            "filter pushed into a grouping-set branch",
+        ),
         // F13 r8 (Codex F12 r7): a window function below the expansion; each branch would
         // number the rows again.
         (
