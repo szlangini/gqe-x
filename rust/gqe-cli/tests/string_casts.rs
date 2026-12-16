@@ -106,6 +106,25 @@ async fn other_casts_to_string_are_refused() {
             "{sql}: {error}"
         );
     }
+    // Codex F14 r1 (blocker): a timestamp without a timestamp column of the table rules, which
+    // the timestamp checks leave alone and DataFusion folds with its text ('T' separator; DuckDB
+    // 1.5.6: '2001-02-03 04:05:06'): a literal, TRY_CAST and an implicit concatenation.
+    for sql in [
+        "SELECT CAST(TIMESTAMP '2001-02-03 04:05:06' AS VARCHAR) AS x FROM u",
+        "SELECT TRY_CAST(TIMESTAMP '2001-02-03 04:05:06' AS VARCHAR) AS x FROM u",
+        "SELECT s || TIMESTAMP '2001-02-03 04:05:06' AS x FROM u",
+        "SELECT CAST(CAST('2001-02-03 04:05:06' AS TIMESTAMP) AS VARCHAR) AS x FROM u",
+    ] {
+        let error = outcome(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("planned: {sql}"));
+        assert!(
+            error.contains("GQE casts to a string only signed integers and strings")
+                || error.contains("GQE does not convert a timestamp"),
+            "{sql}: {error}"
+        );
+    }
     // A timestamp keeps the timestamp checks' own reason (in the coerced plan, before F14's).
     let sql = "SELECT CAST(ts AS VARCHAR) AS x FROM u";
     let error = outcome(sql)

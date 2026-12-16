@@ -2462,6 +2462,81 @@ TEST(EvalExpressionsEvidenceTest, CastToStringDispatchesFromIntegersOrCopy)
 }
 
 /**
+ * Codex F14 r1: a cast to STRING of an intermediate result (whose type the plan does not know) is
+ * declared as `cast_to_string_any` (`cast_to_string` or `cast_copy`), not `cast_any`, and
+ * dispatches `cast_to_string` for an integer and `cast_copy` for a string. Run with GQE_EVIDENCE
+ * unset (no events) and set (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, NestedCastToStringIsDeclaredAsCastToStringAny)
+{
+  column_wrapper<int64_t> integers({-3, 0, 12}, {1, 1, 0});
+  cudf::test::strings_column_wrapper text({"x", "", "y"}, {1, 0, 1});
+  cudf::table_view const table{{integers, text}};
+  auto const params = gqe::make_optimization_parameters(true);
+  auto const string = cudf::data_type(cudf::type_id::STRING);
+  // CAST(CAST(i AS INTEGER) AS VARCHAR), CAST(CAST(s AS VARCHAR) AS VARCHAR) and
+  // CAST(i + 1 AS VARCHAR).
+  gqe::cast_expression const from_integer(
+    std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(0),
+                                           cudf::data_type(cudf::type_id::INT32)),
+    string);
+  gqe::cast_expression const from_string(
+    std::make_shared<gqe::cast_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                           string),
+    string);
+  gqe::cast_expression const from_sum(
+    std::make_shared<gqe::add_expression>(std::make_shared<gqe::column_reference_expression>(0),
+                                          std::make_shared<gqe::literal_expression<int64_t>>(1)),
+    string);
+  std::vector<gqe::expression const*> const expressions{&from_integer, &from_string, &from_sum};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r8.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 3u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::strings_column_wrapper({"-3", "0", ""}, {1, 1, 0}),
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(text, evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::strings_column_wrapper({"-2", "1", ""}, {1, 1, 0}),
+                                 evaluated.evaluated_result[2]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  for (auto const& [ordinal, outer] : std::vector<std::pair<std::string, std::string>>{
+         {"0", "cast_to_string"}, {"1", "cast_copy"}, {"2", "cast_to_string"}}) {
+    std::string const site        = "r8.project#0:" + ordinal;
+    std::string const plan_prefix = "gqe_evidence:expr_plan:" + site + ":";
+    auto const plan = std::find_if(events.begin(), events.end(), [&](auto const& event) {
+      return event.first == evidence_event::mark && event.second.starts_with(plan_prefix);
+    });
+    ASSERT_NE(plan, events.end()) << site;
+    // "<count>:<kinds...>:cast?": the outer cast is the last declared kind before `cast?`.
+    std::string const kinds = plan->second.substr(plan_prefix.size());
+    EXPECT_TRUE(kinds.ends_with(":cast_to_string_any:cast?")) << site << " " << kinds;
+    EXPECT_EQ(kinds.find("cast_any"), std::string::npos) << site << " " << kinds;
+    std::string const dispatch_prefix = "gqe_evidence:expr_dispatch:" + site + ":";
+    std::vector<std::string> dispatched;
+    for (auto const& event : events) {
+      if (event.first == evidence_event::mark && event.second.starts_with(dispatch_prefix)) {
+        auto const rest = event.second.substr(dispatch_prefix.size());
+        dispatched.push_back(rest.substr(rest.find(':') + 1));
+      }
+    }
+    ASSERT_FALSE(dispatched.empty()) << site;
+    EXPECT_EQ(dispatched.back(), outer) << site;
+    // The plan declares one kind per dispatch (plus the optional trailing `cast?`).
+    EXPECT_EQ(kinds.substr(0, kinds.find(':')), std::to_string(dispatched.size())) << kinds;
+  }
+}
+
+/**
  * Codex F4'b r2 #1: a string length dispatches cuDF's count and then the mandatory cast of the
  * INT32 count to INT64. Both are declared in the plan (`count_*`, `cast`, counted) and marked in
  * that order, at the root and nested in arithmetic. Run with GQE_EVIDENCE unset (no events) and set
