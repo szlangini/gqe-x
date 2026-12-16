@@ -17,6 +17,7 @@
 
 #include <gqe/storage/zone_map.hpp>
 
+#include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/expression.hpp>
 #include <gqe/expression/json_formatter.hpp>
@@ -35,6 +36,7 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <limits>
 #include <numeric>
 
 static constexpr cudf::size_type INPUT_COLUMN = 1;
@@ -397,7 +399,39 @@ INSTANTIATE_TEST_SUITE_P(
     test_parameters{.name  = "notEqualRhsColumn",
                     .input = std::make_shared<gqe::not_equal_expression>(
                       std::make_shared<gqe::literal_expression<double>>(1.0),
-                      std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN))}),
+                      std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN))},
+    // DataFusion pushes a WHERE clause into the scan, so arithmetic reaches the transformer. The
+    // partition bounds are not mapped through arithmetic, so the comparison is ignored instead of
+    // failing the query (build-055, RejectsAbsOverflowInUnselectedRows):
+    //   column - 9223372036854775807 - 1 > -9223372036854775808 AND abs(column - ...) > 0
+    test_parameters{
+      .name  = "arithmeticInComparisons",
+      .input = std::make_shared<gqe::logical_and_expression>(
+        std::make_shared<gqe::greater_expression>(
+          std::make_shared<gqe::subtract_expression>(
+            std::make_shared<gqe::subtract_expression>(
+              std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+              std::make_shared<gqe::literal_expression<int64_t>>(
+                std::numeric_limits<int64_t>::max())),
+            std::make_shared<gqe::literal_expression<int64_t>>(1)),
+          std::make_shared<gqe::literal_expression<int64_t>>(std::numeric_limits<int64_t>::min())),
+        std::make_shared<gqe::greater_expression>(
+          std::make_shared<gqe::abs_expression>(std::make_shared<gqe::subtract_expression>(
+            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+            std::make_shared<gqe::literal_expression<int64_t>>(1))),
+          std::make_shared<gqe::literal_expression<int64_t>>(0)))},
+    // NOT (column + 1.0 < 2.0 AND column < 1.0) is ignored like any NOT AND with an ignored child.
+    test_parameters{
+      .name  = "notAndArithmeticChild",
+      .input = std::make_shared<gqe::not_expression>(std::make_shared<gqe::logical_and_expression>(
+        std::make_shared<gqe::less_expression>(
+          std::make_shared<gqe::add_expression>(
+            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+            std::make_shared<gqe::literal_expression<double>>(1.0)),
+          std::make_shared<gqe::literal_expression<double>>(2.0)),
+        std::make_shared<gqe::less_expression>(
+          std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+          std::make_shared<gqe::literal_expression<double>>(1.0))))}),
   test_parameters::to_string);
 
 namespace gqe {
