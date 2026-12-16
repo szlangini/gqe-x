@@ -394,7 +394,11 @@ void gqe::zone_map_expression_transformer::visit(const scalar_function_expressio
         expression,
         arrow::compute::call("utf8_slice_codeunits", {*child_transformed}, std::move(options)));
     } break;
-    default: expression_visitor::visit(expression);
+    default:
+      // round and datepart: the partition bounds are not mapped through them, so the comparison is
+      // ignored like LIKE instead of failing the query.
+      GQE_LOG_DEBUG("Ignoring scalar_function_expression during zone map filter transformation");
+      _transformation_map.emplace(expression, std::nullopt);
   }
 }
 
