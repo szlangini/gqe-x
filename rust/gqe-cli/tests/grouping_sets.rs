@@ -336,10 +336,12 @@ const GROUPING_CASES: &[(&str, bool, &[&str])] = &[
             "NULL|b|1|30",
         ],
     ),
+    // HAVING that keeps the grand total; a HAVING that drops it is refused
+    // (unsupported_grouping_functions_are_refused).
     (
-        "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 0",
+        "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 1",
         false,
-        &["1|30", "2|40", "NULL|30"],
+        &["NULL|100"],
     ),
     (
         "SELECT k, s, sum(v) AS sv FROM t GROUP BY ROLLUP(k, s) \
@@ -390,7 +392,13 @@ async fn grouping_function_is_a_literal_per_set() {
             datafusion_substrait::logical_plan::producer::to_substrait_plan(&plan, &ctx.state())
                 .unwrap();
         let text = format!("{proto:?}");
-        for forbidden in ["bitwise", "shift", "name: \"grouping\"", "gqe_grouping", "VirtualTable"] {
+        for forbidden in [
+            "bitwise",
+            "shift",
+            "name: \"grouping\"",
+            "gqe_grouping",
+            "VirtualTable",
+        ] {
             assert!(!text.contains(forbidden), "{sql}: {forbidden} reaches GQE");
         }
         let batches = ctx
@@ -424,6 +432,19 @@ async fn unsupported_grouping_functions_are_refused() {
             "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
             "the empty grouping set ()",
         ),
+        // A HAVING on GROUPING() that drops the row of (): DataFusion moves the false predicate
+        // below the aggregate without keys (F12 r3, KNOWN-GQE-LIMITS B-31); DuckDB 1.5.6 returns
+        // 1|30, 2|40, NULL|30 and 1|NULL|30, 2|NULL|40, NULL|NULL|30.
+        (
+            "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 0",
+            "over an input that the optimizer proved empty",
+        ),
+        (
+            "SELECT k, s, sum(v) AS sv FROM t GROUP BY ROLLUP(k, s) HAVING grouping(k, s) = 1",
+            "over an input that the optimizer proved empty",
+        ),
+        // A GROUPING() that is not a measure of an aggregate.
+        ("SELECT grouping(k) OVER () AS g FROM t", "GROUPING()"),
         // The F12 rules stay: repeatability.
         (
             "SELECT k, grouping(k) AS g, sum(v) AS sv FROM (SELECT k, v FROM t LIMIT 2) AS x \
