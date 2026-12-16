@@ -810,6 +810,28 @@ const CASES: &[(&str, &str, Expect)] = &[
          d_year+d_week_seq ELSE d_year END, d_date_sk",
         Fails(SORT),
     ),
+    // ---------------------------------------------------------------- framework r5
+    // Major: the analyzer's INT32 NULL beside an INT64 sum (the engine's CASE asserts equal
+    // types); the written NULL::INTEGER form fails too.
+    (
+        "framework r5 major",
+        "SELECT d_date_sk FROM date_dim ORDER BY CASE WHEN d_day_name='Sunday' THEN \
+         d_year+d_week_seq ELSE NULL END,d_date_sk",
+        Fails(SORT),
+    ),
+    (
+        "framework r5 major",
+        "SELECT d_date_sk FROM date_dim ORDER BY CASE WHEN d_day_name='Sunday' THEN \
+         d_year+d_week_seq ELSE NULL::INTEGER END,d_date_sk",
+        Fails(SORT),
+    ),
+    // Control: an INT32 NULL beside an INT32 column.
+    (
+        "framework r5 major",
+        "SELECT d_date_sk FROM date_dim ORDER BY CASE WHEN d_day_name='Sunday' THEN d_year ELSE \
+         NULL END,d_date_sk",
+        Plans,
+    ),
     // Minor: a manifest entry without a GQE type.
     (
         "framework r4 minor",
@@ -1381,6 +1403,45 @@ fn grouping_keys_are_checked_once_per_node() {
     let sql = format!("SELECT g0 FROM wide GROUP BY {columns} ORDER BY g0 + g1, {columns}");
     let base = plan(&ctx, &sql, &[]).unwrap();
     assert_eq!(plan(&ctx, &sql, &Policy::ALL).unwrap(), base);
+}
+
+/// Codex framework r5: the guard's work, visits and inspected schema fields, grows linearly with
+/// the width of a GROUP BY and ORDER BY over all columns (each column is looked up in an index,
+/// not by a scan of its schema).
+#[test]
+fn column_lookups_are_linear() {
+    let ctx = context();
+    let work = |width: usize| {
+        let table = format!("wide{width}");
+        let fields = (0..width)
+            .map(|i| {
+                field(
+                    &format!("g{i}"),
+                    "BIGINT",
+                    DataType::Int64,
+                    Types::Server,
+                    true,
+                )
+            })
+            .collect();
+        register(&ctx, &table, fields);
+        let columns = (0..width)
+            .map(|i| format!("g{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT g0 FROM {table} GROUP BY {columns} ORDER BY g0 + g1, {columns}");
+        crate::guard::WORK.with(|work| work.set(0));
+        plan(&ctx, &sql, &Policy::ALL).unwrap();
+        crate::guard::WORK.with(|work| work.get())
+    };
+    let (narrow, wide) = (work(120), work(360));
+    assert!(narrow > 0);
+    // Linear work triples, quadratic work grows ninefold.
+    assert!(
+        wide <= 4 * narrow,
+        "{narrow} for 120 columns, {wide} for 360"
+    );
+    assert!(wide <= 60 * 360, "{wide} for 360 columns");
 }
 
 /// Codex framework r4 #3: with the physical FLOAT64 storage of an L1 DECIMAL(15,2), a NULL cast

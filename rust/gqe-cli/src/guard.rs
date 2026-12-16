@@ -808,6 +808,8 @@ type ColumnKey = (*const LogicalPlan, usize);
 #[derive(Default)]
 struct Tracer {
     visits: usize,
+    /// The schema fields that column lookups inspected (Codex framework r5).
+    inspected: usize,
     exhausted: bool,
     intervals: WrittenIntervals,
     columns: HashMap<(ColumnKey, Phase), Result<Value, String>>,
@@ -1029,6 +1031,8 @@ impl Tracer {
         match e {
             Expr::Alias(alias) => self.value(&alias.expr, plan, phase, depth + 1),
             Expr::Column(column) => {
+                // DFSchema::index_of_column scans the fields.
+                self.inspected += plan.schema().fields().len();
                 let index = plan
                     .schema()
                     .index_of_column(column)
@@ -1398,7 +1402,15 @@ pub fn decide(
             break;
         }
     }
+    #[cfg(test)]
+    WORK.with(|work| work.set(tracer.visits + tracer.inspected));
     decisions
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The visits and inspected schema fields of this thread's last [`decide`] that traced.
+    pub static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Every leaf relation of `plan` (subqueries included) is a scan of a table whose every column
