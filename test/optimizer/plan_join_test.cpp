@@ -23,8 +23,10 @@
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
+#include <gqe/logical/aggregate.hpp>
 #include <gqe/logical/filter.hpp>
 #include <gqe/logical/join.hpp>
+#include <gqe/logical/project.hpp>
 #include <gqe/logical/read.hpp>
 #include <gqe/logical/set.hpp>
 #include <gqe/logical/window.hpp>
@@ -979,8 +981,10 @@ TEST_F(PlanJoinStringKeyTest, SharedUnionInputsKeepSchemaLookupsLinear)
     EXPECT_LE(leaf->lookups(), bound);
     bool const is_split =
       std::dynamic_pointer_cast<gqe::physical::filter_relation>(root) != nullptr;
+    // Never print the shared graph: its text expands every shared input (Codex F8a r5).
     EXPECT_EQ(is_split, split && backend == gqe::execution_backend_type::qep_task_graph)
-      << root->to_string();
+      << "backend=" << gqe::to_string(backend) << " depth=" << depth
+      << " root type=" << static_cast<int>(root->type());
     EXPECT_EQ(root->output_data_types(),
               (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING),
                                             cudf::data_type(cudf::type_id::STRING)}));
@@ -1012,8 +1016,9 @@ TEST_F(PlanJoinStringKeyTest, InvalidInputProjectionsAreRejected)
       bad_filter(), read("large_table"), split_condition(), gqe::join_type_type::inner, {0, 2});
     ADD_FAILURE() << "a split join over an invalid input projection was planned";
   } catch (std::exception const& error) {
-    EXPECT_NE(std::string_view{error.what()}.find("input data types is missing for column index 2"),
-              std::string_view::npos)
+    EXPECT_NE(
+      std::string_view{error.what()}.find("projection index 2 is out of range for 2 columns"),
+      std::string_view::npos)
       << error.what();
   }
 
@@ -1061,4 +1066,183 @@ TEST_F(PlanJoinStringKeyTest, MovedConjunctionsAreBalanced)
   auto const* join = dynamic_cast<gqe::physical::broadcast_join_relation const*>(children[0]);
   ASSERT_NE(join, nullptr);
   EXPECT_EQ(join->condition()->to_string(), equal(1, 3)->to_string());
+}
+
+namespace {
+
+/**
+ * @brief A column reference that counts its type lookups (`data_type`) in a counter shared by its
+ * clones (the builder clones logical expressions into physical ones) and fails fast past `limit`,
+ * so an exponential schema derivation above it throws instead of hanging.
+ */
+class counting_column_reference final : public gqe::column_reference_expression {
+ public:
+  struct counter {
+    std::size_t limit;
+    std::size_t lookups = 0;
+  };
+
+  counting_column_reference(cudf::size_type column_idx, std::shared_ptr<counter> count)
+    : gqe::column_reference_expression(column_idx), _count(std::move(count))
+  {
+  }
+
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const override
+  {
+    if (++_count->lookups > _count->limit) {
+      throw std::runtime_error("counting_column_reference: type lookups exceed the linear bound");
+    }
+    return gqe::column_reference_expression::data_type(column_types);
+  }
+
+  [[nodiscard]] std::unique_ptr<gqe::expression> clone() const override
+  {
+    return std::make_unique<counting_column_reference>(column_idx(), _count);
+  }
+
+ private:
+  std::shared_ptr<counter> _count;
+};
+
+/** @brief `Project(column 0, column 1)` of `small_table` with counting references. */
+std::shared_ptr<gqe::logical::relation> counting_project(
+  std::shared_ptr<gqe::logical::relation> input,
+  std::shared_ptr<counting_column_reference::counter> count)
+{
+  std::vector<std::unique_ptr<gqe::expression>> columns;
+  columns.push_back(std::make_unique<counting_column_reference>(0, count));
+  columns.push_back(std::make_unique<counting_column_reference>(1, count));
+  return std::make_shared<gqe::logical::project_relation>(
+    std::move(input), std::vector<std::shared_ptr<gqe::logical::relation>>{}, std::move(columns));
+}
+
+}  // namespace
+
+/**
+ * Codex F8a r5: a split join over a chain of 40 aggregates (one grouping key, one MAX measure each,
+ * over a projection with counting column references). Deriving each aggregate's schema by asking
+ * its input twice (key and measure) takes 2^40 lookups; the split reads one memoized, checked
+ * schema per relation.
+ */
+TEST_F(PlanJoinStringKeyTest, AggregateChainsKeepSchemaLookupsLinear)
+{
+  constexpr std::size_t depth = 40;
+  constexpr std::size_t bound = 10 * depth;
+  auto count =
+    std::make_shared<counting_column_reference::counter>(counting_column_reference::counter{bound});
+  auto level = counting_project(read("small_table"), count);
+  for (std::size_t i = 1; i <= depth; ++i) {
+    std::vector<std::unique_ptr<gqe::expression>> keys;
+    keys.push_back(std::make_unique<gqe::column_reference_expression>(0));
+    std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> measures;
+    measures.emplace_back(cudf::aggregation::Kind::MAX,
+                          std::make_unique<gqe::column_reference_expression>(1));
+    level = std::make_shared<gqe::logical::aggregate_relation>(
+      level,
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::move(keys),
+      std::move(measures));
+  }
+  std::shared_ptr<gqe::physical::relation> root;
+  ASSERT_NO_THROW(
+    root = plan_over(level,
+                     read("large_table"),
+                     std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+                     gqe::join_type_type::inner,
+                     {0, 2}))
+    << "depth=" << depth;
+  EXPECT_LE(count->lookups, bound);
+  EXPECT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(root), nullptr)
+    << "depth=" << depth << " root type=" << static_cast<int>(root->type());
+}
+
+/**
+ * Codex F8a r5: a split join over a shared join chain Ji = JOIN(Ji-1, Ji-1) on column 1 with the
+ * fixed projection {0, 1}, over a projection with counting column references; a derivation that
+ * asks both inputs of every join visits the bottom 2^40 times.
+ */
+TEST_F(PlanJoinStringKeyTest, SharedJoinChainsKeepSchemaLookupsLinear)
+{
+  constexpr std::size_t depth = 40;
+  constexpr std::size_t bound = 10 * depth;
+  auto count =
+    std::make_shared<counting_column_reference::counter>(counting_column_reference::counter{bound});
+  auto level = counting_project(read("small_table"), count);
+  for (std::size_t i = 1; i <= depth; ++i) {
+    level = std::make_shared<gqe::logical::join_relation>(
+      level,
+      level,
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      equal(1, 3)->clone(),
+      gqe::join_type_type::inner,
+      std::vector<cudf::size_type>{0, 1});
+  }
+  std::shared_ptr<gqe::physical::relation> root;
+  ASSERT_NO_THROW(
+    root = plan_over(level,
+                     read("large_table"),
+                     std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal()),
+                     gqe::join_type_type::inner,
+                     {0, 2}))
+    << "depth=" << depth;
+  EXPECT_LE(count->lookups, bound);
+  EXPECT_NE(std::dynamic_pointer_cast<gqe::physical::filter_relation>(root), nullptr)
+    << "depth=" << depth << " root type=" << static_cast<int>(root->type());
+}
+
+/**
+ * Codex F8a r5: negative projection indices in a filter or a join below a split join, and a
+ * projection that references column 2 of a two-column input, are rejected while the split join
+ * is planned, before any type is read by index.
+ */
+TEST_F(PlanJoinStringKeyTest, NestedInvalidIndicesAreRejectedBeforeASplit)
+{
+  auto const split_condition = [&] {
+    return std::make_unique<gqe::logical_and_expression>(equal(1, 3), substr_not_equal());
+  };
+  auto const filter = [] {
+    return std::make_shared<gqe::logical::filter_relation>(
+      read("small_table"),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::make_unique<gqe::literal_expression<bool>>(true),
+      std::vector<cudf::size_type>{-1, 0});
+  };
+  auto const join = [] {
+    return std::make_shared<gqe::logical::join_relation>(
+      read("small_table"),
+      read("large_table"),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      equal(0, 2)->clone(),
+      gqe::join_type_type::inner,
+      std::vector<cudf::size_type>{-1, 0});
+  };
+  auto const project = [] {
+    std::vector<std::unique_ptr<gqe::expression>> columns;
+    columns.push_back(std::make_unique<gqe::column_reference_expression>(0));
+    columns.push_back(std::make_unique<gqe::column_reference_expression>(2));
+    return std::make_shared<gqe::logical::project_relation>(
+      read("small_table"),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::move(columns));
+  };
+  struct invalid_input {
+    char const* name;
+    std::shared_ptr<gqe::logical::relation> relation;
+    char const* message;
+  };
+  for (auto const& [name, input, message] :
+       {invalid_input{"filter", filter(), "projection index -1 is out of range for 2 columns"},
+        invalid_input{"join", join(), "projection index -1 is out of range for 4 columns"},
+        invalid_input{
+          "project", project(), "logical column index 2 is out of range for 2 columns"}}) {
+    try {
+      std::ignore = plan_over(
+        input, read("large_table"), split_condition(), gqe::join_type_type::inner, {0, 2});
+      ADD_FAILURE() << "a split join over an invalid " << name << " was planned";
+    } catch (std::out_of_range const& error) {
+      EXPECT_NE(std::string_view{error.what()}.find(message), std::string_view::npos)
+        << name << ": " << error.what();
+    }
+  }
 }

@@ -1041,7 +1041,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesJoinResidualsWithIntegerCasts)
 TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::string_view, 3> refused{
+  constexpr std::array<std::string_view, 4> refused{
     // mixed_cast_or_eq_real
     "SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)=substr(b.n_name,1,1) AND "
@@ -1059,6 +1059,12 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
     "AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CAST(CASE WHEN a.p_partkey < "
     "b.p_partkey THEN a.p_size ELSE b.p_size END AS SMALLINT) <= CAST(b.p_size AS SMALLINT) OR "
     "CAST(a.p_retailprice AS REAL) < CAST(b.p_retailprice AS REAL))",
+    // typed_case_smallint_double (Codex F8a r5): with DOUBLE the OR still holds a CASE, which the
+    // join AST cannot evaluate, so it moves after the join and the SMALLINT cast is refused too
+    "SELECT count(*) AS c, sum(a.p_partkey) AS s FROM part a JOIN part b ON a.p_brand = b.p_brand "
+    "AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CAST(CASE WHEN a.p_partkey < "
+    "b.p_partkey THEN a.p_size ELSE b.p_size END AS SMALLINT) <= CAST(b.p_size AS SMALLINT) OR "
+    "CAST(a.p_retailprice AS DOUBLE) < CAST(b.p_retailprice AS DOUBLE))",
   };
   for (auto const sql : refused) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
@@ -1093,12 +1099,13 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
      "+----+-----+\n"
      "| 46 | 326 |\n"
      "+----+-----+\n"},
-    // typed_case_smallint_double: with DOUBLE the OR has no widened cast and stays in the AST of
-    // the split join, which computes the SMALLINT cast in BIGINT (p_size is 1 to 50)
+    // typed_case_integer_double (Codex F8a r5): an INTEGER cast directly above a CASE over the
+    // INTEGER column p_size (DataFusion keeps it, as the offline plan shows); the OR moves after
+    // the join with the CASE, and the cast is exact, so the split join runs
     {"SELECT count(*) AS c, sum(a.p_partkey) AS s FROM part a JOIN part b ON a.p_brand = "
      "b.p_brand AND substr(a.p_name, 1, 1) <> substr(b.p_name, 1, 1) AND (CAST(CASE WHEN "
-     "a.p_partkey < b.p_partkey THEN a.p_size ELSE b.p_size END AS SMALLINT) <= CAST(b.p_size AS "
-     "SMALLINT) OR CAST(a.p_retailprice AS DOUBLE) < CAST(b.p_retailprice AS DOUBLE))",
+     "a.p_partkey < b.p_partkey THEN a.p_size ELSE b.p_size END AS INTEGER) <= CAST(b.p_size AS "
+     "INTEGER) OR CAST(a.p_retailprice AS DOUBLE) < CAST(b.p_retailprice AS DOUBLE))",
      "Results (1 rows):\n"
      "+--------+-----------+\n"
      "| c      | s         |\n"
