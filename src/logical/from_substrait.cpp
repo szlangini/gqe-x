@@ -999,13 +999,21 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_scalar_function_ex
   auto parsed =
     _parse_scalar_function_expression(function_name, arg_expressions, subquery_relations);
   // The string lengths are BIGINT (INT64) as in DuckDB; gqe-cli plans them as Int64
-  // (`BigintLength`), and DataFusion's producer leaves the output type unset. A plan that declares
-  // another output type does not match the expression's INT64.
-  if (function_name == "octet_length" || function_name == "character_length") {
-    auto const& output_type = scalar_function_expression.output_type();
-    if (!output_type.has_i64() && output_type.kind_case() != substrait::Type::KIND_NOT_SET) {
-      throw std::invalid_argument("SubstraitParser: " + function_name +
-                                  " with an output type other than i64 is not supported");
+  // (`BigintLength`), and DataFusion's producer leaves the output type unset. A declared output
+  // type must match the expression: signed i64 without a type variation (DataFusion's variation 1
+  // is UInt64) for the lengths, string without a variation for str_concat (Codex F4'b r2 #2).
+  auto const& output_type = scalar_function_expression.output_type();
+  if (output_type.kind_case() != substrait::Type::KIND_NOT_SET) {
+    if (function_name == "octet_length" || function_name == "character_length") {
+      if (!output_type.has_i64() || output_type.i64().type_variation_reference() != 0) {
+        throw std::invalid_argument("SubstraitParser: " + function_name +
+                                    " with an output type other than signed i64 is not supported");
+      }
+    } else if (function_name == "str_concat") {
+      if (!output_type.has_string() || output_type.string().type_variation_reference() != 0) {
+        throw std::invalid_argument(
+          "SubstraitParser: str_concat with an output type other than string is not supported");
+      }
     }
   }
   return parsed;

@@ -408,10 +408,12 @@ class string_length_expression : public scalar_function_expression {
    * @brief Construct a new string length expression
    *
    * @param fn_kind `function_kind::octet_length` or `function_kind::character_length`
-   * @param input String expression
+   * @param input String expression, not null
+   *
+   * @throw std::invalid_argument if `fn_kind` is not a length kind or `input` is null
    */
   string_length_expression(function_kind fn_kind, std::shared_ptr<expression> input)
-    : scalar_function_expression(fn_kind, {std::move(input)})
+    : scalar_function_expression(fn_kind, {checked_input(std::move(input))})
   {
     if (fn_kind != function_kind::octet_length && fn_kind != function_kind::character_length) {
       throw std::invalid_argument("string_length_expression: not a string length function kind");
@@ -451,6 +453,13 @@ class string_length_expression : public scalar_function_expression {
   }
 
   bool operator==(const expression& other) const override;
+
+ private:
+  static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
+  {
+    if (input == nullptr) { throw std::invalid_argument("string_length_expression: null input"); }
+    return input;
+  }
 };
 
 }  // namespace gqe

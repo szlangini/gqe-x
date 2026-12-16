@@ -1241,6 +1241,8 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 cudf::strings_column_view{table.column(col_ref->column_idx())},
                 _stream,
                 _temporary_mr);
+              // A mandatory dispatch, declared in the plan (Codex F4'b r2 #1).
+              utility::evidence_expr_dispatch("cast");
               append_result(cudf::cast(
                 count->view(), cudf::data_type(cudf::type_id::INT64), _stream, output_mr));
               break;
@@ -1252,6 +1254,8 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 cudf::strings_column_view{table.column(col_ref->column_idx())},
                 _stream,
                 _temporary_mr);
+              // A mandatory dispatch, declared in the plan (Codex F4'b r2 #1).
+              utility::evidence_expr_dispatch("cast");
               append_result(cudf::cast(
                 count->view(), cudf::data_type(cudf::type_id::INT64), _stream, output_mr));
               break;
@@ -1352,11 +1356,14 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::str_concat:
               plan.push_back("concatenate");
               break;
+            // The INT32 count is always cast to INT64 (BIGINT): a mandatory `cast`.
             case gqe::scalar_function_expression::function_kind::octet_length:
               plan.push_back("count_bytes");
+              plan.push_back("cast");
               break;
             case gqe::scalar_function_expression::function_kind::character_length:
               plan.push_back("count_characters");
+              plan.push_back("cast");
               break;
             default: plan.push_back("unsupported"); break;
           }
