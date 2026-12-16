@@ -1406,9 +1406,9 @@ fn grouping_keys_are_checked_once_per_node() {
     assert_eq!(plan(&ctx, &sql, &Policy::ALL).unwrap(), base);
 }
 
-/// Codex framework r5: the guard's work, visits and inspected schema fields, grows linearly with
-/// the width of a GROUP BY and ORDER BY over all columns (each column is looked up in an index,
-/// not by a scan of its schema).
+/// Codex framework r5 and r6: the guard's work grows linearly with the width of a GROUP BY and
+/// ORDER BY over all columns (each column is looked up in an index, not by a scan of its schema):
+/// both the budget charged (visits) and the schema fields actually inspected, each counted once.
 #[test]
 fn column_lookups_are_linear() {
     let ctx = context();
@@ -1431,18 +1431,21 @@ fn column_lookups_are_linear() {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!("SELECT g0 FROM {table} GROUP BY {columns} ORDER BY g0 + g1, {columns}");
-        crate::guard::WORK.with(|work| work.set(0));
+        crate::guard::WORK.with(|work| work.set(Default::default()));
         plan(&ctx, &sql, &Policy::ALL).unwrap();
         crate::guard::WORK.with(|work| work.get())
     };
     let (narrow, wide) = (work(120), work(360));
-    assert!(narrow > 0);
-    // Linear work triples, quadratic work grows ninefold.
-    assert!(
-        wide <= 4 * narrow,
-        "{narrow} for 120 columns, {wide} for 360"
-    );
-    assert!(wide <= 60 * 360, "{wide} for 360 columns");
+    assert!(narrow.visits > 0 && narrow.inspected > 0, "{narrow:?}");
+    // Linear work triples, quadratic work grows ninefold. Measured: 5,201 / 15,521 visits and
+    // 1,564 / 4,684 inspected fields (r5 inspected over 129,000 fields per phase for 360).
+    for (n, w, per_column) in [
+        (narrow.visits, wide.visits, 60),
+        (narrow.inspected, wide.inspected, 20),
+    ] {
+        assert!(w <= 4 * n, "{narrow:?} for 120 columns, {wide:?} for 360");
+        assert!(w <= per_column * 360, "{wide:?} for 360 columns");
+    }
 }
 
 /// Codex framework r4 #3: with the physical FLOAT64 storage of an L1 DECIMAL(15,2), a NULL cast

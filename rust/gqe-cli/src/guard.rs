@@ -760,10 +760,24 @@ fn strip_alias(e: &Expr) -> &Expr {
 /// The plan that the expressions of `node` refer to: a join's own output (its condition), or
 /// its single input (projections, filters, aggregates, windows, sorts), or the node itself.
 fn expression_plan(node: &LogicalPlan) -> &LogicalPlan {
-    match (node, node.inputs().as_slice()) {
-        (LogicalPlan::Join(_), _) => node,
-        (_, [input]) => input,
-        _ => node,
+    match node {
+        LogicalPlan::Join(_) | LogicalPlan::Union(_) => node,
+        _ => match node.inputs().as_slice() {
+            [input] => input,
+            _ => node,
+        },
+    }
+}
+
+/// Runs `f` on each input of `plan` until it fails; a UNION's inputs are not collected first
+/// (`LogicalPlan::inputs` collects them, Codex framework r6).
+fn each_input(
+    plan: &LogicalPlan,
+    mut f: impl FnMut(&LogicalPlan) -> Result<(), String>,
+) -> Result<(), String> {
+    match plan {
+        LogicalPlan::Union(union) => union.inputs.iter().try_for_each(|input| f(input)),
+        _ => plan.inputs().into_iter().try_for_each(f),
     }
 }
 
@@ -808,7 +822,8 @@ type ColumnKey = (*const LogicalPlan, usize);
 #[derive(Default)]
 struct Tracer {
     visits: usize,
-    /// The schema fields that column lookups inspected (Codex framework r5).
+    /// The schema fields that column lookups actually inspected, each once (a measurement; the
+    /// budget is charged conservatively in `visits`, Codex framework r5 and r6).
     inspected: usize,
     exhausted: bool,
     intervals: WrittenIntervals,
@@ -962,9 +977,8 @@ impl Tracer {
         result
     }
 
-    /// Charges `work` units to the budget.
+    /// Charges `work` units to the budget (not to the inspection count).
     fn charge(&mut self, work: usize) -> Result<(), String> {
-        self.inspected += work;
         self.visits += work;
         if self.visits > MAX_VISITS {
             self.exhausted = true;
@@ -975,8 +989,9 @@ impl Tracer {
 
     /// The index of `column` in `schema`, as `DFSchema::index_of_column` finds it (the first
     /// field of its name whose qualifier matches), without scanning the schema per lookup
-    /// (Codex framework r5): the fields are indexed by name once per schema, and a lookup charges
-    /// the fields of its name.
+    /// (Codex framework r5): the fields are indexed by name once per schema (each field
+    /// inspected once, the schema's width charged), and a lookup charges every field of its name
+    /// and inspects them up to the match.
     fn index_of_column(
         &mut self,
         schema: &DFSchema,
@@ -987,22 +1002,29 @@ impl Tracer {
             self.charge(schema.fields().len())?;
             let mut names: HashMap<String, Vec<usize>> = HashMap::new();
             for (i, field) in schema.fields().iter().enumerate() {
+                self.inspected += 1;
                 names.entry(field.name().clone()).or_default().push(i);
             }
             self.names.insert(key, names);
         }
-        let candidates = self.names[&key]
-            .get(&column.name)
-            .cloned()
-            .unwrap_or_default();
-        self.charge(candidates.len())?;
-        Ok(candidates.into_iter().find(|i| {
-            match (column.relation.as_ref(), schema.qualified_field(*i).0) {
-                (Some(q), Some(field_q)) => q.resolved_eq(field_q),
-                (Some(_), None) => false,
-                (None, _) => true,
-            }
-        }))
+        let (charged, inspected, found) = {
+            let candidates = self.names[&key]
+                .get(&column.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let found = candidates.iter().position(|i| {
+                match (column.relation.as_ref(), schema.qualified_field(*i).0) {
+                    (Some(q), Some(field_q)) => q.resolved_eq(field_q),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+            });
+            let inspected = found.map_or(candidates.len(), |at| at + 1);
+            (candidates.len(), inspected, found.map(|at| candidates[at]))
+        };
+        self.inspected += inspected;
+        self.charge(charged)?;
+        Ok(found)
     }
 
     /// The check of a node's keys (`check`), once per node and phase.
@@ -1452,14 +1474,29 @@ pub fn decide(
         }
     }
     #[cfg(test)]
-    WORK.with(|work| work.set(tracer.visits + tracer.inspected));
+    WORK.with(|work| {
+        work.set(Work {
+            visits: tracer.visits,
+            inspected: tracer.inspected,
+        })
+    });
     decisions
+}
+
+/// The work of one [`decide`]: the budget charged, and the schema fields actually inspected.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Work {
+    pub visits: usize,
+    pub inspected: usize,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The visits and inspected schema fields of this thread's last [`decide`] that traced.
-    pub static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The work of this thread's last [`decide`] that traced.
+    pub static WORK: std::cell::Cell<Work> = const {
+        std::cell::Cell::new(Work { visits: 0, inspected: 0 })
+    };
 }
 
 /// Every leaf relation of `plan` (subqueries included) is a scan of a table whose every column
@@ -1498,10 +1535,7 @@ fn manifest_relations(plan: &LogicalPlan, tracer: &mut Tracer) -> Result<(), Str
             _ => {}
         }
         each_expression(plan, |e| subqueries(e, tracer, depth + 1, scans))?;
-        for child in plan.inputs() {
-            walk(child, tracer, depth + 1, scans)?;
-        }
-        Ok(())
+        each_input(plan, |child| walk(child, tracer, depth + 1, scans))
     }
     fn subqueries(
         e: &Expr,
@@ -1546,10 +1580,9 @@ fn discover(
     each_expression(plan, |e| {
         discover_expr(e, input, phase, decisions, tracer, depth + 1)
     })?;
-    for child in plan.inputs() {
-        discover(child, phase, decisions, tracer, depth + 1)?;
-    }
-    Ok(())
+    each_input(plan, |child| {
+        discover(child, phase, decisions, tracer, depth + 1)
+    })
 }
 
 fn discover_expr(
