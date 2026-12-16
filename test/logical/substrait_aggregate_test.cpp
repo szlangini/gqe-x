@@ -443,7 +443,10 @@ TEST_F(SubstraitAggregateTest, DistinctAvgWindowIsRejected)
   EXPECT_THROW(
     static_cast<void>(parser.from_json(window_plan("avg", "AGGREGATION_INVOCATION_DISTINCT"))),
     std::invalid_argument);
-  auto const parsed = parser.from_json(window_plan("max", "AGGREGATION_INVOCATION_DISTINCT"));
+  // A parser registers the function anchors of each plan it reads, so the second plan needs its
+  // own parser.
+  gqe::substrait_parser max_parser(&catalog, &opms);
+  auto const parsed = max_parser.from_json(window_plan("max", "AGGREGATION_INVOCATION_DISTINCT"));
   ASSERT_EQ(parsed.size(), 1u);
 }
 
@@ -451,7 +454,8 @@ namespace {
 
 /**
  * @brief The Substrait plans gqe-cli (DataFusion 52.5, datafusion-substrait 52.5.0) emits, over the
- * SF0.01 fixture schema, for
+ * SF0.01 fixture schema, without the `extensionUrnReference` fields the pinned Substrait v0.66.1
+ * proto does not know (gqe-cli serializes protobuf messages, not this JSON), for
  *   SELECT o_orderkey AS id, avg(o_custkey) OVER (PARTITION BY o_orderpriority) AS a FROM orders
  * (DataFusion casts the integer argument: `avg(CAST(o_custkey AS Float64))`; rejected, F4'a r3),
  *   SELECT o_orderkey AS id, avg(o_shippriority) OVER (PARTITION BY o_orderpriority) AS a FROM
@@ -462,7 +466,7 @@ namespace {
  * (a computed MIN argument and the computed partition key `CAST(o_shippriority AS Int64) + 1`).
  */
 std::string const integer_avg_window_plan =
-  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
+  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,
 "name":"avg"}}],"relations":[{"root":{"input":{"project":{"common":{"emit":{"outputMapping":[4,
 5]}},"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
 {"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}}],"input":{"project":{"common":{"emit":{"outputMapping":[3,
@@ -482,7 +486,7 @@ std::string const integer_avg_window_plan =
 "names":["id","a"]}}],"version":{"minorNumber":77,"producer":"datafusion"}})json";
 std::string const int32_avg_window_plan =
   R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,
-"extensionUrnReference":4294967295,"name":"avg"}}],
+"name":"avg"}}],
 "relations":[{"root":{"input":{"project":{"common":{"emit":{"outputMapping":[4,5]}},
 "expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
 {"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}}],
@@ -508,9 +512,9 @@ std::string const int32_avg_window_plan =
 "version":{"minorNumber":77,"producer":"datafusion"}})json";
 
 std::string const computed_operand_windows_plan =
-  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
-"functionAnchor":1,"name":"add"}},{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
-"name":"min"}},{"extensionFunction":{"extensionUriReference":4294967295,"extensionUrnReference":4294967295,
+  R"json({"extensions":[{"extensionFunction":{"extensionUriReference":4294967295,
+"functionAnchor":1,"name":"add"}},{"extensionFunction":{"extensionUriReference":4294967295,
+"name":"min"}},{"extensionFunction":{"extensionUriReference":4294967295,
 "functionAnchor":2,"name":"max"}}],"relations":[{"root":{"input":{"project":{"common":{"emit":{"outputMapping":[5,
 6,7]}},"expressions":[{"selection":{"directReference":{"structField":{}},"rootReference":{}}},
 {"selection":{"directReference":{"structField":{"field":3}},"rootReference":{}}},{"selection":{"directReference":{"structField":{"field":4}},
