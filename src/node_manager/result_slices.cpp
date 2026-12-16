@@ -18,6 +18,7 @@
 #include <gqe/node_manager/result_slices.hpp>
 
 #include <arrow/record_batch.h>
+#include <arrow/type.h>
 #include <arrow/util/byte_size.h>
 
 #include <algorithm>
@@ -35,6 +36,21 @@ std::int64_t referenced_bytes(arrow::RecordBatch const& batch)
 {
   auto const size = arrow::util::ReferencedBufferSize(batch);
   return size.ok() ? *size : -1;
+}
+
+/// Whether @p type is or contains a dictionary type.
+bool has_dictionary(arrow::DataType const& type)
+{
+  if (type.id() == arrow::Type::DICTIONARY) { return true; }
+  return std::ranges::any_of(type.fields(),
+                             [](auto const& field) { return has_dictionary(*field->type()); });
+}
+
+/// Whether a column of @p schema is or contains a dictionary.
+bool has_dictionary(arrow::Schema const& schema)
+{
+  return std::ranges::any_of(schema.fields(),
+                             [](auto const& field) { return has_dictionary(*field->type()); });
 }
 
 }  // namespace
@@ -62,7 +78,9 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> slice_result(
   if (max_bytes <= 0) { throw std::invalid_argument("slice_result: max_bytes must be positive"); }
   auto const rows  = batch->num_rows();
   auto const total = referenced_bytes(*batch);
-  if (rows == 0 || (total >= 0 && total <= max_bytes)) { return {std::move(batch)}; }
+  if (rows == 0 || (total >= 0 && total <= max_bytes) || has_dictionary(*batch->schema())) {
+    return {std::move(batch)};
+  }
 
   // A first guess at the batch's average row size; each slice is then sized exactly and halved
   // until it fits (strings can make some rows much larger than the average).

@@ -45,10 +45,12 @@ inline constexpr std::int64_t default_result_slice_bytes = std::int64_t{64} << 2
  * is a slice of its own.
  *
  * The rows of the slices, concatenated, are exactly the rows of @p batch in order. A batch without
- * rows, or one that already fits, is returned unchanged as the only slice (DoGet then sends one
- * message, as before F15). The size of a slice is `arrow::util::ReferencedBufferSize`, so a string
- * column counts the characters its rows reference; if Arrow cannot size a slice, the slice is cut
- * at the batch's average row size.
+ * rows, one that already fits, or one with a dictionary column (anywhere in its types) is returned
+ * unchanged as the only slice (DoGet then sends one message, as before F15). Every slice of a
+ * dictionary column would reference, and send, the whole dictionary; GQE's results hold no
+ * dictionary columns (no engine path encodes a result column, the loader types are plain). The size
+ * of a slice is `arrow::util::ReferencedBufferSize`, so a string column counts the characters its
+ * rows reference; if Arrow cannot size a slice, the slice is cut at the batch's average row size.
  *
  * @param[in] batch The merged result batch. Must not be null.
  * @param[in] max_bytes The size limit of one slice. Must be positive.

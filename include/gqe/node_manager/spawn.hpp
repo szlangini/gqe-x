@@ -56,6 +56,8 @@ struct exit_status {
  */
 struct termination {
   pid_t pid;                     ///< Process ID.
+  bool status_known;             ///< Whether waitpid succeeded; the fields below need it.
+  int wait_errno;                ///< The errno of the failed waitpid (if not @c status_known).
   exit_kind kind;                ///< How the process terminated.
   int code;                      ///< Exit code (if @c exited) or signal number (if @c signaled).
   bool core_dumped;              ///< Whether the kernel wrote a core dump.
@@ -65,7 +67,8 @@ struct termination {
 
 /**
  * @brief The text of @p ended for the log, for example "was killed by signal 11 (Segmentation
- * fault) before it was terminated" or "exited with status 0 after SIGTERM".
+ * fault) before it was terminated", "exited with status 0 after SIGTERM" or "ended with status
+ * unknown: waitpid failed with errno 10 (No child processes) after SIGTERM".
  */
 [[nodiscard]] std::string describe(termination const& ended);
 

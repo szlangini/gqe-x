@@ -138,7 +138,16 @@ std::shared_ptr<arrow::RecordBatch> cudf_table_to_arrow(std::span<cudf::table_vi
 
   auto table = table_result.ValueOrDie();
 
-  arrow::TableBatchReader reader(*table);
+  // One chunk per view: a TableBatchReader yields one batch per chunk, so the table is combined
+  // first (Codex F15 r1: only the first view's rows were returned when there were several).
+  auto combined_result = table->CombineChunks();
+  if (!combined_result.ok()) {
+    throw std::runtime_error(
+      std::format("Failed to combine Arrow chunks: {}", combined_result.status().ToString()));
+  }
+  auto const combined = combined_result.ValueOrDie();
+
+  arrow::TableBatchReader reader(*combined);
   std::shared_ptr<arrow::RecordBatch> batch;
   auto read_status = reader.ReadNext(&batch);
   if (!read_status.ok()) {
@@ -148,6 +157,10 @@ std::shared_ptr<arrow::RecordBatch> cudf_table_to_arrow(std::span<cudf::table_vi
 
   // ReadNext returns null at end-of-stream (e.g. 0-row table).
   if (!batch) { batch = arrow::RecordBatch::MakeEmpty(table->schema()).ValueOrDie(); }
+  if (batch->num_rows() != table->num_rows()) {
+    throw std::runtime_error(std::format(
+      "Arrow conversion returned {} of {} result rows", batch->num_rows(), table->num_rows()));
+  }
 
   return batch;
 }
