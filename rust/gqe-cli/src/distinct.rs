@@ -1002,7 +1002,7 @@ mod tests {
     }
 
     /// Plans that GQE would execute differently fail before serialization, with these errors.
-    const REJECTED: [(&str, &str); 62] = [
+    const REJECTED: [(&str, &str); 61] = [
         // B1: DuckDB returns 'r', 's' and NULL here; `MIN` returns 'p', 'p' and NULL.
         (
             "SELECT k1, any_value(y ORDER BY v DESC) FROM t GROUP BY k1",
@@ -1160,10 +1160,8 @@ mod tests {
             "SELECT count(DISTINCT x) FILTER (WHERE v > 1), count(DISTINCT y) FROM t",
             "GQE does not support count(DISTINCT ...) with this form",
         ),
-        (
-            "SELECT k1, k2, count(DISTINCT x), count(DISTINCT y) FROM t GROUP BY ROLLUP (k1, k2)",
-            "GQE does not support DISTINCT aggregates with grouping sets",
-        ),
+        // F12: DISTINCT aggregates with grouping sets are rewritten per grouping set after
+        // `ExpandGroupingSets` (tests/grouping_sets.rs); they are no longer refused here.
         (
             "SELECT k1, string_agg(DISTINCT y, ','), count(DISTINCT x) FROM t GROUP BY k1",
             "GQE does not support string_agg(DISTINCT ...) with this form",

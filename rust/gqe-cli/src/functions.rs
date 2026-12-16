@@ -59,6 +59,7 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 
 use crate::distinct::RewriteDistinctAggregates;
+use crate::grouping_sets::{ExpandGroupingSets, RejectGroupingFunction};
 use crate::validate::RejectUnsupportedModifiers;
 
 /// The `any_value` aggregate. See the module documentation.
@@ -190,8 +191,11 @@ pub fn character_length_udf() -> ScalarUDF {
 /// Registers the GQE planning extensions with a planning context.
 ///
 /// These are the functions that DataFusion lacks, the optimizer rule
-/// [`RewriteDistinctAggregates`], which removes the DISTINCT aggregates that
-/// GQE cannot execute, and [`RejectUnsupportedModifiers`], which fails planning
+/// [`ExpandGroupingSets`], which expands grouping sets into a UNION ALL of
+/// aggregates, with the analyzer rule [`RejectGroupingFunction`], which refuses
+/// GROUPING(), the optimizer rule [`RewriteDistinctAggregates`], which removes
+/// the DISTINCT aggregates that GQE cannot execute, and
+/// [`RejectUnsupportedModifiers`], which fails planning
 /// for modifiers that would be dropped on the way to GQE. Every client that
 /// plans SQL for GQE must call this on its `SessionContext` before planning.
 pub fn register_gqe_functions(ctx: &SessionContext) {
@@ -210,7 +214,9 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         }
         *state = builder.build();
     }
+    ctx.add_analyzer_rule(Arc::new(RejectGroupingFunction));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
+    ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));
     ctx.add_optimizer_rule(Arc::new(RejectUnsupportedModifiers::optimized()));
 }

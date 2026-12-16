@@ -1967,13 +1967,19 @@ mod tests {
                 );
                 let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
                 assert!(error.contains("stays in range"), "{sql}: {error}");
-                // Also a key bounded by the filters: not proven through grouping sets either.
+                // Also a key bounded by the filters. F12 expands grouping sets: a single set is a
+                // plain aggregate, where the bound is proven; several sets are a UNION ALL, which
+                // the proof does not follow (conservative).
                 let sql = format!(
                     r#"SELECT time_bucket(INTERVAL '1 hour', "EventTime") FROM (SELECT "UserID", "EventTime" FROM hits WHERE {range} GROUP BY {})"#,
                     grouping.replace("ClientEventTime", "EventTime")
                 );
-                let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
-                assert!(error.contains("stays in range"), "{sql}: {error}");
+                if grouping.starts_with("GROUPING SETS") {
+                    plan(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                } else {
+                    let error = plan(sql.clone()).await.err().unwrap_or_else(|| panic!("planned: {sql}")).to_string();
+                    assert!(error.contains("stays in range"), "{sql}: {error}");
+                }
             }
             // The same query with an ordinary GROUP BY: rejected (ClientEventTime is unbounded),
             // and accepted for the bounded EventTime.

@@ -183,6 +183,23 @@ const CASES: &[(&str, &[&str])] = &[
         "SELECT k, count(DISTINCT s) AS ds FROM t GROUP BY ROLLUP(k)",
         &["1|1", "2|1", "NULL|1", "NULL|2"],
     ),
+    // Two DISTINCT aggregates per grouping set (before F12: "GQE does not support DISTINCT
+    // aggregates with grouping sets").
+    (
+        "SELECT k, s, count(DISTINCT s) AS ds, count(DISTINCT v) AS dv FROM t GROUP BY ROLLUP(k, s)",
+        &[
+            "1|NULL|0|1",
+            "1|NULL|1|2",
+            "1|a|1|1",
+            "2|NULL|1|1",
+            "2|a|1|1",
+            "NULL|NULL|1|1",
+            "NULL|NULL|2|4",
+            "NULL|b|1|1",
+        ],
+    ),
+    // A single grouping set is a plain aggregate.
+    ("SELECT k, sum(v) AS sv FROM t GROUP BY GROUPING SETS ((k))", &["1|30", "2|40", "NULL|30"]),
     // A computed grouping key.
     (
         "SELECT k + 1 AS k1, sum(v) AS sv FROM t GROUP BY ROLLUP(k + 1)",

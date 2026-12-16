@@ -19,6 +19,7 @@ pub mod client;
 pub mod distinct;
 pub mod flight_ext;
 pub mod functions;
+pub mod grouping_sets;
 pub mod guard;
 pub mod l2;
 pub mod server;
