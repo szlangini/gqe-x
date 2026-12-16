@@ -62,10 +62,11 @@
 //! original output). The expansion computes it per branch and projects it as an Int64 literal; the
 //! branch aggregate does not compute it. So GQE evaluates no grouping id and no bit operation. A
 //! user column named `__grouping_id` is an ordinary column. The expansion's literal id is pruned
-//! with the unused column. `GROUPING()` is supported only in an expansion of several sets, whose
-//! keys are bare columns, so every argument is found among them (Codex F12 r5). A plain `GROUP BY`
-//! and a single explicit grouping set keep the base shape and refuse `GROUPING()`, as does a
-//! `GROUPING()` that is not a measure of an aggregate.
+//! with the unused column. The rule replaces only `GROUPING()` of an expansion of several sets,
+//! whose keys are bare columns, so every argument is found among them. Without an expansion (a
+//! plain `GROUP BY`, a single explicit set) gqe-cli leaves `GROUPING()` to DataFusion, which
+//! resolves it to 0 as in the base (INT32 where DuckDB has BIGINT, KNOWN-GQE-LIMITS B-32; Codex F12
+//! r6). A `GROUPING()` that is not a measure of an aggregate is refused.
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -634,9 +635,9 @@ fn expand(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
 #[derive(Debug, Default)]
 pub struct ResolveGroupingPerSet;
 
-/// Whether `plan` is an aggregate that calls `GROUPING()`.
+/// Whether `plan` is an aggregate over several grouping sets that calls `GROUPING()`.
 fn calls_grouping(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Aggregate(_))
+    grouping_set(plan).and_then(set_count).is_some_and(|n| n > 1)
         && plan.expressions().iter().any(|e| {
             e.exists(|e| Ok(matches!(e, Expr::AggregateFunction(f) if f.func.name() == "grouping")))
                 .unwrap_or(false)
@@ -659,7 +660,11 @@ fn replace_grouping(aggregate: &Aggregate, set: &GroupingSet) -> Result<LogicalP
                         "GQE supports GROUPING() without DISTINCT, FILTER or ORDER BY"
                     );
                 }
-                if params.args.is_empty() || !params.args.iter().all(|a| keys.contains(&a)) {
+                // Before the optimizer may prune the measure (Codex F12 r6).
+                if params.args.is_empty() || params.args.len() > 63 {
+                    return plan_err!("GQE supports GROUPING() of 1 to 63 grouping keys");
+                }
+                if !params.args.iter().all(|a| keys.contains(&a)) {
                     return plan_err!("GQE supports GROUPING() only of grouping keys");
                 }
                 let name = measure.schema_name().to_string();
@@ -713,16 +718,8 @@ impl AnalyzerRule for ResolveGroupingPerSet {
                 let LogicalPlan::Aggregate(aggregate) = &node else {
                     unreachable!("calls_grouping holds only for an aggregate");
                 };
-                // Only an expansion of several sets computes GROUPING() (Codex F12 r5): a plain
-                // GROUP BY and a single set keep the base shape.
-                let set = match grouping_set(&node) {
-                    Some(set) if set_count(set).is_some_and(|n| n > 1) => set.clone(),
-                    _ => {
-                        return plan_err!(
-                            "GQE supports GROUPING() only with ROLLUP, CUBE or several grouping \
-                             sets, not with a plain GROUP BY or a single grouping set"
-                        );
-                    }
+                let Some(set) = grouping_set(&node).cloned() else {
+                    unreachable!("calls_grouping holds only for grouping sets");
                 };
                 return replace_grouping(aggregate, &set).map(Transformed::yes);
             }

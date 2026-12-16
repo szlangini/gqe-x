@@ -820,6 +820,8 @@ fn check_constant_grouping(plan: &LogicalPlan) -> Result<()> {
 /// `GROUPING SETS` stays a literal in DataFusion). The expansion pads a key outside a set with a
 /// NULL of DataFusion's type, which for a computed key may differ from GQE's type of the key
 /// (`k + v`: Int32 here, INT64 in GQE); [`crate::grouping_sets`] checks the optimized plan again.
+/// Also refuses a subquery in a measure (Codex F12 r6), which every branch would run again. A
+/// single explicit set is not expanded and not restricted.
 fn check_grouping_set_columns(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::Aggregate(a) = node {
@@ -840,6 +842,25 @@ fn check_grouping_set_columns(plan: &LogicalPlan) -> Result<()> {
                         "GQE supports only columns as grouping keys of grouping sets: the \
                          expansion pads a key outside a set with a NULL of the key's type, which \
                          for a computed key may differ from GQE's type"
+                    );
+                }
+                // Each branch would run a subquery in a measure again, and the branches could see
+                // different rows (a LIMIT, random(); Codex F12 r6).
+                let subquery = a.aggr_expr.iter().any(|measure| {
+                    measure
+                        .exists(|e| {
+                            Ok(matches!(
+                                e,
+                                Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)
+                            ))
+                        })
+                        .unwrap_or(true)
+                });
+                if subquery {
+                    return plan_err!(
+                        "GQE does not support a subquery in an aggregate over grouping sets: the \
+                         expansion reads it once per grouping set, and the sets could see \
+                         different rows"
                     );
                 }
             }
