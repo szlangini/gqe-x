@@ -263,6 +263,48 @@ async fn grouping_function_is_refused() {
     }
 }
 
+/// Codex F12 r2 #2: GROUPING() of a plain GROUP BY is 0, as DataFusion resolves it (DuckDB
+/// 1.5.6 returns the same rows). Codex F12 r2 #3: a mixed CUBE with exactly 64 sets plans.
+#[tokio::test]
+async fn plain_grouping_and_64_mixed_sets_are_planned() {
+    for (sql, expected) in [
+        (
+            "SELECT k, count(*) AS c FROM t GROUP BY k HAVING grouping(k) = 0",
+            vec!["1|2", "2|1", "NULL|1"],
+        ),
+        (
+            "SELECT k, grouping(k) AS g, count(*) AS c FROM t GROUP BY k",
+            vec!["1|0|2", "2|0|1", "NULL|0|1"],
+        ),
+    ] {
+        let ctx = context();
+        let plan =
+            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let batches = ctx
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&batches), expected, "{sql}");
+    }
+    let sql =
+        "SELECT s, k, count(*) AS c FROM t GROUP BY s, CUBE(k, v, k + 1, k + 2, k + 3, k + 4)";
+    let ctx = context();
+    let plan =
+        gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let batches = ctx
+        .execute_logical_plan(plan)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    // DuckDB 1.5.6: 255 rows.
+    assert_eq!(rows(&batches).len(), 255, "{sql}");
+}
+
 /// Codex F12 r1 #5: a user column named `__grouping_id` is not GROUPING().
 #[tokio::test]
 async fn user_column_named_grouping_id_is_planned() {
@@ -336,6 +378,53 @@ async fn unsupported_grouping_sets_are_refused() {
         // #4: at most 64 aggregates per query after the expansion.
         (cube7, "at most 64 grouping sets"),
         (nested, "at most 64 grouping sets"),
+        // Codex F12 r2 #1: keys that the optimizer folds to constants (CASE WHEN FALSE ...).
+        (
+            "SELECT k, count(*) AS c FROM t WHERE v < 0 \
+             GROUP BY GROUPING SETS ((k), (CASE WHEN FALSE THEN v ELSE 1 END))",
+            "GQE does not support grouping by constants only",
+        ),
+        (
+            "SELECT k, count(*) AS c FROM t WHERE v < 0 \
+             GROUP BY ROLLUP(CASE WHEN FALSE THEN v ELSE 1 END, k)",
+            "GQE does not support grouping by constants only",
+        ),
+        (
+            "SELECT k, count(*) AS c FROM t GROUP BY CUBE(k, CASE WHEN FALSE THEN v ELSE 1 END)",
+            "GQE does not support grouping by constants only",
+        ),
+        // Codex F12 r2 #3: a CUBE mixed with other grouping expressions is bounded on the SQL
+        // text, before DataFusion enumerates its sets (here 128).
+        (
+            "SELECT s, k, count(*) AS c FROM t GROUP BY s, CUBE(k, v, k + 1, k + 2, k + 3, k + 4, \
+             k + 5)",
+            "at most 64 grouping sets",
+        ),
+        (
+            "SELECT s, count(*) AS c FROM t GROUP BY ROLLUP(s, k), CUBE(v, k + 1, k + 2, k + 3, \
+             k + 4)",
+            "at most 64 grouping sets",
+        ),
+        // Codex F12 r2 B: GQE has no NULL literal of BOOLEAN or SMALLINT for an excluded key.
+        (
+            "SELECT b, count(*) AS c FROM (SELECT v > 15 AS b FROM t) AS x GROUP BY ROLLUP(b)",
+            "GQE has no NULL literal of type Boolean",
+        ),
+        (
+            "SELECT h, count(*) AS c FROM (SELECT CAST(k AS SMALLINT) AS h FROM t) AS x \
+             GROUP BY ROLLUP(h)",
+            "GQE has no NULL literal of type Int16",
+        ),
+        // Codex F12 r2 B: DataFusion moves a HAVING predicate that is constant on the empty set
+        // below its aggregate without keys, which then aggregates a proven-empty input.
+        (
+            "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING k IS NOT NULL",
+            "over an input that the optimizer proved empty",
+        ),
+        (
+            "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING k = 2",
+            "over an input that the optimizer proved empty",
+        ),
     ];
     for (sql, message) in cases {
         let ctx = context();
