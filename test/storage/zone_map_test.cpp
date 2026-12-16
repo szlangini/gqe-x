@@ -420,6 +420,12 @@ INSTANTIATE_TEST_SUITE_P(
             std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
             std::make_shared<gqe::literal_expression<int64_t>>(1))),
           std::make_shared<gqe::literal_expression<int64_t>>(0)))},
+    // round(column, 1) > 2.0 (F13 executes round, so a WHERE clause over it reaches the scan).
+    test_parameters{.name  = "roundInComparison",
+                    .input = std::make_shared<gqe::greater_expression>(
+                      std::make_shared<gqe::round_expression>(
+                        std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1),
+                      std::make_shared<gqe::literal_expression<double>>(2.0))},
     // NOT (column + 1.0 < 2.0 AND column < 1.0) is ignored like any NOT AND with an ignored child.
     test_parameters{
       .name  = "notAndArithmeticChild",
