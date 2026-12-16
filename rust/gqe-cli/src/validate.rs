@@ -670,7 +670,6 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     }
     if pass == Pass::Optimized {
         check_keyless_over_empty(plan)?;
-        check_string_casts(plan, pass)?;
     }
     if pass == Pass::Coerced {
         crate::timestamps::check_coerced_timestamps(plan)?;
@@ -1090,27 +1089,19 @@ fn check_string_casts(plan: &LogicalPlan, pass: Pass) -> Result<()> {
 
 /// Rejects a cast to a string of anything but a signed integer or a string (F14), in the coerced
 /// plan: there every cast is present, also an implicit one (a UNION of VARCHAR and DOUBLE, a
-/// concatenation with a DATE), and no literal is folded yet, and timestamps are not yet lowered to
-/// integers. GQE casts a signed integer with cuDF's `from_integers`, whose text is DuckDB's, and
-/// copies a string; the text of a float, DECIMAL, date, timestamp, boolean or unsigned integer
-/// could differ from DuckDB's (and DataFusion would fold a literal with its own text).
+/// concatenation with a DATE or TIMESTAMP), and no literal is folded yet. GQE casts a signed
+/// integer with cuDF's `from_integers`, whose text is DuckDB's, and copies a string; the text of a
+/// float, DECIMAL, date, timestamp, boolean or unsigned integer could differ from DuckDB's, and
+/// DataFusion would fold a literal with its own text (a timestamp with a 'T' separator).
 ///
-/// A timestamp is left to the timestamp checks of the coerced plan (`crate::timestamps`, which
-/// refuse converting a loader-rule timestamp to a string with their own reason) and refused here in
-/// the optimized plan, where only a timestamp that was not lowered keeps its type. A NULL is a
-/// string NULL.
+/// It runs after the timestamp checks of the coerced plan (`crate::timestamps`), whose reason a
+/// timestamp of the table rules keeps; every other timestamp (a literal, a cast of a string, one
+/// that no rule covers) is refused here (Codex F14 r1). A NULL is a string NULL.
 fn check_string_target_cast(inner: &Expr, to: &DataType, context: &Context) -> Result<()> {
-    if !is_string_type(to) {
+    if context.pass != Pass::Coerced || !is_string_type(to) {
         return Ok(());
     }
-    let from = inner.get_type(context.schema);
-    let timestamp = matches!(from, Ok(DataType::Timestamp(..)));
-    match context.pass {
-        Pass::Coerced if !timestamp => {}
-        Pass::Optimized if timestamp => {}
-        _ => return Ok(()),
-    }
-    match from {
+    match inner.get_type(context.schema) {
         Ok(
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Null,
         ) => Ok(()),

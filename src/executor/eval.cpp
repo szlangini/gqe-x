@@ -1336,7 +1336,8 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
     // Replays the dispatch decisions of `evaluate` from the expression tree and input types,
     // without dispatching. The input column types are known; intermediate result types are not
     // (cuDF's AST output type is only known after `compute_column`), so a cast of an intermediate
-    // result is `cast_any` (`cast` or `cast_copy`), and the trailing type cast is `cast?`.
+    // result is `cast_any` (`cast` or `cast_copy`), or `cast_to_string_any` (`cast_to_string` or
+    // `cast_copy`) for a STRING target (F14), and the trailing type cast is `cast?`.
     std::vector<char const*> plan;
     plan.reserve(_tasks.size() + 1);
     bool has_columns = table.num_columns() > 0;
@@ -1363,7 +1364,8 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
           auto const out_type = dynamic_cast<gqe::cast_expression*>(expression)->out_type();
           if (child_ref == nullptr || child_ref->column_idx() < 0 ||
               static_cast<std::size_t>(child_ref->column_idx()) >= _column_types.size()) {
-            plan.push_back("cast_any");
+            plan.push_back(out_type.id() == cudf::type_id::STRING ? "cast_to_string_any"
+                                                                  : "cast_any");
           } else {
             auto const in_type = _column_types[static_cast<std::size_t>(child_ref->column_idx())];
             if (out_type.id() == cudf::type_id::STRING &&
