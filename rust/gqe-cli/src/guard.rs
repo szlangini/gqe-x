@@ -1,69 +1,58 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Guards for newly supported plan shapes (experiment/design/NUMERIC-DOMAIN-POLICY.md).
+//! Policies for newly supported plan shapes (experiment/design/NUMERIC-DOMAIN-POLICY.md).
 //!
 //! A fix that lets GQE execute a new shape (a computed sort key, a FULL OUTER join, `round`, a
 //! partitioned AVG/MIN/MAX window) must not expose a value that GQE computes in another numeric
 //! domain than DuckDB (KNOWN-GQE-LIMITS B-28: integer `/` truncating, DECIMAL as FLOAT64, a CASE
 //! typed from its first THEN, constant arithmetic folded in FLOAT64). Each such fix has a
-//! [`Policy`]. A policy guards only the shape that its fix adds (P1): everything else, including
-//! a guarded expression that DataFusion folds, prunes or simplifies into a base shape, plans as on
-//! the base. The guard runs in two phases:
+//! [`Policy`], decided once per query and never inside the plan:
 //!
-//! 1. [`mark`], at the end of the analyzer (written and coerced plans, before DataFusion folds
-//!    constants or extracts common expressions, which can hide a truncating division or a
-//!    lifted cast): every candidate of an active policy (a computed sort key, a FULL join
-//!    operand, a `round` argument, a window argument or partition key) is traced through the
-//!    plan to its source columns. A candidate that the policy cannot verify is wrapped in
-//!    `gqe_guard(value)`, an identity function that carries the policy and the reason. It keeps
-//!    the value's name, type and nullability, so the optimizer treats the plan as before.
-//! 2. [`decide`], on the optimized plan before serialization (`validate::gqe_plan`): a guard that
-//!    still sits in (or, after common-expression extraction, below) a surviving candidate of its
-//!    policy fails the query with its reason. Every guard is then removed. A computed sort key
-//!    that the optimizer reduced to a bare column (`ORDER BY n / 1`) is a base shape; a FULL join
-//!    that the optimizer turned into an inner join is a base shape.
+//! 1. [`decide`], on the written and the coerced plan (before DataFusion folds constants,
+//!    prunes or extracts common expressions): every candidate of an active policy in the query
+//!    (every sort key, every FULL join condition, every `round` call, every argument and
+//!    partition key of a partition-only AVG/MIN/MAX window), including those that the optimizer
+//!    will remove, is traced through its whole lineage. A hard taint in the lineage (an integer
+//!    division, a cast of a FLOAT or DECIMAL to an integer, constant FLOAT or DECIMAL arithmetic,
+//!    DECIMAL arithmetic, a CASE predicate that cannot be verified), a value outside the
+//!    policy's domain, an untraceable lineage or an exhausted budget turns the policy off for the
+//!    query.
+//! 2. [`check_shapes`], on the optimized plan: a policy that is off leaves the base behavior,
+//!    so a new shape of it that survives optimization fails the query with the reason (the base
+//!    engine cannot execute it either); a shape that the optimizer reduced to a base shape (a
+//!    bare-column sort key, a FULL join turned INNER, a folded `round`, a pruned window) plans as
+//!    on the base. No marker enters the plan, so the optimizer plans every query as on the base
+//!    (P1).
 //!
-//! Policies that fold constants (sort keys, `round`) let DataFusion fold `gqe_guard(literal)`: the
-//! value is then computed by DataFusion, as on the base. The others keep a guarded constant
-//! unfolded (its evaluation fails on scalar input), so a folded `1000000000000.1 -
-//! 1000000000000.0` cannot reach a new window as a literal (Codex F4'a r5).
-//!
-//! The tracer memoizes every (plan column, analysis) it visits and charges every expression node
-//! and plan column to one budget per phase (P2, Codex F9 r4, F13 r2, F4'a r5): a value it cannot
-//! trace within the budget is unverified, so only the new shape fails.
+//! The tracer memoizes every (plan column, analysis) it visits and charges every expression node,
+//! plan node and plan column of both phases to one budget per query (P2): a query that does not
+//! fit turns every active policy off. Diagnostics show at most [`SHOWN`] characters of a value.
 
-use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fmt::Write as _;
 
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{
-    DFSchema, JoinType, Result, ScalarValue, exec_err, internal_err, plan_err,
-};
-use datafusion::logical_expr::expr::{ScalarFunction, WindowFunction};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyInfo};
-use datafusion::logical_expr::{
-    BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-};
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{JoinType, Result, ScalarValue, plan_err};
+use datafusion::logical_expr::expr::WindowFunction;
+use datafusion::logical_expr::{BinaryExpr, Case, Expr, ExprSchemable, LogicalPlan, Operator};
 
 use crate::validate::Pass;
 
 /// A newly supported shape and the values it accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Policy {
-    /// F9: a computed sort key without a truncating integer operation in its lineage.
+    /// F9: computed sort keys, without a hard taint in the lineage of any sort key.
     SortKey,
-    /// F9: a FULL OUTER join condition without a truncating integer operation in its lineage.
+    /// F9: FULL OUTER joins, without a hard taint in the lineage of any FULL join condition.
     FullJoin,
-    /// F13: the argument of `round`, in the verified FLOAT domain ([`FLOAT`]).
+    /// F13: `round`, of arguments in the verified FLOAT domain ([`Domain::Float`]) with literal
+    /// integer places.
     Round,
-    /// F4'a: the argument of a partitioned AVG/MIN/MAX window, in [`EXACT`].
+    /// F4'a: partition-only AVG/MIN/MAX windows, of arguments in [`Domain::Exact`].
     WindowArgument,
-    /// F4'a: a partition key of an AVG/MIN/MAX window, in [`EXACT_KEY`].
+    /// F4'a: partition-only AVG/MIN/MAX windows, of partition keys in [`Domain::ExactKey`].
     WindowKey,
 }
 
@@ -76,15 +65,9 @@ impl Policy {
         Policy::WindowArgument,
         Policy::WindowKey,
     ];
-
-    /// Whether DataFusion may fold a guarded constant of this policy: a constant sort key orders
-    /// nothing, and a folded `round` is computed by DataFusion as on the base.
-    fn folds_constants(self) -> bool {
-        matches!(self, Policy::SortKey | Policy::Round)
-    }
 }
 
-/// The policies that the planner enforces. The guard framework activates none; each fix that
+/// The policies that the planner enforces. The policy framework activates none; each fix that
 /// adds a shape activates its policy with the shape.
 const ACTIVE: &[Policy] = &[];
 
@@ -112,171 +95,43 @@ fn active(policy: Policy) -> bool {
     ACTIVE.contains(&policy)
 }
 
-fn any_active() -> bool {
+/// Whether any policy is active (otherwise `validate::gqe_plan` plans exactly as the base).
+pub fn any_active() -> bool {
     Policy::ALL.iter().any(|p| active(*p))
 }
 
 // ------------------------------------------------------------------------------------------------
-// The guard function.
+// Bounded diagnostics.
 
-/// The name of the guard function.
-pub const GUARD: &str = "gqe_guard";
+/// The most characters of a value that a diagnostic shows (Codex framework r1 #6).
+const SHOWN: usize = 200;
 
-/// `gqe_guard(value)`: `value`, with the policy that could not verify it and the reason.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Guard {
-    policy: Policy,
-    reason: String,
-    signature: Signature,
-}
+/// A `fmt::Write` that keeps the first [`SHOWN`] characters and then stops the formatter.
+struct Bounded(String);
 
-impl ScalarUDFImpl for Guard {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn name(&self) -> &str {
-        GUARD
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types {
-            [t] => Ok(t.clone()),
-            _ => internal_err!("{GUARD} takes one argument"),
+impl std::fmt::Write for Bounded {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let room = SHOWN.saturating_sub(self.0.len());
+        if s.len() <= room {
+            self.0.push_str(s);
+            return Ok(());
         }
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        match args.arg_fields {
-            [field] => Ok(Arc::clone(field)),
-            _ => internal_err!("{GUARD} takes one argument"),
+        let mut end = room;
+        while !s.is_char_boundary(end) {
+            end -= 1;
         }
-    }
-
-    // The value's own name, so that no output column is renamed.
-    fn schema_name(&self, args: &[Expr]) -> Result<String> {
-        match args {
-            [value] => Ok(value.schema_name().to_string()),
-            _ => internal_err!("{GUARD} takes one argument"),
-        }
-    }
-
-    fn display_name(&self, args: &[Expr]) -> Result<String> {
-        match args {
-            [value] => Ok(format!("{value}")),
-            _ => internal_err!("{GUARD} takes one argument"),
-        }
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let Some(value) = args.args.into_iter().next() else {
-            return internal_err!("{GUARD} takes one argument");
-        };
-        // DataFusion folds a constant call by evaluating it; failing keeps the guard (and the
-        // expression around it) unfolded.
-        if matches!(value, ColumnarValue::Scalar(_)) && !self.policy.folds_constants() {
-            return exec_err!("{}", self.reason);
-        }
-        Ok(value)
-    }
-
-    fn simplify(&self, args: Vec<Expr>, _info: &dyn SimplifyInfo) -> Result<ExprSimplifyResult> {
-        match args.as_slice() {
-            [Expr::Literal(..)] if self.policy.folds_constants() => Ok(
-                ExprSimplifyResult::Simplified(args.into_iter().next().unwrap()),
-            ),
-            _ => Ok(ExprSimplifyResult::Original(args)),
-        }
+        self.0.push_str(&s[..end]);
+        Err(std::fmt::Error)
     }
 }
 
-/// `value` wrapped in a guard of `policy` with `reason`.
-fn guarded(policy: Policy, reason: String, value: Expr) -> Expr {
-    let guard = Guard {
-        policy,
-        reason,
-        signature: Signature::any(1, Volatility::Immutable),
-    };
-    Expr::ScalarFunction(ScalarFunction::new_udf(
-        Arc::new(ScalarUDF::new_from_impl(guard)),
-        vec![value],
-    ))
-}
-
-/// The guard and its value, if `e` is a guard call.
-fn as_guard(e: &Expr) -> Option<(&Guard, &Expr)> {
-    match e {
-        Expr::ScalarFunction(f) => {
-            match (f.func.inner().as_any().downcast_ref::<Guard>(), &f.args[..]) {
-                (Some(guard), [value]) => Some((guard, value)),
-                _ => None,
-            }
-        }
-        _ => None,
+/// `value` displayed, cut after [`SHOWN`] characters without formatting the rest.
+fn show(value: &impl std::fmt::Display) -> String {
+    let mut out = Bounded(String::new());
+    if write!(out, "{value}").is_err() {
+        out.0.push_str(" ...");
     }
-}
-
-fn contains_guard(e: &Expr, policy: Option<Policy>) -> bool {
-    e.exists(|e| Ok(as_guard(e).is_some_and(|(g, _)| policy.is_none_or(|p| g.policy == p))))
-        .unwrap_or(true)
-}
-
-/// Whether `plan` (including subqueries) contains a guard of `policy` (any policy if `None`).
-fn plan_has_guard(plan: &LogicalPlan, policy: Option<Policy>) -> bool {
-    let mut found = false;
-    let _ = plan.apply_with_subqueries(|node| {
-        node.apply_expressions(|e| {
-            found = contains_guard(e, policy);
-            Ok(if found {
-                TreeNodeRecursion::Stop
-            } else {
-                TreeNodeRecursion::Continue
-            })
-        })?;
-        Ok(if found {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    });
-    found
-}
-
-/// Whether `plan` contains a guard.
-pub fn has_guards(plan: &LogicalPlan) -> bool {
-    plan_has_guard(plan, None)
-}
-
-/// `plan` without guards. Names, types and nullability are unchanged.
-pub fn strip(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if !has_guards(&plan) {
-        return Ok(plan);
-    }
-    plan.transform_up_with_subqueries(|node| {
-        let mut has = false;
-        node.apply_expressions(|e| {
-            has = contains_guard(e, None);
-            Ok(if has {
-                TreeNodeRecursion::Stop
-            } else {
-                TreeNodeRecursion::Continue
-            })
-        })?;
-        if !has {
-            return Ok(Transformed::no(node));
-        }
-        node.map_expressions(|e| {
-            e.transform_up(|e| match as_guard(&e) {
-                Some((_, value)) => Ok(Transformed::yes(value.clone())),
-                None => Ok(Transformed::no(e)),
-            })
-        })
-    })
-    .map(|t| t.data)
+    out.0
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -285,7 +140,7 @@ pub fn strip(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// The deepest plan or expression that the tracer follows.
 const MAX_DEPTH: usize = 256;
 
-/// The most expression nodes and plan columns that one phase visits.
+/// The most expression nodes, plan nodes and plan columns that the policies of one query visit.
 const MAX_VISITS: usize = 100_000;
 
 /// The most digits of a stored DECIMAL column that GQE's FLOAT64 representation holds exactly.
@@ -393,15 +248,28 @@ impl Domain {
     }
 
     /// The kind of a cast of a `kind` value from `from` to `to`, or `None` if it leaves the domain.
+    /// A [`Kind::Value`] of a DECIMAL plan type is a manifest DOUBLE source that the server
+    /// advertises as DECIMAL(15, 2) (real DECIMALs are [`Kind::StoredDecimal`] or outside every
+    /// domain, DECIMAL literals are outside), so its cast to DOUBLE is the identity in GQE and in
+    /// DuckDB (Codex framework r1 #7).
     fn cast(self, from: &DataType, to: &DataType, kind: Kind) -> Option<Kind> {
+        let advertised_double = is_decimal(from) && *to == DataType::Float64;
         match (self, kind) {
-            (Domain::Float, Kind::Value) => {
-                (*to == DataType::Float64 && is_float(from)).then_some(Kind::Value)
-            }
+            (Domain::Float, Kind::Value) => (*to == DataType::Float64
+                && (is_float(from) || is_decimal(from)))
+            .then_some(Kind::Value),
             (Domain::Float, Kind::StoredDecimal) => {
                 (*to == DataType::Float64 && is_decimal_or_stored(from)).then_some(Kind::Value)
             }
-            (_, Kind::Value) => widens_integer(from, to).then_some(Kind::Value),
+            // Casts between non-numeric types (a string literal to a DATE or TIMESTAMP) select the
+            // same rows in both engines.
+            (Domain::Predicate, Kind::Value) => (widens_integer(from, to)
+                || advertised_double
+                || !from.is_numeric() && !to.is_numeric())
+            .then_some(Kind::Value),
+            (_, Kind::Value) => {
+                (widens_integer(from, to) || advertised_double).then_some(Kind::Value)
+            }
             // The DECIMAL lineage stays: no arithmetic on it (Codex F4'a r6).
             (_, Kind::StoredDecimal) => (*to == DataType::Float64 && is_decimal_or_stored(from))
                 .then_some(Kind::StoredDecimal),
@@ -448,6 +316,17 @@ fn decimal_precision(name: &str) -> Option<u8> {
         .or_else(|| name.strip_prefix("NUMERIC"))?;
     let inner = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
     inner.split(',').next()?.trim().parse().ok()
+}
+
+fn is_temporal(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(..)
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+    )
 }
 
 /// Integer types, whose division DataFusion and GQE truncate.
@@ -512,14 +391,13 @@ fn expression_plan(node: &LogicalPlan) -> &LogicalPlan {
 
 type ColumnKey = (*const LogicalPlan, usize);
 
-/// Traces values through one plan. Plan columns are memoized per analysis, and every expression
-/// node and plan column visited is charged to one budget.
+/// Traces values through the plans of one query. Plan columns are memoized per analysis, and
+/// every expression node, plan node and plan column visited is charged to one budget.
 #[derive(Default)]
 struct Tracer {
     visits: usize,
-    truncation: HashMap<ColumnKey, Result<(), String>>,
+    taint: HashMap<ColumnKey, Result<Lineage, String>>,
     domain: HashMap<(ColumnKey, Domain), Result<Traced, String>>,
-    guards: HashMap<(ColumnKey, Policy), Option<String>>,
 }
 
 impl Tracer {
@@ -562,7 +440,8 @@ impl Tracer {
                 Some(e) => Definition::Exprs(vec![e], &p.input),
                 None => return Err("an untraceable projection output".into()),
             },
-            LogicalPlan::Filter(_)
+            LogicalPlan::Subquery(_)
+            | LogicalPlan::Filter(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Repartition(_)
@@ -643,85 +522,284 @@ impl Tracer {
         })
     }
 
-    // -- Truncation: no integer division and no cast of a fractional value to an integer.
+    // -- Hard taints: the operations whose value GQE computes in another domain than DuckDB.
 
-    fn truncation_expr(
+    /// The lineage of `e` over `plan`, or the first hard taint in it.
+    fn taint_expr(
         &mut self,
         e: &Expr,
         plan: &LogicalPlan,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Lineage, String> {
         self.visit(depth)?;
         let schema = plan.schema();
+        let typed = |e: &Expr| {
+            e.get_type(schema)
+                .map_err(|_| format!("the untraceable expression {}", show(e)))
+        };
+        let constant = |n: Numeric| Lineage {
+            numeric: n,
+            source: false,
+        };
         match e {
+            Expr::Alias(alias) => self.taint_expr(&alias.expr, plan, depth + 1),
             Expr::Column(_) => {
                 let index = Self::index(plan, e)?;
-                return self.truncation_column(plan, index, depth + 1);
+                self.taint_column(plan, index, depth + 1)
             }
-            Expr::BinaryExpr(b) if matches!(b.op, Operator::Divide | Operator::IntegerDivide) => {
-                match e.get_type(schema) {
-                    Ok(t) if is_integer(&t) => return Err(format!("the integer division {e}")),
-                    Ok(_) => {}
-                    Err(_) => return Err(format!("the untraceable expression {e}")),
+            Expr::Literal(value, _) => Ok(constant(Numeric::of(&value.data_type()))),
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) if is_arithmetic(op) => {
+                let l = self.taint_expr(left, plan, depth + 1)?;
+                let r = self.taint_expr(right, plan, depth + 1)?;
+                let t = typed(e)?;
+                if matches!(op, Operator::Divide | Operator::IntegerDivide) && is_integer(&t) {
+                    return Err(format!("the integer division {}", show(e)));
                 }
+                if l.numeric == Numeric::Decimal || r.numeric == Numeric::Decimal {
+                    return Err(format!("the DECIMAL arithmetic {}", show(e)));
+                }
+                let fractional = |n: Numeric| matches!(n, Numeric::Float | Numeric::Decimal);
+                if !l.source
+                    && !r.source
+                    && (fractional(l.numeric)
+                        || fractional(r.numeric)
+                        || is_float(&t)
+                        || is_decimal(&t))
+                {
+                    return Err(format!("the constant arithmetic {}", show(e)));
+                }
+                let numeric = if l.numeric == Numeric::Float || r.numeric == Numeric::Float {
+                    Numeric::Float
+                } else {
+                    Numeric::of(&t)
+                };
+                Ok(Lineage {
+                    numeric,
+                    source: l.source || r.source,
+                })
             }
-            Expr::Cast(cast) => truncating_cast(e, &cast.expr, &cast.data_type, schema)?,
-            Expr::TryCast(cast) => truncating_cast(e, &cast.expr, &cast.data_type, schema)?,
+            Expr::Cast(datafusion::logical_expr::Cast { expr, data_type })
+            | Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) => {
+                let inner = self.taint_expr(expr, plan, depth + 1)?;
+                let from = typed(expr)?;
+                if matches!(inner.numeric, Numeric::Float | Numeric::Decimal)
+                    && is_integer(data_type)
+                {
+                    return Err(format!("the cast from {from} to {data_type} {}", show(e)));
+                }
+                let numeric = if is_float(data_type) {
+                    Numeric::Float
+                } else if is_decimal(data_type) && is_decimal(&from) {
+                    // A coercion between DECIMAL types keeps what the value is (a manifest
+                    // DOUBLE stays a DOUBLE).
+                    inner.numeric
+                } else {
+                    Numeric::of(data_type)
+                };
+                Ok(Lineage {
+                    numeric,
+                    source: inner.source,
+                })
+            }
+            Expr::Case(case) => self.taint_case(case, e, plan, depth),
             Expr::ScalarSubquery(_)
             | Expr::Exists(_)
             | Expr::InSubquery(_)
             | Expr::OuterReferenceColumn(..)
-            | Expr::Placeholder(_) => return Err(format!("the untraceable expression {e}")),
-            _ => {}
+            | Expr::Placeholder(_) => Err(format!("the untraceable expression {}", show(e))),
+            Expr::AggregateFunction(function) => {
+                let mut numeric = vec![];
+                for argument in &function.params.args {
+                    numeric.push(self.taint_expr(argument, plan, depth + 1)?.numeric);
+                }
+                if let Some(filter) = &function.params.filter {
+                    self.taint_expr(filter, plan, depth + 1)?;
+                }
+                for sort in &function.params.order_by {
+                    self.taint_expr(&sort.expr, plan, depth + 1)?;
+                }
+                Ok(Lineage {
+                    numeric: aggregate_numeric(function.func.name(), &numeric, &typed(e)?),
+                    source: true,
+                })
+            }
+            Expr::WindowFunction(function) => {
+                let mut numeric = vec![];
+                for argument in &function.params.args {
+                    numeric.push(self.taint_expr(argument, plan, depth + 1)?.numeric);
+                }
+                for key in &function.params.partition_by {
+                    self.taint_expr(key, plan, depth + 1)?;
+                }
+                for sort in &function.params.order_by {
+                    self.taint_expr(&sort.expr, plan, depth + 1)?;
+                }
+                Ok(Lineage {
+                    numeric: aggregate_numeric(function.fun.name(), &numeric, &typed(e)?),
+                    source: true,
+                })
+            }
+            e => {
+                // Every other expression (functions, comparisons, IN lists, ...): its operands are
+                // traced; it computes no arithmetic of its own.
+                let mut numeric = vec![];
+                let mut source = false;
+                let operands = children(e);
+                for child in &operands {
+                    let t = self.taint_expr(child, plan, depth + 1)?;
+                    numeric.push(t.numeric);
+                    source |= t.source;
+                }
+                let t = typed(e)?;
+                let numeric = if (is_float(&t) || is_decimal(&t))
+                    && numeric.contains(&Numeric::Decimal)
+                {
+                    Numeric::Decimal
+                } else if (is_float(&t) || is_decimal(&t)) && numeric.contains(&Numeric::Float) {
+                    Numeric::Float
+                } else {
+                    Numeric::of(&t)
+                };
+                Ok(Lineage {
+                    numeric,
+                    // A function without operands (now(), random()) is not a constant of the query.
+                    source: source || operands.is_empty(),
+                })
+            }
         }
-        for child in children(e) {
-            self.truncation_expr(child, plan, depth + 1)?;
-        }
-        Ok(())
     }
 
-    fn truncation_column(
+    /// A CASE: every predicate must select the same rows in GQE and DuckDB (Codex F13 r3).
+    fn taint_case(
+        &mut self,
+        case: &Case,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+    ) -> Result<Lineage, String> {
+        let mut numeric = vec![];
+        let mut source = false;
+        if let Some(operand) = case.expr.as_deref() {
+            source |= self.verified_predicate(operand, e, plan, depth + 1)?;
+        }
+        for (when, then) in &case.when_then_expr {
+            source |= self.verified_predicate(when, e, plan, depth + 1)?;
+            let t = self.taint_expr(then, plan, depth + 1)?;
+            numeric.push(t.numeric);
+            source |= t.source;
+        }
+        if let Some(otherwise) = case.else_expr.as_deref() {
+            let t = self.taint_expr(otherwise, plan, depth + 1)?;
+            numeric.push(t.numeric);
+            source |= t.source;
+        }
+        let t = e
+            .get_type(plan.schema())
+            .map_err(|_| format!("the untraceable expression {}", show(e)))?;
+        Ok(Lineage {
+            numeric: Numeric::join(&numeric, &t),
+            source,
+        })
+    }
+
+    /// Whether `predicate` (or a simple CASE's operand) depends on a source column; an error if
+    /// it has a hard taint or is outside [`Domain::Predicate`].
+    fn verified_predicate(
+        &mut self,
+        predicate: &Expr,
+        case: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+    ) -> Result<bool, String> {
+        let lineage = self.taint_expr(predicate, plan, depth)?;
+        match self.domain_expr(Domain::Predicate, predicate, plan, depth) {
+            Ok(t) if t.kind == Kind::Value => Ok(lineage.source),
+            Ok(_) => Err(format!(
+                "the CASE predicate {} of {}",
+                show(predicate),
+                show(case)
+            )),
+            Err(why) => Err(format!(
+                "the CASE predicate {} of {}, which contains {}",
+                show(predicate),
+                show(case),
+                show(&why)
+            )),
+        }
+    }
+
+    fn taint_column(
         &mut self,
         plan: &LogicalPlan,
         index: usize,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Lineage, String> {
         self.visit(depth)?;
         let key = (plan as *const LogicalPlan, index);
-        if let Some(result) = self.truncation.get(&key) {
+        if let Some(result) = self.taint.get(&key) {
             return result.clone();
         }
-        let result = self.compute_truncation_column(plan, index, depth);
-        self.truncation.insert(key, result.clone());
+        let result = self.compute_taint_column(plan, index, depth);
+        self.taint.insert(key, result.clone());
         result
     }
 
-    fn compute_truncation_column(
+    fn compute_taint_column(
         &mut self,
         plan: &LogicalPlan,
         index: usize,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Lineage, String> {
         match Self::definition(plan, index)? {
-            Definition::Source(_)
-            | Definition::Empty
-            | Definition::Mark
-            | Definition::GroupingId => Ok(()),
+            Definition::Source(field) => Ok(Lineage {
+                numeric: Numeric::of_source(field),
+                source: true,
+            }),
+            Definition::Empty => Ok(Lineage {
+                numeric: Numeric::Other,
+                source: false,
+            }),
+            Definition::Mark => Ok(Lineage {
+                numeric: Numeric::Other,
+                source: true,
+            }),
+            Definition::GroupingId => Ok(Lineage {
+                numeric: Numeric::Integer,
+                source: true,
+            }),
+            // Every input of a UNION (every VALUES row) must depend on a source column for the
+            // column to (Codex framework r1 #8): a constant branch taints whatever the others are.
             Definition::Columns(columns) => {
+                let mut numeric = vec![];
+                let mut source = true;
                 for (input, index) in columns {
-                    self.truncation_column(input, index, depth + 1)?;
+                    let t = self.taint_column(input, index, depth + 1)?;
+                    numeric.push(t.numeric);
+                    source &= t.source;
                 }
-                Ok(())
+                let t = plan.schema().field(index).data_type().clone();
+                Ok(Lineage {
+                    numeric: Numeric::join(&numeric, &t),
+                    source,
+                })
             }
             Definition::Exprs(exprs, input) => {
+                let mut numeric = vec![];
+                let mut source = true;
                 for e in exprs {
-                    self.truncation_expr(e, input, depth + 1)?;
+                    let t = self.taint_expr(e, input, depth + 1)?;
+                    numeric.push(t.numeric);
+                    source &= t.source;
                 }
-                Ok(())
+                let t = plan.schema().field(index).data_type().clone();
+                Ok(Lineage {
+                    numeric: Numeric::join(&numeric, &t),
+                    source,
+                })
             }
             Definition::Group(e, input, _)
             | Definition::Aggregate(e, input)
-            | Definition::Window(e, input) => self.truncation_expr(e, input, depth + 1),
+            | Definition::Window(e, input) => self.taint_expr(e, input, depth + 1),
         }
     }
 
@@ -739,14 +817,22 @@ impl Tracer {
             kind: Kind::Value,
             source,
         };
-        if let Some((_, inner)) = as_guard(e) {
-            return self.domain_expr(d, inner, plan, depth + 1);
-        }
         match e {
             Expr::Alias(alias) => self.domain_expr(d, &alias.expr, plan, depth + 1),
             Expr::Column(_) => {
                 let index = Self::index(plan, e)?;
                 self.domain_column(d, plan, index, depth + 1)
+            }
+            // DATE or TIMESTAMP arithmetic (`DATE '2010-06-08' + INTERVAL '100 days'`, SNB bi-2) in a
+            // predicate: both engines compute the same instant, also from constants.
+            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                if d == Domain::Predicate
+                    && matches!(op, Operator::Plus | Operator::Minus)
+                    && e.get_type(plan.schema()).is_ok_and(|t| is_temporal(&t)) =>
+            {
+                let l = self.domain_expr(d, left, plan, depth + 1)?;
+                let r = self.domain_expr(d, right, plan, depth + 1)?;
+                Ok(value(l.source || r.source))
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) if d.operators().contains(op) => {
                 let l = self.domain_expr(d, left, plan, depth + 1)?;
@@ -854,6 +940,8 @@ impl Tracer {
         plan: &LogicalPlan,
         depth: usize,
     ) -> Result<Option<Traced>, String> {
+        // NULL results are charged too (Codex framework r1 #6).
+        self.visit(depth)?;
         let null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.is_null());
         match e {
             e if null(e) => Ok(None),
@@ -909,9 +997,11 @@ impl Tracer {
                     if traced.is_some_and(|k| k.kind != t.kind) {
                         return Err("values that mix DECIMAL and DOUBLE".into());
                     }
+                    // Every row (UNION input) must depend on a source column (Codex framework
+                    // r1 #8).
                     traced = Some(Traced {
                         kind: t.kind,
-                        source: t.source || traced.is_some_and(|k| k.source),
+                        source: t.source && traced.is_none_or(|k| k.source),
                     });
                 }
                 traced.ok_or_else(|| "an empty VALUES".to_string())
@@ -923,9 +1013,11 @@ impl Tracer {
                     if traced.is_some_and(|k| k.kind != t.kind) {
                         return Err("a UNION that mixes DECIMAL and DOUBLE".into());
                     }
+                    // Every row (UNION input) must depend on a source column (Codex framework
+                    // r1 #8).
                     traced = Some(Traced {
                         kind: t.kind,
-                        source: t.source || traced.is_some_and(|k| k.source),
+                        source: t.source && traced.is_none_or(|k| k.source),
                     });
                 }
                 traced.ok_or_else(|| "an empty UNION".to_string())
@@ -971,80 +1063,6 @@ impl Tracer {
             }
         }
     }
-
-    // -- Guards in the lineage of a value of the optimized plan.
-
-    /// The reason of the first guard of `policy` in `e` or in the lineage of its columns.
-    fn guard_expr(
-        &mut self,
-        policy: Policy,
-        e: &Expr,
-        plan: &LogicalPlan,
-        depth: usize,
-    ) -> Option<String> {
-        if let Err(why) = self.visit(depth) {
-            return Some(format!("GQE cannot verify {why}: {e}"));
-        }
-        if let Some((guard, _)) = as_guard(e) {
-            if guard.policy == policy {
-                return Some(guard.reason.clone());
-            }
-        }
-        if let Expr::Column(_) = e {
-            return match Self::index(plan, e) {
-                Ok(index) => self.guard_column(policy, plan, index, depth + 1),
-                Err(why) => Some(format!("GQE cannot verify {why}")),
-            };
-        }
-        for child in children(e) {
-            if let Some(reason) = self.guard_expr(policy, child, plan, depth + 1) {
-                return Some(reason);
-            }
-        }
-        None
-    }
-
-    fn guard_column(
-        &mut self,
-        policy: Policy,
-        plan: &LogicalPlan,
-        index: usize,
-        depth: usize,
-    ) -> Option<String> {
-        if let Err(why) = self.visit(depth) {
-            return Some(format!("GQE cannot verify {why}"));
-        }
-        let key = ((plan as *const LogicalPlan, index), policy);
-        if let Some(result) = self.guards.get(&key) {
-            return result.clone();
-        }
-        let result = match Self::definition(plan, index) {
-            Ok(
-                Definition::Source(_)
-                | Definition::Empty
-                | Definition::Mark
-                | Definition::GroupingId,
-            ) => None,
-            Ok(Definition::Columns(columns)) => columns
-                .into_iter()
-                .find_map(|(input, index)| self.guard_column(policy, input, index, depth + 1)),
-            Ok(Definition::Exprs(exprs, input)) => exprs
-                .into_iter()
-                .find_map(|e| self.guard_expr(policy, e, input, depth + 1)),
-            Ok(
-                Definition::Group(e, input, _)
-                | Definition::Aggregate(e, input)
-                | Definition::Window(e, input),
-            ) => self.guard_expr(policy, e, input, depth + 1),
-            // Fail closed only where a guard of the policy could hide.
-            Err(why) if plan_has_guard(plan, Some(policy)) => {
-                Some(format!("GQE cannot verify {why}"))
-            }
-            Err(_) => None,
-        };
-        self.guards.insert(key, result.clone());
-        result
-    }
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -1086,218 +1104,305 @@ fn is_predicate_operator(op: &Operator) -> bool {
     )
 }
 
-/// Types whose cast to an integer GQE truncates and DuckDB rounds.
-fn truncating_cast(
-    cast: &Expr,
-    inner: &Expr,
-    to: &DataType,
-    schema: &DFSchema,
-) -> Result<(), String> {
-    match inner.get_type(schema) {
-        Ok(from) if (is_float(&from) || is_decimal(&from)) && is_integer(to) => {
-            Err(format!("the cast from {from} to {to} {cast}"))
+fn is_arithmetic(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::Plus
+            | Operator::Minus
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::IntegerDivide
+            | Operator::Modulo
+    )
+}
+
+/// What a value of a lineage is computed as, in GQE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Numeric {
+    Integer,
+    /// FLOAT or DOUBLE, also a manifest DOUBLE that the server advertises as DECIMAL(15, 2).
+    Float,
+    /// A DECIMAL (FLOAT64 in GQE, DECIMAL in DuckDB), also a loader-converted DECIMAL or HUGEINT.
+    Decimal,
+    Other,
+}
+
+impl Numeric {
+    fn of(t: &DataType) -> Numeric {
+        if is_integer(t) {
+            Numeric::Integer
+        } else if is_float(t) {
+            Numeric::Float
+        } else if is_decimal(t) {
+            Numeric::Decimal
+        } else {
+            Numeric::Other
         }
-        Ok(_) => Ok(()),
-        Err(_) => Err(format!("the untraceable expression {cast}")),
+    }
+
+    /// A source column: its manifest source type where the server advertises another one.
+    fn of_source(field: &Field) -> Numeric {
+        match field.metadata().get(SOURCE_TYPE_KEY) {
+            Some(source) if source.trim().eq_ignore_ascii_case("DOUBLE") => Numeric::Float,
+            Some(_) => Numeric::Decimal,
+            None => Numeric::of(field.data_type()),
+        }
+    }
+
+    /// The combination of alternatives (CASE results, UNION inputs) of type `t`.
+    fn join(alternatives: &[Numeric], t: &DataType) -> Numeric {
+        if alternatives.contains(&Numeric::Decimal) {
+            Numeric::Decimal
+        } else if alternatives.contains(&Numeric::Float) && (is_float(t) || is_decimal(t)) {
+            Numeric::Float
+        } else {
+            Numeric::of(t)
+        }
+    }
+}
+
+/// A traced lineage: what its value is computed as and whether it depends on a source column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lineage {
+    numeric: Numeric,
+    source: bool,
+}
+
+/// What an aggregate or window function of `arguments` computes, returning `t`.
+fn aggregate_numeric(name: &str, arguments: &[Numeric], t: &DataType) -> Numeric {
+    match name {
+        // DuckDB averages a DECIMAL in DOUBLE, as GQE does.
+        "avg" | "mean" => Numeric::Float,
+        "sum" | "min" | "max" | "first_value" | "last_value" | "any_value" => {
+            Numeric::join(arguments, t)
+        }
+        _ => Numeric::of(t),
     }
 }
 
 // ------------------------------------------------------------------------------------------------
-// Phase 1: mark unverified candidates.
+// Phase 1: decide the policies of a query.
 
-/// Where a candidate sits in its plan node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Slot {
-    /// Sort key `i`.
-    SortKey(usize),
-    /// Operand `side` (0 left, 1 right) of join equality `i`.
-    JoinOn(usize, usize),
-    /// Conjunct `i` of a join filter: operand `side` of a comparison, or the whole conjunct (2).
-    JoinFilter(usize, usize),
-    /// The argument of the `i`-th `round` call of the node (pre-order).
-    RoundArgument(usize),
-    /// Argument `j` of window expression `i`.
-    WindowArgument(usize, usize),
-    /// Partition key `j` of window expression `i`.
-    WindowKey(usize, usize),
+/// The active policies that a query turned off, with the reason.
+#[derive(Debug, Default)]
+pub struct Decisions {
+    off: Vec<(Policy, String)>,
 }
 
-/// One unverified candidate.
-struct Decision {
-    slot: Slot,
-    policy: Policy,
-    reason: String,
-}
-
-/// Wraps every candidate of an active policy in `plan` (including subqueries) that the check of
-/// `pass` cannot verify in a guard ([`decide`] rejects it if it survives optimization). Output
-/// names are kept.
-pub fn mark(plan: LogicalPlan, pass: Pass) -> Result<LogicalPlan> {
-    if pass == Pass::Optimized || !any_active() {
-        return Ok(plan);
+impl Decisions {
+    fn reason(&self, policy: Policy) -> Option<&str> {
+        self.off
+            .iter()
+            .find(|(p, _)| *p == policy)
+            .map(|(_, why)| why.as_str())
     }
-    // Decide on the unchanged plan (stable node addresses for the memoized tracer), then rewrite
-    // the nodes in the same pre-order.
+
+    fn is_on(&self, policy: Policy) -> bool {
+        active(policy) && self.reason(policy).is_none()
+    }
+
+    fn turn_off(&mut self, policy: Policy, why: String) {
+        if self.is_on(policy) {
+            self.off.push((policy, why));
+        }
+    }
+
+    /// Whether every active policy is off (nothing is left to decide).
+    fn all_off(&self) -> bool {
+        Policy::ALL.iter().all(|p| !self.is_on(*p))
+    }
+}
+
+/// Decides every active policy for the query with the `written` and `coerced` (analyzed) plans:
+/// a policy is off if any of its candidates in the query has a hard taint, a value outside the
+/// policy's domain or an untraceable lineage, or if the query exceeds the budget.
+pub fn decide(written: &LogicalPlan, coerced: &LogicalPlan) -> Decisions {
+    let mut decisions = Decisions::default();
+    if !any_active() {
+        return decisions;
+    }
     let mut tracer = Tracer::default();
-    let mut decisions: Vec<Vec<Decision>> = vec![];
-    plan.apply_with_subqueries(|node| {
-        decisions.push(node_decisions(node, pass, &mut tracer)?);
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if decisions.iter().all(Vec::is_empty) {
-        return Ok(plan);
+    let result = (|| -> Result<(), String> {
+        if active(Policy::Round) {
+            decide_rounds(written, Pass::Written, &mut tracer, &mut decisions)?;
+            decide_rounds(coerced, Pass::Coerced, &mut tracer, &mut decisions)?;
+        }
+        decide_shapes(coerced, &mut tracer, &mut decisions)
+    })();
+    if let Err(why) = result {
+        // The budget or the depth is exhausted while finding candidates: no policy is verified.
+        for policy in Policy::ALL {
+            decisions.turn_off(policy, format!("GQE cannot verify {why}"));
+        }
     }
-    let count = decisions.len();
-    let mut decisions = decisions.into_iter();
-    let mut visited = 0;
-    let marked = plan
-        .transform_down_with_subqueries(|node| {
-            visited += 1;
-            match decisions.next() {
-                Some(d) if d.is_empty() => Ok(Transformed::no(node)),
-                Some(d) => apply_decisions(node, d),
-                None => internal_err!("the guard visited more plan nodes than it checked"),
-            }
-        })?
-        .data;
-    if visited != count {
-        return internal_err!("the guard checked {count} plan nodes but rewrote {visited}");
-    }
-    Ok(marked)
+    decisions
 }
 
-fn node_decisions(node: &LogicalPlan, pass: Pass, tracer: &mut Tracer) -> Result<Vec<Decision>> {
-    let mut out = vec![];
-    // `round` (F13): the written plan shows the argument's own type (DuckDB rounds integers and
-    // DECIMALs in their type, REAL in REAL), the coerced plan every implicit cast.
-    if active(Policy::Round) {
-        let plan = expression_plan(node);
-        let mut k = 0;
-        node.apply_expressions(|e| {
+/// Visits every plan node (including subqueries) of `plan` in pre-order, charged to the budget.
+fn each_node(
+    plan: &LogicalPlan,
+    tracer: &mut Tracer,
+    f: &mut dyn FnMut(&LogicalPlan, &mut Tracer) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut failure = None;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let Err(why) = tracer.visit(0).and_then(|()| f(node, tracer)) {
+            failure = Some(why);
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+/// Every `round` call of every node of `plan`: literal integer places within INTEGER for every
+/// call (Codex framework r1 #4), a DOUBLE argument as written, and in the coerced plan an argument
+/// in [`Domain::Float`] without a hard taint. Expression nodes are charged as they are searched.
+fn decide_rounds(
+    plan: &LogicalPlan,
+    pass: Pass,
+    tracer: &mut Tracer,
+    decisions: &mut Decisions,
+) -> Result<(), String> {
+    each_node(plan, tracer, &mut |node, tracer| {
+        if !decisions.is_on(Policy::Round) {
+            return Ok(());
+        }
+        let input = expression_plan(node);
+        let mut calls = vec![];
+        let mut failure = None;
+        let _ = node.apply_expressions(|e| {
             e.apply(|e| {
+                if let Err(why) = tracer.visit(0) {
+                    failure = Some(why);
+                    return Ok(TreeNodeRecursion::Stop);
+                }
                 if let Expr::ScalarFunction(f) = e
                     && f.name() == "round"
                 {
-                    if let Some(reason) = unverified_round(&f.args, plan, pass, tracer) {
-                        out.push(Decision {
-                            slot: Slot::RoundArgument(k),
-                            policy: Policy::Round,
-                            reason,
-                        });
-                    }
-                    k += 1;
+                    calls.push(f.args.clone());
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
-        })?;
-    }
-    if pass != Pass::Coerced {
-        return Ok(out);
-    }
-    match node {
-        LogicalPlan::Sort(sort) if active(Policy::SortKey) => {
-            for (i, key) in sort.expr.iter().enumerate() {
-                if matches!(strip_alias(&key.expr), Expr::Column(_))
-                    || contains_guard(&key.expr, None)
-                {
-                    continue;
-                }
-                if let Err(why) = tracer.truncation_expr(&key.expr, &sort.input, 0) {
-                    out.push(Decision {
-                        slot: Slot::SortKey(i),
-                        policy: Policy::SortKey,
-                        reason: truncation_reason("a computed sort key", &why, &key.expr),
-                    });
-                }
+        });
+        if let Some(why) = failure {
+            return Err(why);
+        }
+        for args in calls {
+            if let Some(why) = unverified_round(&args, input, pass, tracer) {
+                decisions.turn_off(Policy::Round, why);
+                return Ok(());
             }
         }
-        LogicalPlan::Join(join) if join.join_type == JoinType::Full && active(Policy::FullJoin) => {
-            for (i, (left, right)) in join.on.iter().enumerate() {
-                for (side, operand, input) in [(0, left, &join.left), (1, right, &join.right)] {
-                    if let Err(why) = tracer.truncation_expr(operand, input, 0) {
-                        out.push(Decision {
-                            slot: Slot::JoinOn(i, side),
-                            policy: Policy::FullJoin,
-                            reason: truncation_reason("a FULL OUTER join condition", &why, operand),
-                        });
+        Ok(())
+    })
+}
+
+/// The sort keys, FULL join conditions and partition-only AVG/MIN/MAX windows of the coerced
+/// plan.
+fn decide_shapes(
+    plan: &LogicalPlan,
+    tracer: &mut Tracer,
+    decisions: &mut Decisions,
+) -> Result<(), String> {
+    each_node(plan, tracer, &mut |node, tracer| {
+        if decisions.all_off() {
+            return Ok(());
+        }
+        match node {
+            // Every sort key, also a bare column: the optimizer can inline a computed column
+            // into a key.
+            LogicalPlan::Sort(sort) if decisions.is_on(Policy::SortKey) => {
+                for key in &sort.expr {
+                    if let Err(why) = tracer.taint_expr(&key.expr, &sort.input, 0) {
+                        decisions.turn_off(
+                            Policy::SortKey,
+                            hard_taint_reason("a computed sort key", &why, &key.expr),
+                        );
+                        break;
                     }
                 }
             }
-            if let Some(filter) = &join.filter {
-                for (i, conjunct) in conjuncts(filter).into_iter().enumerate() {
-                    let operands: Vec<(usize, &Expr)> = match conjunct {
-                        Expr::BinaryExpr(b) if is_comparison(&b.op) => {
-                            vec![(0, &b.left), (1, &b.right)]
-                        }
-                        e => vec![(2, e)],
+            LogicalPlan::Join(join)
+                if join.join_type == JoinType::Full && decisions.is_on(Policy::FullJoin) =>
+            {
+                let mut operands: Vec<(&Expr, &LogicalPlan)> = vec![];
+                for (left, right) in &join.on {
+                    operands.push((left, &join.left));
+                    operands.push((right, &join.right));
+                }
+                if let Some(filter) = &join.filter {
+                    operands.push((filter, node));
+                }
+                for (operand, input) in operands {
+                    if let Err(why) = tracer.taint_expr(operand, input, 0) {
+                        decisions.turn_off(
+                            Policy::FullJoin,
+                            hard_taint_reason("a FULL OUTER join condition", &why, operand),
+                        );
+                        break;
+                    }
+                }
+            }
+            LogicalPlan::Window(window) => {
+                for expr in &window.window_expr {
+                    let Expr::WindowFunction(function) = strip_alias(expr) else {
+                        continue;
                     };
-                    for (side, operand) in operands {
-                        if let Err(why) = tracer.truncation_expr(operand, node, 0) {
-                            out.push(Decision {
-                                slot: Slot::JoinFilter(i, side),
-                                policy: Policy::FullJoin,
-                                reason: truncation_reason(
-                                    "a FULL OUTER join condition",
-                                    &why,
-                                    operand,
-                                ),
-                            });
+                    if !is_new_window(function) {
+                        continue;
+                    }
+                    let name = function.fun.name().to_string();
+                    if decisions.is_on(Policy::WindowKey) {
+                        for key in &function.params.partition_by {
+                            let checked = tracer
+                                .domain_expr(Domain::ExactKey, key, &window.input, 0)
+                                .and_then(|t| accept(Domain::ExactKey, t, key))
+                                .and_then(|()| {
+                                    tracer.taint_expr(key, &window.input, 0).map(|_| ())
+                                });
+                            if let Err(why) = checked {
+                                decisions.turn_off(
+                                    Policy::WindowKey,
+                                    format!(
+                                        "GQE does not support a window partition key outside bare \
+                                         source columns and their +, -, *: {} contains {why}",
+                                        show(key)
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if decisions.is_on(Policy::WindowArgument) {
+                        for argument in &function.params.args {
+                            let why = unverified_window_argument(
+                                argument,
+                                &window.input,
+                                name == "avg",
+                                tracer,
+                            )
+                            .or_else(|| tracer.taint_expr(argument, &window.input, 0).err());
+                            if let Some(why) = why {
+                                decisions.turn_off(
+                                    Policy::WindowArgument,
+                                    format!(
+                                        "GQE does not support {name} as a window function over a \
+                                         value outside bare source columns and their +, -, *: {} \
+                                         contains {why}",
+                                        show(argument)
+                                    ),
+                                );
+                                break;
+                            }
                         }
                     }
                 }
             }
+            _ => {}
         }
-        LogicalPlan::Window(window) => {
-            for (i, expr) in window.window_expr.iter().enumerate() {
-                let Expr::WindowFunction(function) = strip_alias(expr) else {
-                    continue;
-                };
-                if !is_new_window(function) {
-                    continue;
-                }
-                let name = function.fun.name().to_string();
-                if active(Policy::WindowKey) {
-                    for (j, key) in function.params.partition_by.iter().enumerate() {
-                        if let Err(why) = tracer
-                            .domain_expr(Domain::ExactKey, key, &window.input, 0)
-                            .and_then(|t| accept(Domain::ExactKey, t, key))
-                        {
-                            out.push(Decision {
-                                slot: Slot::WindowKey(i, j),
-                                policy: Policy::WindowKey,
-                                reason: format!(
-                                    "GQE does not support a window partition key outside bare source \
-                                     columns and their +, -, *: {key} contains {why}"
-                                ),
-                            });
-                        }
-                    }
-                }
-                if active(Policy::WindowArgument) {
-                    for (j, argument) in function.params.args.iter().enumerate() {
-                        if let Some(why) = unverified_window_argument(
-                            argument,
-                            &window.input,
-                            name == "avg",
-                            tracer,
-                        ) {
-                            out.push(Decision {
-                                slot: Slot::WindowArgument(i, j),
-                                policy: Policy::WindowArgument,
-                                reason: format!(
-                                    "GQE does not support {name} as a window function over a value \
-                                     outside bare source columns and their +, -, *: {argument} \
-                                     contains {why}"
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(out)
+        Ok(())
+    })
 }
 
 /// Whether `function` is a window that F4'a added: AVG, MIN or MAX over whole partitions (no ORDER
@@ -1310,59 +1415,39 @@ fn accept(d: Domain, t: Traced, value: &Expr) -> Result<(), String> {
     match t.kind {
         Kind::Value => Ok(()),
         Kind::StoredDecimal if d.stored_values() => Ok(()),
-        Kind::StoredDecimal => Err(format!("the DECIMAL value {value}, not cast to DOUBLE")),
+        Kind::StoredDecimal => Err(format!(
+            "the DECIMAL value {}, not cast to DOUBLE",
+            show(value)
+        )),
     }
 }
 
-fn truncation_reason(context: &str, why: &str, value: &Expr) -> String {
+fn hard_taint_reason(context: &str, why: &str, value: &Expr) -> String {
     format!(
         "GQE does not support {context} over {why}: GQE truncates integer divisions and casts to \
-         integers, DuckDB divides integers as DOUBLE and rounds such casts: {value}"
+         integers and computes DECIMALs and folded constants in FLOAT64, DuckDB does not: {}",
+        show(value)
     )
 }
 
-fn is_comparison(op: &Operator) -> bool {
-    use Operator::*;
-    matches!(
-        op,
-        Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom
-    )
-}
-
-/// The conjuncts of `e` (through AND), left to right.
-fn conjuncts(e: &Expr) -> Vec<&Expr> {
-    match e {
-        Expr::BinaryExpr(b) if b.op == Operator::And => {
-            let mut out = conjuncts(&b.left);
-            out.extend(conjuncts(&b.right));
-            out
-        }
-        e => vec![e],
+/// Whether `round(args)` has no places or literal integer places within INTEGER.
+fn literal_places(args: &[Expr]) -> bool {
+    match args {
+        [_] => true,
+        [_, places] => integer_literal(places).is_some_and(|p| i32::try_from(p).is_ok()),
+        _ => false,
     }
 }
 
-/// Rewrites the conjuncts of `e` (through AND) left to right with `f(index, conjunct)`.
-fn map_conjuncts(e: Expr, next: &mut usize, f: &mut dyn FnMut(usize, Expr) -> Expr) -> Expr {
-    match e {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And,
-            right,
-        }) => {
-            let left = map_conjuncts(*left, next, f);
-            let right = map_conjuncts(*right, next, f);
-            Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(left),
-                Operator::And,
-                Box::new(right),
-            ))
+fn places_reason(args: &[Expr]) -> String {
+    let mut shown = String::new();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            shown.push_str(", ");
         }
-        e => {
-            let i = *next;
-            *next += 1;
-            f(i, e)
-        }
+        shown.push_str(&show(a));
     }
+    format!("GQE supports round only with literal integer places within INTEGER: round({shown})")
 }
 
 /// Why GQE may round `args` differently from DuckDB, or `None` if the check of `pass` verifies it.
@@ -1372,22 +1457,17 @@ fn unverified_round(
     pass: Pass,
     tracer: &mut Tracer,
 ) -> Option<String> {
-    let argument = args.first()?;
-    if contains_guard(argument, Some(Policy::Round)) {
-        return None;
-    }
-    if args
-        .get(1)
-        .is_some_and(|places| integer_literal(places).is_none())
-    {
-        return Some(format!(
-            "GQE supports round only with literal integer places: {argument}"
-        ));
+    let Some(argument) = args.first() else {
+        return Some("GQE supports round only with an argument".into());
+    };
+    if !literal_places(args) {
+        return Some(places_reason(args));
     }
     let not_double = |from: &DataType| {
         format!(
             "GQE supports round only of DOUBLE values, not of {from}: DuckDB rounds integers and \
-             DECIMALs in their own type and REAL in REAL, GQE rounds a FLOAT64: {argument}"
+             DECIMALs in their own type and REAL in REAL, GQE rounds a FLOAT64: {}",
+            show(argument)
         )
     };
     match pass {
@@ -1401,18 +1481,21 @@ fn unverified_round(
                 Ok(from) => return Some(not_double(&from)),
                 Err(_) => {
                     return Some(format!(
-                        "GQE cannot verify the argument of round: {argument}"
+                        "GQE cannot verify the argument of round: {}",
+                        show(argument)
                     ));
                 }
             }
             let result = tracer
                 .domain_expr(Domain::Float, argument, plan, 0)
-                .and_then(|t| accept(Domain::Float, t, argument));
+                .and_then(|t| accept(Domain::Float, t, argument))
+                .and_then(|()| tracer.taint_expr(argument, plan, 0).map(|_| ()));
             result.err().map(|why| {
                 format!(
                     "GQE supports round only of DOUBLE values computed from DOUBLE source columns \
                      with +, -, * and /, or from stored DECIMAL columns of at most 15 digits \
-                     through SUM, MIN, MAX and a cast to DOUBLE; {argument} contains {why}"
+                     through SUM, MIN, MAX and a cast to DOUBLE; {} contains {why}",
+                    show(argument)
                 )
             })
         }
@@ -1453,174 +1536,45 @@ fn unverified_window_argument(
         .err()
 }
 
-fn apply_decisions(
-    node: LogicalPlan,
-    decisions: Vec<Decision>,
-) -> Result<Transformed<LogicalPlan>> {
-    let find = |slot: Slot| decisions.iter().find(|d| d.slot == slot);
-    let wrap = |d: &Decision, e: Expr| guarded(d.policy, d.reason.clone(), e);
-    // `round` arguments in any node.
-    let has_round = decisions
-        .iter()
-        .any(|d| matches!(d.slot, Slot::RoundArgument(_)));
-    let node = if has_round {
-        let names = NamePreserver::new(&node);
-        let mut k = 0;
-        node.map_expressions(|expr| {
-            let name = names.save(&expr);
-            expr.transform_down(|e| match e {
-                Expr::ScalarFunction(mut f) if f.name() == "round" => {
-                    let slot = Slot::RoundArgument(k);
-                    k += 1;
-                    match find(slot) {
-                        Some(d) if !f.args.is_empty() => {
-                            let argument = f.args.remove(0);
-                            f.args.insert(0, wrap(d, argument));
-                            Ok(Transformed::yes(Expr::ScalarFunction(f)))
-                        }
-                        _ => Ok(Transformed::no(Expr::ScalarFunction(f))),
-                    }
-                }
-                e => Ok(Transformed::no(e)),
-            })
-            .map(|t| t.update_data(|e| name.restore(e)))
-        })?
-        .data
-    } else {
-        node
-    };
-    let node = match node {
-        LogicalPlan::Sort(mut sort) => {
-            for (i, key) in sort.expr.iter_mut().enumerate() {
-                if let Some(d) = find(Slot::SortKey(i)) {
-                    let expr =
-                        std::mem::replace(&mut key.expr, Expr::Literal(ScalarValue::Null, None));
-                    key.expr = wrap(d, expr);
-                }
-            }
-            LogicalPlan::Sort(sort)
-        }
-        LogicalPlan::Join(mut join) => {
-            for (i, (left, right)) in join.on.iter_mut().enumerate() {
-                for (side, operand) in [(0, left), (1, right)] {
-                    if let Some(d) = find(Slot::JoinOn(i, side)) {
-                        let expr =
-                            std::mem::replace(operand, Expr::Literal(ScalarValue::Null, None));
-                        *operand = wrap(d, expr);
-                    }
-                }
-            }
-            if let Some(filter) = join.filter.take() {
-                let mut next = 0;
-                join.filter =
-                    Some(map_conjuncts(
-                        filter,
-                        &mut next,
-                        &mut |i, conjunct| match conjunct {
-                            Expr::BinaryExpr(BinaryExpr { left, op, right })
-                                if is_comparison(&op) =>
-                            {
-                                let left = match find(Slot::JoinFilter(i, 0)) {
-                                    Some(d) => wrap(d, *left),
-                                    None => *left,
-                                };
-                                let right = match find(Slot::JoinFilter(i, 1)) {
-                                    Some(d) => wrap(d, *right),
-                                    None => *right,
-                                };
-                                Expr::BinaryExpr(BinaryExpr::new(
-                                    Box::new(left),
-                                    op,
-                                    Box::new(right),
-                                ))
-                            }
-                            e => match find(Slot::JoinFilter(i, 2)) {
-                                Some(d) => wrap(d, e),
-                                None => e,
-                            },
-                        },
-                    ));
-            }
-            LogicalPlan::Join(join)
-        }
-        LogicalPlan::Window(mut window) => {
-            for (i, expr) in window.window_expr.iter_mut().enumerate() {
-                let taken = std::mem::replace(expr, Expr::Literal(ScalarValue::Null, None));
-                *expr = taken
-                    .transform_down(|e| match e {
-                        Expr::WindowFunction(mut function) => {
-                            let WindowFunction { params, .. } = function.as_mut();
-                            for (j, argument) in params.args.iter_mut().enumerate() {
-                                if let Some(d) = find(Slot::WindowArgument(i, j)) {
-                                    let value = std::mem::replace(
-                                        argument,
-                                        Expr::Literal(ScalarValue::Null, None),
-                                    );
-                                    *argument = wrap(d, value);
-                                }
-                            }
-                            for (j, key) in params.partition_by.iter_mut().enumerate() {
-                                if let Some(d) = find(Slot::WindowKey(i, j)) {
-                                    let value = std::mem::replace(
-                                        key,
-                                        Expr::Literal(ScalarValue::Null, None),
-                                    );
-                                    *key = wrap(d, value);
-                                }
-                            }
-                            Ok(Transformed::new(
-                                Expr::WindowFunction(function),
-                                true,
-                                TreeNodeRecursion::Jump,
-                            ))
-                        }
-                        e => Ok(Transformed::no(e)),
-                    })?
-                    .data;
-            }
-            LogicalPlan::Window(window)
-        }
-        node => node,
-    };
-    Ok(Transformed::yes(node))
-}
-
 // ------------------------------------------------------------------------------------------------
-// Phase 2: decide on the optimized plan.
+// Phase 2: the shapes of the optimized plan.
 
-/// Fails if a guard sits in or below a candidate of its policy that survived optimization in a
-/// newly supported shape, and returns `plan` without guards otherwise.
-pub fn decide(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if !has_guards(&plan) {
-        return Ok(plan);
+/// Fails if the optimized `plan` holds a new shape of a policy that `decisions` turned off (the
+/// base engine cannot execute it either), or a `round` call without literal integer places. A
+/// shape that the optimizer reduced to a base shape plans as on the base. The plan is walked once,
+/// without tracing.
+pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
+    if decisions.off.is_empty() && !active(Policy::Round) {
+        return Ok(());
     }
-    let mut tracer = Tracer::default();
     let mut failure: Option<String> = None;
     plan.apply_with_subqueries(|node| {
-        failure = decide_node(node, &mut tracer)?;
+        failure = shape_failure(node, decisions);
         Ok(if failure.is_some() {
             TreeNodeRecursion::Stop
         } else {
             TreeNodeRecursion::Continue
         })
     })?;
-    if let Some(reason) = failure {
-        return plan_err!("{reason}");
+    match failure {
+        Some(why) => plan_err!("{why}"),
+        None => Ok(()),
     }
-    strip(plan)
 }
 
-fn decide_node(node: &LogicalPlan, tracer: &mut Tracer) -> Result<Option<String>> {
+fn shape_failure(node: &LogicalPlan, decisions: &Decisions) -> Option<String> {
     if active(Policy::Round) {
-        let plan = expression_plan(node);
         let mut failure = None;
-        node.apply_expressions(|e| {
+        let _ = node.apply_expressions(|e| {
             e.apply(|e| {
                 if let Expr::ScalarFunction(f) = e
                     && f.name() == "round"
-                    && let Some(argument) = f.args.first()
                 {
-                    failure = tracer.guard_expr(Policy::Round, argument, plan, 0);
+                    failure = match decisions.reason(Policy::Round) {
+                        Some(why) => Some(why.to_string()),
+                        // Every surviving call (Codex framework r1 #4).
+                        None => (!literal_places(&f.args)).then(|| places_reason(&f.args)),
+                    };
                 }
                 Ok(if failure.is_some() {
                     TreeNodeRecursion::Stop
@@ -1628,94 +1582,35 @@ fn decide_node(node: &LogicalPlan, tracer: &mut Tracer) -> Result<Option<String>
                     TreeNodeRecursion::Continue
                 })
             })
-        })?;
+        });
         if failure.is_some() {
-            return Ok(failure);
+            return failure;
         }
     }
-    Ok(match node {
-        LogicalPlan::Sort(sort) if active(Policy::SortKey) => sort.expr.iter().find_map(|key| {
-            // A bare column (also a guarded one that the optimizer reduced to it) is a base shape.
-            let k = strip_alias(&key.expr);
-            let bare = match as_guard(k) {
-                Some((_, value)) => matches!(strip_alias(value), Expr::Column(_)),
-                None => matches!(k, Expr::Column(_)),
-            };
-            if bare {
-                None
-            } else {
-                tracer.guard_expr(Policy::SortKey, k, &sort.input, 0)
-            }
+    match node {
+        LogicalPlan::Sort(sort) => decisions.reason(Policy::SortKey).and_then(|why| {
+            sort.expr
+                .iter()
+                .any(|key| !matches!(strip_alias(&key.expr), Expr::Column(_)))
+                .then(|| why.to_string())
         }),
-        LogicalPlan::Join(join) if join.join_type == JoinType::Full && active(Policy::FullJoin) => {
-            let mut operands: Vec<(&Expr, &LogicalPlan)> = vec![];
-            for (left, right) in &join.on {
-                operands.push((left, &join.left));
-                operands.push((right, &join.right));
-            }
-            if let Some(filter) = &join.filter {
-                operands.push((filter, node));
-            }
-            operands
-                .into_iter()
-                .find_map(|(e, plan)| full_join_operand(e, plan, tracer))
+        LogicalPlan::Join(join) if join.join_type == JoinType::Full => {
+            decisions.reason(Policy::FullJoin).map(str::to_string)
         }
-        LogicalPlan::Window(window) => window.window_expr.iter().find_map(|expr| {
-            let Expr::WindowFunction(function) = strip_alias(expr) else {
-                return None;
-            };
-            if !is_new_window(function) {
+        LogicalPlan::Window(window) => {
+            let new = window.window_expr.iter().any(|e| {
+                matches!(strip_alias(e), Expr::WindowFunction(function) if is_new_window(function))
+            });
+            if !new {
                 return None;
             }
-            let arguments = function
-                .params
-                .args
-                .iter()
-                .map(|a| (a, Policy::WindowArgument));
-            let keys = function
-                .params
-                .partition_by
-                .iter()
-                .map(|k| (k, Policy::WindowKey));
-            arguments
-                .chain(keys)
-                .filter(|(_, policy)| active(*policy))
-                .find_map(|(e, policy)| tracer.guard_expr(policy, e, &window.input, 0))
-        }),
+            decisions
+                .reason(Policy::WindowArgument)
+                .or_else(|| decisions.reason(Policy::WindowKey))
+                .map(str::to_string)
+        }
         _ => None,
-    })
-}
-
-/// A FULL join condition operand: a guard that the optimizer reduced to a bare column is
-/// resolved if that column has no truncating operation in the optimized plan (`a.n / 1` became
-/// `a.n`); any other guard of the policy fails.
-fn full_join_operand(e: &Expr, plan: &LogicalPlan, tracer: &mut Tracer) -> Option<String> {
-    let mut failure = None;
-    let _ = e.apply(|e| {
-        if let Some((guard, value)) = as_guard(e)
-            && guard.policy == Policy::FullJoin
-        {
-            let value = strip_alias(value);
-            let resolved = matches!(value, Expr::Column(_))
-                && tracer.truncation_expr(value, plan, 0).is_ok()
-                && tracer
-                    .guard_expr(Policy::FullJoin, value, plan, 0)
-                    .is_none();
-            if !resolved {
-                failure = Some(guard.reason.clone());
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        if let Expr::Column(_) = e {
-            failure = tracer.guard_expr(Policy::FullJoin, e, plan, 0);
-            if failure.is_some() {
-                return Ok(TreeNodeRecursion::Stop);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    failure
+    }
 }
 
 #[cfg(test)]
