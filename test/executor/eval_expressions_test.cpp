@@ -2328,3 +2328,91 @@ TEST(EvalExpressionsEvidenceTest, LiteralFillMarksNullFlagAndRowCount)
   expected.emplace_back(evidence_event::range_close, "");
   EXPECT_EQ(recorded_evidence(), expected);
 }
+
+/**
+ * Codex F4'b r2 #1: a string length dispatches cuDF's count and then the mandatory cast of the
+ * INT32 count to INT64. Both are declared in the plan (`count_*`, `cast`, counted) and marked in
+ * that order, at the root and nested in arithmetic. Run with GQE_EVIDENCE unset (no events) and set
+ * (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, StringLengthsDispatchCountAndCast)
+{
+  cudf::test::strings_column_wrapper const strings({"a", "\xc3\xa4x", "", "zz"}, {1, 1, 1, 0});
+  cudf::table_view const table{{strings}};
+  auto const params = gqe::make_optimization_parameters(true);
+  using kind        = gqe::scalar_function_expression::function_kind;
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+
+  gqe::string_length_expression const bytes(kind::octet_length, column);
+  gqe::string_length_expression const chars(kind::character_length, column);
+  gqe::add_expression const nested(std::make_shared<gqe::string_length_expression>(bytes),
+                                   std::make_shared<gqe::literal_expression<int64_t>>(1));
+  std::vector<gqe::expression const*> const expressions{&bytes, &chars, &nested};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r3.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 3u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({1, 3, 0, 0}, {1, 1, 1, 0}),
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({1, 2, 0, 0}, {1, 1, 1, 0}),
+                                 evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({2, 4, 1, 0}, {1, 1, 1, 0}),
+                                 evaluated.evaluated_result[2]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  // The roots: the exact sequence.
+  evidence_events expected{
+    {evidence_event::range_open, "gqe_task:r3.project#0:next:gqe::qep::project_task"},
+    {evidence_event::mark, "gqe_evidence:expr_inventory:r3.project#0:3"},
+  };
+  for (auto const& [ordinal, count] : std::vector<std::pair<std::string, std::string>>{
+         {"0", "count_bytes"}, {"1", "count_characters"}}) {
+    std::string const site = "r3.project#0:" + ordinal;
+    expected.emplace_back(evidence_event::range_open,
+                          "gqe_expr:" + site + ":scalar_function:compute");
+    expected.emplace_back(evidence_event::mark,
+                          "gqe_evidence:expr_plan:" + site + ":2:" + count + ":cast:cast?");
+    expected.emplace_back(evidence_event::mark,
+                          "gqe_evidence:expr_dispatch:" + site + ":0:" + count);
+    expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatch:" + site + ":1:cast");
+    expected.emplace_back(evidence_event::mark, "gqe_evidence:expr_dispatches:" + site + ":2");
+    expected.emplace_back(evidence_event::range_close, "");
+  }
+  ASSERT_GE(events.size(), expected.size());
+  EXPECT_EQ(evidence_events(events.begin(), events.begin() + expected.size()), expected);
+
+  // Nested in arithmetic: the plan declares count_bytes followed by a counted cast, and the
+  // dispatch marks follow the plan's kinds in order.
+  std::string const site = "r3.project#0:2";
+  auto const plan        = std::find_if(events.begin(), events.end(), [&](auto const& event) {
+    return event.second.starts_with("gqe_evidence:expr_plan:" + site + ":");
+  });
+  ASSERT_NE(plan, events.end());
+  std::string const kinds = plan->second.substr(("gqe_evidence:expr_plan:" + site + ":").size());
+  EXPECT_NE(kinds.find(":count_bytes:cast:"), std::string::npos) << kinds;
+  std::vector<std::string> dispatched;
+  for (auto const& event : events) {
+    std::string const prefix = "gqe_evidence:expr_dispatch:" + site + ":";
+    if (event.first == evidence_event::mark && event.second.starts_with(prefix)) {
+      auto const rest = event.second.substr(prefix.size());
+      dispatched.push_back(rest.substr(rest.find(':') + 1));
+    }
+  }
+  std::string joined;
+  for (auto const& d : dispatched) {
+    joined += ":" + d;
+  }
+  // The planned kinds without the count prefix and the conditional trailing `cast?`.
+  std::string const planned = kinds.substr(kinds.find(':'));
+  EXPECT_EQ(joined + ":cast?", planned) << kinds;
+  EXPECT_EQ(std::to_string(dispatched.size()), kinds.substr(0, kinds.find(':')));
+}

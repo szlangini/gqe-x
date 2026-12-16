@@ -127,6 +127,45 @@ TEST_F(SubstraitStringFunctionTest, LengthsAreBigint)
         << output_type;
     }
     EXPECT_THROW(std::ignore = parse(plan_json(name, "", R"({"i32":{}})")), std::invalid_argument);
+    // Codex F4'b r2 #2: only signed i64 without a variation; DataFusion's variation 1 is UInt64.
+    for (std::string const output_type : {R"({"i64":{"typeVariationReference":1}})",
+                                          R"({"i64":{"typeVariationReference":7}})",
+                                          R"({"string":{}})",
+                                          R"({"fp64":{}})"}) {
+      EXPECT_THROW(std::ignore = parse(plan_json(name, "", output_type)), std::invalid_argument)
+        << output_type;
+    }
+  }
+}
+
+/** Codex F4'b r2 #2: str_concat declares no output type or string without a variation. */
+TEST_F(SubstraitStringFunctionTest, StrConcatOutputTypeIsString)
+{
+  std::string const x = R"(,{"value":{"literal":{"string":"x"}}})";
+  for (std::string const output_type : {"", R"({"string":{}})"}) {
+    types.clear();
+    std::ignore = parse(plan_json("str_concat", x, output_type));
+    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING)}))
+      << output_type;
+  }
+  for (std::string const output_type : {R"({"i64":{}})",
+                                        R"({"string":{"typeVariationReference":1}})",
+                                        R"({"varchar":{"length":3}})"}) {
+    EXPECT_THROW(std::ignore = parse(plan_json("str_concat", x, output_type)),
+                 std::invalid_argument)
+      << output_type;
+  }
+}
+
+/** Codex F4'b r2 #3: a string length has a non-null input. */
+TEST(StringLengthExpressionTest, ConstructorRejectsNullInput)
+{
+  for (auto kind : {gqe::scalar_function_expression::function_kind::octet_length,
+                    gqe::scalar_function_expression::function_kind::character_length}) {
+    EXPECT_THROW(gqe::string_length_expression(kind, nullptr), std::invalid_argument);
+    gqe::string_length_expression const length(
+      kind, std::make_shared<gqe::column_reference_expression>(0));
+    EXPECT_EQ(length.children().size(), 1u);
   }
 }
 
