@@ -233,6 +233,18 @@ fn context_with(types: Types, manifest: bool) -> SessionContext {
             ),
         ],
     );
+    // Codex framework r4: a manifest entry without a GQE type.
+    register(
+        &ctx,
+        "incomplete",
+        vec![manifest_field(
+            "id",
+            ("BIGINT", "none", ""),
+            DataType::Int64,
+            types,
+            manifest,
+        )],
+    );
     register(
         &ctx,
         "hits",
@@ -772,6 +784,38 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT MIN(x) OVER (PARTITION BY id) FROM t",
         Fails(WINDOW_ARG),
     ),
+    // ---------------------------------------------------------------- framework r4
+    // #1 (class B, base grouping): COUNT(*) reads no column, so a DISTINCT or GROUP BY on an
+    // integer division below it is not traced (KNOWN-GQE-LIMITS B-28, NUMERIC-DOMAIN-POLICY
+    // "Class A = changed code only").
+    (
+        "framework r4 #1 class B",
+        "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),0) FROM (SELECT DISTINCT d_year/2 AS g FROM \
+         date_dim) q",
+        Plans,
+    ),
+    // #2: an aggregate output, key or value, is decided by every GROUP BY key of its node.
+    (
+        "framework r4 #2",
+        "SELECT ROUND(CAST(COUNT(d_year) AS DOUBLE),0) FROM (SELECT d_year FROM date_dim GROUP BY \
+         d_year,d_week_seq/2) q",
+        Fails(ROUND),
+    ),
+    // #3: typed_nulls_decide_the_class (with the physical FLOAT64 types; with the server's
+    // types the base rejects the DOUBLE-to-DECIMAL cast first).
+    // Minor: CASE branches of different engine integer types (INT64 sum, INT32 column).
+    (
+        "framework r4 minor",
+        "SELECT d_week_seq FROM date_dim ORDER BY CASE WHEN d_day_name='Sunday' THEN \
+         d_year+d_week_seq ELSE d_year END, d_date_sk",
+        Fails(SORT),
+    ),
+    // Minor: a manifest entry without a GQE type.
+    (
+        "framework r4 minor",
+        "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),0) FROM incomplete",
+        Fails(MANIFEST),
+    ),
     // ---------------------------------------------------------------- F13 (round)
     (
         "F13 r1 #1",
@@ -1102,8 +1146,11 @@ fn query_84_in_every_schema_and_manifest() {
 }
 
 /// The targets with the physical planning types and the manifest plan as with the server's
-/// types; without the manifest every new shape of them fails (the source type comes only from
-/// the manifest).
+/// types; without the manifest every new shape of them fails with the manifest reason (the
+/// source type comes only from the manifest). These synthetic SNB-shaped cases keep a typed
+/// TIMESTAMP without the manifest; the original SNB queries without the manifest fail earlier,
+/// on the inherited validation of message.creationdate (Int64 compared with a DATE), in both
+/// schema modes (Codex framework r4), and do not reach the policies.
 #[test]
 fn targets_need_the_manifest() {
     let targets: Vec<_> = CASES
@@ -1308,4 +1355,51 @@ fn without_the_manifest_every_policy_is_off() {
         let base = plan(&context(), sql, &[]).unwrap();
         assert_eq!(plan(&context(), sql, &Policy::ALL).unwrap(), base, "{sql}");
     }
+}
+
+/// Codex framework r4 #4: the GROUP BY keys of an aggregate are checked once per node and phase,
+/// charged per key: 360 grouping columns and 361 sort keys plan as on the base.
+#[test]
+fn grouping_keys_are_checked_once_per_node() {
+    let ctx = context();
+    let fields = (0..360)
+        .map(|i| {
+            field(
+                &format!("g{i}"),
+                "BIGINT",
+                DataType::Int64,
+                Types::Server,
+                true,
+            )
+        })
+        .collect();
+    register(&ctx, "wide", fields);
+    let columns = (0..360)
+        .map(|i| format!("g{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT g0 FROM wide GROUP BY {columns} ORDER BY g0 + g1, {columns}");
+    let base = plan(&ctx, &sql, &[]).unwrap();
+    assert_eq!(plan(&ctx, &sql, &Policy::ALL).unwrap(), base);
+}
+
+/// Codex framework r4 #3: with the physical FLOAT64 storage of an L1 DECIMAL(15,2), a NULL cast
+/// written in the SQL is a written cast and decides the class: COALESCE(d15, NULL::DOUBLE) is a
+/// DOUBLE, whose SUM depends on the order of the rows; an untyped NULL keeps the stored DECIMAL.
+#[test]
+fn typed_nulls_decide_the_class() {
+    let ctx = context_with(Types::Physical, true);
+    let error = plan(
+        &ctx,
+        "SELECT ROUND(CAST(SUM(COALESCE(d15,NULL::DOUBLE)) AS DOUBLE),0) FROM l1",
+        &Policy::ALL,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(ROUND), "{error}");
+    let control = "SELECT ROUND(CAST(SUM(COALESCE(d15,NULL)) AS DOUBLE),0) FROM l1";
+    assert_eq!(
+        plan(&ctx, control, &Policy::ALL).unwrap(),
+        plan(&ctx, control, &[]).unwrap()
+    );
 }
