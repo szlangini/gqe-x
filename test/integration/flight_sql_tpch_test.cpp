@@ -789,6 +789,116 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
 }
 
 /**
+ * F13: GROUPING() as in DuckDB 1.5.6 (BIGINT; GROUPING(a, b) has a as the most significant bit, set
+ * when a is outside the grouping set) in SELECT, HAVING and ORDER BY over ROLLUP, CUBE and explicit
+ * grouping sets, and the Prod-DS query_16 shape (ROLLUP over a join with AVG, COUNT(DISTINCT) and
+ * MAX). gqe-cli gives every branch of the grouping-set expansion its GROUPING() values as literals,
+ * so GQE evaluates no grouping id and no bit operations. The expected tables come from the DuckDB
+ * oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesGroupingFunction)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // grouping_rollup_select: GROUPING of one key, of both keys and in reverse order
+    {"SELECT r_name, n_name, grouping(r_name) AS gr, grouping(r_name, n_name) AS g, "
+     "grouping(n_name, r_name) AS g_rev, count(*) AS c FROM nation JOIN region ON n_regionkey "
+     "= r_regionkey WHERE n_nationkey < 8 GROUP BY ROLLUP(r_name, n_name) ORDER BY g, r_name, "
+     "n_name",
+     "Results (13 rows):\n"
+     "+-------------+-----------+----+---+-------+---+\n"
+     "| r_name      | n_name    | gr | g | g_rev | c |\n"
+     "+-------------+-----------+----+---+-------+---+\n"
+     "| AFRICA      | ALGERIA   | 0  | 0 | 0     | 1 |\n"
+     "| AFRICA      | ETHIOPIA  | 0  | 0 | 0     | 1 |\n"
+     "| AMERICA     | ARGENTINA | 0  | 0 | 0     | 1 |\n"
+     "| AMERICA     | BRAZIL    | 0  | 0 | 0     | 1 |\n"
+     "| AMERICA     | CANADA    | 0  | 0 | 0     | 1 |\n"
+     "| EUROPE      | FRANCE    | 0  | 0 | 0     | 1 |\n"
+     "| EUROPE      | GERMANY   | 0  | 0 | 0     | 1 |\n"
+     "| MIDDLE EAST | EGYPT     | 0  | 0 | 0     | 1 |\n"
+     "| AFRICA      |           | 0  | 1 | 2     | 2 |\n"
+     "| AMERICA     |           | 0  | 1 | 2     | 3 |\n"
+     "| EUROPE      |           | 0  | 1 | 2     | 2 |\n"
+     "| MIDDLE EAST |           | 0  | 1 | 2     | 1 |\n"
+     "|             |           | 1  | 3 | 3     | 8 |\n"
+     "+-------------+-----------+----+---+-------+---+\n"},
+    // grouping_cube_having: HAVING GROUPING(...) = 1 keeps the sets without n_regionkey
+    {"SELECT n_regionkey, half, grouping(half, n_regionkey) AS g, sum(n_nationkey) AS s FROM "
+     "(SELECT n_regionkey, CASE WHEN n_nationkey < 10 THEN 'lo' ELSE 'hi' END AS half, "
+     "n_nationkey FROM nation) AS x GROUP BY CUBE(n_regionkey, half) HAVING "
+     "grouping(n_regionkey) = 1 ORDER BY g, n_regionkey, half",
+     "Results (3 rows):\n"
+     "+-------------+------+---+-----+\n"
+     "| n_regionkey | half | g | s   |\n"
+     "+-------------+------+---+-----+\n"
+     "|             | hi   | 1 | 255 |\n"
+     "|             | lo   | 1 | 45  |\n"
+     "|             |      | 3 | 300 |\n"
+     "+-------------+------+---+-----+\n"},
+    // grouping_sets_order_by: ORDER BY GROUPING(...) DESC over explicit sets with ()
+    {"SELECT n_regionkey, n_name, sum(n_nationkey) AS s FROM nation WHERE n_nationkey < 6 "
+     "GROUP BY GROUPING SETS ((n_regionkey), (n_regionkey, n_name), ()) ORDER BY "
+     "grouping(n_regionkey, n_name) DESC, n_regionkey, n_name",
+     "Results (10 rows):\n"
+     "+-------------+-----------+----+\n"
+     "| n_regionkey | n_name    | s  |\n"
+     "+-------------+-----------+----+\n"
+     "|             |           | 15 |\n"
+     "| 0           |           | 5  |\n"
+     "| 1           |           | 6  |\n"
+     "| 4           |           | 4  |\n"
+     "| 0           | ALGERIA   | 0  |\n"
+     "| 0           | ETHIOPIA  | 5  |\n"
+     "| 1           | ARGENTINA | 1  |\n"
+     "| 1           | BRAZIL    | 2  |\n"
+     "| 1           | CANADA    | 3  |\n"
+     "| 4           | EGYPT     | 4  |\n"
+     "+-------------+-----------+----+\n"},
+    // grouping_query16_shape: query_16: ROLLUP over a join with AVG, COUNT(DISTINCT), MAX
+    {"SELECT r_name, n_name, grouping(n_name) AS g_name, avg(n_nationkey) AS a, count(DISTINCT "
+     "n_regionkey) AS dr, max(n_name) AS mx FROM nation JOIN region ON n_regionkey = "
+     "r_regionkey GROUP BY ROLLUP(r_name, n_name) ORDER BY g_name, a DESC, r_name, n_name",
+     "Results (31 rows):\n"
+     "+-------------+----------------+--------+------+----+----------------+\n"
+     "| r_name      | n_name         | g_name | a    | dr | mx             |\n"
+     "+-------------+----------------+--------+------+----+----------------+\n"
+     "| AMERICA     | UNITED STATES  | 0      | 24.0 | 1  | UNITED STATES  |\n"
+     "| EUROPE      | UNITED KINGDOM | 0      | 23.0 | 1  | UNITED KINGDOM |\n"
+     "| EUROPE      | RUSSIA         | 0      | 22.0 | 1  | RUSSIA         |\n"
+     "| ASIA        | VIETNAM        | 0      | 21.0 | 1  | VIETNAM        |\n"
+     "| MIDDLE EAST | SAUDI ARABIA   | 0      | 20.0 | 1  | SAUDI ARABIA   |\n"
+     "| EUROPE      | ROMANIA        | 0      | 19.0 | 1  | ROMANIA        |\n"
+     "| ASIA        | CHINA          | 0      | 18.0 | 1  | CHINA          |\n"
+     "| AMERICA     | PERU           | 0      | 17.0 | 1  | PERU           |\n"
+     "| AFRICA      | MOZAMBIQUE     | 0      | 16.0 | 1  | MOZAMBIQUE     |\n"
+     "| AFRICA      | MOROCCO        | 0      | 15.0 | 1  | MOROCCO        |\n"
+     "| AFRICA      | KENYA          | 0      | 14.0 | 1  | KENYA          |\n"
+     "| MIDDLE EAST | JORDAN         | 0      | 13.0 | 1  | JORDAN         |\n"
+     "| ASIA        | JAPAN          | 0      | 12.0 | 1  | JAPAN          |\n"
+     "| MIDDLE EAST | IRAQ           | 0      | 11.0 | 1  | IRAQ           |\n"
+     "| MIDDLE EAST | IRAN           | 0      | 10.0 | 1  | IRAN           |\n"
+     "| ASIA        | INDONESIA      | 0      | 9.0  | 1  | INDONESIA      |\n"
+     "| ASIA        | INDIA          | 0      | 8.0  | 1  | INDIA          |\n"
+     "| EUROPE      | GERMANY        | 0      | 7.0  | 1  | GERMANY        |\n"
+     "| EUROPE      | FRANCE         | 0      | 6.0  | 1  | FRANCE         |\n"
+     "| AFRICA      | ETHIOPIA       | 0      | 5.0  | 1  | ETHIOPIA       |\n"
+     "| MIDDLE EAST | EGYPT          | 0      | 4.0  | 1  | EGYPT          |\n"
+     "| AMERICA     | CANADA         | 0      | 3.0  | 1  | CANADA         |\n"
+     "| AMERICA     | BRAZIL         | 0      | 2.0  | 1  | BRAZIL         |\n"
+     "| AMERICA     | ARGENTINA      | 0      | 1.0  | 1  | ARGENTINA      |\n"
+     "| AFRICA      | ALGERIA        | 0      | 0.0  | 1  | ALGERIA        |\n"
+     "| EUROPE      |                | 1      | 15.4 | 1  | UNITED KINGDOM |\n"
+     "| ASIA        |                | 1      | 13.6 | 1  | VIETNAM        |\n"
+     "|             |                | 1      | 12.0 | 5  | VIETNAM        |\n"
+     "| MIDDLE EAST |                | 1      | 11.6 | 1  | SAUDI ARABIA   |\n"
+     "| AFRICA      |                | 1      | 10.0 | 1  | MOZAMBIQUE     |\n"
+     "| AMERICA     |                | 1      | 9.4  | 1  | UNITED STATES  |\n"
+     "+-------------+----------------+--------+------+----+----------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * F12 precondition: an aggregate without grouping keys returns one row over empty input (COUNT 0,
  * other aggregates NULL), also over a join and as the NULL-padded branch of a UNION ALL, the shape
  * gqe-cli gives the empty grouping set. Plain SQL without grouping sets, so it runs on the base as
@@ -1023,23 +1133,6 @@ TEST_F(QepFlightSqlTpchTest, ExecutesGroupingSets)
      "+---------+--------------+----+\n"},
   }};
   expect_exact_results(cases);
-}
-
-/**
- * F12: GROUPING() needs the grouping set id, which GQE does not compute; gqe-cli refuses it
- * before execution (Prod-DS query_16, query_34 and query_11/21 use it).
- */
-TEST_F(QepFlightSqlTpchTest, RejectsGroupingFunction)
-{
-  constexpr std::string_view message = "GQE does not support GROUPING()";
-  for (auto const* sql :
-       {"SELECT n_regionkey, grouping(n_regionkey) AS g FROM nation GROUP BY ROLLUP(n_regionkey)",
-        "SELECT n_regionkey, count(*) AS c FROM nation GROUP BY ROLLUP(n_regionkey) HAVING "
-        "grouping(n_regionkey) = 0"}) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
-    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
-    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
-  }
 }
 
 /**

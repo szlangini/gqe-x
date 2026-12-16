@@ -257,23 +257,186 @@ async fn grouping_sets_reach_gqe_as_unions_of_aggregates() {
     }
 }
 
-#[tokio::test]
-async fn grouping_function_is_refused() {
-    for sql in [
-        "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
+/// The unsorted rows of `batches` ([`rows`] without the sort).
+fn ordered_rows(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let values: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    if column.is_null(row) {
+                        "NULL".to_string()
+                    } else {
+                        array_value_to_string(column, row).unwrap()
+                    }
+                })
+                .collect();
+            rows.push(values.join("|"));
+        }
+    }
+    rows
+}
+
+/// F13: GROUPING() as in DuckDB 1.5.6 (BIGINT; GROUPING(a, b) has a as the most significant bit,
+/// set when a is outside the grouping set), in SELECT, HAVING and ORDER BY, over ROLLUP, CUBE and
+/// explicit sets. Each branch of the expansion carries its value as a literal: the plan that GQE
+/// receives has no grouping id and no bit operations. Expected rows from DuckDB over the same
+/// table and SQL; `true` marks an ORDER BY whose order is checked.
+const GROUPING_CASES: &[(&str, bool, &[&str])] = &[
+    (
+        "SELECT k, s, grouping(k) AS gk, grouping(s) AS gs, grouping(k, s) AS gks, \
+         grouping(s, k) AS gsk, sum(v) AS sv FROM t GROUP BY ROLLUP(k, s)",
+        false,
+        &[
+            "1|NULL|0|0|0|0|20",
+            "1|NULL|0|1|1|2|30",
+            "1|a|0|0|0|0|10",
+            "2|NULL|0|1|1|2|40",
+            "2|a|0|0|0|0|40",
+            "NULL|NULL|0|1|1|2|30",
+            "NULL|NULL|1|1|3|3|100",
+            "NULL|b|0|0|0|0|30",
+        ],
+    ),
+    (
+        "SELECT k, s, grouping(k, s) AS g, grouping(s, k, s) AS g3, count(*) AS c FROM t \
+         GROUP BY CUBE(k, s)",
+        false,
+        &[
+            "1|NULL|0|0|1",
+            "1|NULL|1|5|2",
+            "1|a|0|0|1",
+            "2|NULL|1|5|1",
+            "2|a|0|0|1",
+            "NULL|NULL|1|5|1",
+            "NULL|NULL|2|2|1",
+            "NULL|NULL|3|7|4",
+            "NULL|a|2|2|2",
+            "NULL|b|0|0|1",
+            "NULL|b|2|2|1",
+        ],
+    ),
+    (
+        "SELECT k, s, grouping(s, k) AS g, sum(v) AS sv FROM t \
+         GROUP BY GROUPING SETS ((k), (s), (k, s), ())",
+        false,
+        &[
+            "1|NULL|0|20",
+            "1|NULL|2|30",
+            "1|a|0|10",
+            "2|NULL|2|40",
+            "2|a|0|40",
+            "NULL|NULL|1|20",
+            "NULL|NULL|2|30",
+            "NULL|NULL|3|100",
+            "NULL|a|1|50",
+            "NULL|b|0|30",
+            "NULL|b|1|30",
+        ],
+    ),
+    (
         "SELECT k, sum(v) AS sv FROM t GROUP BY ROLLUP(k) HAVING grouping(k) = 0",
-        "SELECT k, s, grouping(k) + grouping(s) AS level FROM t GROUP BY CUBE(k, s)",
-        "SELECT * FROM (SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)) AS z",
+        false,
+        &["1|30", "2|40", "NULL|30"],
+    ),
+    (
+        "SELECT k, s, sum(v) AS sv FROM t GROUP BY ROLLUP(k, s) \
+         ORDER BY grouping(k, s) DESC, k NULLS FIRST, s NULLS FIRST, sv",
+        true,
+        &[
+            "NULL|NULL|100",
+            "NULL|NULL|30",
+            "1|NULL|30",
+            "2|NULL|40",
+            "NULL|b|30",
+            "1|NULL|20",
+            "1|a|10",
+            "2|a|40",
+        ],
+    ),
+    (
+        "SELECT k, grouping(k) + 1 AS g1, sum(v) AS sv FROM t GROUP BY ROLLUP(k)",
+        false,
+        &["1|1|30", "2|1|40", "NULL|1|30", "NULL|2|100"],
+    ),
+    // The empty set over empty input.
+    (
+        "SELECT k, count(*) AS c, grouping(k) AS g FROM t WHERE v < 0 GROUP BY ROLLUP(k)",
+        false,
+        &["NULL|0|1"],
+    ),
+    // In a subquery.
+    (
+        "SELECT * FROM (SELECT k, grouping(k) AS g, sum(v) AS sv FROM t GROUP BY ROLLUP(k)) AS z \
+         WHERE g = 1",
+        false,
+        &["NULL|1|100"],
+    ),
+];
+
+#[tokio::test]
+async fn grouping_function_is_a_literal_per_set() {
+    for (sql, ordered, expected) in GROUPING_CASES {
+        let ctx = context();
+        let plan =
+            gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(
+            !has_grouping_sets(&plan),
+            "{sql}: grouping sets reach GQE:\n{plan}"
+        );
+        let proto =
+            datafusion_substrait::logical_plan::producer::to_substrait_plan(&plan, &ctx.state())
+                .unwrap();
+        let text = format!("{proto:?}");
+        for forbidden in ["bitwise", "shift", "name: \"grouping\"", "gqe_grouping", "VirtualTable"] {
+            assert!(!text.contains(forbidden), "{sql}: {forbidden} reaches GQE");
+        }
+        let batches = ctx
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        // BIGINT as in DuckDB.
+        for (index, field) in batches[0].schema().fields().iter().enumerate() {
+            if field.name().starts_with('g') {
+                assert_eq!(field.data_type(), &DataType::Int64, "{sql}: column {index}");
+            }
+        }
+        let got = if *ordered {
+            ordered_rows(&batches)
+        } else {
+            rows(&batches)
+        };
+        let expected: Vec<String> = expected.iter().map(|r| r.to_string()).collect();
+        assert_eq!(got, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_grouping_functions_are_refused() {
+    for (sql, message) in [
+        // The empty set with GROUPING() as its only measure has no aggregate (F12 r2 #3).
+        (
+            "SELECT k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)",
+            "the empty grouping set ()",
+        ),
+        // The F12 rules stay: repeatability.
+        (
+            "SELECT k, grouping(k) AS g, sum(v) AS sv FROM (SELECT k, v FROM t LIMIT 2) AS x \
+             GROUP BY ROLLUP(k)",
+            "could see different rows",
+        ),
     ] {
         let ctx = context();
         let error = match plan_sql(&ctx, sql).await.and_then(gqe_plan) {
             Ok(plan) => panic!("{sql}: planned\n{plan}"),
             Err(error) => error.to_string(),
         };
-        assert!(
-            error.contains("GQE does not support GROUPING()"),
-            "{sql}: {error}"
-        );
+        assert!(error.contains(message), "{sql}: {error}");
     }
 }
 
