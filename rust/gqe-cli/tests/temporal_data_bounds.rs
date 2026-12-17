@@ -25,6 +25,13 @@
 //! (a row group without min/max, a file in the COPY directory that the manifest does not list, a
 //! size that differs from the manifest, no COPY statement, a bound beyond the safe range) keeps
 //! that refusal.
+//!
+//! F20a r2 (Codex F20a r1, major): DuckDB 1.5.6 computes `time_bucket` of a TIMESTAMP WITH TIME
+//! ZONE through ICU's double milliseconds and loses precision beyond about 2^53 ms. A data bound
+//! is admitted only within |epoch_us| <= 2^53 * 1000 - one day, where a dense probe of DuckDB over
+//! 49 widths (oracle/time_bucket_precision_duckdb.py) found no difference from the Int64 formula;
+//! Codex's reproducer and the same beyond the positive limit keep the refusal, and the values at
+//! the limit return DuckDB's rows.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -165,6 +172,8 @@ fn table(name: &'static str, files: Vec<File>) -> Table {
 /// 2013-07-15 12:40:00 UTC (ClickBench Q42's first minute) and 2016-01-03 13:25:00 UTC (TSBS).
 const MINUTE: i64 = 1_373_892_000_000_000;
 const TSBS: i64 = 1_451_827_500_000_000;
+/// 2^53 milliseconds less one day, in microseconds: the largest admitted |data bound|.
+const LIMIT: i64 = 9_007_199_168_340_992_000;
 
 fn tables() -> Vec<Table> {
     let s = 1_000_000;
@@ -193,7 +202,20 @@ fn tables() -> Vec<Table> {
         )
     };
     let values = [Some(MINUTE), Some(MINUTE + 60 * s), Some(MINUTE + 120 * s)];
+    let zoned = |name, ts: &[Option<i64>]| Table {
+        l2: "time",
+        zoned: true,
+        other: ("usage_user", "DOUBLE"),
+        ..table(name, vec![file("part.parquet", ts)])
+    };
     vec![
+        // Codex F20a r1: (-9007199254740993000, 1.0), (-9007199254740992000, 2.0) in DuckDB
+        // form one millisecond bucket; here usage_user is 0.5 and 1.5.
+        zoned("cpu_far_neg", &[Some(-9_007_199_254_740_993_000), Some(-9_007_199_254_740_992_000)]),
+        zoned("cpu_far_pos", &[Some(TSBS), Some(9_007_199_254_740_992_001)]),
+        zoned("cpu_near", &[Some(-LIMIT), Some(-LIMIT + 1001), Some(LIMIT - 1)]),
+        table("ts_near", vec![file("part.parquet", &[Some(-LIMIT), Some(-LIMIT + 1001), Some(LIMIT - 1)])]),
+        table("ts_far", vec![file("part.parquet", &[Some(MINUTE), Some(LIMIT + 1)])]),
         hits,
         cpu,
         table("nostats", vec![File { name: "part.parquet", ts: values.to_vec(), statistics: false }]),
@@ -205,15 +227,15 @@ fn tables() -> Vec<Table> {
     ]
 }
 
-async fn serve() -> String {
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let server = SpawnedTask::spawn(async move {
-        let _ = server::serve(addr).await;
+/// The test server on a listener bound here, so it accepts connections at once; the task is
+/// kept by the caller for the test's duration, and a server error fails the test.
+async fn serve() -> (String, SpawnedTask<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = SpawnedTask::spawn(async move {
+        server::serve_listener(listener).await.expect("the test server failed");
     });
-    // The server runs as long as the test.
-    std::mem::forget(server);
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    format!("http://{addr}")
+    (format!("http://{addr}"), task)
 }
 
 async fn rows(url: &str, sql: &str, types: &L2Types) -> Result<Vec<String>, String> {
@@ -239,7 +261,7 @@ async fn data_bounds_prove_the_range_of_date_trunc_and_time_bucket() {
     let tables = tables();
     let manifest = write_tables(dir.path(), &tables);
     let types = L2Types::from_manifest(&manifest).unwrap();
-    let url = serve().await;
+    let (url, server) = serve().await;
     for t in &tables {
         let (other_name, other_type) = t.other;
         client::execute_with_l2(
@@ -288,8 +310,48 @@ async fn data_bounds_prove_the_range_of_date_trunc_and_time_bucket() {
         let expected = format!("GQE cannot prove that date_trunc of {name}.ts stays in range");
         assert!(error.contains(&expected), "{sql}: {error}");
     }
+    // F20a r2: beyond 2^53 ms less a day, DuckDB's TIMESTAMP WITH TIME ZONE buckets lose
+    // precision (Codex's reproducer); TIMESTAMP is held to the same limit.
+    let tsbs_shape = |table: &str, width: &str, filter: &str| {
+        format!(
+            "SELECT time_bucket('{width}', time) AS b, max(usage_user) FROM {table} \
+             WHERE {filter} GROUP BY b ORDER BY b DESC LIMIT 5"
+        )
+    };
+    for width in ["1 microsecond", "1 millisecond", "60 seconds"] {
+        for (table, filter) in [
+            ("cpu_far_neg", "time < '2016-01-03 13:26:46.646325+00:00'"),
+            ("cpu_far_pos", "time >= '2016-01-01 00:00:00+00:00'"),
+        ] {
+            let sql = tsbs_shape(table, width, filter);
+            let error = rows(&url, &sql, &types).await.expect_err(&sql);
+            let expected = format!("GQE cannot prove that time_bucket of {table}.time stays in range");
+            assert!(error.contains(&expected), "{sql}: {error}");
+        }
+    }
+    let sql = "SELECT date_trunc('minute', ts) AS m, count(*) FROM ts_far GROUP BY 1";
+    let error = rows(&url, sql, &types).await.expect_err(sql);
+    assert!(error.contains("GQE cannot prove that date_trunc of ts_far.ts stays in range"), "{error}");
+    // At the limit: DuckDB 1.5.6's rows (oracle/time_bucket_precision_duckdb.py prints them).
+    for (width, expected) in [
+        ("1 microsecond", ["9007199168340991999|2.5", "-9007199168340990999|1.5", "-9007199168340992000|0.5"].as_slice()),
+        ("1 millisecond", &["9007199168340991000|2.5", "-9007199168340991000|1.5", "-9007199168340992000|0.5"]),
+        ("1001 microseconds", &["9007199168340991306|2.5", "-9007199168340991930|1.5", "-9007199168340992931|0.5"]),
+        ("60 seconds", &["9007199168340000000|2.5", "-9007199168400000000|1.5"]),
+    ] {
+        let sql = tsbs_shape("cpu_near", width, "usage_user > 0");
+        assert_eq!(rows(&url, &sql, &types).await, Ok(expected.iter().map(|r| r.to_string()).collect()), "{sql}");
+    }
+    let sql = "SELECT date_trunc('minute', ts) AS m, count(*) FROM ts_near GROUP BY 1 ORDER BY 1";
+    assert_eq!(
+        rows(&url, sql, &types).await,
+        Ok(vec!["-9007199168400000000|2".to_string(), "9007199168340000000|1".to_string()]),
+        "{sql}"
+    );
+
     // Statistics only bound the range: they never replace a filter's rows.
     let filtered = "SELECT date_trunc('minute', eventtime) AS m FROM hits \
                     WHERE eventtime > TIMESTAMP '2013-07-15 12:42:00' ORDER BY 1";
     assert_eq!(rows(&url, filtered, &types).await, Ok(vec![format!("{}", m(2)), format!("{}", m(3))]));
+    drop(server);
 }

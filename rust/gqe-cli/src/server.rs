@@ -548,7 +548,8 @@ fn register_stats_tables(ctx: &SessionContext) -> datafusion::common::Result<()>
     Ok(())
 }
 
-pub async fn serve(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+fn flight_service()
+-> Result<FlightServiceServer<SubstraitFlightSqlService>, Box<dyn std::error::Error>> {
     let session_config = SessionConfig::from_env()?.with_information_schema(true);
     let ctx = Arc::new(SessionContext::new_with_config(session_config));
     crate::functions::register_gqe_functions(&ctx);
@@ -558,8 +559,24 @@ pub async fn serve(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error:
         results: Default::default(),
         session_options: Default::default(),
     };
-    let svc = FlightServiceServer::new(service);
+    Ok(FlightServiceServer::new(service))
+}
+
+pub async fn serve(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+    let svc = flight_service()?;
     info!("Listening on {addr}");
     Server::builder().add_service(svc).serve(addr).await?;
+    Ok(())
+}
+
+/// [`serve`] on a listener that the caller has bound (tests: no race for an ephemeral port, and
+/// the server accepts connections as soon as the listener exists).
+pub async fn serve_listener(
+    listener: tokio::net::TcpListener,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let svc = flight_service().map_err(|e| e.to_string())?;
+    info!("Listening on {:?}", listener.local_addr());
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
+    Server::builder().add_service(svc).serve_with_incoming(incoming).await?;
     Ok(())
 }
