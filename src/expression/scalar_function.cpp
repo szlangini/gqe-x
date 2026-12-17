@@ -19,6 +19,7 @@
 
 #include <gqe/utility/helpers.hpp>
 
+#include <bitset>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -142,30 +143,62 @@ bool gqe::string_length_expression::operator==(const expression& other) const
 namespace {
 
 /**
- * @brief F21a: the grammar of gqe-cli's `regexp.rs` over cuDF's syntax (the final RE2 `$` is
- * `\Z`). A recursive descent over the pattern bytes; `groups` records per capture group whether
- * it has a quantifier.
+ * @brief F21a: the grammar of gqe-cli's `regexp.rs` (r2) over cuDF's syntax (the final RE2 `$` is
+ * `\Z`). A recursive descent over the pattern bytes into a flat list of atoms with quantifiers;
+ * `groups` records per capture group whether it can match the empty string.
+ *
+ * Codex F21a r1: no quantified groups, at most 128 bytes, and deterministic: no quantified atom
+ * shares a code point with what can follow it (the atoms up to the first one that cannot match
+ * the empty string). Then every input character decides whether a quantifier repeats or the
+ * pattern continues, a start position has one path, and RE2's leftmost-first (greedy) match is
+ * cuDF's match.
  */
 class regexp_grammar {
  public:
+  static constexpr std::size_t max_pattern_bytes = 128;
+
   explicit regexp_grammar(std::string const& pattern) : _p(pattern) {}
 
   /** @brief Whether the pattern is in the grammar and cannot match the empty string. */
   bool check()
   {
-    if (_p.empty()) { return false; }
+    if (_p.empty() || _p.size() > max_pattern_bytes) { return false; }
     for (unsigned char c : _p) {
       if (c < 0x20 || c > 0x7e) { return false; }
     }
     if (_p[0] == '^') { ++_i; }
     auto const nullable = sequence(false);
-    return nullable.has_value() && !*nullable && _i == _p.size();
+    return nullable.has_value() && !*nullable && _i == _p.size() && deterministic();
   }
 
   [[nodiscard]] bool anchored() const noexcept { return !_p.empty() && _p[0] == '^'; }
   [[nodiscard]] std::vector<bool> const& groups() const noexcept { return _groups; }
 
  private:
+  /** @brief The code points of an atom: ASCII ones by bit, all non-ASCII ones or none. */
+  struct char_set {
+    std::bitset<128> ascii;
+    bool non_ascii = false;
+
+    void add(unsigned char c) { ascii.set(c); }
+    [[nodiscard]] bool overlaps(char_set const& other) const
+    {
+      return (ascii & other.ascii).any() || (non_ascii && other.non_ascii);
+    }
+    void unite(char_set const& other)
+    {
+      ascii |= other.ascii;
+      non_ascii = non_ascii || other.non_ascii;
+    }
+    [[nodiscard]] char_set complement() const { return char_set{~ascii, true}; }
+  };
+
+  struct item {
+    char_set set;
+    int quantifier = -1;
+    [[nodiscard]] bool nullable() const noexcept { return quantifier == '*' || quantifier == '?'; }
+  };
+
   static bool is_special(char c) noexcept
   {
     return std::string_view{"\\.^$|?*+()[]{}<>"}.find(c) != std::string_view::npos;
@@ -174,16 +207,20 @@ class regexp_grammar {
   {
     return std::string_view{".\\^$|?*+()[]{}/-"}.find(c) != std::string_view::npos;
   }
+  static bool is_quantifier_or_brace(int c) noexcept
+  {
+    return c == '*' || c == '+' || c == '?' || c == '{';
+  }
   [[nodiscard]] int peek(std::size_t ahead = 0) const noexcept
   {
     return _i + ahead < _p.size() ? static_cast<unsigned char>(_p[_i + ahead]) : -1;
   }
 
-  // A sequence up to the end, a `)` of a group or the final `\Z`; whether it can match empty.
+  // The items up to the end, a `)` of a group or the final `\Z`; whether they can all match empty.
   std::optional<bool> sequence(bool in_group)
   {
     bool nullable = true;
-    int items     = 0;
+    int count     = 0;
     while (peek() >= 0) {
       if (peek() == ')') {
         if (!in_group) { return std::nullopt; }
@@ -195,35 +232,9 @@ class regexp_grammar {
         _i += 2;
         break;
       }
-      auto const atom_result = atom(in_group);
-      if (!atom_result.has_value()) { return std::nullopt; }
-      auto const [atom_nullable, group] = *atom_result;
-      int quantifier                    = -1;
-      if (peek() == '*' || peek() == '+' || peek() == '?') {
-        quantifier = peek();
-        ++_i;
-        if (peek() == '*' || peek() == '+' || peek() == '?' || peek() == '{') {
-          return std::nullopt;
-        }
-      } else if (peek() == '{') {
-        return std::nullopt;
-      }
-      if (group >= 0 && quantifier >= 0) { _groups[static_cast<std::size_t>(group)] = true; }
-      nullable = nullable && (atom_nullable || quantifier == '*' || quantifier == '?');
-      ++items;
-    }
-    if (in_group && items == 0) { return std::nullopt; }
-    return nullable;
-  }
-
-  // One atom: whether it can match empty, and its capture group (-1: none).
-  std::optional<std::pair<bool, int>> atom(bool in_group)
-  {
-    auto const c = peek();
-    ++_i;
-    switch (c) {
-      case '(': {
+      if (peek() == '(') {
         if (in_group) { return std::nullopt; }
+        ++_i;
         int group = -1;
         if (peek() == '?' && peek(1) == ':') {
           _i += 2;
@@ -231,53 +242,108 @@ class regexp_grammar {
           _groups.push_back(false);
           group = static_cast<int>(_groups.size()) - 1;
         }
-        auto const nullable = sequence(true);
-        if (!nullable.has_value() || peek() != ')') { return std::nullopt; }
+        auto const group_nullable = sequence(true);
+        if (!group_nullable.has_value() || peek() != ')') { return std::nullopt; }
         ++_i;
-        return std::pair{*nullable, group};
+        // No quantified groups: their repetitions can be ambiguous (Codex F21a r1).
+        if (is_quantifier_or_brace(peek())) { return std::nullopt; }
+        if (group >= 0) { _groups[static_cast<std::size_t>(group)] = *group_nullable; }
+        nullable = nullable && *group_nullable;
+      } else {
+        auto const set = atom();
+        if (!set.has_value()) { return std::nullopt; }
+        item next{*set};
+        if (peek() == '*' || peek() == '+' || peek() == '?') {
+          next.quantifier = peek();
+          ++_i;
+        }
+        if (is_quantifier_or_brace(peek())) { return std::nullopt; }
+        nullable = nullable && next.nullable();
+        _items.push_back(next);
       }
-      case '[':
-        if (!cls()) { return std::nullopt; }
-        return std::pair{false, -1};
-      case '.': return std::pair{false, -1};
+      ++count;
+    }
+    if (in_group && count == 0) { return std::nullopt; }
+    return nullable;
+  }
+
+  // One atom: a literal, an escaped character, `.` or a class.
+  std::optional<char_set> atom()
+  {
+    auto const c = peek();
+    ++_i;
+    char_set set;
+    switch (c) {
+      case '[': return cls();
+      case '.':
+        // Every code point but `\n`.
+        set.add('\n');
+        return set.complement();
       case '\\': {
         auto const escaped = peek();
         ++_i;
         if (escaped < 0 || !is_escapable(static_cast<char>(escaped))) { return std::nullopt; }
-        return std::pair{false, -1};
+        set.add(static_cast<unsigned char>(escaped));
+        return set;
       }
       default:
-        if (is_special(static_cast<char>(c))) { return std::nullopt; }
-        return std::pair{false, -1};
+        if (c < 0 || is_special(static_cast<char>(c))) { return std::nullopt; }
+        set.add(static_cast<unsigned char>(c));
+        return set;
     }
   }
 
   // A class after its `[`, up to and including its `]`.
-  bool cls()
+  std::optional<char_set> cls()
   {
-    if (peek() == '^') { ++_i; }
+    bool const negated = peek() == '^';
+    if (negated) { ++_i; }
+    char_set set;
     int members = 0;
     while (true) {
       auto const c = peek();
-      if (c < 0) { return false; }
+      if (c < 0) { return std::nullopt; }
       ++_i;
-      if (c == ']' && members > 0) { return true; }
-      if (c == '[' || c == ']' || c == '\\') { return false; }
+      if (c == ']' && members > 0) { return negated ? set.complement() : set; }
+      if (c == '[' || c == ']' || c == '\\') { return std::nullopt; }
       if (c == '-') {
-        if (members > 0 && peek() != ']') { return false; }
-      } else if (peek() == '-' && peek(1) != ']') {
-        auto const high = peek(1);
-        if (high < 0 || high == '[' || high == ']' || high == '\\' || high == '-' || high < c) {
-          return false;
+        if (members > 0 && peek() != ']') { return std::nullopt; }
+        set.add('-');
+      } else {
+        auto high = c;
+        if (peek() == '-' && peek(1) != ']') {
+          high = peek(1);
+          if (high < 0 || high == '[' || high == ']' || high == '\\' || high == '-' || high < c) {
+            return std::nullopt;
+          }
+          _i += 2;
         }
-        _i += 2;
+        for (auto b = c; b <= high; ++b) {
+          set.add(static_cast<unsigned char>(b));
+        }
       }
       ++members;
     }
   }
 
+  // No quantified atom overlaps what can follow it.
+  [[nodiscard]] bool deterministic() const
+  {
+    for (std::size_t i = 0; i < _items.size(); ++i) {
+      if (_items[i].quantifier < 0) { continue; }
+      char_set follow;
+      for (std::size_t j = i + 1; j < _items.size(); ++j) {
+        follow.unite(_items[j].set);
+        if (!_items[j].nullable()) { break; }
+      }
+      if (_items[i].set.overlaps(follow)) { return false; }
+    }
+    return true;
+  }
+
   std::string const& _p;
   std::size_t _i = 0;
+  std::vector<item> _items;
   std::vector<bool> _groups;
 };
 

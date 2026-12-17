@@ -64,7 +64,23 @@ void gqe::expression_json_formatter::add_key_value_pair(
 void gqe::expression_json_formatter::add_key_value_pair(const std::string_view key,
                                                         const std::string_view value)
 {
-  add_key_value_pair(key, [&] { _out << "\"" << value << "\""; });
+  // A JSON string (RFC 8259): quotes, backslashes and control characters escaped, so that
+  // regexp patterns and replacements such as `\.` and `\1` stay valid JSON (Codex F21a r1).
+  add_key_value_pair(key, [&] {
+    _out << "\"";
+    for (char const c : value) {
+      auto const byte = static_cast<unsigned char>(c);
+      if (c == '"' || c == '\\') {
+        _out << '\\' << c;
+      } else if (byte < 0x20) {
+        constexpr char hex[] = "0123456789abcdef";
+        _out << "\\u00" << hex[byte >> 4] << hex[byte & 0xf];
+      } else {
+        _out << c;
+      }
+    }
+    _out << "\"";
+  });
 }
 
 void gqe::expression_json_formatter::add_expression_type_key_value_pair(

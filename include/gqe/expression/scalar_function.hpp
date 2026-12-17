@@ -576,10 +576,12 @@ class decimal_function_expression : public scalar_function_expression {
  * @brief F21a: regexp_replace of the closed grammar of gqe-cli's `regexp.rs` (design note
  * F21-MLFE-REGEXP), whose cuDF 26.10 result equals DuckDB 1.5.6's (RE2) on every input.
  *
- * The pattern is in cuDF's syntax: RE2's final `$` is `\Z`. The replacement is a literal without
- * `\` and `$` (cuDF `replace_re`), or exactly `\n` for an unquantified capture group n (cuDF
- * `replace_with_backrefs`). `max_count` is -1 (every match) or 1 (the first; the pattern starts
- * with `^`). The constructor checks the grammar again, so a plan from any client is in it.
+ * The pattern is in cuDF's syntax: RE2's final `$` is `\Z`; it is deterministic, without
+ * quantified groups, and at most 128 bytes (r2, Codex F21a r1). The replacement is a literal
+ * without `\` and `$` (cuDF `replace_re`), or exactly `\n` for a capture group n that cannot match
+ * the empty string (cuDF `replace_with_backrefs`). `max_count` is -1 (every match) or 1 (the
+ * first; the pattern starts with `^`). The constructor checks the grammar again, so a plan from any
+ * client is in it.
  */
 class regexp_replace_expression : public scalar_function_expression {
  public:

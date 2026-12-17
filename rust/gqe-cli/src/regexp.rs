@@ -20,21 +20,24 @@
 //! same on every input. GQE evaluates them on the GPU; every other call is left as written, so the
 //! server refuses it exactly as before F21a.
 //!
-//! The closed grammar (design note `F21-MLFE-REGEXP.md`):
+//! The closed grammar (design note `F21-MLFE-REGEXP.md`, r2 after Codex F21a r1):
 //! - the pattern, the replacement and the flags are literals; the flags are absent or exactly `g`;
-//! - the pattern is printable ASCII and a sequence of items, each an atom with at most one greedy
-//!   quantifier `*`, `+` or `?`; an atom is a literal character (not one of
-//!   `\ . ^ $ | ? * + ( ) [ ] { } < >`), an escaped character of `. \ ^ $ | ? * + ( ) [ ] { } / -`,
-//!   `.`, a class `[...]` or `[^...]` of literal characters and ranges (no `[`, `]` or `\` inside,
-//!   `-` only first or last, a non-empty range), or a group `(...)` / `(?:...)` of such atoms (one
-//!   level, no alternation, not empty);
+//! - the pattern is printable ASCII of at most 128 bytes and a sequence of items: an atom with at
+//!   most one greedy quantifier `*`, `+` or `?`, or an unquantified group `(...)` / `(?:...)` of
+//!   such atoms (one level, no alternation, not empty); an atom is a literal character (not one
+//!   of `\ . ^ $ | ? * + ( ) [ ] { } < >`), an escaped character of
+//!   `. \ ^ $ | ? * + ( ) [ ] { } / -`, `.`, or a class `[...]` or `[^...]` of literal characters
+//!   and ranges (no `[`, `]` or `\` inside, `-` only first or last, a non-empty range);
+//! - deterministic: no quantified atom shares a character with what can follow it (the atoms up
+//!   to the first one that cannot match the empty string), so RE2's leftmost-first match and
+//!   cuDF's match are the one path of the leftmost start;
 //! - `^` only first, `$` only last; GQE passes `$` as cuDF's `\Z` (cuDF's `$` also matches before
 //!   a final newline, RE2's only at the end of the text);
 //! - the pattern cannot match the empty string (DuckDB inserts at every position then);
 //! - without `g` the pattern starts with `^`, so it matches at most once (DuckDB replaces the first
 //!   match, `replace_with_backrefs` every match);
 //! - the replacement is a literal without `\` and `$`, or exactly `\n` for a capture group
-//!   1 <= n <= 9 of the pattern that has no quantifier (an unmatched or repeated group).
+//!   1 <= n <= 9 of the pattern that cannot match the empty string.
 //!
 //! Facts behind it: in both engines `.` matches every character but `\n`, `[^...]` also matches
 //! `\n`, classes and `.` work on code points, `^` without the multi-line mode matches only at the
@@ -71,11 +74,61 @@ pub struct Translation {
 const SPECIAL: &[u8] = b"\\.^$|?*+()[]{}<>";
 /// The characters that may be escaped (a literal in RE2 and cuDF).
 const ESCAPABLE: &[u8] = b".\\^$|?*+()[]{}/-";
+/// The longest pattern admitted (Codex F21a r1: a bound before cuDF's regcomp).
+pub const MAX_PATTERN_BYTES: usize = 128;
+
+/// The code points an atom matches: ASCII ones by bit, all non-ASCII ones or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CharSet {
+    ascii: u128,
+    non_ascii: bool,
+}
+
+impl CharSet {
+    fn byte(c: u8) -> Self {
+        CharSet {
+            ascii: 1u128 << c,
+            non_ascii: false,
+        }
+    }
+
+    fn union(self, other: CharSet) -> Self {
+        CharSet {
+            ascii: self.ascii | other.ascii,
+            non_ascii: self.non_ascii || other.non_ascii,
+        }
+    }
+
+    fn overlaps(self, other: CharSet) -> bool {
+        self.ascii & other.ascii != 0 || (self.non_ascii && other.non_ascii)
+    }
+
+    /// Every code point but these (a negated class).
+    fn complement(self) -> Self {
+        CharSet {
+            ascii: !self.ascii,
+            non_ascii: true,
+        }
+    }
+}
+
+/// One atom with its quantifier.
+struct Item {
+    set: CharSet,
+    quantifier: Option<u8>,
+}
+
+impl Item {
+    fn nullable(&self) -> bool {
+        matches!(self.quantifier, Some(b'*' | b'?'))
+    }
+}
 
 struct Parser<'a> {
     pattern: &'a [u8],
     position: usize,
-    /// Per capture group: whether it has a quantifier.
+    items: Vec<Item>,
+    /// Per capture group: whether it can match the empty string.
     groups: Vec<bool>,
 }
 
@@ -84,40 +137,60 @@ impl Parser<'_> {
         self.pattern.get(self.position).copied()
     }
 
-    /// A sequence of items up to the end (or a `)` in a group); whether it can match empty.
+    /// The items up to the end of the pattern (outside groups), its final `$` or the `)` of the
+    /// group (`in_group`); whether they can all match the empty string.
     fn sequence(&mut self, in_group: bool) -> Option<bool> {
         let mut nullable = true;
         let mut items = 0;
         while let Some(c) = self.peek() {
-            if c == b')' {
-                if !in_group {
-                    return None;
-                }
-                break;
-            }
-            if c == b'$' {
+            match c {
+                b')' if in_group => break,
+                b')' => return None,
                 // Only the last character of the pattern, outside a group.
-                if in_group || self.position + 1 != self.pattern.len() {
-                    return None;
-                }
-                break;
-            }
-            let (atom_nullable, group) = self.atom(in_group)?;
-            let quantifier = match self.peek() {
-                Some(q @ (b'*' | b'+' | b'?')) => {
+                b'$' if !in_group && self.position + 1 == self.pattern.len() => break,
+                b'(' if !in_group => {
                     self.position += 1;
+                    let capture = match self.pattern[self.position..].starts_with(b"?:") {
+                        true => {
+                            self.position += 2;
+                            None
+                        }
+                        false => {
+                            self.groups.push(false);
+                            Some(self.groups.len() - 1)
+                        }
+                    };
+                    let group_nullable = self.sequence(true)?;
+                    if self.peek() != Some(b')') {
+                        return None;
+                    }
+                    self.position += 1;
+                    // No quantified groups (Codex F21a r1): their repetitions can be ambiguous.
                     if matches!(self.peek(), Some(b'*' | b'+' | b'?' | b'{')) {
                         return None;
                     }
-                    Some(q)
+                    if let Some(index) = capture {
+                        self.groups[index] = group_nullable;
+                    }
+                    nullable &= group_nullable;
                 }
-                Some(b'{') => return None,
-                _ => None,
-            };
-            if let (Some(index), Some(_)) = (group, quantifier) {
-                self.groups[index] = true;
+                _ => {
+                    let set = self.atom()?;
+                    let quantifier = match self.peek() {
+                        Some(q @ (b'*' | b'+' | b'?')) => {
+                            self.position += 1;
+                            Some(q)
+                        }
+                        _ => None,
+                    };
+                    if matches!(self.peek(), Some(b'*' | b'+' | b'?' | b'{')) {
+                        return None;
+                    }
+                    let item = Item { set, quantifier };
+                    nullable &= item.nullable();
+                    self.items.push(item);
+                }
             }
-            nullable &= atom_nullable || matches!(quantifier, Some(b'*' | b'?'));
             items += 1;
         }
         if in_group && items == 0 {
@@ -126,92 +199,108 @@ impl Parser<'_> {
         Some(nullable)
     }
 
-    /// One atom; whether it can match empty, and its capture group.
-    fn atom(&mut self, in_group: bool) -> Option<(bool, Option<usize>)> {
+    /// One atom: a literal, an escaped character, `.` or a class.
+    fn atom(&mut self) -> Option<CharSet> {
         let c = self.peek()?;
         self.position += 1;
         match c {
-            b'(' => {
-                if in_group {
-                    return None;
-                }
-                let capture = if self.pattern[self.position..].starts_with(b"?:") {
-                    self.position += 2;
-                    None
-                } else {
-                    self.groups.push(false);
-                    Some(self.groups.len() - 1)
-                };
-                let nullable = self.sequence(true)?;
-                if self.peek() != Some(b')') {
-                    return None;
-                }
-                self.position += 1;
-                Some((nullable, capture))
-            }
-            b'[' => {
-                self.class()?;
-                Some((false, None))
-            }
-            b'.' => Some((false, None)),
+            b'[' => self.class(),
+            // Every code point but `\n`.
+            b'.' => Some(CharSet::byte(b'\n').complement()),
             b'\\' => {
                 let escaped = self.peek()?;
                 self.position += 1;
-                ESCAPABLE.contains(&escaped).then_some((false, None))
+                ESCAPABLE.contains(&escaped).then(|| CharSet::byte(escaped))
             }
             c if SPECIAL.contains(&c) => None,
-            _ => Some((false, None)),
+            c => Some(CharSet::byte(c)),
         }
     }
 
     /// A class after its `[`, up to and including its `]`.
-    fn class(&mut self) -> Option<()> {
-        if self.peek() == Some(b'^') {
+    fn class(&mut self) -> Option<CharSet> {
+        let negated = self.peek() == Some(b'^');
+        if negated {
             self.position += 1;
         }
+        let mut set = CharSet::default();
         let mut members = 0;
         loop {
             let c = self.peek()?;
             self.position += 1;
             match c {
-                b']' if members > 0 => return Some(()),
+                b']' if members > 0 => {
+                    return Some(match negated {
+                        true => set.complement(),
+                        false => set,
+                    });
+                }
                 b'[' | b']' | b'\\' => return None,
                 b'-' => {
                     // A literal only first or last.
                     if members > 0 && self.peek() != Some(b']') {
                         return None;
                     }
+                    set = set.union(CharSet::byte(c));
                 }
                 _ => {
+                    let mut high = c;
                     if self.peek() == Some(b'-')
                         && self.pattern.get(self.position + 1) != Some(&b']')
                     {
-                        let high = *self.pattern.get(self.position + 1)?;
+                        high = *self.pattern.get(self.position + 1)?;
                         if matches!(high, b'[' | b']' | b'\\' | b'-') || high < c {
                             return None;
                         }
                         self.position += 2;
+                    }
+                    for b in c..=high {
+                        set = set.union(CharSet::byte(b));
                     }
                 }
             }
             members += 1;
         }
     }
+
+    /// Whether the pattern is deterministic (Codex F21a r1): no quantified atom overlaps what can
+    /// follow it, the atoms up to and including the first one that cannot match the empty string.
+    /// Then every input character decides whether a quantifier repeats or the pattern continues,
+    /// so a start position has one path, and RE2's leftmost-first match (greedy, the longest of
+    /// that path) is cuDF's leftmost-longest one.
+    fn deterministic(&self) -> bool {
+        self.items.iter().enumerate().all(|(i, item)| {
+            item.quantifier.is_none() || {
+                let mut follow = CharSet::default();
+                for next in &self.items[i + 1..] {
+                    follow = follow.union(next.set);
+                    if !next.nullable() {
+                        break;
+                    }
+                }
+                !item.set.overlaps(follow)
+            }
+        })
+    }
 }
 
 /// The translation of a call with these literals, if it is in the grammar.
 pub fn translate(pattern: &str, replacement: &str, flags: Option<&str>) -> Option<Translation> {
     let bytes = pattern.as_bytes();
-    if bytes.is_empty() || !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+    if bytes.is_empty()
+        || bytes.len() > MAX_PATTERN_BYTES
+        || !bytes.iter().all(|b| (0x20..=0x7e).contains(b))
+    {
         return None;
     }
     let anchored = bytes[0] == b'^';
     let mut parser = Parser {
         pattern: bytes,
         position: usize::from(anchored),
+        items: vec![],
         groups: vec![],
     };
-    if parser.sequence(false)? {
+    if parser.sequence(false)? || !parser.deterministic() {
         return None;
     }
     let max_count = match flags {
@@ -225,6 +314,7 @@ pub fn translate(pattern: &str, replacement: &str, flags: Option<&str>) -> Optio
             [b'\\', n @ b'1'..=b'9'] => usize::from(n - b'0'),
             _ => return None,
         };
+        // An existing group that cannot match the empty string.
         if parser.groups.get(group - 1) != Some(&false) {
             return None;
         }
@@ -239,6 +329,15 @@ pub fn translate(pattern: &str, replacement: &str, flags: Option<&str>) -> Optio
         replacement: replacement.to_string(),
         max_count,
     })
+}
+
+/// Whether the cuDF pattern `pattern` ends with the end anchor `\Z`: a `Z` after an odd number of
+/// backslashes (after an even number, the backslashes are escaped literals and `Z` is a literal).
+pub fn ends_with_end_anchor(pattern: &str) -> bool {
+    let Some(body) = pattern.strip_suffix('Z') else {
+        return false;
+    };
+    body.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
 /// A string literal, if `e` is one.
@@ -369,10 +468,11 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
         else {
             return exec_err!("{REGEXP_REPLACE} takes literal parameters");
         };
-        // Back to the written form: cuDF's `\Z` is RE2's (and Rust's) `$`.
-        let written = match pattern.strip_suffix("\\Z") {
-            Some(body) => format!("{body}$"),
-            None => pattern,
+        // Back to the written form: cuDF's `\Z` is RE2's (and Rust's) `$`; an escaped backslash
+        // before a final `Z` is not the anchor (Codex F21a r1).
+        let written = match ends_with_end_anchor(&pattern) {
+            true => format!("{}$", &pattern[..pattern.len() - 2]),
+            false => pattern,
         };
         let mut arguments = vec![
             args.args[0].clone(),
@@ -431,19 +531,31 @@ mod tests {
                 max_count: -1
             }
         );
-        // ClickBench q28: `$` becomes cuDF's `\Z`.
+        // A back-reference with `$`, which becomes cuDF's `\Z`.
         assert_eq!(
-            ok(r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", None),
+            ok(r"^https?://([^/]+)/[a-z]*$", r"\1", None),
             Translation {
-                pattern: r"^https?://(?:www\.)?([^/]+)/.*\Z".into(),
+                pattern: r"^https?://([^/]+)/[a-z]*\Z".into(),
                 replacement: r"\1".into(),
                 max_count: 1
             }
         );
+        assert_eq!(ok(r"^C:\\Z", "_", None).pattern, r"^C:\\Z");
+        assert_eq!(ok("a+b", "", Some("g")).pattern, "a+b");
+        assert_eq!(ok("[0-9]+[a-w]?x", "", Some("g")).pattern, "[0-9]+[a-w]?x");
         // MLFE uc03.
         assert_eq!(ok("[^a-z0-9_]+", "_", Some("g")).max_count, -1);
         assert_eq!(ok(r"a\$", "", Some("g")).pattern, r"a\$");
         assert_eq!(ok("[-a]b", "x", Some("g")).pattern, "[-a]b");
+    }
+
+    #[test]
+    fn the_end_anchor_is_an_unescaped_backslash_z() {
+        assert!(ends_with_end_anchor(r"a\Z"));
+        assert!(ends_with_end_anchor(r"a\\\Z"));
+        assert!(!ends_with_end_anchor(r"^C:\\Z"));
+        assert!(!ends_with_end_anchor("aZ"));
+        assert!(!ends_with_end_anchor(r"a\Zb"));
     }
 
     #[test]
@@ -489,6 +601,22 @@ mod tests {
             ("(a)", r"x\1", Some("g")),
             ("(a)", "$1", Some("g")),
             ("a", r"\\", Some("g")),
+            // Codex F21a r1: quantified groups, quantified atoms that overlap what follows them,
+            // nullable referenced groups and overlong patterns.
+            (r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", None),
+            ("24?(?:[0-9][0-9])+", "0", Some("g")),
+            ("-?(?:[0-9]*,?)+[0-9]", "9", Some("g")),
+            ("(?:ab)+", "", Some("g")),
+            ("(?:ab)?c", "", Some("g")),
+            ("[0-9]*[0-9]", "", Some("g")),
+            ("a?a", "", Some("g")),
+            ("a?b?a", "", Some("g")),
+            ("x+.", "", Some("g")),
+            ("[^/]+w", "", Some("g")),
+            ("a*(a)", "", Some("g")),
+            ("a*(?:b?a)", "", Some("g")),
+            ("^(x?)y", r"\1", None),
+            (&"a".repeat(129), "", Some("g")),
         ] {
             assert!(
                 translate(pattern, replacement, flags).is_none(),

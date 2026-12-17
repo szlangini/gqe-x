@@ -38,9 +38,11 @@
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
+#include <cudf/strings/find.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/slice.hpp>
+#include <cudf/strings/strip.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_checks.hpp>
@@ -965,11 +967,17 @@ void check_unary_domain(cudf::column_view const& input,
  * @brief F21a: CAST(VARCHAR AS BIGINT) of strings that are [+-]digits within the BIGINT range,
  * where cuDF's `to_integers` equals DuckDB 1.5.6. DuckDB also accepts surrounding whitespace,
  * `_` between digits, exponents, decimals and hexadecimal; GQE fails loudly on every string
- * that is not [+-]digits in range (KNOWN-GQE-LIMITS, F21a), as DuckDB does on the empty string,
+ * that is not [+-]digits in range (KNOWN-GQE-LIMITS B-42), as DuckDB does on the empty string,
  * a lone sign, other characters and an overflow. NULL gives NULL.
  *
- * One `is_integer` (range-checked for INT64), one `ALL` reduction (NULL rows skipped), and
- * `to_integers`; each dispatch takes its expression dispatch mark.
+ * The range check is GQE's own (Codex F21a r1: cuDF's range-checked `is_integer` accumulates the
+ * magnitude of INT64_MIN in a signed INT64 and accepts '-92233720368547758080'). A string is in
+ * range if it is [+-]digits (`is_integer` without a type) and its digits without the sign and
+ * leading zeros (two `strip`) are fewer than 19 bytes (`count_bytes`), or 19 bytes that compare
+ * at most "9223372036854775807", or "9223372036854775808" after a '-' (`starts_with`, two string
+ * `binary_operation`; digit strings of equal length order as their values). One AST
+ * `compute_column` combines them, one `ALL` reduction (NULL rows skipped) decides, and
+ * `to_integers` converts. Each dispatch takes its expression dispatch mark.
  *
  * @throws std::domain_error If a valid string is not [+-]digits within the BIGINT range.
  */
@@ -979,9 +987,71 @@ std::unique_ptr<cudf::column> strings_to_bigint(cudf::column_view const& input,
                                                 rmm::device_async_resource_ref mr)
 {
   cudf::strings_column_view const strings{input};
-  auto const bigint = cudf::data_type(cudf::type_id::INT64);
   utility::evidence_expr_dispatch("is_integer");
-  auto const valid = cudf::strings::is_integer(strings, bigint, stream, temporary_mr);
+  auto const digits_only = cudf::strings::is_integer(strings, stream, temporary_mr);
+  utility::evidence_expr_dispatch("strip");
+  auto const unsigned_text = cudf::strings::strip(strings,
+                                                  cudf::strings::side_type::LEFT,
+                                                  cudf::string_scalar("+-", true, stream),
+                                                  stream,
+                                                  temporary_mr);
+  utility::evidence_expr_dispatch("strip");
+  auto const digits = cudf::strings::strip(cudf::strings_column_view{unsigned_text->view()},
+                                           cudf::strings::side_type::LEFT,
+                                           cudf::string_scalar("0", true, stream),
+                                           stream,
+                                           temporary_mr);
+  utility::evidence_expr_dispatch("count_bytes");
+  auto const length =
+    cudf::strings::count_bytes(cudf::strings_column_view{digits->view()}, stream, temporary_mr);
+  utility::evidence_expr_dispatch("starts_with");
+  auto const negative = cudf::strings::starts_with(
+    strings, cudf::string_scalar("-", true, stream), stream, temporary_mr);
+  auto const at_most = [&](char const* bound) {
+    utility::evidence_expr_dispatch("binary_operation");
+    return cudf::binary_operation(digits->view(),
+                                  cudf::string_scalar(bound, true, stream),
+                                  cudf::binary_operator::LESS_EQUAL,
+                                  cudf::data_type(cudf::type_id::BOOL8),
+                                  stream,
+                                  temporary_mr);
+  };
+  auto const below_max = at_most("9223372036854775807");
+  auto const below_min = at_most("9223372036854775808");
+
+  // digits_only AND (length < 19 OR (length == 19 AND (negative ? below_min : below_max)))
+  using cudf::ast::ast_operator;
+  cudf::numeric_scalar<cudf::size_type> nineteen(19, true, stream);
+  cudf::ast::tree tree;
+  auto const& c_digits    = tree.push(cudf::ast::column_reference(0));
+  auto const& c_length    = tree.push(cudf::ast::column_reference(1));
+  auto const& c_negative  = tree.push(cudf::ast::column_reference(2));
+  auto const& c_below_max = tree.push(cudf::ast::column_reference(3));
+  auto const& c_below_min = tree.push(cudf::ast::column_reference(4));
+  auto const& l_nineteen  = tree.push(cudf::ast::literal(nineteen));
+  auto const& shorter  = tree.push(cudf::ast::operation(ast_operator::LESS, c_length, l_nineteen));
+  auto const& equal    = tree.push(cudf::ast::operation(ast_operator::EQUAL, c_length, l_nineteen));
+  auto const& positive = tree.push(cudf::ast::operation(ast_operator::NOT, c_negative));
+  auto const& negative_ok =
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, c_negative, c_below_min));
+  auto const& positive_ok =
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, positive, c_below_max));
+  auto const& bound_ok =
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, negative_ok, positive_ok));
+  auto const& at_bound =
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, equal, bound_ok));
+  auto const& in_range =
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, shorter, at_bound));
+  tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, c_digits, in_range));
+  utility::evidence_expr_dispatch("compute_column");
+  auto const valid = cudf::compute_column(cudf::table_view({digits_only->view(),
+                                                            length->view(),
+                                                            negative->view(),
+                                                            below_max->view(),
+                                                            below_min->view()}),
+                                          tree.back(),
+                                          stream,
+                                          temporary_mr);
   utility::evidence_expr_dispatch("reduce");
   auto const all = cudf::reduce(valid->view(),
                                 *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
@@ -995,7 +1065,7 @@ std::unique_ptr<cudf::column> strings_to_bigint(cudf::column_view const& input,
       "range");
   }
   utility::evidence_expr_dispatch("to_integers");
-  return cudf::strings::to_integers(strings, bigint, stream, mr);
+  return cudf::strings::to_integers(strings, cudf::data_type(cudf::type_id::INT64), stream, mr);
 }
 
 /**
@@ -1698,9 +1768,19 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
           // in the child context.
           if (context->child_contexts.size() == 1 &&
               is_string_to_bigint_cast(context->child_contexts[0]->data_type(), out_type)) {
-            plan.push_back("is_integer");
-            plan.push_back("reduce");
-            plan.push_back("to_integers");
+            // strings_to_bigint: its range check, then the conversion.
+            for (auto const* kind : {"is_integer",
+                                     "strip",
+                                     "strip",
+                                     "count_bytes",
+                                     "starts_with",
+                                     "binary_operation",
+                                     "binary_operation",
+                                     "compute_column",
+                                     "reduce",
+                                     "to_integers"}) {
+              plan.push_back(kind);
+            }
           } else if (child_ref == nullptr || child_ref->column_idx() < 0 ||
                      static_cast<std::size_t>(child_ref->column_idx()) >= _column_types.size()) {
             plan.push_back(out_type.id() == cudf::type_id::STRING ? "cast_to_string_any"
