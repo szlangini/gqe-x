@@ -4201,6 +4201,258 @@ TEST_F(QepFlightSqlTpchTest, RejectsKeylessJoinsOverCountOnlyInputs)
   }
 }
 
+/**
+ * F23a: semi and anti joins with a non-numeric key whose left input is smaller build the larger
+ * (right) input with the regular semi/anti hash join; before F23a QEP lowering failed with "mark
+ * join keys must be numeric" (Prod-DS query_28, query_63, query_68). VARCHAR and composite keys,
+ * empty right inputs, NULLs on the right (Codex F8 r6, r7 controls), INTERSECT and EXCEPT (NULL =
+ * NULL keys) and the query_68 shape. Expected tables: DuckDB 1.5.6 over the fixture
+ * (test/resource/gqex_tpch_sf0.01/f23_semi_anti_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSemiAntiJoinsOnStringKeys)
+{
+  constexpr std::array<exact_case, 13> cases{{
+    // semi_string_key_small_left
+    {"SELECT c_mktsegment AS seg, count(*) AS c FROM customer WHERE c_mktsegment IN (SELECT CASE "
+     "WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'MACHINERY' END FROM orders) GROUP BY "
+     "c_mktsegment ORDER BY seg",
+     "Results (2 rows):\n"
+     "+-----------+-----+\n"
+     "| seg       | c   |\n"
+     "+-----------+-----+\n"
+     "| BUILDING  | 337 |\n"
+     "| MACHINERY | 288 |\n"
+     "+-----------+-----+\n"},
+    // anti_string_key_small_left
+    {"SELECT c_mktsegment AS seg, count(*) AS c FROM customer WHERE NOT EXISTS (SELECT 1 FROM "
+     "(SELECT CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'MACHINERY' END AS seg FROM "
+     "orders) o WHERE o.seg = c_mktsegment) GROUP BY c_mktsegment ORDER BY seg",
+     "Results (3 rows):\n"
+     "+------------+-----+\n"
+     "| seg        | c   |\n"
+     "+------------+-----+\n"
+     "| AUTOMOBILE | 302 |\n"
+     "| FURNITURE  | 279 |\n"
+     "| HOUSEHOLD  | 294 |\n"
+     "+------------+-----+\n"},
+    // semi_mixed_keys_small_left
+    {"SELECT count(*) AS c, sum(c_custkey) AS s FROM customer WHERE EXISTS (SELECT 1 FROM (SELECT "
+     "o_custkey, CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'MACHINERY' END AS seg FROM "
+     "orders) o WHERE o.o_custkey = c_custkey AND o.seg = c_mktsegment)",
+     "Results (1 rows):\n"
+     "+-----+--------+\n"
+     "| c   | s      |\n"
+     "+-----+--------+\n"
+     "| 423 | 325881 |\n"
+     "+-----+--------+\n"},
+    // anti_mixed_keys_small_left
+    {"SELECT count(*) AS c, sum(c_custkey) AS s FROM customer WHERE NOT EXISTS (SELECT 1 FROM "
+     "(SELECT o_custkey, CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'MACHINERY' END AS seg "
+     "FROM orders) o WHERE o.o_custkey = c_custkey AND o.seg = c_mktsegment)",
+     "Results (1 rows):\n"
+     "+------+--------+\n"
+     "| c    | s      |\n"
+     "+------+--------+\n"
+     "| 1077 | 799869 |\n"
+     "+------+--------+\n"},
+    // semi_string_key_empty_right
+    {"SELECT count(*) AS c FROM customer WHERE c_mktsegment IN (SELECT o_orderstatus FROM orders "
+     "WHERE o_orderkey < 0)",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // anti_string_key_empty_right
+    {"SELECT count(*) AS c FROM customer WHERE NOT EXISTS (SELECT 1 FROM orders WHERE o_orderkey < "
+     "0 AND o_orderstatus = c_mktsegment)",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| c    |\n"
+     "+------+\n"
+     "| 1500 |\n"
+     "+------+\n"},
+    // semi_string_key_region_nation
+    {"SELECT r_name FROM (SELECT r_name, substr(r_name, 1, 1) AS f FROM region) r WHERE f IN "
+     "(SELECT substr(n_name, 1, 1) FROM nation WHERE n_nationkey < 10) ORDER BY r_name",
+     "Results (4 rows):\n"
+     "+---------+\n"
+     "| r_name  |\n"
+     "+---------+\n"
+     "| AFRICA  |\n"
+     "| AMERICA |\n"
+     "| ASIA    |\n"
+     "| EUROPE  |\n"
+     "+---------+\n"},
+    // anti_string_key_region_nation
+    {"SELECT r_name FROM (SELECT r_name, substr(r_name, 1, 1) AS f FROM region) r WHERE NOT EXISTS "
+     "(SELECT 1 FROM (SELECT substr(n_name, 1, 1) AS f FROM nation WHERE n_nationkey < 10) n WHERE "
+     "n.f = r.f) ORDER BY r_name",
+     "Results (1 rows):\n"
+     "+-------------+\n"
+     "| r_name      |\n"
+     "+-------------+\n"
+     "| MIDDLE EAST |\n"
+     "+-------------+\n"},
+    // anti_string_not_exists_null
+    {"SELECT r_regionkey AS k FROM region WHERE NOT EXISTS (SELECT 1 FROM (SELECT CASE WHEN "
+     "n_nationkey = 0 THEN NULL ELSE n_name END AS m FROM nation WHERE n_nationkey < 1) n WHERE "
+     "n.m = r_name) ORDER BY k",
+     "Results (5 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "| 1 |\n"
+     "| 2 |\n"
+     "| 3 |\n"
+     "| 4 |\n"
+     "+---+\n"},
+    // anti_not_exists_correlated_varchar
+    {"SELECT r.k FROM (SELECT r_regionkey AS k, substr(r_name, 1, 1) AS f FROM region) r WHERE NOT "
+     "EXISTS (SELECT 1 FROM (SELECT CASE WHEN n_nationkey = 0 THEN NULL ELSE n_nationkey END AS m, "
+     "substr(n_name, 1, 1) AS f FROM nation) n WHERE n.m = r.k AND n.f = r.f) ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "| 2 |\n"
+     "| 3 |\n"
+     "| 4 |\n"
+     "+---+\n"},
+    // intersect_string_nulls
+    {"SELECT CASE WHEN r_regionkey = 0 THEN NULL ELSE substr(r_name, 1, 1) END AS f FROM region "
+     "INTERSECT SELECT CASE WHEN n_nationkey < 3 THEN NULL ELSE substr(n_name, 1, 1) END FROM "
+     "nation ORDER BY f",
+     "Results (3 rows):\n"
+     "+---+\n"
+     "| f |\n"
+     "+---+\n"
+     "| E |\n"
+     "| M |\n"
+     "|   |\n"
+     "+---+\n"},
+    // except_string_nulls
+    {"SELECT CASE WHEN r_regionkey = 0 THEN NULL ELSE substr(r_name, 1, 1) END AS f FROM region "
+     "EXCEPT SELECT CASE WHEN n_nationkey < 3 THEN NULL ELSE substr(n_name, 1, 1) END FROM nation "
+     "WHERE n_nationkey < 20 ORDER BY f",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| f |\n"
+     "+---+\n"
+     "| A |\n"
+     "+---+\n"},
+    // semi_string_in_union_all
+    {"SELECT count(*) AS c, sum(k) AS s FROM (SELECT c_custkey AS k FROM customer WHERE "
+     "c_mktsegment IN (SELECT CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'HOUSEHOLD' END "
+     "FROM orders) AND c_name IN (SELECT c_name FROM customer WHERE c_nationkey < 5) UNION ALL "
+     "SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT 'AUTOMOBILE' FROM orders))",
+     "Results (1 rows):\n"
+     "+-----+--------+\n"
+     "| c   | s      |\n"
+     "+-----+--------+\n"
+     "| 435 | 325628 |\n"
+     "+-----+--------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F23a: DataFusion emits NOT IN, `(x IN (SELECT ...)) = FALSE` and `<> TRUE`, IN lists whose CASE
+ * or COALESCE becomes a subquery, IN subqueries inside expressions, and correlated subqueries over
+ * an ungrouped aggregate or a LIMIT as plain semi/anti joins, which ignore NULLs and lose the empty
+ * input's aggregate row (Codex F8 r6-r8). gqe-cli refuses such a query when a semi, anti or mark
+ * join of its plan has a non-numeric key (KNOWN-GQE-LIMITS B-27); anti_not_in_is_not_null (Codex
+ * F8 r7 #3) is safe and refused since F23a (fail closed).
+ */
+TEST_F(QepFlightSqlTpchTest, RefusesUnsoundSubqueriesOnStringKeys)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<std::string_view, 13> queries{{
+    // anti_not_in_null (DuckDB 1.5.6: no row)
+    "SELECT r_regionkey AS k FROM region WHERE r_name NOT IN (SELECT CASE WHEN n_nationkey = 0 "
+    "THEN NULL ELSE n_name END FROM nation) ORDER BY k",
+    // anti_in_eq_false (DuckDB 1.5.6: no row)
+    "SELECT r_regionkey AS k FROM region WHERE (r_name IN (SELECT CASE WHEN n_nationkey = 0 THEN "
+    "NULL ELSE n_name END FROM nation)) = FALSE ORDER BY k",
+    // anti_in_ne_true (DuckDB 1.5.6: no row)
+    "SELECT r_regionkey AS k FROM region WHERE (r_name IN (SELECT CASE WHEN n_nationkey = 0 THEN "
+    "NULL ELSE n_name END FROM nation)) <> TRUE ORDER BY k",
+    // anti_not_in_correlated_varchar (DuckDB 1.5.6: 3, 4)
+    "SELECT r.k FROM (SELECT r_regionkey AS k, substr(r_name, 1, 1) AS f FROM region) r WHERE r.k "
+    "NOT IN (SELECT n.m FROM (SELECT CASE WHEN n_nationkey = 0 THEN NULL ELSE n_nationkey END AS "
+    "m, substr(n_name, 1, 1) AS f FROM nation) n WHERE n.f = r.f) ORDER BY k",
+    // anti_not_in_is_not_null (DuckDB 1.5.6: 25 rows, 0 to 24)
+    "SELECT n_nationkey AS k FROM nation WHERE n_name IS NOT NULL AND n_name NOT IN (SELECT r_name "
+    "FROM region WHERE r_name IS NOT NULL) ORDER BY k",
+    // anti_not_in_list_case_subquery (DuckDB 1.5.6: no row)
+    "SELECT r_regionkey AS k FROM region WHERE r_name NOT IN (CASE WHEN true THEN (SELECT CASE "
+    "WHEN n_nationkey = 0 THEN NULL ELSE n_name END AS m FROM nation WHERE n_nationkey = 0) ELSE "
+    "r_name END) ORDER BY k",
+    // semi_in_ungrouped_count (DuckDB 1.5.6: 0)
+    "SELECT r_regionkey AS k FROM region WHERE r_regionkey IN (SELECT count(*) FROM nation WHERE "
+    "n_name = r_name) ORDER BY k",
+    // semi_zero_in_ungrouped_count (DuckDB 1.5.6: 0, 1, 2, 3, 4)
+    "SELECT r_regionkey AS k FROM region WHERE 0 IN (SELECT count(*) FROM nation WHERE n_name = "
+    "r_name) ORDER BY k",
+    // semi_exists_ungrouped_count (DuckDB 1.5.6: 0, 1, 2, 3, 4)
+    "SELECT r_regionkey AS k FROM region WHERE EXISTS (SELECT count(*) FROM nation WHERE n_name = "
+    "r_name) ORDER BY k",
+    // anti_not_exists_ungrouped_count (DuckDB 1.5.6: no row)
+    "SELECT r_regionkey AS k FROM region WHERE NOT EXISTS (SELECT count(*) FROM nation WHERE "
+    "n_name = r_name) ORDER BY k",
+    // in_subquery_in_case (DuckDB 1.5.6: 0, 1, 2, 3, 4)
+    "SELECT r_regionkey AS k FROM region WHERE CASE WHEN r_name IN (SELECT n_name FROM nation) "
+    "THEN false ELSE true END ORDER BY k",
+    // having_not_in_subquery (DuckDB 1.5.6: 25 rows, ALGERIA to VIETNAM)
+    "SELECT n_name AS k, count(*) AS c FROM nation GROUP BY n_name HAVING NOT (n_name IN (SELECT "
+    "r_name FROM region)) ORDER BY k",
+    // in_subquery_in_or (DuckDB 1.5.6: 1, 2, 3, 4)
+    "SELECT r_regionkey AS k FROM region WHERE r_regionkey > 0 OR r_name IN (SELECT n_name FROM "
+    "nation) ORDER BY k",
+  }};
+  for (auto const sql : queries) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("GQE does not support a semi or anti join on a non-numeric key"),
+              std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
+ * F23a takes the regular semi/anti join only for a pure equality condition. With a residual the
+ * join keeps the base mark join, which fails loudly in QEP lowering (Codex F8 r5: the mixed
+ * semi/anti join's AST computes BOOLEAN and REAL casts in a wider type).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsStringSemiAntiResidualsWithCasts)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<std::string_view, 2> queries{{
+    // semi_string_key_boolean_cast (DuckDB 1.5.6: 2)
+    "SELECT r.r_regionkey AS k FROM (SELECT r_regionkey, substr(r_name, 1, 1) AS f FROM region) r "
+    "WHERE EXISTS (SELECT 1 FROM (SELECT n_nationkey, substr(n_name, 1, 1) AS f FROM nation) n "
+    "WHERE n.f = r.f AND CAST(n.n_nationkey - 8 AS BOOLEAN) <> CAST(r.r_regionkey - 2 AS BOOLEAN)) "
+    "ORDER BY k",
+    // anti_string_key_real_cast (DuckDB 1.5.6: 1, 2, 3)
+    "SELECT r.r_regionkey AS k FROM (SELECT r_regionkey, substr(r_name, 1, 1) AS f FROM region) r "
+    "WHERE NOT EXISTS (SELECT 1 FROM (SELECT n_nationkey, substr(n_name, 1, 1) AS f FROM nation) n "
+    "WHERE n.f = r.f AND CAST(n.n_nationkey AS REAL) / 3 > CAST(r.r_regionkey AS REAL)) ORDER BY k",
+  }};
+  for (auto const sql : queries) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("mark join keys must be numeric"), std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,

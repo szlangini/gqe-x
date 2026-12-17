@@ -1957,3 +1957,93 @@ TEST_F(PlanJoinStringKeyTest, SplitJoinsRefuseIntegerDivision)
   EXPECT_EQ(join->condition()->to_string(),
             gqe::logical_and_expression(equal(0, 2), halved(false)).to_string());
 }
+
+/**
+ * F23a: a left_{semi,anti} join whose left input is smaller and whose pure-equality condition has
+ * a non-numeric key builds its larger (right) input with the regular semi/anti hash join. QEP
+ * lowers a broadcast-left semi/anti join only as a mark join, which needs numeric keys; before
+ * F23a it failed with "mark join keys must be numeric" (Prod-DS query_28, query_63, query_68).
+ */
+TEST_F(PlanJoinStringKeyTest, NonNumericSemiAntiKeysBuildTheLargerInput)
+{
+  unread_table_provider const provider;
+  params.join_use_mark_join = true;
+  auto const conditions     = [] {
+    std::vector<std::shared_ptr<gqe::expression>> result;
+    result.push_back(equal(0, 2));  // STRING key
+    result.push_back(
+      std::make_shared<gqe::logical_and_expression>(equal(1, 3), equal(0, 2)));  // INT64, STRING
+    result.push_back(std::make_shared<gqe::nulls_equal_expression>(  // INTERSECT, EXCEPT
+      std::make_shared<gqe::column_reference_expression>(0),
+      std::make_shared<gqe::column_reference_expression>(2)));
+    return result;
+  }();
+  for (auto join_type : {gqe::join_type_type::left_semi, gqe::join_type_type::left_anti}) {
+    for (auto const& condition : conditions) {
+      auto const root = plan(condition->clone(), join_type, {0, 1});
+      auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(root);
+      ASSERT_NE(join, nullptr) << root->to_string();
+      EXPECT_EQ(join->policy(), gqe::physical::broadcast_policy::right) << condition->to_string();
+      EXPECT_FALSE(join->use_mark_join()) << condition->to_string();
+      auto const identified = gqe::physical::make_identified_plan(root);
+      EXPECT_NO_THROW(std::ignore =
+                        gqe::qep::physical_qep_transformation(identified, &provider, params))
+        << condition->to_string();
+    }
+  }
+}
+
+/**
+ * Everything else keeps the base choice: numeric keys keep the mark join; a non-numeric key with
+ * a residual (Codex F8 r5: the mixed semi/anti join's AST widens casts), the legacy backend and
+ * disabled mark joins keep the broadcast-left join; a residual still fails loudly in QEP lowering.
+ */
+TEST_F(PlanJoinStringKeyTest, OtherSemiAntiJoinsKeepTheBaseChoice)
+{
+  unread_table_provider const provider;
+  auto const greater = [] {
+    return std::make_shared<gqe::greater_expression>(
+      std::make_shared<gqe::column_reference_expression>(1),
+      std::make_shared<gqe::column_reference_expression>(3));
+  };
+  for (auto join_type : {gqe::join_type_type::left_semi, gqe::join_type_type::left_anti}) {
+    params.join_use_mark_join = true;
+    auto numeric              = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(
+      plan(equal(1, 3)->clone(), join_type, {0, 1}));
+    ASSERT_NE(numeric, nullptr);
+    EXPECT_EQ(numeric->policy(), gqe::physical::broadcast_policy::left);
+    EXPECT_TRUE(numeric->use_mark_join());
+
+    auto const residual_root = plan(
+      std::make_unique<gqe::logical_and_expression>(equal(0, 2), greater()), join_type, {0, 1});
+    auto residual =
+      std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(residual_root);
+    ASSERT_NE(residual, nullptr);
+    EXPECT_EQ(residual->policy(), gqe::physical::broadcast_policy::left);
+    EXPECT_TRUE(residual->use_mark_join());
+    auto const identified = gqe::physical::make_identified_plan(residual_root);
+    try {
+      std::ignore = gqe::qep::physical_qep_transformation(identified, &provider, params);
+      ADD_FAILURE() << "a string-key mark join lowered to QEP";
+    } catch (std::exception const& error) {
+      EXPECT_NE(std::string(error.what()).find("mark join keys must be numeric"), std::string::npos)
+        << error.what();
+    }
+
+    auto legacy = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(
+      plan(equal(0, 2)->clone(),
+           join_type,
+           {0, 1},
+           /*small_left=*/true,
+           gqe::execution_backend_type::legacy_task_graph));
+    ASSERT_NE(legacy, nullptr);
+    EXPECT_EQ(legacy->policy(), gqe::physical::broadcast_policy::left);
+
+    params.join_use_mark_join = false;
+    auto unmarked             = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation>(
+      plan(equal(0, 2)->clone(), join_type, {0, 1}));
+    ASSERT_NE(unmarked, nullptr);
+    EXPECT_EQ(unmarked->policy(), gqe::physical::broadcast_policy::left);
+    EXPECT_FALSE(unmarked->use_mark_join());
+  }
+}
