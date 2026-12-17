@@ -233,15 +233,62 @@ pub async fn plan_sql(
 /// optimizer run as in `DataFrame::into_optimized_plan`, and the policies are decided between them
 /// on the written and the analyzed plan; a new shape of a policy that the query turned off fails.
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
+    // F16 (crate::decimal): plan with the deferral of computed DECIMAL keys. If a key was deferred
+    // and the statement fails the gate, or the lowering or any later check fails, the statement
+    // is planned again exactly as the base plans it, so a refused query keeps the base's reason.
+    let attempt = {
+        let deferral = crate::decimal::Deferral::enable();
+        plan_for_gqe(with_alias_copy(df.clone()), Some(&deferral))
+    };
+    match attempt {
+        Ok(Some(plan)) => Ok(plan),
+        Ok(None) | Err(_) => {
+            plan_for_gqe(df, None).map(|plan| plan.expect("planned without F16"))
+        }
+    }
+}
+
+/// `df` with its own copy of the session's alias generator (`__common_expr_<n>`, ...) at the same
+/// next number: the F16 attempt names its expressions as the base planning does, and a fallback
+/// planning continues from the original numbers, as without F16.
+fn with_alias_copy(df: datafusion::prelude::DataFrame) -> datafusion::prelude::DataFrame {
+    let (mut state, plan) = df.into_parts();
+    // `AliasGenerator` exposes its next number only through `Debug` ("... next_id: <n> }").
+    let text = format!("{:?}", state.execution_props().alias_generator);
+    let next: usize = text
+        .rsplit("next_id: ")
+        .next()
+        .and_then(|rest| rest.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok())
+        .unwrap_or(1);
+    let copy = datafusion::common::alias::AliasGenerator::new();
+    for _ in 1..next {
+        copy.next("");
+    }
+    state.execution_props_mut().alias_generator = std::sync::Arc::new(copy);
+    datafusion::prelude::DataFrame::new(state, plan)
+}
+
+/// [`gqe_plan`] once: with `deferral`, the F16 attempt (None if F16 declines), without it the base
+/// planning.
+fn plan_for_gqe(
+    df: datafusion::prelude::DataFrame,
+    deferral: Option<&crate::decimal::Deferral>,
+) -> Result<Option<LogicalPlan>> {
     if !crate::guard::any_active() {
         let written = df.logical_plan().clone();
-        let state = df.task_ctx();
+        let (state, _) = df.clone().into_parts();
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
         let plan = crate::timestamps::lower_timestamps(optimized)?;
-        let plan = lower_decimal_keys(plan, &state, &written)?;
+        let plan = match deferral {
+            Some(deferral) => match lower_decimal_keys(plan, &state, &written, None, deferral)? {
+                Some(plan) => plan,
+                None => return Ok(None),
+            },
+            None => plan,
+        };
         check_plan(&plan, Pass::Optimized)?;
-        return Ok(plan);
+        return Ok(Some(plan));
     }
     let (state, written) = df.into_parts();
     // An EXPLAIN plans its input inside `optimize`; its policies are decided on that input.
@@ -261,52 +308,65 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     let decisions = crate::guard::decide(&query, &coerced, intervals);
     let plan = match written {
         LogicalPlan::Explain(_) => state.optimize(&written)?,
-        _ => state.optimizer().optimize(coerced, &state, |_, _| {})?,
+        _ => state.optimizer().optimize(coerced.clone(), &state, |_, _| {})?,
     };
     crate::grouping_sets::check_expanded_plan(&query, &plan)?;
     // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
     // framework r2 #1).
     let plan = crate::timestamps::lower_timestamps(plan)?;
-    if let Err(error) = crate::guard::check_shapes(&plan, &decisions) {
-        // A refused query keeps the reason it had before F16 deferred its key.
-        return Err(crate::decimal::key_refusal_first(&plan, error));
-    }
-    let plan = lower_decimal_keys(plan, &state.task_ctx(), &query)?;
+    crate::guard::check_shapes(&plan, &decisions)?;
+    let plan = match deferral {
+        Some(deferral) => {
+            match lower_decimal_keys(plan, &state, &query, Some(coerced), deferral)? {
+                Some(plan) => plan,
+                None => return Ok(None),
+            }
+        }
+        None => plan,
+    };
     check_plan(&plan, Pass::Optimized)?;
-    Ok(plan)
+    Ok(Some(plan))
 }
 
-/// F16 ([`crate::decimal`]): the optimized `plan` with its deferred DECIMAL keys lowered. The
-/// statement's gate is the session extension that [`plan_statement`] attached (none: refused), the
-/// coerced plan is `query` analyzed again (only if a key was deferred).
+/// F16 ([`crate::decimal`]): if a planning rule deferred a key, the statement must pass
+/// [`crate::decimal::gate`] on its written literals (the session extension that
+/// [`plan_statement`] attached) and its coerced plan (`coerced`, or `query` analyzed again), and
+/// the optimized `plan` is lowered. None: F16 declines (the base planning follows).
 fn lower_decimal_keys(
     plan: LogicalPlan,
-    task: &datafusion::execution::TaskContext,
+    state: &datafusion::execution::SessionState,
     query: &LogicalPlan,
-) -> Result<LogicalPlan> {
-    let numerics = task
-        .session_config()
+    coerced: Option<LogicalPlan>,
+    deferral: &crate::decimal::Deferral,
+) -> Result<Option<LogicalPlan>> {
+    if !deferral.happened() {
+        // No rule deferred a key: the plan is the base's.
+        return Ok(Some(plan));
+    }
+    let numerics = state
+        .config()
         .get_extension::<crate::decimal::WrittenNumerics>()
         .map(|n| *n)
         .unwrap_or_default();
-    let mut coerced = None;
-    if crate::decimal::has_deferred_keys(&plan) && numerics.exact {
-        let state = datafusion::execution::session_state::SessionStateBuilder::new()
-            .with_config(task.session_config().clone())
-            .with_default_features()
-            .build();
-        let query = match query {
-            LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
-            query => query.clone(),
-        };
-        // DataFusion's own analyzer rules: the coerced alternatives, not GQE's checks.
-        coerced = Some(state.analyzer().execute_and_check(
-            query,
-            state.config_options(),
-            |_, _| {},
-        )?);
+    if !numerics.exact {
+        return Ok(None);
     }
-    crate::decimal::lower_decimal_keys(plan, numerics, coerced.as_ref())
+    let coerced = match coerced {
+        Some(coerced) => coerced,
+        None => {
+            let query = match query {
+                LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
+                query => query.clone(),
+            };
+            state
+                .analyzer()
+                .execute_and_check(query, state.config_options(), |_, _| {})?
+        }
+    };
+    if !crate::decimal::gate(numerics, &coerced) {
+        return Ok(None);
+    }
+    Ok(crate::decimal::lower_decimal_keys(plan).ok())
 }
 
 /// The encoded Substrait plan of `sql`: `datafusion_substrait::serializer::serialize_bytes`, with
@@ -678,10 +738,16 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
 fn check_plan_in_rule(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     match check_plan_deferring(plan, pass, false) {
         Ok(()) => Ok(()),
-        Err(error) => match check_plan_deferring(plan, pass, true) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(error),
-        },
+        Err(error) if crate::decimal::deferral_enabled() => {
+            match check_plan_deferring(plan, pass, true) {
+                Ok(()) => {
+                    crate::decimal::note_deferral();
+                    Ok(())
+                }
+                Err(_) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 

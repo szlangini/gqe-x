@@ -73,10 +73,17 @@ pub fn check_statement_functions(
     use std::ops::ControlFlow;
     let found = visit_expressions(statement, |expr| match expr {
         SqlExpr::Function(f) => {
-            let name = f.name.to_string().to_ascii_lowercase();
+            // The last identifier, unquoted (Codex F16 r1: `"gqe_decimal_scale"(x, 2)`).
+            let name = match f.name.0.last() {
+                Some(datafusion::sql::sqlparser::ast::ObjectNamePart::Identifier(ident)) => {
+                    ident.value.to_ascii_lowercase()
+                }
+                Some(part) => part.to_string().to_ascii_lowercase(),
+                None => String::new(),
+            };
             match [SCALE, UNSCALE, CHECKED_SUM]
                 .iter()
-                .find(|n| name.ends_with(*n))
+                .find(|n| name == **n || name.ends_with(*n))
             {
                 Some(n) => ControlFlow::Break(*n),
                 None => ControlFlow::Continue(()),
@@ -88,6 +95,46 @@ pub fn check_statement_functions(
         ControlFlow::Break(name) => plan_err!("GQE plans {name} only for its own DECIMAL keys"),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+
+thread_local! {
+    /// (deferral enabled, a key was deferred) for the planning of the current thread.
+    static DEFERRAL: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Enables the F16 deferral of `validate::check_plan_in_rule` while it lives (the planning rules
+/// run synchronously on the planning thread). `validate::gqe_plan` holds it for its F16 attempt
+/// only, so every other use of the rules refuses as the base does.
+pub(crate) struct Deferral {
+    previous: (bool, bool),
+}
+
+impl Deferral {
+    pub(crate) fn enable() -> Self {
+        let previous = DEFERRAL.with(|d| d.replace((true, false)));
+        Deferral { previous }
+    }
+
+    /// Whether a rule deferred a key since [`Deferral::enable`].
+    pub(crate) fn happened(&self) -> bool {
+        DEFERRAL.with(|d| d.get().1)
+    }
+}
+
+impl Drop for Deferral {
+    fn drop(&mut self) {
+        DEFERRAL.with(|d| d.set(self.previous));
+    }
+}
+
+/// Whether the F16 deferral is enabled on this thread.
+pub(crate) fn deferral_enabled() -> bool {
+    DEFERRAL.with(|d| d.get().0)
+}
+
+/// Records that a rule deferred a key.
+pub(crate) fn note_deferral() {
+    DEFERRAL.with(|d| d.set((d.get().0, true)));
 }
 
 /// The largest DECIMAL precision of a source (FLOAT64 holds 15 significant digits).
@@ -109,10 +156,12 @@ const REFUSAL: &str = "GQE does not support a grouping key over a computed DECIM
 /// DataFrame's session by `validate::plan_statement`, like `guard::WrittenIntervals`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WrittenNumerics {
-    /// No numeric literal with an exponent, no cast or typed literal to a floating-point type and
-    /// no explicit NULLS FIRST/LAST: every non-integer literal is DuckDB DECIMAL, and DOUBLE enters
-    /// only through functions (refused by [`coerced_alternatives_are_plain`]).
+    /// No numeric literal with an exponent, no cast or typed literal to a floating-point or
+    /// DECIMAL type, no explicit NULLS FIRST/LAST, and every non-integer literal of value zero is
+    /// written `0.0` or `0.00` (DuckDB DECIMAL(2,1) or DECIMAL(3,2)).
     pub exact: bool,
+    /// The largest scale of a written non-integer zero (0: none).
+    pub zero_scale: u32,
 }
 
 impl WrittenNumerics {
@@ -120,17 +169,32 @@ impl WrittenNumerics {
     pub fn of(statement: &datafusion::sql::sqlparser::ast::Statement) -> WrittenNumerics {
         use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Value, visit_expressions};
         use std::ops::ControlFlow;
-        let floating = |t: &datafusion::sql::sqlparser::ast::DataType| {
+        let typed = |t: &datafusion::sql::sqlparser::ast::DataType| {
             let t = t.to_string().to_ascii_uppercase();
-            t.contains("FLOAT") || t.contains("DOUBLE") || t.contains("REAL")
+            ["FLOAT", "DOUBLE", "REAL", "DEC", "NUMERIC"]
+                .iter()
+                .any(|name| t.contains(name))
         };
+        let mut zero_scale = 0;
         let found = visit_expressions(statement, |expr| match expr {
             SqlExpr::Value(value) => match &value.value {
                 Value::Number(text, _) if text.contains(['e', 'E']) => ControlFlow::Break(()),
+                Value::Number(text, _)
+                    if text.contains('.') && text.chars().all(|c| c == '0' || c == '.') =>
+                {
+                    // A closed list of zeros (Codex F16 r1: 0.0000000000000 overflows DuckDB's
+                    // DECIMAL(18,13); 38 leading zeros make a DOUBLE).
+                    match text.as_str() {
+                        "0.0" => zero_scale = zero_scale.max(1),
+                        "0.00" => zero_scale = zero_scale.max(2),
+                        _ => return ControlFlow::Break(()),
+                    }
+                    ControlFlow::Continue(())
+                }
                 _ => ControlFlow::Continue(()),
             },
-            SqlExpr::Cast { data_type, .. } if floating(data_type) => ControlFlow::Break(()),
-            SqlExpr::TypedString(typed) if floating(&typed.data_type) => ControlFlow::Break(()),
+            SqlExpr::Cast { data_type, .. } if typed(data_type) => ControlFlow::Break(()),
+            SqlExpr::TypedString(t) if typed(&t.data_type) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         });
         // Explicit null placement (KNOWN-GQE-LIMITS B-11); also in text, which only refuses more.
@@ -138,43 +202,41 @@ impl WrittenNumerics {
         let nulls = text.contains("NULLS FIRST") || text.contains("NULLS LAST");
         WrittenNumerics {
             exact: found.is_continue() && !nulls,
+            zero_scale,
         }
     }
 }
 
-/// Whether every DECIMAL-typed COALESCE or CASE of the analyzed plan (subqueries included) selects
-/// only columns, non-NULL numeric literals (possibly cast) or such COALESCE/CASE: then a zero
-/// beside a source is a written literal, never a DOUBLE function result folded later.
-pub fn coerced_alternatives_are_plain(coerced: &LogicalPlan) -> bool {
-    fn plain(e: &Expr) -> bool {
-        match e {
-            Expr::Alias(a) => plain(&a.expr),
-            Expr::Cast(c) => plain(&c.expr),
-            Expr::TryCast(c) => plain(&c.expr),
-            Expr::Column(_) => true,
-            Expr::Literal(v, _) => !v.is_null() && v.data_type().is_numeric(),
-            Expr::ScalarFunction(f) if f.name() == "coalesce" => f.args.iter().all(plain),
-            Expr::Case(c) => {
-                c.expr.is_none()
-                    && c.when_then_expr.iter().all(|(_, then)| plain(then))
-                    && c.else_expr.as_deref().is_none_or(plain)
-            }
-            _ => false,
-        }
+/// The F16 gate on the analyzed (coerced) plan, before the optimizer simplifies anything (Codex
+/// F16 r1): every DECIMAL operation of the statement (subqueries included) is in the closed
+/// grammar, so that the optimized key that F16 lowers is the written one.
+/// - `+`, `*`, `/` and `%` with a DECIMAL operand or result: refused.
+/// - `-` with a DECIMAL operand or result: each operand a column, a value-preserving cast of a
+///   stored source (checked against the manifest type), or a zero alternative below.
+/// - DECIMAL COALESCE/CASE: only `coalesce(b, Z)` or `CASE WHEN b IS NOT NULL THEN b ELSE Z END`,
+///   b a stored source of scale s, Z a DOUBLE +0.0 or DECIMAL 0 literal (not an integer) under
+///   casts, of written scale <= s (`numerics.zero_scale` and the literal's own scale), the
+///   alternative's type of scale >= s.
+/// - A cast to DECIMAL: of a non-NULL numeric literal or of a stored source, value-preserving.
+/// - Another scalar function with a DECIMAL argument or result: refused.
+pub fn gate(numerics: WrittenNumerics, coerced: &LogicalPlan) -> bool {
+    if !numerics.exact {
+        return false;
     }
     let mut ok = true;
     let _ = coerced.apply_with_subqueries(|node| {
         let inputs = node.inputs();
-        let schema = match inputs.as_slice() {
-            [input] => input.schema().clone(),
-            _ => node.schema().clone(),
+        let input = match inputs.as_slice() {
+            [input] => Some(*input),
+            _ => None,
+        };
+        let schema = match input {
+            Some(input) => input.schema().clone(),
+            None => node.schema().clone(),
         };
         let _ = node.apply_expressions(|expr| {
             expr.apply(|e| {
-                let selects = matches!(e, Expr::Case(_))
-                    || matches!(e, Expr::ScalarFunction(f) if f.name() == "coalesce");
-                // An expression without a type here is treated as DECIMAL.
-                if selects && e.get_type(&schema).map_or(true, |t| is_decimal(&t)) && !plain(e) {
+                if !gate_expr(e, &schema, input, numerics) {
                     ok = false;
                     return Ok(TreeNodeRecursion::Stop);
                 }
@@ -188,6 +250,98 @@ pub fn coerced_alternatives_are_plain(coerced: &LogicalPlan) -> bool {
         })
     });
     ok
+}
+
+/// Whether the type of `e` is DECIMAL (an expression without a type counts as DECIMAL).
+fn decimal_typed(e: &Expr, schema: &DFSchema) -> bool {
+    e.get_type(schema).map_or(true, |t| is_decimal(&t))
+}
+
+/// One expression node of [`gate`].
+fn gate_expr(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>, n: WrittenNumerics) -> bool {
+    match e {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let arithmetic = matches!(
+                op,
+                Operator::Plus
+                    | Operator::Minus
+                    | Operator::Multiply
+                    | Operator::Divide
+                    | Operator::Modulo
+            );
+            if !arithmetic
+                || !(decimal_typed(left, schema)
+                    || decimal_typed(right, schema)
+                    || decimal_typed(e, schema))
+            {
+                return true;
+            }
+            let operand = |o: &Expr| {
+                matches!(strip_alias(o), Expr::Column(_))
+                    || input.is_some_and(|input| source(o, input, 0).is_some())
+                    || input.is_some_and(|input| zero_alternative(o, input, n).is_some())
+            };
+            *op == Operator::Minus && operand(left) && operand(right)
+        }
+        Expr::ScalarFunction(f) if f.name() == "coalesce" => {
+            !decimal_typed(e, schema)
+                || input.is_some_and(|input| zero_alternative(e, input, n).is_some())
+        }
+        Expr::Case(_) => {
+            !decimal_typed(e, schema)
+                || input.is_some_and(|input| zero_alternative(e, input, n).is_some())
+        }
+        Expr::Cast(datafusion::logical_expr::Cast { expr, data_type })
+        | Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) => {
+            if !is_decimal(data_type) {
+                return true;
+            }
+            let mut inner = expr.as_ref();
+            while let Expr::Cast(c) = strip_alias(inner) {
+                inner = &c.expr;
+            }
+            match strip_alias(inner) {
+                Expr::Literal(v, _) => !v.is_null() && v.data_type().is_numeric(),
+                _ => input.is_some_and(|input| source(e, input, 0).is_some()),
+            }
+        }
+        Expr::ScalarFunction(f) => {
+            !(decimal_typed(e, schema) || f.args.iter().any(|a| decimal_typed(a, schema)))
+        }
+        _ => true,
+    }
+}
+
+/// The written zero alternative `coalesce(b, Z)` / `CASE WHEN b IS NOT NULL THEN b ELSE Z END` of
+/// [`gate`] over `input`: the source of b.
+fn zero_alternative(e: &Expr, input: &LogicalPlan, n: WrittenNumerics) -> Option<Source> {
+    let b = zero_coalesce(e)?;
+    let source = source(b, input, 0)?;
+    let zero = match strip_alias(e) {
+        Expr::ScalarFunction(f) => &f.args[1],
+        Expr::Case(c) => c.else_expr.as_deref()?,
+        _ => return None,
+    };
+    let mut z = strip_alias(zero);
+    while let Expr::Cast(c) = z {
+        if !(is_decimal(&c.data_type) || c.data_type == DataType::Float64) {
+            return None;
+        }
+        z = strip_alias(&c.expr);
+    }
+    let literal_scale = match z {
+        Expr::Literal(ScalarValue::Float64(Some(x)), _) if *x == 0.0 && x.is_sign_positive() => 0,
+        Expr::Literal(ScalarValue::Decimal128(Some(0), _, scale), _) if *scale >= 0 => {
+            *scale as u32
+        }
+        _ => return None,
+    };
+    let typed_scale = match e.get_type(input.schema()).ok()? {
+        DataType::Decimal128(_, scale) if scale >= 0 => scale as u32,
+        _ => return None,
+    };
+    (literal_scale <= source.scale && n.zero_scale <= source.scale && typed_scale >= source.scale)
+        .then_some(source)
 }
 
 fn is_decimal(t: &DataType) -> bool {
@@ -216,8 +370,12 @@ impl Source {
 enum Class {
     /// A row value with |K| <= bound.
     Row { scale: u32, bound: u128 },
-    /// A SUM of row values with |K| <= bound each.
-    Sum { scale: u32, row_bound: u128 },
+    /// A SUM of row values with |K| <= bound each; `nested` for a SUM of SUMs (one level only).
+    Sum {
+        scale: u32,
+        row_bound: u128,
+        nested: bool,
+    },
 }
 
 /// The deepest plan that recognition follows.
@@ -231,36 +389,45 @@ fn strip_alias(e: &Expr) -> &Expr {
     }
 }
 
-/// Whether a cast between planned DECIMAL types keeps every value.
-fn keeps_values(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Decimal128(p1, s1), DataType::Decimal128(p2, s2)) => {
-            let (p1, s1, p2, s2) = (*p1 as i16, *s1 as i16, *p2 as i16, *s2 as i16);
-            s2 >= s1 && p2 - s2 >= p1 - s1
+/// Whether a cast to `to` keeps every value of `source` (its manifest type, not the advertised
+/// planning type: Codex F16 r1).
+fn keeps_values(source: Source, to: &DataType) -> bool {
+    match to {
+        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
+            let (p, s) = (i64::from(*p), i64::from(*s));
+            let (sp, ss) = (i64::from(source.precision), i64::from(source.scale));
+            s >= ss && p - s >= sp - ss
         }
-        _ => from == to,
+        _ => false,
     }
 }
 
-/// The stored column under value-preserving DECIMAL casts, or `None`.
-fn source_column<'e>(e: &'e Expr, schema: &DFSchema) -> Option<&'e Column> {
+/// The column under the casts of `e` (the casts are checked by [`source`]).
+fn source_column(e: &Expr) -> Option<&Column> {
     match strip_alias(e) {
         Expr::Column(c) => Some(c),
-        Expr::Cast(cast) => {
-            let from = cast.expr.get_type(schema).ok()?;
-            keeps_values(&from, &cast.data_type)
-                .then(|| source_column(&cast.expr, schema))
-                .flatten()
-        }
+        Expr::Cast(cast) => source_column(&cast.expr),
         _ => None,
     }
 }
 
-/// The source of `e` evaluated over `input`, or `None`.
+/// The source of `e` evaluated over `input`: a stored column under casts that keep every value of
+/// its manifest type, or `None`.
 fn source(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Source> {
-    let column = source_column(e, input.schema())?;
-    let index = input.schema().index_of_column(column).ok()?;
-    source_at(input, index, depth + 1)
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match strip_alias(e) {
+        Expr::Column(c) => {
+            let index = input.schema().index_of_column(c).ok()?;
+            source_at(input, index, depth + 1)
+        }
+        Expr::Cast(cast) => {
+            let inner = source(&cast.expr, input, depth + 1)?;
+            keeps_values(inner, &cast.data_type).then_some(inner)
+        }
+        _ => None,
+    }
 }
 
 /// The source of output column `index` of `plan`, through row-preserving pass-through nodes.
@@ -386,14 +553,25 @@ fn class_of(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Class> {
                 return Some(Class::Sum {
                     scale: s.scale,
                     row_bound: s.bound(),
+                    nested: false,
                 });
             }
             match class_of(argument, input, depth + 1)? {
                 Class::Row { scale, bound } => Some(Class::Sum {
                     scale,
                     row_bound: bound,
+                    nested: false,
                 }),
-                sum @ Class::Sum { .. } => Some(sum),
+                Class::Sum {
+                    scale,
+                    row_bound,
+                    nested: false,
+                } => Some(Class::Sum {
+                    scale,
+                    row_bound,
+                    nested: true,
+                }),
+                Class::Sum { nested: true, .. } => None,
             }
         }
         e => row_value(e, input, depth).map(|(_, _, _, scale, bound)| Class::Row { scale, bound }),
@@ -483,7 +661,13 @@ enum Kind {
     Row { bound: u128 },
     /// A checked SUM of row values with |K| <= row_bound each; `count` is the output column of
     /// its count of values.
-    Checked { row_bound: u128, count: usize },
+    /// `nested` for a SUM of checked SUMs, which is not summed again (Codex F16 r1: the counts
+    /// of deeper nesting can overflow).
+    Checked {
+        row_bound: u128,
+        count: usize,
+        nested: bool,
+    },
     /// The difference of two checked SUMs, |K| <= 2^63 - 2.
     Diff,
 }
@@ -536,23 +720,6 @@ fn deferred_keys(plan: &LogicalPlan) -> Result<usize> {
     }
 }
 
-/// Whether `plan` has a key whose refusal `check_plan` deferred (or one that F16 refuses).
-pub(crate) fn has_deferred_keys(plan: &LogicalPlan) -> bool {
-    deferred_keys(plan).map_or(true, |n| n > 0)
-}
-
-/// `error`, or the refusal of the first deferred key of `plan` if it has one: the reason that the
-/// query had before F16.
-pub(crate) fn key_refusal_first(
-    plan: &LogicalPlan,
-    error: datafusion::common::DataFusionError,
-) -> datafusion::common::DataFusionError {
-    match has_deferred_keys(plan) {
-        true => base_refusal(plan).err().unwrap_or(error),
-        false => error,
-    }
-}
-
 /// The refusal of the first deferred key, with the base reason.
 fn base_refusal(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
@@ -586,20 +753,12 @@ fn decimal_arithmetic(predicate: &Expr, schema: &DFSchema) -> bool {
     found
 }
 
-/// Lowers the computed DECIMAL grouping keys that `check_plan` deferred (module documentation).
-/// `numerics` is the written SQL's gate, `coerced` the analyzed plan (None: F16 is off).
-pub fn lower_decimal_keys(
-    plan: LogicalPlan,
-    numerics: WrittenNumerics,
-    coerced: Option<&LogicalPlan>,
-) -> Result<LogicalPlan> {
+/// Lowers the computed DECIMAL grouping keys that `check_plan` deferred (module documentation),
+/// after `validate::gqe_plan` checked the statement with [`gate`]. Any error makes `gqe_plan`
+/// plan the statement again without F16, as the base does.
+pub fn lower_decimal_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     if deferred_keys(&plan)? == 0 {
         return Ok(plan);
-    }
-    let admitted = numerics.exact && coerced.is_some_and(coerced_alternatives_are_plain);
-    if !admitted {
-        base_refusal(&plan)?;
-        return refuse("the statement's literals or casts");
     }
     // Comparisons of DECIMAL arithmetic anywhere (also pushed into scans) are not lowered.
     let mut compared = false;
@@ -796,9 +955,8 @@ impl Lowering {
     /// The lowered row value `e` over `input` (whose sources are not lowered).
     fn row(&self, e: &Expr, input: &LogicalPlan) -> Option<(Expr, Low)> {
         let (a, b, zero, s, bound) = row_value(e, input, 0)?;
-        let schema = input.schema();
-        let a = Expr::Column(source_column(a, schema)?.clone());
-        let b = Expr::Column(source_column(b, schema)?.clone());
+        let a = Expr::Column(source_column(a)?.clone());
+        let b = Expr::Column(source_column(b)?.clone());
         let right = match zero {
             true => datafusion::logical_expr::when(b.clone().is_not_null(), scale(b, s))
                 .otherwise(lit(0i64))
@@ -995,10 +1153,15 @@ impl Lowering {
                 if new.schema().fields().len() == left_width + right_lows.len() {
                     lows.extend(right_lows.into_iter().map(|l| {
                         l.map(|l| match l.kind {
-                            Kind::Checked { row_bound, count } => Low {
+                            Kind::Checked {
+                                row_bound,
+                                count,
+                                nested,
+                            } => Low {
                                 kind: Kind::Checked {
                                     row_bound,
                                     count: count + left_width,
+                                    nested,
                                 },
                                 ..l
                             },
@@ -1090,7 +1253,12 @@ impl Lowering {
         for i in 0..width {
             if let Some(Low {
                 scale,
-                kind: Kind::Checked { row_bound, count },
+                kind:
+                    Kind::Checked {
+                        row_bound,
+                        count,
+                        nested,
+                    },
             }) = out[i]
             {
                 let _ = count;
@@ -1119,6 +1287,7 @@ impl Lowering {
                     kind: Kind::Checked {
                         row_bound,
                         count: position,
+                        nested,
                     },
                 });
             }
@@ -1178,7 +1347,7 @@ impl Lowering {
         }
         let mut aggr_expr = vec![];
         // Per lowered sum: (its aggr index, count aggr index, row bound).
-        let mut sums: Vec<(usize, usize, u128, u32)> = vec![];
+        let mut sums: Vec<(usize, usize, u128, u32, bool)> = vec![];
         let mut extra = vec![];
         for (j, e) in a.aggr_expr.iter().enumerate() {
             let function = match strip_alias(e) {
@@ -1191,7 +1360,7 @@ impl Lowering {
                 Some(f) => {
                     let argument = &f.params.args[0];
                     let required = self.required.contains(&(node, a.group_expr.len() + j));
-                    let lowered: Option<(Expr, Expr, u128, u32)> =
+                    let lowered: Option<(Expr, Expr, u128, u32, bool)> =
                         if let Some(index) = bare_column(argument, &input) {
                             match lows.get(index).copied().flatten() {
                                 Some(Low {
@@ -1204,11 +1373,21 @@ impl Lowering {
                                         datafusion::functions_aggregate::expr_fn::count(c),
                                         bound,
                                         scale,
+                                        false,
                                     ))
                                 }
                                 Some(Low {
+                                    kind: Kind::Checked { nested: true, .. },
+                                    ..
+                                }) => {
+                                    return refuse("a SUM of a SUM of a SUM");
+                                }
+                                Some(Low {
                                     scale,
-                                    kind: Kind::Checked { row_bound, count },
+                                    kind:
+                                        Kind::Checked {
+                                            row_bound, count, ..
+                                        },
                                 }) => Some((
                                     column_at(&input, index),
                                     datafusion::functions_aggregate::expr_fn::sum(column_at(
@@ -1216,6 +1395,7 @@ impl Lowering {
                                     )),
                                     row_bound,
                                     scale,
+                                    true,
                                 )),
                                 Some(Low {
                                     kind: Kind::Diff, ..
@@ -1223,14 +1403,13 @@ impl Lowering {
                                     return refuse("a SUM of a difference of sums");
                                 }
                                 None => source(argument, &input, 0).filter(|_| required).map(|s| {
-                                    let c = Expr::Column(
-                                        source_column(argument, input.schema()).unwrap().clone(),
-                                    );
+                                    let c = Expr::Column(source_column(argument).unwrap().clone());
                                     (
                                         scale(c.clone(), s.scale),
                                         datafusion::functions_aggregate::expr_fn::count(c),
                                         s.bound(),
                                         s.scale,
+                                        false,
                                     )
                                 }),
                             }
@@ -1248,15 +1427,16 @@ impl Lowering {
                                         datafusion::functions_aggregate::expr_fn::count(k),
                                         bound,
                                         low.scale,
+                                        false,
                                     )
                                 })
                         };
                     match lowered {
-                        Some((k, count, bound, s)) => {
+                        Some((k, count, bound, s, nested)) => {
                             aggr_expr.push(datafusion::functions_aggregate::expr_fn::sum(k));
                             let name = self.count_name();
                             extra.push(count.alias(name));
-                            sums.push((j, a.aggr_expr.len() + extra.len() - 1, bound, s));
+                            sums.push((j, a.aggr_expr.len() + extra.len() - 1, bound, s, nested));
                         }
                         None => aggr_expr.push(e.clone()),
                     }
@@ -1288,7 +1468,7 @@ impl Lowering {
             let (value, low) = match i < groups {
                 true => (column, out[i]),
                 false => match sums.iter().find(|(j, ..)| *j == i - groups) {
-                    Some((_, count, bound, s)) => {
+                    Some((_, count, bound, s, nested)) => {
                         let checked = call(
                             CHECKED_SUM,
                             vec![
@@ -1303,6 +1483,7 @@ impl Lowering {
                                 row_bound: *bound,
                                 count: a.schema.fields().len()
                                     + sums.iter().position(|x| x.1 == *count).unwrap(),
+                                nested: *nested,
                             },
                         };
                         (checked, Some(low))
@@ -1313,7 +1494,7 @@ impl Lowering {
             exprs.push(value.alias_qualified(qualifier.cloned(), field.name()));
             lows_out.push(low);
         }
-        for (_, count, _, _) in &sums {
+        for (_, count, ..) in &sums {
             exprs.push(column_at(&aggregate, groups + count));
             lows_out.push(None);
         }
@@ -1537,5 +1718,16 @@ mod tests {
         assert!(!of("SELECT coalesce(x, NULL::DOUBLE) FROM t"));
         assert!(!of("SELECT coalesce(x, CAST(0 AS REAL)) FROM t"));
         assert!(!of("SELECT x FROM t ORDER BY x DESC NULLS LAST"));
+        assert!(!of("SELECT coalesce(x, 0.000) FROM t"));
+        assert!(!of("SELECT coalesce(x, 00.0) FROM t"));
+        assert!(!of("SELECT coalesce(x, 0::DECIMAL(38,0)) FROM t"));
+        assert!(!of("SELECT CAST(x AS NUMERIC(15,2)) FROM t"));
+        assert!(of("SELECT coalesce(x, 0.00), y > 0, z * 1.5 FROM t"));
+        let statements = crate::validate::parse_sql(
+            &datafusion::common::config::ConfigOptions::default(),
+            "SELECT \"gqe_decimal_scale\"(x, 2), s.GQE_DECIMAL_UNSCALE(y, 2) FROM t",
+        )
+        .unwrap();
+        assert!(check_statement_functions(&statements[0]).is_err());
     }
 }
