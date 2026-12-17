@@ -320,7 +320,7 @@ const ADMITTED: [(&str, &str); 4] = [
 ];
 
 /// Computed DECIMAL keys that stay refused.
-const REFUSED_KEYS: [(&str, &str); 24] = [
+const REFUSED_KEYS: [(&str, &str); 26] = [
     (
         "price + returned",
         "SELECT price + returned, count(*) FROM sales GROUP BY price + returned",
@@ -440,6 +440,18 @@ const REFUSED_KEYS: [(&str, &str); 24] = [
         "quoted internal function",
         "SELECT \"gqe_decimal_scale\"(price, 2) AS k, count(*) FROM sales GROUP BY 1",
     ),
+    // Codex F16 r2: a UNION ALL branch that the optimizer removes still decides the type.
+    (
+        "UNION ALL with a removed AVG branch",
+        "SELECT count(*), sum(d) FROM (SELECT DISTINCT x - y AS d FROM (SELECT price x, returned \
+         y FROM sales WHERE k <= 100 UNION ALL SELECT avg(price), avg(returned) FROM sales WHERE \
+         false GROUP BY k) u) s",
+    ),
+    (
+        "query_95 key with MAX of it under LIMIT 0",
+        "SELECT rev, count(*) AS n, max(rev) AS m FROM (SELECT k, SUM(price) AS rev FROM t2 GROUP \
+         BY k) d GROUP BY rev ORDER BY rev DESC LIMIT 0",
+    ),
 ];
 
 /// The reason of a refused case: the F16 refusal, or the base's earlier refusal of the shape.
@@ -496,6 +508,25 @@ fn only_the_key_lineage_is_lowered() {
     let text = plan.display_indent().to_string();
     assert_eq!(text.matches("gqe_decimal_checked_sum").count(), 1, "{text}");
     assert!(text.contains("sum(sales.returned)"), "{text}");
+}
+
+/// A SUM of checked SUMs also checks the number of summed counts, so that their INT64 sum
+/// cannot wrap (Codex F16 r2): the count argument of its check is itself checked.
+#[test]
+fn nested_sums_check_their_counts() {
+    let ctx = context(Types::Server, true);
+    let query = "SELECT s2, count(*) AS n FROM (SELECT k, SUM(t) AS s2 FROM (SELECT k, item, \
+                 SUM(price) AS t FROM sales GROUP BY k, item) x GROUP BY k) y GROUP BY s2";
+    let text = plan(&ctx, query).unwrap().display_indent().to_string();
+    assert!(
+        text.contains("gqe_decimal_checked_sum(sum(x.t), gqe_decimal_checked_sum(__gqe_f16_count"),
+        "{text}"
+    );
+    // Per k: 0.30 + 0.20 + 0.25, 1.00 + NULL - 0.40, 0.10.
+    assert_eq!(
+        execute(&data_context(1), query).unwrap(),
+        ["0.1|1", "0.6|1", "0.75|1"]
+    );
 }
 
 /// Keys whose FLOAT64 values are injective images of the DECIMAL values plan as on the base.
