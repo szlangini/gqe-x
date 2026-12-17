@@ -282,6 +282,63 @@ std::vector<gqe::parsed_query> gqe::substrait_parser::from_json(std::string_view
   return from_plan(query_plan);
 }
 
+namespace {
+
+/** @brief A NULL decimal literal of `type`, whose scale it keeps. */
+template <typename DecimalT>
+std::unique_ptr<gqe::expression> null_decimal(cudf::data_type type)
+{
+  using rep = typename DecimalT::rep;
+  return std::make_unique<gqe::literal_expression<DecimalT>>(
+    DecimalT{numeric::scaled_integer<rep>{rep{0}, numeric::scale_type{type.scale()}}}, true);
+}
+
+/**
+ * @brief A NULL literal of `type`, or `nullptr` for a type without a GQE literal.
+ *
+ * Uses a switch instead of cudf::type_dispatcher because the dispatcher instantiates the functor
+ * for all type_ids, and literal_expression<T>(T{}, true) doesn't compile for non-literal types
+ * like string_view.
+ */
+std::unique_ptr<gqe::expression> typed_null_literal(cudf::data_type type)
+{
+  switch (type.id()) {
+    case cudf::type_id::INT8: return std::make_unique<gqe::literal_expression<int8_t>>(0, true);
+    case cudf::type_id::INT32: return std::make_unique<gqe::literal_expression<int32_t>>(0, true);
+    case cudf::type_id::INT64: return std::make_unique<gqe::literal_expression<int64_t>>(0, true);
+    case cudf::type_id::FLOAT32: return std::make_unique<gqe::literal_expression<float>>(0, true);
+    case cudf::type_id::FLOAT64: return std::make_unique<gqe::literal_expression<double>>(0, true);
+    case cudf::type_id::STRING:
+      return std::make_unique<gqe::literal_expression<std::string>>("", true);
+    case cudf::type_id::TIMESTAMP_DAYS:
+      return std::make_unique<gqe::literal_expression<cudf::timestamp_D>>(
+        cudf::timestamp_D{cudf::duration_D{0}}, true);
+    case cudf::type_id::DECIMAL32: return null_decimal<numeric::decimal32>(type);
+    case cudf::type_id::DECIMAL64: return null_decimal<numeric::decimal64>(type);
+    case cudf::type_id::DECIMAL128: return null_decimal<numeric::decimal128>(type);
+    default: return nullptr;
+  }
+}
+
+}  // namespace
+
+class gqe::substrait_parser::expression_input_scope {
+ public:
+  expression_input_scope(substrait_parser const& parser, std::vector<cudf::data_type> types)
+    : _parser(parser), _types(std::move(types)), _previous(parser._expression_input_types)
+  {
+    _parser._expression_input_types = &_types;
+  }
+  expression_input_scope(expression_input_scope const&)            = delete;
+  expression_input_scope& operator=(expression_input_scope const&) = delete;
+  ~expression_input_scope() { _parser._expression_input_types = _previous; }
+
+ private:
+  substrait_parser const& _parser;
+  std::vector<cudf::data_type> _types;
+  std::vector<cudf::data_type> const* _previous;
+};
+
 std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_expression(
   substrait::Expression const& expression,
   std::vector<std::shared_ptr<gqe::logical::relation>>& subqueries) const
@@ -485,19 +542,6 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_in_list_expression
 
 namespace {
 
-/** @brief A NULL decimal literal of `type`, whose scale it keeps. */
-template <typename DecimalT>
-std::unique_ptr<gqe::expression> null_decimal(cudf::data_type type)
-{
-  using rep = typename DecimalT::rep;
-  return std::make_unique<gqe::literal_expression<DecimalT>>(
-    DecimalT{numeric::scaled_integer<rep>{rep{0}, numeric::scale_type{type.scale()}}}, true);
-}
-
-}  // namespace
-
-namespace {
-
 /**
  * @brief An unsigned integer literal (DataFusion's type variation 1) as the narrowest wider signed
  * literal: UINT8 and UINT16 as INT32, UINT32 and UINT64 as INT64.
@@ -637,29 +681,9 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression
       } catch (std::invalid_argument const&) {
         return fail();
       }
-      // Use a switch instead of cudf::type_dispatcher because the dispatcher instantiates the
-      // functor for all type_ids, and literal_expression<T>(T{}, true) doesn't compile for
-      // non-literal types like string_view.
-      switch (type.id()) {
-        case cudf::type_id::INT8: return std::make_unique<gqe::literal_expression<int8_t>>(0, true);
-        case cudf::type_id::INT32:
-          return std::make_unique<gqe::literal_expression<int32_t>>(0, true);
-        case cudf::type_id::INT64:
-          return std::make_unique<gqe::literal_expression<int64_t>>(0, true);
-        case cudf::type_id::FLOAT32:
-          return std::make_unique<gqe::literal_expression<float>>(0, true);
-        case cudf::type_id::FLOAT64:
-          return std::make_unique<gqe::literal_expression<double>>(0, true);
-        case cudf::type_id::STRING:
-          return std::make_unique<gqe::literal_expression<std::string>>("", true);
-        case cudf::type_id::TIMESTAMP_DAYS:
-          return std::make_unique<gqe::literal_expression<cudf::timestamp_D>>(
-            cudf::timestamp_D{cudf::duration_D{0}}, true);
-        case cudf::type_id::DECIMAL32: return null_decimal<numeric::decimal32>(type);
-        case cudf::type_id::DECIMAL64: return null_decimal<numeric::decimal64>(type);
-        case cudf::type_id::DECIMAL128: return null_decimal<numeric::decimal128>(type);
-        default: return fail();
-      }
+      auto null_literal = typed_null_literal(type);
+      if (null_literal == nullptr) { return fail(); }
+      return null_literal;
     }
     default:
       throw std::invalid_argument("SubstraitParser cannot parse literal expression with type " +
@@ -1208,6 +1232,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_filter_rela
 {
   auto input_relation = parse_relation(filter_relation.input());
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
+  expression_input_scope const scope(*this, input_relation->data_types());
   auto condition = parse_expression(filter_relation.condition(), subquery_relations);
 
   auto const num_output_columns = input_relation->num_columns();
@@ -1336,6 +1361,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_aggregate_r
   // Parse aggregation key(s)
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
   std::vector<std::unique_ptr<expression>> keys;
+  expression_input_scope const scope(*this, input_relation->data_types());
   if (aggregate_relation.groupings_size() > 1)
     throw std::invalid_argument("Does not support groupby with multiple keys");
 
@@ -1419,6 +1445,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_sort_relati
   null_precedences.reserve(num_sorts);
   expressions.reserve(num_sorts);
 
+  expression_input_scope const scope(*this, input_relation->data_types());
   parse_sorts(
     sort_relation.sorts(), expressions, column_orders, null_precedences, subquery_relations);
 
@@ -1446,6 +1473,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_project_rel
     //       For example, if the Substrait plan contains an expression in the form of `f(window0,
     //       window1)`. To handle relation nested in expression, we can most likely use the same
     //       logic as subquery relations.
+    expression_input_scope const scope(*this, input_relation->data_types());
     if (expression.has_window_function()) {
       input_relation = parse_window_function_expression(
         expression.window_function(), std::move(input_relation), subquery_relations);
@@ -1539,6 +1567,12 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_join_relati
   // Parse equi-join expression if exsits
   std::unique_ptr<gqe::expression> join_condition;
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
+  // The condition and the post-join filter reference the left columns, then the right columns.
+  auto join_input_types = left_relation->data_types();
+  for (auto const type : right_relation->data_types()) {
+    join_input_types.push_back(type);
+  }
+  expression_input_scope const scope(*this, std::move(join_input_types));
   // The Substrait output columns of the join: all columns of both inputs (left only for semi and
   // anti joins).
   auto const num_output_columns =
@@ -1621,14 +1655,21 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_read_relati
     std::iota(projection_indices.begin(), projection_indices.end(), 0);
   }
 
-  std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
-  std::unique_ptr<expression> partial_filter =
-    read_relation.has_filter() ? parse_expression(read_relation.filter(), subquery_relations)
-                               : nullptr;
-
   auto named_table = read_relation.named_table();
   assert(named_table.names_size() == 1);
   const std::string table_name = named_table.names(0);
+
+  std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
+  std::unique_ptr<expression> partial_filter;
+  if (read_relation.has_filter()) {
+    // The filter references the base schema.
+    std::vector<cudf::data_type> base_types;
+    for (auto const& column_name : read_relation.base_schema().names()) {
+      base_types.push_back(_catalog->column_type(table_name, column_name));
+    }
+    expression_input_scope const scope(*this, std::move(base_types));
+    partial_filter = parse_expression(read_relation.filter(), subquery_relations);
+  }
 
   std::vector<std::string> column_names;
   std::vector<cudf::data_type> column_types;

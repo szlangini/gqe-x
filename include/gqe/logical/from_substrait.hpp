@@ -149,6 +149,15 @@ class substrait_parser {
 
  private:
   /**
+   * @brief Sets the input column types of the expressions parsed in its lifetime and restores the
+   * previous ones (subqueries nest).
+   */
+  class expression_input_scope;
+
+  /// Input column types of the relation whose expressions are being parsed, or `nullptr`.
+  mutable std::vector<cudf::data_type> const* _expression_input_types = nullptr;
+
+  /**
    * @brief Shared logic for processing a deserialized Substrait Plan.
    *
    * Registers function references and parses relation trees.
