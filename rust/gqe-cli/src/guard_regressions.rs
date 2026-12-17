@@ -322,9 +322,18 @@ const WINDOW_KEY: &str = "GQE does not support a window partition key outside th
 const WINDOW_ARG: &str = "as a window function over a value outside the verified grammar";
 const TOO_LARGE: &str = "too large to verify";
 const MANIFEST: &str = "GQE verifies new shapes only over load-manifest tables";
+const NULLIF: &str = "GQE supports nullif only";
 
 /// The reasons of the policies.
-const REASONS: [&str; 7] = [SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG, MANIFEST];
+const REASONS: [&str; 8] = [
+    SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG, MANIFEST, NULLIF,
+];
+
+/// Prod-DS query_40's NULLIF: a ratio of two keyless COUNTs, the divisor's zero made NULL.
+const Q40: &str = "SELECT CAST(CAST(amc AS DECIMAL(15, 4)) AS DOUBLE) / CAST(NULLIF(CAST(pmc AS \
+                   DECIMAL(15, 4)), 0) AS DOUBLE) AS r FROM (SELECT count(*) AS amc FROM nation \
+                   WHERE n_regionkey = 1) AS a, (SELECT count(*) AS pmc FROM nation WHERE \
+                   n_regionkey < 2) AS p";
 
 /// SNB bi-2's sort key (counts of a CASE over a TIMESTAMP and a DATE plus whole days).
 const BI_2: &str = "SELECT id, count(CASE WHEN ts < '2010-06-08 00:00:00'::DATE + INTERVAL '100 \
@@ -1091,6 +1100,130 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r3",
         "SELECT AVG(p_size) OVER (PARTITION BY p_partkey) FROM part",
         Fails(WINDOW_ARG),
+    ),
+    // ---------------------------------------------------------------- F17 (OVER (), nullif)
+    // MIN/MAX of a bare VARCHAR column over the whole input (Prod-DS query_30, query_62).
+    (
+        "Prod-DS query_30",
+        "SELECT n_nationkey, max(n_name) OVER () AS a, min(n_comment) OVER () AS b FROM nation \
+         ORDER BY n_nationkey DESC",
+        Plans,
+    ),
+    (
+        "Prod-DS query_62",
+        "SELECT DISTINCT n_regionkey, max(n_name) OVER () AS a, min(n_name) OVER () AS b FROM \
+         nation ORDER BY n_regionkey DESC",
+        Plans,
+    ),
+    (
+        "F17 OVER () of a VARCHAR through UNION ALL",
+        "SELECT DISTINCT max(s) OVER () AS a, min(s) OVER () AS b FROM (SELECT n_name AS s FROM \
+         nation UNION ALL SELECT p_name AS s FROM part) AS u",
+        Plans,
+    ),
+    // Integer MIN OVER () plans as on the base (GQE's plan_window refuses it).
+    (
+        "F17 design review #5",
+        "SELECT n_nationkey, min(n_nationkey) OVER () AS m FROM nation",
+        Plans,
+    ),
+    (
+        "F17 design review #5",
+        "SELECT n_nationkey, max(n_name) OVER (PARTITION BY n_regionkey) AS m FROM nation",
+        Fails(WINDOW_ARG),
+    ),
+    (
+        "F17 design review #5",
+        "SELECT n_nationkey, max(CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE n_name END) OVER () \
+         AS m FROM nation",
+        Fails(WINDOW_ARG),
+    ),
+    ("Prod-DS query_40", Q40, Plans),
+    (
+        "F17 nullif of a grouped COUNT",
+        "SELECT n_regionkey, CAST(NULLIF(CAST(count(CASE WHEN n_name = 'CHINA' THEN n_name ELSE \
+         NULL END) AS DECIMAL(15, 4)), 0) AS DOUBLE) AS c FROM nation GROUP BY n_regionkey",
+        Plans,
+    ),
+    (
+        "F17 nullif in HAVING",
+        "SELECT n_regionkey FROM nation GROUP BY n_regionkey HAVING CAST(NULLIF(CAST(count(*) AS \
+         DECIMAL(15, 4)), 0) AS DOUBLE) IS NULL",
+        Plans,
+    ),
+    // Codex F17 design review #8: a SUM is not a COUNT, also beside a MAX of the same column.
+    (
+        "F17 design review #8",
+        "SELECT CAST(NULLIF(CAST(sum(n_nationkey) AS DECIMAL(15, 4)), 0) AS DOUBLE) AS s FROM \
+         nation",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #8",
+        "SELECT CAST(NULLIF(s, d) AS DOUBLE) AS r FROM (SELECT sum(c_acctbal) AS s, \
+         max(c_acctbal) AS d FROM customer) AS u",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #8",
+        "SELECT CAST(NULLIF(CAST(c AS DECIMAL(15, 4)), 0) AS DOUBLE) AS r FROM (SELECT \
+         sum(n_nationkey) AS c FROM nation UNION ALL SELECT count(*) AS c FROM nation) AS u",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #8",
+        "SELECT CAST(NULLIF(CAST(m AS DECIMAL(15, 4)), 0) AS DOUBLE) AS r FROM (SELECT max(c) AS \
+         m FROM (SELECT count(*) AS c FROM nation GROUP BY n_regionkey) AS g) AS h",
+        Fails(NULLIF),
+    ),
+    // Codex F17 design review #6: the result type would be DataFusion's coerced type.
+    (
+        "F17 design review #6",
+        "SELECT CAST(NULLIF(p_size, p_partkey) AS DOUBLE) AS r FROM part",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #6",
+        "SELECT NULLIF(CAST(count(*) AS DECIMAL(15, 4)), 0) AS c FROM nation",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #6",
+        "SELECT NULLIF(CAST(count(*) AS DECIMAL(15, 4)), 0) + 1 AS c FROM nation",
+        Fails(NULLIF),
+    ),
+    // Codex F17 design review #7: only the zero, no other literal.
+    (
+        "F17 design review #7",
+        "SELECT CAST(NULLIF(CAST(p_retailprice AS DECIMAL(15, 15)), 0.562967702046481) AS DOUBLE) \
+         AS r FROM part",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #7",
+        "SELECT CAST(NULLIF(CAST(count(*) AS DECIMAL(15, 4)), 25) AS DOUBLE) AS c FROM nation",
+        Fails(NULLIF),
+    ),
+    // Codex F17 design review #9: no general operands.
+    (
+        "F17 design review #9",
+        "SELECT CAST(NULLIF(count(*), 0) AS DOUBLE) AS c FROM nation",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #9",
+        "SELECT CAST(NULLIF(n_nationkey, 0) AS DOUBLE) AS k FROM nation",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #9",
+        "SELECT NULLIF(n_name, 'CHINA') AS n FROM nation",
+        Fails(NULLIF),
+    ),
+    (
+        "F17 design review #9",
+        "SELECT CAST(NULLIF(CAST(c_acctbal AS DOUBLE), 0) AS DOUBLE) AS b FROM customer",
+        Fails(NULLIF),
     ),
 ];
 

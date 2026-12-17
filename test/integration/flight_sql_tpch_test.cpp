@@ -2159,6 +2159,203 @@ TEST_F(QepFlightSqlTpchTest, RejectsInexactWindowDomains)
 }
 
 /**
+ * F17: MIN and MAX of a VARCHAR column over the whole input, `OVER ()` (Prod-DS query_30; query_62,
+ * query_12 and query_93 also need ANY_VALUE windows): "GQE currently doesn't support frame-only
+ * window functions" in plan_window.cpp and "not a value that max computes as DuckDB does" in
+ * gqe-cli. The window aggregates on a constant key and joins back on it. DuckDB 1.5.6 compares
+ * VARCHAR bytewise (no collation by default), as cuDF does. Only MIN/MAX of one bare VARCHAR column
+ * without PARTITION BY and ORDER BY changes; other frame-only windows keep the base refusals
+ * (RejectsFrameOnlyWindowsOutsideTheShape). The expected tables come from the DuckDB oracle over
+ * the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesGlobalStringWindows)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // w_join_desc: three windows over a join, then a descending ORDER BY (Prod-DS query_30)
+    {"SELECT n_nationkey AS k, r_name AS r, max(n_name) OVER () AS max_name, min(n_name) OVER "
+     "() AS min_name, min(r_name) OVER () AS min_region FROM nation JOIN region ON n_regionkey "
+     "= r_regionkey WHERE n_regionkey IN (1, 3) ORDER BY k DESC",
+     "Results (10 rows):\n"
+     "+----+---------+---------------+-----------+------------+\n"
+     "| k  | r       | max_name      | min_name  | min_region |\n"
+     "+----+---------+---------------+-----------+------------+\n"
+     "| 24 | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 23 | EUROPE  | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 22 | EUROPE  | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 19 | EUROPE  | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 17 | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 7  | EUROPE  | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 6  | EUROPE  | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 3  | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 2  | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "| 1  | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
+     "+----+---------+---------------+-----------+------------+\n"},
+    // w_nulls: NULL arguments are ignored; an all-NULL argument is NULL on every row
+    {"SELECT k, max(v) OVER () AS mx, min(v) OVER () AS mn, max(w) OVER () AS all_null FROM "
+     "(SELECT n_nationkey AS k, CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE n_name END AS v, "
+     "CASE WHEN n_name = 'NOWHERE' THEN n_name ELSE NULL END AS w FROM nation WHERE "
+     "n_nationkey < 4) AS t ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+--------+---------+----------+\n"
+     "| k | mx     | mn      | all_null |\n"
+     "+---+--------+---------+----------+\n"
+     "| 0 | CANADA | ALGERIA |          |\n"
+     "| 1 | CANADA | ALGERIA |          |\n"
+     "| 2 | CANADA | ALGERIA |          |\n"
+     "| 3 | CANADA | ALGERIA |          |\n"
+     "+---+--------+---------+----------+\n"},
+    // w_empty: a filter that selects no row at run time: no rows
+    {"SELECT n_nationkey AS k, max(n_name) OVER () AS m FROM nation WHERE n_nationkey < "
+     "n_regionkey - 100 ORDER BY k",
+     "Results (0 rows):\n"},
+    // w_byte_order: bytewise order: upper case before lower case (a case-insensitive order gives
+    // "blush ..." and "STANDARD ..."); DISTINCT over the window outputs (Prod-DS query_62)
+    {"SELECT DISTINCT max(s) OVER () AS mx, min(s) OVER () AS mn FROM (SELECT p_mfgr AS s FROM "
+     "part WHERE p_partkey < 4 UNION ALL SELECT p_type AS s FROM part WHERE p_partkey < 4 "
+     "UNION ALL SELECT p_name AS s FROM part WHERE p_partkey < 4) AS u",
+     "Results (1 rows):\n"
+     "+-------------------------------------+---------------------+\n"
+     "| mx                                  | mn                  |\n"
+     "+-------------------------------------+---------------------+\n"
+     "| spring green yellow purple cornsilk | LARGE BRUSHED BRASS |\n"
+     "+-------------------------------------+---------------------+\n"},
+    // w_distinct_desc: DISTINCT over the window outputs and a key, descending
+    {"SELECT DISTINCT n_regionkey AS r, max(n_name) OVER () AS m, min(n_name) OVER () AS n "
+     "FROM nation ORDER BY r DESC",
+     "Results (5 rows):\n"
+     "+---+---------+---------+\n"
+     "| r | m       | n       |\n"
+     "+---+---------+---------+\n"
+     "| 4 | VIETNAM | ALGERIA |\n"
+     "| 3 | VIETNAM | ALGERIA |\n"
+     "| 2 | VIETNAM | ALGERIA |\n"
+     "| 1 | VIETNAM | ALGERIA |\n"
+     "| 0 | VIETNAM | ALGERIA |\n"
+     "+---+---------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F17: frame-only windows other than MIN/MAX of a bare VARCHAR column keep the base behavior:
+ * RANK() OVER () and SUM/MIN of an integer OVER () fail in plan_window.cpp; MAX of VARCHAR with a
+ * partition or of a computed VARCHAR fails in gqe-cli's WindowArgument policy.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsFrameOnlyWindowsOutsideTheShape)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::string_view frame_only = "GQE currently doesn't support frame-only window";
+  constexpr std::string_view argument_error =
+    "as a window function over a value outside the verified grammar";
+  constexpr std::array<rejected_case, 5> cases{{
+    {"SELECT n_nationkey, rank() OVER () AS r FROM nation", frame_only},
+    {"SELECT n_nationkey, sum(n_nationkey) OVER () AS s FROM nation", frame_only},
+    {"SELECT n_nationkey, min(n_nationkey) OVER () AS m FROM nation", frame_only},
+    {"SELECT n_nationkey, max(n_name) OVER (PARTITION BY n_regionkey) AS m FROM nation",
+     argument_error},
+    {"SELECT n_nationkey, max(CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE n_name END) OVER () AS m "
+     "FROM nation",
+     argument_error},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * F17: `nullif` (Prod-DS query_40: "SubstraitParser cannot parse binary scalar function
+ * \"nullif\""), DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`, in query_40's shape
+ * only: an integer COUNT cast to DECIMAL, compared with a zero, read at once as DOUBLE. A NULLIF of
+ * a zero count is NULL. Other operands are refused (RejectsNullIfOutsideTheShape). The expected
+ * tables come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesNullIf)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // n_q40: Prod-DS query_40: a ratio of two keyless COUNTs
+    {"SELECT CAST(CAST(amc AS DECIMAL(15, 4)) AS DOUBLE) / CAST(NULLIF(CAST(pmc AS DECIMAL(15, "
+     "4)), 0) AS DOUBLE) AS ratio FROM (SELECT count(*) AS amc FROM nation WHERE n_regionkey = "
+     "1) AS a, (SELECT count(*) AS pmc FROM nation WHERE n_regionkey < 2) AS p",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| ratio |\n"
+     "+-------+\n"
+     "| 0.5   |\n"
+     "+-------+\n"},
+    // n_q40_zero: the COUNT of a filter that selects no row at run time is 0: NULL ratio
+    {"SELECT CAST(CAST(amc AS DECIMAL(15, 4)) AS DOUBLE) / CAST(NULLIF(CAST(pmc AS DECIMAL(15, "
+     "4)), 0) AS DOUBLE) AS ratio FROM (SELECT count(*) AS amc FROM nation WHERE n_regionkey = "
+     "1) AS a, (SELECT count(*) AS pmc FROM nation WHERE n_nationkey < n_regionkey - 100) AS p",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| ratio |\n"
+     "+-------+\n"
+     "|       |\n"
+     "+-------+\n"},
+    // n_grouped: grouped COUNTs, 0 except in one group
+    {"SELECT n_regionkey AS r, CAST(NULLIF(CAST(count(CASE WHEN n_name = 'CHINA' THEN n_name "
+     "ELSE NULL END) AS DECIMAL(15, 4)), 0) AS DOUBLE) AS c FROM nation GROUP BY n_regionkey "
+     "ORDER BY r",
+     "Results (5 rows):\n"
+     "+---+-----+\n"
+     "| r | c   |\n"
+     "+---+-----+\n"
+     "| 0 |     |\n"
+     "| 1 |     |\n"
+     "| 2 | 1.0 |\n"
+     "| 3 |     |\n"
+     "| 4 |     |\n"
+     "+---+-----+\n"},
+    // n_having: in HAVING, consumed by IS NULL after the DOUBLE cast
+    {"SELECT n_regionkey AS r FROM nation GROUP BY n_regionkey HAVING "
+     "CAST(NULLIF(CAST(count(CASE WHEN n_name = 'CHINA' THEN n_name ELSE NULL END) AS "
+     "DECIMAL(15, 4)), 0) AS DOUBLE) IS NULL ORDER BY r",
+     "Results (4 rows):\n"
+     "+---+\n"
+     "| r |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "| 1 |\n"
+     "| 3 |\n"
+     "| 4 |\n"
+     "+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F17: `nullif` outside query_40's shape fails in gqe-cli's NullIf policy: a SUM (its FLOAT64
+ * equality classes differ from DuckDB's DECIMAL), a value not read as DOUBLE (the result type would
+ * be DataFusion's coerced type), a non-zero literal, a COUNT without the DECIMAL cast, an integer,
+ * a VARCHAR and a DOUBLE (DuckDB's NaN = NaN is true).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsNullIfOutsideTheShape)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::string_view error = "GQE supports nullif only";
+  constexpr std::array<std::string_view, 7> cases{{
+    "SELECT CAST(NULLIF(CAST(sum(n_nationkey) AS DECIMAL(15, 4)), 0) AS DOUBLE) AS s FROM nation",
+    "SELECT NULLIF(CAST(count(*) AS DECIMAL(15, 4)), 0) AS c FROM nation",
+    "SELECT CAST(NULLIF(CAST(count(*) AS DECIMAL(15, 4)), 25) AS DOUBLE) AS c FROM nation",
+    "SELECT CAST(NULLIF(count(*), 0) AS DOUBLE) AS c FROM nation",
+    "SELECT CAST(NULLIF(n_nationkey, 0) AS DOUBLE) AS k FROM nation",
+    "SELECT NULLIF(n_name, 'CHINA') AS n FROM nation",
+    "SELECT CAST(NULLIF(CAST(c_acctbal AS DOUBLE), 0) AS DOUBLE) AS b FROM customer",
+  }};
+  for (auto const sql : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F9: FULL OUTER joins (SNB bi-8, Prod-DS query_38 and query_46: "broadcast QEP lowering supports
  * only inner, left, left-semi, and left-anti joins"). gqe-cli accepts them only under the guard
  * framework's FullJoin policy (rust/gqe-cli/src/guard.rs): equalities of grammar keys (integers,

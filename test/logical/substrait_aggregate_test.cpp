@@ -22,7 +22,9 @@
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/expression/unary_op.hpp>
@@ -283,6 +285,67 @@ TEST_F(SubstraitAggregateTest, DecimalFunctionsCarryTheirParameter)
       static_cast<void>(parser.from_json(project_plan(function, call(arguments, nullable_i64)))))
       << function << "(" << arguments << ")";
   }
+}
+
+/**
+ * F17: `nullif(a, b)` is DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`: an
+ * if_then_else of `a = b`, a NULL of a's type (from the project's input types) and `a` itself. A
+ * NULL comparison (either operand NULL) takes the ELSE branch, `a`. The DECIMAL operand of Prod-DS
+ * query_40 (`CAST(... AS DECIMAL(24, 4))` against a DECIMAL zero) is FLOAT64 in GQE.
+ */
+TEST_F(SubstraitAggregateTest, NullIfIsAnEqualityCaseWithATypedNull)
+{
+  auto const decimal_operand =
+    R"({"value": {"cast": {"failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION",
+        "input": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}},
+        "type": {"decimal": {"nullability": "NULLABILITY_NULLABLE", "precision": 24,
+                             "scale": 4}}}}})";
+  auto const decimal_zero = literal(
+    R"({"decimal": {"precision": 24, "scale": 4, "value": "AAAAAAAAAAAAAAAAAAAAAA=="}})");
+  for (auto const& [expression, type] :
+       {std::pair<std::string, cudf::type_id>{
+          call(key_argument + ", " + literal(R"({"i64": "0"})"), nullable_i64),
+          cudf::type_id::INT64},
+        std::pair<std::string, cudf::type_id>{
+          call(name_argument + ", " + literal(R"({"string": "CHINA"})"), nullable_string),
+          cudf::type_id::STRING},
+        std::pair<std::string, cudf::type_id>{
+          call(std::string(decimal_operand) + ", " + decimal_zero,
+               R"({"decimal": {"nullability": "NULLABILITY_NULLABLE", "precision": 24,
+                               "scale": 4}})"),
+          cudf::type_id::FLOAT64}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries = parser.from_json(project_plan("nullif", expression));
+    ASSERT_EQ(queries.size(), 1u) << expression;
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    auto const* result = project->output_expressions_unsafe().front();
+    auto const* conditional = dynamic_cast<gqe::if_then_else_expression const*>(result);
+    ASSERT_NE(conditional, nullptr) << result->to_string();
+    auto const parts = conditional->children();
+    ASSERT_EQ(parts.size(), 3u);
+    auto const* equal = dynamic_cast<gqe::equal_expression const*>(parts[0]);
+    ASSERT_NE(equal, nullptr) << parts[0]->to_string();
+    // The ELSE value is a copy of the compared operand, not the same node.
+    EXPECT_EQ(equal->children()[0]->to_string(), parts[2]->to_string());
+    EXPECT_NE(equal->children()[0], parts[2]);
+    EXPECT_EQ(parts[1]->type(), gqe::expression::expression_type::literal);
+    auto const input_types = project->children_unsafe()[0]->data_types();
+    EXPECT_EQ(parts[1]->data_type(input_types).id(), type) << expression;
+    EXPECT_EQ(result->data_type(input_types).id(), type) << expression;
+  }
+}
+
+/** F17: a `nullif` of a type without a GQE NULL literal (BOOL8) fails loudly. */
+TEST_F(SubstraitAggregateTest, NullIfWithoutANullLiteralIsRejected)
+{
+  gqe::substrait_parser parser(&catalog, &opms);
+  EXPECT_THROW(static_cast<void>(parser.from_json(project_plan(
+                 "nullif",
+                 call(literal(R"({"boolean": true})") + ", " + literal(R"({"boolean": false})"),
+                      R"({"bool": {"nullability": "NULLABILITY_NULLABLE"}})")))),
+               std::invalid_argument);
 }
 
 TEST_F(SubstraitAggregateTest, NullScalarFunctionParametersAreRejected)

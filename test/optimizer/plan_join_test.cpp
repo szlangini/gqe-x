@@ -454,6 +454,134 @@ TEST_F(PlanJoinHashMapCacheTest, PartitionOnlyWindowJoinsNullSafely)
   EXPECT_FALSE(aggregate->perfect_hashing());
 }
 
+namespace {
+
+/**
+ * @brief `<kind>(<argument>) OVER ()` (no PARTITION BY, no ORDER BY, the whole input) over
+ * `string_table(a INT64, s STRING)` with `arguments` and the frame `lower`..`upper`.
+ */
+std::shared_ptr<gqe::logical::window_relation> make_frame_only_window(
+  cudf::aggregation::Kind kind,
+  std::vector<std::unique_ptr<gqe::expression>> arguments,
+  gqe::window_frame_bound::type lower = gqe::window_frame_bound::unbounded(),
+  gqe::window_frame_bound::type upper = gqe::window_frame_bound::unbounded())
+{
+  auto read = std::make_shared<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::vector<std::string>{"a", "s"},
+    std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64),
+                                 cudf::data_type(cudf::type_id::STRING)},
+    "string_table",
+    nullptr);
+  return std::make_shared<gqe::logical::window_relation>(
+    std::move(read),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    kind,
+    std::move(arguments),
+    std::vector<std::unique_ptr<gqe::expression>>{},
+    std::vector<std::unique_ptr<gqe::expression>>{},
+    std::vector<cudf::order>{},
+    lower,
+    upper);
+}
+
+std::vector<std::unique_ptr<gqe::expression>> column_argument(cudf::size_type column)
+{
+  std::vector<std::unique_ptr<gqe::expression>> arguments;
+  arguments.push_back(std::make_unique<gqe::column_reference_expression>(column));
+  return arguments;
+}
+
+}  // namespace
+
+/**
+ * F17: `MIN`/`MAX(s) OVER ()` of a bare STRING column (Prod-DS query_30) aggregates on a constant
+ * INT32 key that a project materializes after the input columns, and joins back on it null-safely
+ * like a partition-only window: an empty input has no group and no output row, an all-NULL
+ * argument gives a NULL group value.
+ */
+TEST_F(PlanJoinHashMapCacheTest, GlobalStringMinMaxWindowsAggregateOnAConstantKey)
+{
+  register_tables();
+  catalog->register_table(
+    "string_table",
+    {{"a", cudf::data_type(cudf::type_id::INT64)}, {"s", cudf::data_type(cudf::type_id::STRING)}},
+    gqe::storage_kind::system_memory{},
+    gqe::partitioning_schema_kind::none{},
+    std::vector<std::vector<std::string>>{});
+  auto params = gqe::make_optimization_parameters(true);
+  for (auto const kind : {cudf::aggregation::Kind::MIN, cudf::aggregation::Kind::MAX}) {
+    auto window = make_frame_only_window(kind, column_argument(1));
+    gqe::physical_plan_builder builder(catalog.get(), &params);
+    auto const join = std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(
+      builder.build(window.get()));
+    ASSERT_NE(join, nullptr);
+    EXPECT_NE(dynamic_cast<gqe::nulls_equal_expression const*>(join->condition()), nullptr);
+    // Joined: a, s, the constant key, then the aggregate's key and value.
+    EXPECT_EQ(join->projection_indices(), (std::vector<cudf::size_type>{0, 1, 4}));
+    EXPECT_EQ(join->output_data_types(), window->data_types());
+    EXPECT_EQ(window_aggregation_kinds(*join), (std::vector<cudf::aggregation::Kind>{kind}));
+    auto const children = join->children_unsafe();
+    ASSERT_EQ(children.size(), 2u);
+    auto const* key_project = dynamic_cast<gqe::physical::project_relation const*>(children[0]);
+    ASSERT_NE(key_project, nullptr);
+    auto const keyed = key_project->output_expressions_unsafe();
+    ASSERT_EQ(keyed.size(), 3u);
+    EXPECT_EQ(keyed[2]->type(), gqe::expression::expression_type::literal);
+    EXPECT_EQ(keyed[2]->data_type({}), cudf::data_type(cudf::type_id::INT32));
+    auto const* aggregate =
+      dynamic_cast<gqe::physical::concatenate_aggregate_relation const*>(children[1]);
+    ASSERT_NE(aggregate, nullptr);
+    EXPECT_EQ(aggregate->children_unsafe().at(0), children[0]);
+    auto const keys = aggregate->keys_unsafe();
+    ASSERT_EQ(keys.size(), 1u);
+    auto const* key = dynamic_cast<gqe::column_reference_expression const*>(keys[0]);
+    ASSERT_NE(key, nullptr);
+    EXPECT_EQ(key->column_idx(), 2);
+    for (auto const& [value_kind, value] : aggregate->values_unsafe()) {
+      auto const* reference = dynamic_cast<gqe::column_reference_expression const*>(value);
+      ASSERT_NE(reference, nullptr) << value->to_string();
+      EXPECT_EQ(reference->column_idx(), 1);
+    }
+  }
+}
+
+/**
+ * F17: every other frame-only window keeps the base refusal (Codex F17 design review #5):
+ * RANK() OVER () (no argument), SUM and MIN of an integer OVER () (SUM would need HUGEINT), MIN of
+ * a computed STRING, and MIN of a STRING over a bounded frame.
+ */
+TEST_F(PlanJoinHashMapCacheTest, FrameOnlyWindowsOutsideTheShapeKeepTheBaseRefusal)
+{
+  register_tables();
+  catalog->register_table(
+    "string_table",
+    {{"a", cudf::data_type(cudf::type_id::INT64)}, {"s", cudf::data_type(cudf::type_id::STRING)}},
+    gqe::storage_kind::system_memory{},
+    gqe::partitioning_schema_kind::none{},
+    std::vector<std::vector<std::string>>{});
+  auto params = gqe::make_optimization_parameters(true);
+  std::vector<std::shared_ptr<gqe::logical::window_relation>> windows;
+  windows.push_back(make_frame_only_window(cudf::aggregation::Kind::RANK, {}));
+  windows.push_back(make_frame_only_window(cudf::aggregation::Kind::SUM, column_argument(0)));
+  windows.push_back(make_frame_only_window(cudf::aggregation::Kind::MIN, column_argument(0)));
+  std::vector<std::unique_ptr<gqe::expression>> computed;
+  computed.push_back(std::make_unique<gqe::if_then_else_expression>(
+    std::make_shared<gqe::equal_expression>(std::make_shared<gqe::column_reference_expression>(0),
+                                            std::make_shared<gqe::literal_expression<int64_t>>(0)),
+    std::make_shared<gqe::literal_expression<std::string>>("", true),
+    std::make_shared<gqe::column_reference_expression>(1)));
+  windows.push_back(make_frame_only_window(cudf::aggregation::Kind::MIN, std::move(computed)));
+  windows.push_back(make_frame_only_window(cudf::aggregation::Kind::MIN,
+                                           column_argument(1),
+                                           gqe::window_frame_bound::bounded(-1),
+                                           gqe::window_frame_bound::unbounded()));
+  for (auto const& window : windows) {
+    gqe::physical_plan_builder builder(catalog.get(), &params);
+    EXPECT_THROW(static_cast<void>(builder.build(window.get())), std::runtime_error);
+  }
+}
+
 /**
  * @brief plan_join over `small_table(k STRING, n INT64)` (10 rows) and
  * `large_table(k STRING, n INT64)` (1000 rows), the inner-join shapes of Prod-DS query_8,
