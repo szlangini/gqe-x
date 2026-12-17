@@ -86,6 +86,11 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
     (aggr_func == cudf::aggregation::RANK || aggr_func == cudf::aggregation::ROW_NUMBER ||
      aggr_func == cudf::aggregation::LAG) &&
     !order_by.empty();
+  // A partition-only RANK (every row ranks 1) would reach the partition branch with no measure
+  // (Codex F19a r2 #4).
+  if (aggr_func == cudf::aggregation::RANK && order_by.empty() && !partition_by.empty()) {
+    throw std::runtime_error("RANK with PARTITION BY needs an ORDER BY in GQE.");
+  }
   // ROW_NUMBER and LAG, which the parser accepts since F19a, have no base lowering.
   if ((aggr_func == cudf::aggregation::ROW_NUMBER || aggr_func == cudf::aggregation::LAG) &&
       order_by.empty()) {

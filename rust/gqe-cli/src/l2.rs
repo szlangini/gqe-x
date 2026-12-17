@@ -442,9 +442,14 @@ impl L2Types {
         let mut metadata = schema.metadata().clone();
         metadata.remove(QUALIFIED_SCHEMA_KEY);
         metadata.remove(QUALIFIED_TABLE_KEY);
+        metadata.remove(QUALIFIED_TOKEN_KEY);
         if let Some((qualified_schema, qualified_table)) = self.qualified.get(table) {
             metadata.insert(QUALIFIED_SCHEMA_KEY.to_string(), qualified_schema.clone());
             metadata.insert(QUALIFIED_TABLE_KEY.to_string(), qualified_table.clone());
+            metadata.insert(
+                QUALIFIED_TOKEN_KEY.to_string(),
+                qualified_token().to_string(),
+            );
         }
         let sources = self.sources.get(table);
         let empty = HashMap::new();
@@ -500,8 +505,26 @@ pub const QUALIFIED_SCHEMA_KEY: &str = "gqex.duckdb_schema";
 /// F19 (MLFE): the schema metadata key with the table part of the two-part DuckDB name (`order`).
 pub const QUALIFIED_TABLE_KEY: &str = "gqex.duckdb_table";
 
+/// F19 (MLFE, Codex F19a r2 #5): the schema metadata key with this process's token
+/// ([`qualified_token`]): only a planning schema made by [`L2Types::planning_schema`] from the
+/// manifest has it, so metadata from elsewhere (a server schema, or any table registered without
+/// the manifest) is not trusted.
+const QUALIFIED_TOKEN_KEY: &str = "gqex.duckdb_name_token";
+
+/// A random token, fixed for the process, that marks the two-part names of the manifest.
+fn qualified_token() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static TOKEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(std::process::id().into());
+        hasher.finish()
+    })
+}
+
 /// F19 (MLFE): registers, for every table of `ctx`'s default schema whose planning schema carries
-/// a two-part DuckDB name ([`L2Types::planning_schema`]) and whose name is exactly
+/// a two-part DuckDB name of the manifest ([`L2Types::planning_schema`], with this process's
+/// token) and whose name is exactly
 /// `schema_table`, the two-part name `schema.table` as a view whose plan is the scan of that
 /// table. Name resolution only: the SQL keeps `train."order"`, the plan reads the loaded table
 /// `train_order` (and its Substrait names it so), with the same planning schema.
@@ -527,12 +550,16 @@ pub async fn register_qualified_names(ctx: &datafusion::prelude::SessionContext)
             continue;
         };
         let table_schema = provider.schema();
-        let (Some(schema), Some(table)) = (
+        let (Some(schema), Some(table), Some(token)) = (
             table_schema.metadata().get(QUALIFIED_SCHEMA_KEY),
             table_schema.metadata().get(QUALIFIED_TABLE_KEY),
+            table_schema.metadata().get(QUALIFIED_TOKEN_KEY),
         ) else {
             continue;
         };
+        if *token != qualified_token().to_string() {
+            continue;
+        }
         if gqe != format!("{schema}_{table}") || schema == &options.default_schema {
             continue;
         }
