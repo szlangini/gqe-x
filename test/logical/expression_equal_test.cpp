@@ -211,6 +211,28 @@ TEST_F(ExpressionEqualTest, RoundScalarFunction)
   EXPECT_EQ(*round_expr1, *round_expr1->clone());
 }
 
+TEST_F(ExpressionEqualTest, DecimalScalarFunctions)
+{
+  using kind = gqe::scalar_function_expression::function_kind;
+  auto scale_0 = std::make_unique<gqe::decimal_function_expression>(
+    kind::decimal_scale, std::vector<std::shared_ptr<gqe::expression>>{col_0}, 2);
+  auto scale_1 = std::make_unique<gqe::decimal_function_expression>(
+    kind::decimal_scale, std::vector<std::shared_ptr<gqe::expression>>{col_1}, 2);
+  auto scale_3 = std::make_unique<gqe::decimal_function_expression>(
+    kind::decimal_scale, std::vector<std::shared_ptr<gqe::expression>>{col_0}, 3);
+  auto unscale = std::make_unique<gqe::decimal_function_expression>(
+    kind::decimal_unscale, std::vector<std::shared_ptr<gqe::expression>>{col_0}, 2);
+  auto checked = std::make_unique<gqe::decimal_function_expression>(
+    kind::decimal_checked_sum, std::vector<std::shared_ptr<gqe::expression>>{col_0, col_1}, 2);
+
+  EXPECT_FALSE(*scale_0 == *scale_1);  // different input
+  EXPECT_FALSE(*scale_0 == *scale_3);  // different scale
+  EXPECT_FALSE(*scale_0 == *unscale);  // different function
+  EXPECT_FALSE(*scale_0 == *checked);
+  EXPECT_EQ(*scale_0, *scale_0->clone());
+  EXPECT_EQ(*checked, *checked->clone());
+}
+
 TEST_F(ExpressionEqualTest, SubstrScalarFunction)
 {
   auto substr_expr1 = std::make_unique<gqe::substr_expression>(col_0, 0, 10);

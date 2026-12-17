@@ -12,84 +12,263 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! F16: grouping keys over computed DECIMAL values stay refused.
+//! F16: grouping keys over computed DECIMAL values (experiment/design/F16-DECIMAL-EXACT.md v2).
 //!
 //! GQE stores a DECIMAL(p, s) column (p <= 15, loader rule L1) as the FLOAT64 nearest to its
-//! value. That map is injective, so a bare stored DECIMAL is a sound grouping key. FLOAT64
-//! arithmetic over the stored values is not DECIMAL arithmetic: `+`, `-`, `*` by an integer and
-//! `SUM` round each result, so two equal DECIMAL results can be two different FLOAT64 values and
-//! split one SQL group into two (0.30 - 0.10 is 0.19999999999999998, 0.20 - 0.00 is 0.2; DuckDB
-//! 1.5.6 returns one row with sum 0.20 for the UNION of both, the FLOAT64 form two rows with sum
-//! 0.4). The Prod-DS targets query_3 (`price - COALESCE(returned, 0.0)` under UNION), query_19
-//! and query_95 (`SUM(price)` as a key) and query_81 (`CAST(SUM(price) / 50 AS INT)` as a key)
-//! therefore stay refused (experiment/design/NUMERIC-DOMAIN-POLICY.md, section F16).
+//! value. FLOAT64 arithmetic over the stored values is not DECIMAL arithmetic: 0.30 - 0.10 is
+//! 0.19999999999999998 and 0.20 - 0.00 is 0.2, so a key over such a difference splits one SQL
+//! group into two (DuckDB 1.5.6: the UNION of both is one row with sum 0.20, the FLOAT64 form two
+//! rows with sum 0.4). F16 admits exactly the keys of Prod-DS query_3 (`price - COALESCE(returned,
+//! 0.0)` under UNION, its SUM, the SUM of SUMs and the difference of two SUMs) and query_95
+//! (`SUM(price)` as a key) by computing them as exact scaled integers; everything else stays
+//! refused (query_19: `0.9 * SUM` predicates; query_81: DOUBLE to INT cast of a SUM).
 //!
-//! The tables are planned as gqe-cli's client plans them: the server's types (FLOAT64 advertised
-//! as DECIMAL(15, 2)), DECIMAL literals, every column nullable, with and without the load manifest.
+//! The tables are planned as the campaign's batch client plans them (default session options, so
+//! `0.0` is a DOUBLE literal; the server's types, FLOAT64 advertised as DECIMAL(15, 2); every
+//! column nullable; with the load manifest). The lowered plans are also executed by DataFusion
+//! over the same rows; the expected rows are DuckDB 1.5.6's.
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::TableReference;
+use datafusion::datasource::MemTable;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
-/// Prod-DS-shaped sales with DECIMAL(7,2) prices (loader rule L1).
+/// Prod-DS-shaped tables with L1 DECIMAL sources: DECIMAL(7,2) prices (query_3's and query_95's
+/// columns), a DECIMAL(7,3) column of another scale and DECIMAL(15,2) for the bounds.
 const MANIFEST: &str = r#"{"format": "gqe-x/load_manifest/3", "tables": [
     {"gqe_name": "sales", "columns": [
         {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
         {"name": "item", "duckdb_type": "VARCHAR", "gqe_type": "VARCHAR", "export_expr": "\"item\"", "rule": null},
         {"name": "price", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"price\" AS DOUBLE)", "rule": "L1"},
-        {"name": "returned", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"returned\" AS DOUBLE)", "rule": "L1"}]}]}"#;
+        {"name": "returned", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"returned\" AS DOUBLE)", "rule": "L1"},
+        {"name": "p3", "duckdb_type": "DECIMAL(7,3)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"p3\" AS DOUBLE)", "rule": "L1"}]},
+    {"gqe_name": "t2", "columns": [
+        {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
+        {"name": "price", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"price\" AS DOUBLE)", "rule": "L1"}]},
+    {"gqe_name": "big", "columns": [
+        {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
+        {"name": "v", "duckdb_type": "DECIMAL(15,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"v\" AS DOUBLE)", "rule": "L1"}]}]}"#;
 
 const REFUSED: &str = "GQE does not support a grouping key over a computed DECIMAL value";
 
-/// The client's planning context with the server's types, with or without the manifest.
-fn context(manifest: bool) -> SessionContext {
-    let config =
-        SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true");
-    let ctx = SessionContext::new_with_config(config);
-    gqe_cli::functions::register_gqe_functions(&ctx);
-    let server = Schema::new(vec![
-        Field::new("k", DataType::Int32, true),
-        Field::new("item", DataType::Utf8, true),
-        Field::new("price", DataType::Decimal128(15, 2), true),
-        Field::new("returned", DataType::Decimal128(15, 2), true),
-    ]);
-    let planning = match manifest {
+/// How the planner sees the stored FLOAT64 columns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Types {
+    /// As GQE stores them.
+    Physical,
+    /// As the server advertises them (the campaign).
+    Server,
+}
+
+/// The server schema of `table` (GQE's types; FLOAT64 as `types` shows it).
+fn server_schema(table: &str, types: Types) -> Schema {
+    let stored = match types {
+        Types::Physical => DataType::Float64,
+        Types::Server => DataType::Decimal128(15, 2),
+    };
+    let fields = match table {
+        "sales" => vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("item", DataType::Utf8, true),
+            Field::new("price", stored.clone(), true),
+            Field::new("returned", stored.clone(), true),
+            Field::new("p3", stored, true),
+        ],
+        "t2" => vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("price", stored, true),
+        ],
+        _ => vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("v", stored, true),
+        ],
+    };
+    Schema::new(fields)
+}
+
+/// The planning schema of `table`, as the batch client registers it.
+fn planning_schema(table: &str, types: Types, manifest: bool) -> SchemaRef {
+    let server = server_schema(table, types);
+    let schema = match manifest {
         true => gqe_cli::l2::L2Types::from_manifest(MANIFEST)
             .unwrap()
-            .server_table("sales", &server)
+            .server_table(table, &server)
             .unwrap()
             .unwrap(),
         false => Arc::new(server),
     };
-    gqe_cli::client::register_planning_table(&ctx, TableReference::bare("sales"), &planning, None)
+    Arc::new(gqe_cli::client::all_nullable(&schema))
+}
+
+/// The batch client's planning context (schema-only tables).
+fn context(types: Types, manifest: bool) -> SessionContext {
+    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    gqe_cli::functions::register_gqe_functions(&ctx);
+    for table in ["sales", "t2", "big"] {
+        gqe_cli::client::register_planning_table(
+            &ctx,
+            TableReference::bare(table),
+            &planning_schema(table, types, manifest),
+            None,
+        )
         .unwrap();
+    }
     ctx
 }
 
-fn plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<()> {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async {
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Runtime::new().unwrap()
+}
+
+/// The plan GQE would receive (also serialized to Substrait).
+fn plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<LogicalPlan> {
+    runtime().block_on(async {
         let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
         to_substrait_plan(&plan, &ctx.state())?;
-        Ok(())
+        Ok(plan)
     })
 }
 
-/// The key shapes of the targets and of the operations that FLOAT64 does not compute exactly.
-const REFUSED_KEYS: [(&str, &str); 7] = [
+fn lowered(plan: &LogicalPlan) -> bool {
+    plan.display_indent()
+        .to_string()
+        .contains("gqe_decimal_scale")
+}
+
+/// `sales` rows (k, item, price, returned) with cents; p3 is NULL.
+const SALES: [(i32, &str, Option<i128>, Option<i128>); 7] = [
+    (1, "a", Some(30), Some(10)),
+    (1, "b", Some(20), None),
+    (1, "c", Some(25), Some(5)),
+    (2, "a", Some(100), Some(99)),
+    (2, "b", None, Some(50)),
+    (2, "c", Some(-40), Some(10)),
+    (3, "a", Some(10), Some(30)),
+];
+
+fn decimals(values: impl IntoIterator<Item = Option<i128>>) -> ArrayRef {
+    Arc::new(
+        Decimal128Array::from(values.into_iter().collect::<Vec<_>>())
+            .with_precision_and_scale(15, 2)
+            .unwrap(),
+    )
+}
+
+/// A context over data: the server's types with the manifest, `big` with `big_rows` rows of
+/// 9999999999999.99 in group 1.
+fn data_context(big_rows: usize) -> SessionContext {
+    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    gqe_cli::functions::register_gqe_functions(&ctx);
+    let ints = |v: Vec<i32>| -> ArrayRef { Arc::new(Int32Array::from(v)) };
+    let tables: [(&str, Vec<ArrayRef>); 3] = [
+        (
+            "sales",
+            vec![
+                ints(SALES.iter().map(|r| r.0).collect()),
+                Arc::new(StringArray::from(
+                    SALES.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                decimals(SALES.iter().map(|r| r.2)),
+                decimals(SALES.iter().map(|r| r.3)),
+                decimals(SALES.iter().map(|_| None)),
+            ],
+        ),
+        (
+            "t2",
+            vec![
+                ints(vec![1, 1, 2, 3]),
+                decimals([Some(10), Some(20), Some(30), None]),
+            ],
+        ),
+        (
+            "big",
+            vec![
+                ints(vec![1; big_rows]),
+                decimals(vec![Some(999_999_999_999_999); big_rows]),
+            ],
+        ),
+    ];
+    for (table, columns) in tables {
+        let schema = planning_schema(table, Types::Server, true);
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        ctx.register_table(
+            table,
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+    }
+    ctx
+}
+
+/// The rows of the lowered plan of `sql`, executed by DataFusion: `|`-joined, NULL for SQL NULL,
+/// sorted.
+fn execute(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
+    runtime().block_on(async {
+        let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
+        assert!(
+            lowered(&plan),
+            "{sql}\nis not lowered:\n{}",
+            plan.display_indent()
+        );
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut rows = vec![];
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let values: Vec<String> = batch
+                    .columns()
+                    .iter()
+                    .map(|c| match c.is_null(row) {
+                        true => "NULL".to_string(),
+                        false => array_value_to_string(c, row).unwrap(),
+                    })
+                    .collect();
+                rows.push(values.join("|"));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    })
+}
+
+/// query_3's key: a difference of stored DECIMALs with a written DECIMAL zero, under UNION.
+const Q3_UNION: &str = "SELECT k, amt, count(*) AS n FROM (SELECT k, price - COALESCE(returned, \
+                        0.0) AS amt FROM sales WHERE item <> 'c' UNION SELECT k, price - \
+                        COALESCE(returned, 0.0) AS amt FROM sales WHERE item <> 'a') u GROUP BY \
+                        k, amt ORDER BY k, amt";
+
+/// query_3's measures: SUM of the key split into SUM of SUMs by COUNT(DISTINCT), and the
+/// difference of two such SUMs.
+const Q3_SUMS: &str = "WITH s AS (SELECT k, SUM(amt) AS total, COUNT(DISTINCT item) AS items FROM \
+                       (SELECT k, item, price - COALESCE(returned, 0.0) AS amt FROM sales UNION \
+                       SELECT k, item, price - COALESCE(returned, 0.0) AS amt FROM sales WHERE \
+                       item = 'a') d GROUP BY k) SELECT c.k, c.total, p.total AS prev, c.total - \
+                       p.total AS diff, c.items FROM s c, s p WHERE c.k = p.k + 1 ORDER BY diff, \
+                       c.k";
+
+/// query_95's key: a SUM of a stored DECIMAL.
+const Q95: &str = "SELECT rev, count(*) AS n FROM (SELECT k, SUM(price) AS rev FROM t2 GROUP BY k) \
+                   d GROUP BY rev ORDER BY rev DESC";
+
+/// The shapes that F16 admits (server types, manifest).
+const ADMITTED: [(&str, &str); 4] = [
+    ("query_3 UNION key", Q3_UNION),
+    ("query_3 SUM of SUMs and difference", Q3_SUMS),
+    ("query_95 SUM key", Q95),
     (
-        "query_3 (UNION of price - COALESCE(returned, 0.0))",
-        "SELECT k, amt FROM (SELECT k, price - COALESCE(returned, 0.0) AS amt FROM sales UNION \
-         SELECT k, price - COALESCE(returned, 0.0) AS amt FROM sales)",
+        "difference key",
+        "SELECT price - returned AS d, count(*) FROM sales GROUP BY price - returned",
     ),
-    (
-        "price - returned",
-        "SELECT price - returned, count(*) FROM sales GROUP BY price - returned",
-    ),
+];
+
+/// Computed DECIMAL keys that stay refused.
+const REFUSED_KEYS: [(&str, &str); 15] = [
     (
         "price + returned",
         "SELECT price + returned, count(*) FROM sales GROUP BY price + returned",
@@ -99,59 +278,184 @@ const REFUSED_KEYS: [(&str, &str); 7] = [
         "SELECT price * 3, count(*) FROM sales GROUP BY price * 3",
     ),
     (
-        "query_19 (key SUM(price) beside the key of its aggregate)",
-        "SELECT item, rev FROM (SELECT item, SUM(price) AS rev FROM sales GROUP BY item) \
-         GROUP BY item, rev",
+        "query_19 (0.9 * SUM predicates)",
+        "SELECT s.k, s.rev FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k) s, (SELECT k, \
+         SUM(returned) AS rev2 FROM sales GROUP BY k) c WHERE s.k = c.k AND s.rev BETWEEN 0.9 * \
+         c.rev2 AND 1.1 * c.rev2 GROUP BY s.k, s.rev",
     ),
     (
-        "query_95 (key SUM(price) with other keys)",
-        "SELECT k, rev, count(*) FROM (SELECT k, item, SUM(price) AS rev FROM sales GROUP BY k, \
-         item) GROUP BY k, rev",
-    ),
-    (
-        "query_81 (key CAST(SUM(price) / 50 AS INT))",
+        "query_81 (CAST(SUM / 50 AS INT))",
         "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) \
          AS seg FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
     ),
+    (
+        "mixed scales",
+        "SELECT price - p3, count(*) FROM sales GROUP BY price - p3",
+    ),
+    (
+        "exponent zero",
+        "SELECT price - COALESCE(returned, 0.0e0) AS a, count(*) FROM sales GROUP BY \
+         price - COALESCE(returned, 0.0e0)",
+    ),
+    (
+        "DOUBLE zero",
+        "SELECT price - COALESCE(returned, CAST(0 AS DOUBLE)) AS a, count(*) FROM sales GROUP BY \
+         price - COALESCE(returned, CAST(0 AS DOUBLE))",
+    ),
+    (
+        "integer zero",
+        "SELECT price - COALESCE(returned, 0) AS a, count(*) FROM sales GROUP BY \
+         price - COALESCE(returned, 0)",
+    ),
+    (
+        "AVG of a lowered key",
+        "SELECT avg(a) FROM (SELECT DISTINCT k, price - returned AS a FROM sales) d",
+    ),
+    (
+        "ROUND of a lowered key",
+        "SELECT round(a, 1) FROM (SELECT DISTINCT k, price - returned AS a FROM sales) d",
+    ),
+    (
+        "filter on a lowered key",
+        "SELECT k, a FROM (SELECT DISTINCT k, price - returned AS a FROM sales) d WHERE a > 0",
+    ),
+    (
+        "MAX of a lowered key",
+        "SELECT max(a) FROM (SELECT DISTINCT k, price - returned AS a FROM sales) d",
+    ),
+    (
+        "explicit NULLS LAST",
+        "SELECT rev, count(*) AS n FROM (SELECT k, SUM(price) AS rev FROM t2 GROUP BY k) d GROUP \
+         BY rev ORDER BY rev DESC NULLS LAST",
+    ),
+    (
+        "UNION of different scales",
+        "SELECT a FROM (SELECT price - returned AS a FROM sales UNION SELECT p3 - p3 AS a FROM \
+         sales) u",
+    ),
+    (
+        "SUM times a literal",
+        "SELECT r, count(*) FROM (SELECT k, SUM(price) * 2 AS r FROM t2 GROUP BY k) d GROUP BY r",
+    ),
 ];
 
-/// Keys whose FLOAT64 values are injective images of the DECIMAL values.
-const PLANNED_KEYS: [(&str, &str); 2] = [
-    (
-        "bare stored DECIMAL",
-        "SELECT price, count(*) FROM sales GROUP BY price",
-    ),
-    (
-        "CAST(stored DECIMAL AS DOUBLE)",
-        "SELECT CAST(price AS DOUBLE) AS p, count(*) FROM sales GROUP BY CAST(price AS DOUBLE)",
-    ),
-];
+/// The reason of a refused case: the F16 refusal, or the base's earlier refusal of the shape.
+fn refusal(origin: &str) -> &'static str {
+    match origin {
+        // CAST(Float64 AS DECIMAL) outside a comparison (validate::check_decimal_cast).
+        "DOUBLE zero" => "GQE does not support a cast from Float64",
+        _ => REFUSED,
+    }
+}
 
 #[test]
-fn computed_decimal_keys_are_refused() {
+fn query_3_and_query_95_keys_are_lowered() {
+    let ctx = context(Types::Server, true);
+    for (origin, sql) in ADMITTED {
+        match plan(&ctx, sql) {
+            Ok(plan) => assert!(
+                lowered(&plan),
+                "{origin}: not lowered\n{}",
+                plan.display_indent()
+            ),
+            Err(e) => panic!("{origin}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn other_computed_decimal_keys_are_refused() {
     let mut failures = vec![];
-    for manifest in [true, false] {
-        let ctx = context(manifest);
-        for (origin, sql) in REFUSED_KEYS {
+    for (manifest, cases) in [(true, &REFUSED_KEYS[..]), (false, &ADMITTED[..])] {
+        let ctx = context(Types::Server, manifest);
+        for (origin, sql) in cases {
             match plan(&ctx, sql) {
-                Ok(()) => failures.push(format!("manifest {manifest}, {origin}: plans")),
-                Err(e) if !e.to_string().contains(REFUSED) => {
+                Ok(_) => failures.push(format!("manifest {manifest}, {origin}: plans")),
+                Err(e) if !e.to_string().contains(refusal(origin)) => {
                     failures.push(format!("manifest {manifest}, {origin}: fails with {e}"))
                 }
                 Err(_) => {}
-            }
-        }
-        for (origin, sql) in PLANNED_KEYS {
-            if let Err(e) = plan(&ctx, sql) {
-                failures.push(format!("manifest {manifest}, {origin}: fails with {e}"));
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The counterexamples behind the refusal: FLOAT64 `-`, `*` and `+` over the stored values of
-/// equal DECIMAL results give different FLOAT64 values (a SUM also depends on the order of rows).
+/// Keys whose FLOAT64 values are injective images of the DECIMAL values plan as on the base.
+#[test]
+fn bare_and_cast_keys_are_not_lowered() {
+    let ctx = context(Types::Server, true);
+    for sql in [
+        "SELECT price, count(*) FROM sales GROUP BY price",
+        "SELECT CAST(price AS DOUBLE) AS p, count(*) FROM sales GROUP BY CAST(price AS DOUBLE)",
+    ] {
+        let plan = plan(&ctx, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(!lowered(&plan), "{sql}");
+    }
+}
+
+/// With the physical types (no DECIMAL in the plan) F16 never applies: what the base plans is
+/// planned unchanged (query_81's and query_95's shapes plan on the base there).
+#[test]
+fn physical_types_are_not_lowered() {
+    for manifest in [true, false] {
+        let ctx = context(Types::Physical, manifest);
+        for (_, sql) in ADMITTED.iter().chain(REFUSED_KEYS.iter()) {
+            if let Ok(plan) = plan(&ctx, sql) {
+                assert!(!lowered(&plan), "physical, manifest {manifest}: {sql}");
+            }
+        }
+        for sql in [Q95, REFUSED_KEYS[3].1] {
+            plan(&ctx, sql).unwrap_or_else(|e| panic!("physical, manifest {manifest}: {sql}: {e}"));
+        }
+    }
+}
+
+/// The lowered plans compute DuckDB's rows: 0.30 - 0.10 and 0.20 - 0.00 are one key, as are
+/// 0.10 + 0.20 and 0.30 as SUMs (DuckDB 1.5.6 over the same rows).
+#[test]
+fn lowered_plans_compute_duckdb_rows() {
+    let ctx = data_context(1);
+    let expected: [(&str, &[&str]); 3] = [
+        (
+            Q3_UNION,
+            &["1|0.2|1", "2|-0.5|1", "2|0.01|1", "2|NULL|1", "3|-0.2|1"],
+        ),
+        (Q3_SUMS, &["2|-0.49|0.6|-1.09|3", "3|-0.2|-0.49|0.29|1"]),
+        (Q95, &["0.3|2", "NULL|1"]),
+    ];
+    for (sql, rows) in expected {
+        assert_eq!(
+            execute(&ctx, sql).unwrap_or_else(|e| panic!("{sql}: {e}")),
+            rows,
+            "{sql}"
+        );
+    }
+}
+
+/// A checked SUM of DECIMAL(15,2) values (B = 10^15 - 1) accepts at most
+/// floor((2^62 - 1) / B) = 4611 values per group and fails loudly above; an output beyond 2^53
+/// scaled units fails loudly too (9 values of 9999999999999.99 are below, 10 above).
+#[test]
+fn checked_sums_fail_loudly() {
+    let key_only = "SELECT count(*) AS n FROM (SELECT k, SUM(v) AS s FROM big GROUP BY k) d GROUP \
+                    BY s";
+    assert_eq!(execute(&data_context(4611), key_only).unwrap(), ["1"]);
+    let error = execute(&data_context(4612), key_only)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exact INT64 range"), "{error}");
+    let output = "SELECT s, count(*) AS n FROM (SELECT k, SUM(v) AS s FROM big GROUP BY k) d \
+                  GROUP BY s";
+    assert_eq!(
+        execute(&data_context(9), output).unwrap(),
+        ["89999999999999.91|1"]
+    );
+    let error = execute(&data_context(10), output).unwrap_err().to_string();
+    assert!(error.contains("2^53"), "{error}");
+}
+
+/// The counterexamples behind the refusal of FLOAT64 arithmetic.
 #[test]
 fn float64_arithmetic_splits_equal_decimals() {
     let stored = |cents: i64| cents as f64 / 100.0; // the loader's CAST(DECIMAL(7,2) AS DOUBLE)
@@ -161,7 +465,6 @@ fn float64_arithmetic_splits_equal_decimals() {
         (stored(10) + stored(20)) + stored(30),
         stored(10) + (stored(20) + stored(30))
     );
-    // Bare stored values: equal DECIMALs are equal FLOAT64s and distinct ones distinct.
     assert_eq!(stored(20), 0.20);
     assert_ne!(stored(9_999_999), stored(9_999_998));
 }

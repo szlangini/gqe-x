@@ -43,6 +43,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -234,6 +235,48 @@ TEST_F(SubstraitAggregateTest, RoundWithoutPlacesRoundsToZeroPlaces)
     dynamic_cast<gqe::round_expression const*>(project->output_expressions_unsafe().front());
   ASSERT_NE(round, nullptr);
   EXPECT_EQ(round->decimal_places(), 0);
+}
+
+// F16: the gqe-cli functions `gqe_decimal_scale(x, s)`, `gqe_decimal_unscale(k, s)` and
+// `gqe_decimal_checked_sum(sum, count, limit)` carry their integer parameter as a literal last
+// argument; any other arity or a non-literal parameter is rejected.
+TEST_F(SubstraitAggregateTest, DecimalFunctionsCarryTheirParameter)
+{
+  using kind = gqe::scalar_function_expression::function_kind;
+  for (auto const& [function, arguments, expected_kind, parameter] :
+       {std::tuple<std::string, std::string, kind, std::int64_t>{
+          "gqe_decimal_scale", key_argument + ", " + literal(R"({"i64": "2"})"),
+          kind::decimal_scale, 2},
+        std::tuple<std::string, std::string, kind, std::int64_t>{
+          "gqe_decimal_unscale", key_argument + ", " + literal(R"({"i64": "3"})"),
+          kind::decimal_unscale, 3},
+        std::tuple<std::string, std::string, kind, std::int64_t>{
+          "gqe_decimal_checked_sum",
+          key_argument + ", " + key_argument + ", " + literal(R"({"i64": "4611"})"),
+          kind::decimal_checked_sum, 4611}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries = parser.from_json(project_plan(function, call(arguments, nullable_i64)));
+    ASSERT_EQ(queries.size(), 1u);
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    auto const* lowered = dynamic_cast<gqe::decimal_function_expression const*>(
+      project->output_expressions_unsafe().front());
+    ASSERT_NE(lowered, nullptr) << function;
+    EXPECT_EQ(lowered->fn_kind(), expected_kind);
+    EXPECT_EQ(lowered->parameter(), parameter);
+    EXPECT_EQ(lowered->children().size(), function == "gqe_decimal_checked_sum" ? 2u : 1u);
+  }
+  for (auto const& [function, arguments] :
+       {std::pair<std::string, std::string>{"gqe_decimal_scale", key_argument},
+        std::pair<std::string, std::string>{"gqe_decimal_scale", key_argument + ", " + key_argument},
+        std::pair<std::string, std::string>{"gqe_decimal_checked_sum",
+                                            key_argument + ", " + literal(R"({"i64": "1"})")}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_ANY_THROW(
+      static_cast<void>(parser.from_json(project_plan(function, call(arguments, nullable_i64)))))
+      << function << "(" << arguments << ")";
+  }
 }
 
 TEST_F(SubstraitAggregateTest, NullScalarFunctionParametersAreRejected)

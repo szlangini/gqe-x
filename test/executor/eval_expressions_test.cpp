@@ -46,6 +46,7 @@
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -256,6 +257,124 @@ TEST_P(EvalExpressionsTest, RoundOfANonDoubleFailsLoudly)
   EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                  optimization_params, gqe::expression_input(table), expressions),
                std::logic_error);
+}
+
+// F16 (experiment/design/F16-DECIMAL-EXACT.md): `decimal_scale(x, s)` recovers the integer A of a
+// DECIMAL(p, s) value stored as the FLOAT64 x = RN(A / 10^s), p <= 15, as round half away from zero
+// of RN(x * 10^s). The inputs are the loader's doubles of the DECIMAL values: the extremes of
+// DECIMAL(15, s), values near halves, zero, NULL and a negative value of scale 3.
+TEST_P(EvalExpressionsTest, DecimalScaleRecoversTheScaledInteger)
+{
+  struct scale_case {
+    std::int64_t scale;
+    std::vector<std::int64_t> integers;
+  };
+  std::vector<scale_case> const cases{
+    {2, {30, -10, 0, 20, 999'999'999'999'999, -999'999'999'999'999, 1, -1, 9'999'999}},
+    {3, {-5, 5, 999'999'999'999'999, -500'000'000'000'001, 0}},
+    {0, {999'999'999'999'999, -999'999'999'999'999, 7}},
+    {15, {999'999'999'999'999, -999'999'999'999'999, 123'456'789'012'345, 1}}};
+  for (auto const& [scale, integers] : cases) {
+    std::vector<double> stored;
+    std::vector<bool> valid;
+    for (auto const integer : integers) {
+      stored.push_back(static_cast<double>(integer) / std::pow(10.0, static_cast<double>(scale)));
+      valid.push_back(true);
+    }
+    // A NULL row with a value whose product would not fit INT64.
+    stored.push_back(1e300);
+    valid.push_back(false);
+    auto input = column_wrapper<double>(stored.begin(), stored.end(), valid.begin());
+    std::vector<std::int64_t> expected_values(integers);
+    expected_values.push_back(0);
+    auto expected =
+      column_wrapper<std::int64_t>(expected_values.begin(), expected_values.end(), valid.begin());
+    auto table = cudf::table_view{{input}};
+    auto lowered =
+      gqe::decimal_function_expression(gqe::scalar_function_expression::function_kind::decimal_scale,
+                                       {std::make_shared<gqe::column_reference_expression>(0)},
+                                       scale);
+    std::vector<gqe::expression const*> const expressions{&lowered};
+    auto evaluated =
+      gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
+  }
+}
+
+// `decimal_scale` over another type than DOUBLE, or with a scale above 15, fails loudly.
+TEST_P(EvalExpressionsTest, DecimalScaleOfANonDoubleFailsLoudly)
+{
+  auto integers = column_wrapper<int32_t>{3};
+  auto doubles  = column_wrapper<double>{0.3};
+  for (auto const& [column, scale] : {std::pair<cudf::column_view, std::int64_t>{integers, 2},
+                                      std::pair<cudf::column_view, std::int64_t>{doubles, 16}}) {
+    auto table   = cudf::table_view{{column}};
+    auto lowered = gqe::decimal_function_expression(
+      gqe::scalar_function_expression::function_kind::decimal_scale,
+      {std::make_shared<gqe::column_reference_expression>(0)},
+      scale);
+    std::vector<gqe::expression const*> const expressions{&lowered};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(table), expressions),
+                 std::logic_error);
+  }
+}
+
+// `decimal_unscale(k, s)` is the DOUBLE RN(k / 10^s), exact up to |k| = 2^53 (NULL stays NULL,
+// even over a large placeholder value). Beyond 2^53 it throws instead of rounding.
+TEST_P(EvalExpressionsTest, DecimalUnscaleIsExactUpTo2To53)
+{
+  constexpr std::int64_t limit = std::int64_t{1} << 53;
+  auto values = column_wrapper<std::int64_t>({30, -10, 0, 20, limit, -limit, limit * 8},
+                                             {true, true, true, true, true, true, false});
+  auto table  = cudf::table_view{{values}};
+  auto unscaled = gqe::decimal_function_expression(
+    gqe::scalar_function_expression::function_kind::decimal_unscale,
+    {std::make_shared<gqe::column_reference_expression>(0)},
+    2);
+  std::vector<gqe::expression const*> const expressions{&unscaled};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<double>({0.3, -0.1, 0.0, 0.2, static_cast<double>(limit) / 100.0,
+                            -static_cast<double>(limit) / 100.0, 0.0},
+                           {true, true, true, true, true, true, false}),
+    evaluated.evaluated_result[0]);
+
+  for (auto const beyond : {limit + 1, -limit - 1, std::numeric_limits<std::int64_t>::min()}) {
+    auto large       = column_wrapper<std::int64_t>{0, beyond};
+    auto large_table = cudf::table_view{{large}};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(large_table), expressions),
+                 std::overflow_error)
+      << beyond;
+  }
+}
+
+// `decimal_checked_sum(sum, count, L)` returns the INT64 sum while every group has count <= L, and
+// throws for count = L + 1 (L = floor((2^62 - 1) / B); 4611 for DECIMAL(15, s)). NULL sums stay
+// NULL.
+TEST_P(EvalExpressionsTest, DecimalCheckedSumFailsAboveItsCount)
+{
+  constexpr std::int64_t limit = 4611;
+  auto sums       = column_wrapper<std::int64_t>({5, -7, 0}, {true, true, false});
+  auto counts     = column_wrapper<std::int64_t>{limit, 1, 0};
+  auto too_many   = column_wrapper<std::int64_t>{limit, limit + 1, 0};
+  auto checked    = gqe::decimal_function_expression(
+    gqe::scalar_function_expression::function_kind::decimal_checked_sum,
+    {std::make_shared<gqe::column_reference_expression>(0),
+     std::make_shared<gqe::column_reference_expression>(1)},
+    limit);
+  std::vector<gqe::expression const*> const expressions{&checked};
+  auto table     = cudf::table_view{{sums, counts}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<std::int64_t>({5, -7, 0}, {true, true, false}),
+                                 evaluated.evaluated_result[0]);
+  auto failing = cudf::table_view{{sums, too_many}};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 optimization_params, gqe::expression_input(failing), expressions),
+               std::overflow_error);
 }
 
 // `abs` takes its type from its input's context, not from the logical column index: with the
