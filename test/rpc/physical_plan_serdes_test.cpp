@@ -356,7 +356,7 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripRegexpReplace)
   auto const column = std::make_shared<column_reference_expression>(0);
   std::vector<std::unique_ptr<expression>> outputs;
   outputs.push_back(std::make_unique<regexp_replace_expression>(
-    column, R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1));
+    column, R"(^https?://([^/]+)/[a-z]*\Z)", R"(\1)", -1));
   outputs.push_back(std::make_unique<regexp_replace_expression>(column, "^[A-Z]", "_", 1));
   outputs.push_back(std::make_unique<cast_expression>(
     std::make_shared<regexp_replace_expression>(column, "[^0-9-]", "", -1),

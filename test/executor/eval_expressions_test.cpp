@@ -2175,9 +2175,9 @@ TEST_P(EvalExpressionsTest, ScalarFunctionStringLengths)
 
 /**
  * F21a: regexp_replace of the closed grammar on cuDF equals DuckDB 1.5.6 (the expected columns):
- * ClickBench q28's optional group and back-reference (`$` as `\Z`: no match before a final
- * newline; leftmost-first `www.www.c` gives `www.c`), Prod-DS's class with every match, a first
- * match with `^`, and a class with `+`; NULL stays NULL, and matching is on code points.
+ * a back-reference with `$` as `\Z` (no match before a final newline, none of `[a-z]*` over
+ * non-ASCII), Prod-DS's class with every match, a first match with `^`, and a class with `+`; NULL
+ * stays NULL, and matching is on code points.
  */
 TEST_P(EvalExpressionsTest, ScalarFunctionRegexpReplace)
 {
@@ -2200,8 +2200,16 @@ TEST_P(EvalExpressionsTest, ScalarFunctionRegexpReplace)
               "http://www.f/",
               "https://\xc3\xa9.fr/\xc3\xbc"},
              {1, 1, 1, 1, 1, 0, 1, 1, 1}),
-     gqe::regexp_replace_expression(column, R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1),
-     strings({"a.com", "b.org", "www.c", "http://d/p\n", "", "", "ftp://e/x", "f", "\xc3\xa9.fr"},
+     gqe::regexp_replace_expression(column, R"(^https?://([^/]+)/[a-z]*\Z)", R"(\1)", -1),
+     strings({"www.a.com",
+              "b.org",
+              "www.www.c",
+              "http://d/p\n",
+              "",
+              "",
+              "ftp://e/x",
+              "www.f",
+              "https://\xc3\xa9.fr/\xc3\xbc"},
              {1, 1, 1, 1, 1, 0, 1, 1, 1})});
   cases.push_back({strings({"a-1b2", "", "", "\xc3\xa4x9", "--", "a\nb-3"}, {1, 1, 0, 1, 1, 1}),
                    gqe::regexp_replace_expression(column, "[^0-9-]", "", -1),
@@ -2245,9 +2253,18 @@ TEST_P(EvalExpressionsTest, CastStringToBigint)
 {
   using strings     = cudf::test::strings_column_wrapper;
   auto const bigint = cudf::data_type(cudf::type_id::INT64);
-  strings const text(
-    {"0", "-12", "007", "+5", "-0", "-9223372036854775808", "9223372036854775807", "x"},
-    {1, 1, 1, 1, 1, 1, 1, 0});
+  strings const text({"0",
+                      "-12",
+                      "007",
+                      "+5",
+                      "-0",
+                      "-9223372036854775808",
+                      "9223372036854775807",
+                      "x",
+                      "-0009223372036854775808",
+                      "+0009223372036854775807",
+                      "00000000000000000000001"},
+                     {1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1});
   gqe::cast_expression const cast(std::make_shared<gqe::column_reference_expression>(0), bigint);
   // CAST(regexp_replace(s, '[^0-9-]', '', 'g') AS BIGINT): the Prod-DS shape.
   strings const dirty({"a-1b2", "x", "7 ", ""}, {1, 0, 1, 0});
@@ -2268,8 +2285,11 @@ TEST_P(EvalExpressionsTest, CastStringToBigint)
                                                           int64_t{0},
                                                           std::numeric_limits<int64_t>::min(),
                                                           std::numeric_limits<int64_t>::max(),
-                                                          int64_t{0}},
-                                                         {1, 1, 1, 1, 1, 1, 1, 0}),
+                                                          int64_t{0},
+                                                          std::numeric_limits<int64_t>::min(),
+                                                          std::numeric_limits<int64_t>::max(),
+                                                          int64_t{1}},
+                                                         {1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1}),
                                  evaluate(text, cast).evaluated_result[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({-12, 0, 7, 0}, {1, 0, 1, 0}),
                                  evaluate(dirty, nested).evaluated_result[0]);
@@ -2281,6 +2301,13 @@ TEST_P(EvalExpressionsTest, CastStringToBigint)
                                  evaluate(strings({"a", "b"}, {0, 0}), cast).evaluated_result[0]);
 
   for (std::string const value : {"",
+                                  // Codex F21a r1: beyond INT64_MIN by a digit and by one; beyond
+                                  // INT64_MAX by one, also after leading zeros.
+                                  "-92233720368547758080",
+                                  "-9223372036854775809",
+                                  "+9223372036854775808",
+                                  "-00009223372036854775809",
+                                  "99999999999999999999",
                                   "-",
                                   "+",
                                   "12a",
@@ -2300,6 +2327,17 @@ TEST_P(EvalExpressionsTest, CastStringToBigint)
     } catch (std::domain_error const& error) {
       EXPECT_TRUE(std::string_view(error.what()).starts_with("Conversion Error")) << error.what();
     }
+  }
+  // Codex F21a r1: INT64_MIN's text with its final 8 replaced by 80 is beyond the range.
+  gqe::cast_expression const widened(
+    std::make_shared<gqe::regexp_replace_expression>(
+      std::make_shared<gqe::column_reference_expression>(0), R"(8\Z)", "80", -1),
+    bigint);
+  try {
+    std::ignore = evaluate(strings({"-9223372036854775808"}), widened);
+    ADD_FAILURE() << "'-92233720368547758080' converted";
+  } catch (std::domain_error const& error) {
+    EXPECT_TRUE(std::string_view(error.what()).starts_with("Conversion Error")) << error.what();
   }
   // '7 ' after the regexp_replace of '[^0-9-]' keeps no space; '1 2' becomes '12'. A '--' fails.
   try {
@@ -2965,9 +3003,10 @@ TEST(EvalExpressionsEvidenceTest, StringLengthsDispatchCountAndCast)
 
 /**
  * F21a: regexp_replace dispatches `replace_re` or, for a back-reference, `replace_with_backrefs`;
- * CAST(VARCHAR AS BIGINT) dispatches `is_integer`, `reduce` and `to_integers`, of a column and of
- * an intermediate regexp_replace result. The plan declares them in that order. Run with
- * GQE_EVIDENCE unset (no events) and set (ctest eval_expressions_evidence).
+ * CAST(VARCHAR AS BIGINT) dispatches its range check (`is_integer`, two `strip`, `count_bytes`,
+ * `starts_with`, two `binary_operation`, `compute_column`, `reduce`) and `to_integers`, of a
+ * column and of an intermediate regexp_replace result. The plan declares them in that order. Run
+ * with GQE_EVIDENCE unset (no events) and set (ctest eval_expressions_evidence).
  */
 TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernels)
 {
@@ -2979,7 +3018,7 @@ TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernel
   auto const bigint = cudf::data_type(cudf::type_id::INT64);
   auto const column = std::make_shared<gqe::column_reference_expression>(0);
   gqe::regexp_replace_expression const backrefs(
-    column, R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1);
+    column, R"(^https?://([^/]+)/[a-z]*\Z)", R"(\1)", -1);
   gqe::regexp_replace_expression const literal(column, "[^0-9-]", "", -1);
   gqe::cast_expression const cast(std::make_shared<gqe::column_reference_expression>(1), bigint);
   // A different column than `literal`, so that the evaluation does not share the subexpression.
@@ -2997,7 +3036,8 @@ TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernel
   }
   ASSERT_EQ(evaluated.evaluated_result.size(), 4u);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
-    cudf::test::strings_column_wrapper({"a", "12", ""}, {1, 1, 0}), evaluated.evaluated_result[0]);
+    cudf::test::strings_column_wrapper({"www.a", "12", ""}, {1, 1, 0}),
+    evaluated.evaluated_result[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({12, -3, 0}, {1, 1, 0}),
                                  evaluated.evaluated_result[2]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({12, -3, 0}, {1, 1, 0}),
@@ -3012,8 +3052,12 @@ TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernel
   for (auto const& [ordinal, planned] : std::vector<std::pair<std::string, std::string>>{
          {"0", "1:replace_with_backrefs:cast?"},
          {"1", "1:replace_re:cast?"},
-         {"2", "3:is_integer:reduce:to_integers:cast?"},
-         {"3", "4:replace_re:is_integer:reduce:to_integers:cast?"}}) {
+         {"2",
+          "10:is_integer:strip:strip:count_bytes:starts_with:binary_operation:binary_operation:"
+          "compute_column:reduce:to_integers:cast?"},
+         {"3",
+          "11:replace_re:is_integer:strip:strip:count_bytes:starts_with:binary_operation:binary_"
+          "operation:compute_column:reduce:to_integers:cast?"}}) {
     std::string const site        = "r9.project#0:" + ordinal;
     std::string const plan_prefix = "gqe_evidence:expr_plan:" + site + ":";
     auto const plan = std::find_if(events.begin(), events.end(), [&](auto const& event) {

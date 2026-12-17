@@ -31,7 +31,7 @@ use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
 /// `t(k, n, u)`: integers with a negative and a zero, and URLs (with and without `www.`, twice
-/// `www.`, a trailing newline, no match, NULL).
+/// `www.`, a trailing newline, no match, NULL); row 7 is `C:\Zbin`.
 fn context() -> SessionContext {
     let ctx = SessionContext::new();
     gqe_cli::functions::register_gqe_functions(&ctx);
@@ -43,7 +43,7 @@ fn context() -> SessionContext {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7])),
             Arc::new(Int64Array::from(vec![
                 Some(2451000),
                 Some(-12),
@@ -51,6 +51,7 @@ fn context() -> SessionContext {
                 Some(7),
                 None,
                 Some(9_223_372_036_854_775_807),
+                Some(1),
             ])),
             Arc::new(StringArray::from(vec![
                 Some("http://www.example.com/a/b"),
@@ -59,6 +60,7 @@ fn context() -> SessionContext {
                 Some("http://x.com/p\n"),
                 Some("ftp://x.com/p"),
                 None,
+                Some(r"C:\Zbin"),
             ])),
         ],
     )
@@ -129,33 +131,89 @@ async fn prodds_digit_class_with_g_goes_to_gqe() {
             &["4", "7"],
             &["5", "NULL"],
             &["6", "9223372036854775807"],
+            &["7", "1"],
         ])
     );
 }
 
 #[tokio::test]
-async fn clickbench_backreference_goes_to_gqe_with_end_of_text() {
+async fn backreference_and_end_of_text_go_to_gqe() {
     let ctx = context();
     let (substrait, got) = plan_and_rows(
         &ctx,
-        r"SELECT k, REGEXP_REPLACE(u, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS h FROM t ORDER BY k",
+        r"SELECT k, REGEXP_REPLACE(u, '^https?://([^/]+)/[a-z]*$', '\1') AS h FROM t ORDER BY k",
     )
     .await;
     assert!(substrait.contains("gqe_regexp_replace"), "{substrait}");
     // RE2's `$` is cuDF's `\Z` (cuDF's `$` also matches before a final newline).
-    assert!(substrait.contains(r#"/.*\\Z""#), "{substrait}");
-    // DuckDB 1.5.6: the newline row does not match (`.` stops at it, `$` is the end of the text).
+    assert!(substrait.contains(r#"/[a-z]*\\Z""#), "{substrait}");
+    // DuckDB 1.5.6: the newline row does not match (`$` is the end of the text).
     assert_eq!(
         got,
         rows(&[
-            &["1", "example.com"],
+            &["1", "http://www.example.com/a/b"],
             &["2", "example.org"],
-            &["3", "www.x.net"],
+            &["3", "www.www.x.net"],
             &["4", "http://x.com/p\n"],
             &["5", "ftp://x.com/p"],
             &["6", "NULL"],
+            &["7", r"C:\Zbin"],
         ])
     );
+}
+
+/// Codex F21a r1 minor: an escaped backslash before a final `Z` is a literal, not the end anchor
+/// (DuckDB 1.5.6: `regexp_replace('C:\Zbin', '^C:\\Z', '_')` is `_bin`).
+#[tokio::test]
+async fn an_escaped_backslash_before_z_is_a_literal() {
+    let ctx = context();
+    let (substrait, got) = plan_and_rows(
+        &ctx,
+        r"SELECT k, regexp_replace(u, '^C:\\Z', '_') AS r FROM t WHERE k = 7",
+    )
+    .await;
+    assert!(substrait.contains("gqe_regexp_replace"), "{substrait}");
+    assert_eq!(got, rows(&[&["7", "_bin"]]));
+}
+
+/// Codex F21a r1 majors 1 and 3: ClickBench q28's optional group before an overlapping class, a
+/// quantified group whose repetitions are ambiguous (cuDF's matcher can extend the match beyond
+/// RE2's), a repeated nullable group (cuDF's regcomp can recurse without end), a quantified atom
+/// that overlaps what follows it, a nullable referenced group and an overlong pattern stay
+/// `regexp_replace`.
+#[tokio::test]
+async fn ambiguous_patterns_are_sent_as_written() {
+    let ctx = context();
+    let long = format!(
+        "SELECT regexp_replace(u, '{}', '', 'g') AS r FROM t",
+        "a".repeat(129)
+    );
+    let sqls = [
+        r"SELECT REGEXP_REPLACE(u, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS h FROM t",
+        "SELECT CAST(regexp_replace(CAST(n AS TEXT), '24?(?:[0-9][0-9])+', '0', 'g') AS BIGINT) \
+         AS v FROM t",
+        "SELECT regexp_replace(CAST(n AS TEXT), '-?(?:[0-9]*,?)+[0-9]', '9', 'g') AS v FROM t",
+        "SELECT regexp_replace(u, '[0-9]*[0-9]', '', 'g') AS r FROM t",
+        "SELECT regexp_replace(u, 'a?a', '', 'g') AS r FROM t",
+        "SELECT regexp_replace(u, 'x+.', '', 'g') AS r FROM t",
+        "SELECT regexp_replace(u, '(?:ab)+', '', 'g') AS r FROM t",
+        "SELECT regexp_replace(u, '(?:ab)?c', '', 'g') AS r FROM t",
+        "SELECT regexp_replace(u, '(ab)?c', '', 'g') AS r FROM t",
+        r"SELECT regexp_replace(u, '^(x?)y', '\1') AS r FROM t",
+        long.as_str(),
+    ];
+    for sql in sqls {
+        let plan = gqe_plan(plan_sql(&ctx, sql).await.unwrap()).unwrap();
+        let substrait = format!("{:?}", to_substrait_plan(&plan, &ctx.state()).unwrap());
+        assert!(
+            !substrait.contains("gqe_regexp_replace"),
+            "{sql}\n{substrait}"
+        );
+        assert!(
+            substrait.contains("\"regexp_replace\""),
+            "{sql}\n{substrait}"
+        );
+    }
 }
 
 #[tokio::test]

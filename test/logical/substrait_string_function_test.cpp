@@ -21,6 +21,7 @@
 #include <gqe/catalog.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/json_formatter.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/logical/from_substrait.hpp>
@@ -33,6 +34,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -259,15 +261,14 @@ std::string regexp_arguments(std::string const& pattern,
 TEST_F(SubstraitStringFunctionTest, RegexpReplaceOfTheGrammar)
 {
   // JSON escapes: "\\1" is \1 and "\\Z" is \Z.
-  EXPECT_EQ(
-    parse(plan_json("gqe_regexp_replace",
-                    regexp_arguments(R"(^https?://(?:www\\.)?([^/]+)/.*\\Z)", R"(\\1)", "-1"),
-                    "")),
-    gqe::regexp_replace_expression(std::make_shared<gqe::column_reference_expression>(0),
-                                   R"(^https?://(?:www\.)?([^/]+)/.*\Z)",
-                                   R"(\1)",
-                                   -1)
-      .to_string());
+  EXPECT_EQ(parse(plan_json("gqe_regexp_replace",
+                            regexp_arguments(R"(^https?://([^/]+)/[a-z]*\\Z)", R"(\\1)", "-1"),
+                            "")),
+            gqe::regexp_replace_expression(std::make_shared<gqe::column_reference_expression>(0),
+                                           R"(^https?://([^/]+)/[a-z]*\Z)",
+                                           R"(\1)",
+                                           -1)
+              .to_string());
   ASSERT_EQ(types.size(), 1u);
   EXPECT_EQ(types[0].id(), cudf::type_id::STRING);
   EXPECT_EQ(parse(plan_json(
@@ -316,7 +317,7 @@ TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
          {"[^0-9]", "", -1},
          {"^[A-Z]", "_", 1},
          {"[^A-Z0-9_]+", "_", -1},
-         {R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1},
+         {R"(^https?://([^/]+)/[a-z]*\Z)", R"(\1)", -1},
          {R"(\.com)", "", -1},
          {"a-b", "x", -1},
          {"[-a]", "", -1},
@@ -328,21 +329,124 @@ TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
   }
   for (auto const& [pattern, replacement, max_count] :
        std::vector<std::tuple<std::string, std::string, std::int64_t>>{
-         {"", "", -1},         {"x*", "", -1},        {"(x?)", "", -1},
-         {"^", "", -1},        {R"(\Z)", "", -1},     {"a|b", "", -1},
-         {"x{2}", "", -1},     {"x**", "", -1},       {"x+?", "", -1},
-         {"((x))", "", -1},    {"()", "", -1},        {"[]", "", -1},
-         {"[a-]x]", "", -1},   {"[a-b-c]", "", -1},   {"[z-a]", "", -1},
-         {R"([\d])", "", -1},  {R"(\d)", "", -1},     {R"(\w)", "", -1},
-         {R"(\Zx)", "", -1},   {R"((x\Z))", "", -1},  {"x$", "", -1},
-         {"$", "", -1},        {"a^b", "", -1},       {"x<y", "", -1},
-         {"x\n", "", -1},      {"\xc3\xa4", "", -1},  {"x", "", 1},
-         {"^x", "", 2},        {"^x", "", 0},         {"x", "$1", -1},
-         {"x", R"(\1)", -1},   {"(x)", R"(\2)", -1},  {"(x)?y", R"(\1)", -1},
-         {"(x)", R"(\0)", -1}, {"(x)", R"(a\1)", -1}, {"(x)", R"(\\)", -1}}) {
+         {"", "", -1},
+         {"x*", "", -1},
+         {"(x?)", "", -1},
+         {"^", "", -1},
+         {R"(\Z)", "", -1},
+         {"a|b", "", -1},
+         {"x{2}", "", -1},
+         {"x**", "", -1},
+         {"x+?", "", -1},
+         {"((x))", "", -1},
+         {"()", "", -1},
+         {"[]", "", -1},
+         {"[a-]x]", "", -1},
+         {"[a-b-c]", "", -1},
+         {"[z-a]", "", -1},
+         {R"([\d])", "", -1},
+         {R"(\d)", "", -1},
+         {R"(\w)", "", -1},
+         {R"(\Zx)", "", -1},
+         {R"((x\Z))", "", -1},
+         {"x$", "", -1},
+         {"$", "", -1},
+         {"a^b", "", -1},
+         {"x<y", "", -1},
+         {"x\n", "", -1},
+         {"\xc3\xa4", "", -1},
+         {"x", "", 1},
+         {"^x", "", 2},
+         {"^x", "", 0},
+         {"x", "$1", -1},
+         {"x", R"(\1)", -1},
+         {"(x)", R"(\2)", -1},
+         {"(x)?y", R"(\1)", -1},
+         {"(x)", R"(\0)", -1},
+         {"(x)", R"(a\1)", -1},
+         {"(x)", R"(\\)", -1},
+         // Codex F21a r1: quantified groups (ambiguous repetitions, repeated nullable groups),
+         // quantified atoms that overlap what follows them, nullable referenced groups, and
+         // patterns longer than 128 bytes.
+         {R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1},
+         {"24?(?:[0-9][0-9])+", "0", -1},
+         {"-?(?:[0-9]*,?)+[0-9]", "9", -1},
+         {"(?:ab)+", "", -1},
+         {"(?:ab)?c", "", -1},
+         {"(ab)?c", "", -1},
+         {"[0-9]*[0-9]", "", -1},
+         {"a?a", "", -1},
+         {"x+.", "", -1},
+         {"[^/]+w", "", -1},
+         {"a*[a-c]", "", -1},
+         {"a*(a)", "", -1},
+         {"^(x?)y", R"(\1)", 1},
+         {std::string(129, 'a'), "", -1}}) {
     EXPECT_THROW(gqe::regexp_replace_expression(column, pattern, replacement, max_count),
                  std::invalid_argument)
       << pattern << " " << replacement << " " << max_count;
   }
   EXPECT_THROW(gqe::regexp_replace_expression(nullptr, "x", "", -1), std::invalid_argument);
+}
+
+namespace {
+
+/**
+ * @brief The JSON string value of `key` in the JSON text `json`, unescaped; nullopt if the key is
+ * missing or the value is not a valid JSON string (RFC 8259: an unescaped quote or backslash, a
+ * control character, or an escape other than \" \\ \/ \b \f \n \r \t \uXXXX).
+ */
+std::optional<std::string> json_string_value(std::string const& json, std::string const& key)
+{
+  auto const prefix = "\"" + key + "\":\"";
+  auto position     = json.find(prefix);
+  if (position == std::string::npos) { return std::nullopt; }
+  position += prefix.size();
+  std::string value;
+  while (position < json.size()) {
+    auto const c = static_cast<unsigned char>(json[position++]);
+    if (c == '"') { return value; }
+    if (c < 0x20) { return std::nullopt; }
+    if (c != '\\') {
+      value.push_back(static_cast<char>(c));
+      continue;
+    }
+    if (position >= json.size()) { return std::nullopt; }
+    switch (json[position++]) {
+      case '"': value.push_back('"'); break;
+      case '\\': value.push_back('\\'); break;
+      case '/': value.push_back('/'); break;
+      case 'b': value.push_back('\b'); break;
+      case 'f': value.push_back('\f'); break;
+      case 'n': value.push_back('\n'); break;
+      case 'r': value.push_back('\r'); break;
+      case 't': value.push_back('\t'); break;
+      case 'u': {
+        if (position + 4 > json.size()) { return std::nullopt; }
+        auto const code = std::stoi(json.substr(position, 4), nullptr, 16);
+        if (code > 0x7f) { return std::nullopt; }
+        value.push_back(static_cast<char>(code));
+        position += 4;
+      } break;
+      default: return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+/**
+ * Codex F21a r1 minor: the JSON form of a regexp_replace escapes its pattern and replacement, so
+ * that the text is valid JSON and the values come back unchanged.
+ */
+TEST(RegexpReplaceExpressionTest, JsonEscapesPatternAndReplacement)
+{
+  std::string const pattern = R"re(^"(a\.b)"[a-z]*\Z)re";
+  gqe::regexp_replace_expression const expression(
+    std::make_shared<gqe::column_reference_expression>(0), pattern, R"(\1)", -1);
+  auto const json = gqe::expression_json_formatter::to_json(expression);
+  EXPECT_EQ(json_string_value(json, "pattern"), pattern) << json;
+  EXPECT_EQ(json_string_value(json, "replacement"), R"(\1)") << json;
+  EXPECT_EQ(json_string_value(json, "max_count"), "-1") << json;
 }

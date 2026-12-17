@@ -975,9 +975,8 @@ TEST_F(QepFlightSqlTpchTest, RejectsOrderedWindowsOutsideTheScope)
 /**
  * F21a: regexp_replace of the closed grammar (gqe-cli `regexp.rs`) on cuDF's replace_re and
  * replace_with_backrefs, and CAST(VARCHAR AS BIGINT) of [+-]digits within range. The expected
- * tables are DuckDB 1.5.6's on the fixture. re_url is the GPU check of ClickBench q28's optional
- * group `(?:www\.)?` before `([^/]+)` (leftmost-first: `www.www.INDIA` gives `www.INDIA`);
- * re_url_newline checks that `$` (cuDF `\Z`) does not match before a final newline.
+ * tables are DuckDB 1.5.6's on the fixture. re_url is a back-reference with `$` (cuDF `\Z`) over
+ * a deterministic pattern; re_url_newline checks that `$` does not match before a final newline.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
 {
@@ -1043,29 +1042,28 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
     {"SELECT n_nationkey AS k, regexp_replace(CASE WHEN n_regionkey = 0 THEN "
      "'http://www.' || n_name || '/p/q' WHEN n_regionkey = 1 THEN 'https://' || n_name "
      "|| '/' WHEN n_regionkey = 2 THEN 'https://www.www.' || n_name || '/x' ELSE "
-     "'ftp://' || n_name || '/x' END, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h "
-     "FROM nation WHERE n_nationkey < 10 ORDER BY k",
+     "'ftp://' || n_name || '/x' END, '^https?://([^/]+)/[a-z]*$', '\\1') AS h FROM "
+     "nation WHERE n_nationkey < 10 ORDER BY k",
      "Results (10 rows):\n"
-     "+---+-----------------+\n"
-     "| k | h               |\n"
-     "+---+-----------------+\n"
-     "| 0 | ALGERIA         |\n"
-     "| 1 | ARGENTINA       |\n"
-     "| 2 | BRAZIL          |\n"
-     "| 3 | CANADA          |\n"
-     "| 4 | ftp://EGYPT/x   |\n"
-     "| 5 | ETHIOPIA        |\n"
-     "| 6 | ftp://FRANCE/x  |\n"
-     "| 7 | ftp://GERMANY/x |\n"
-     "| 8 | www.INDIA       |\n"
-     "| 9 | www.INDONESIA   |\n"
-     "+---+-----------------+\n"},
+     "+---+-------------------------+\n"
+     "| k | h                       |\n"
+     "+---+-------------------------+\n"
+     "| 0 | http://www.ALGERIA/p/q  |\n"
+     "| 1 | ARGENTINA               |\n"
+     "| 2 | BRAZIL                  |\n"
+     "| 3 | CANADA                  |\n"
+     "| 4 | ftp://EGYPT/x           |\n"
+     "| 5 | http://www.ETHIOPIA/p/q |\n"
+     "| 6 | ftp://FRANCE/x          |\n"
+     "| 7 | ftp://GERMANY/x         |\n"
+     "| 8 | www.www.INDIA           |\n"
+     "| 9 | www.www.INDONESIA       |\n"
+     "+---+-------------------------+\n"},
     // re_url_newline
     {"SELECT n_nationkey AS k, strlen(regexp_replace('http://' || n_name || '/p' || "
-     "'\n', '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')) AS l, "
-     "strlen(regexp_replace('http://' || n_name || '/p', "
-     "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1')) AS m FROM nation WHERE n_nationkey < 3 "
-     "ORDER BY k",
+     "'\n', '^https?://([^/]+)/[a-z]*$', '\\1')) AS l, strlen(regexp_replace('http://' "
+     "|| n_name || '/p', '^https?://([^/]+)/[a-z]*$', '\\1')) AS m FROM nation WHERE "
+     "n_nationkey < 3 ORDER BY k",
      "Results (3 rows):\n"
      "+---+----+---+\n"
      "| k | l  | m |\n"
@@ -1082,7 +1080,8 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
 /**
  * F21a: a regexp_replace outside the grammar keeps the base error (gqe-cli sends it as written);
  * CAST(VARCHAR AS BIGINT) fails loudly on any string other than [+-]digits within the BIGINT
- * range. DuckDB 1.5.6 fails on the first two casts too; it accepts ' 0' (KNOWN-GQE-LIMITS, F21a).
+ * range (GQE's own range check, also one digit beyond INT64_MIN). DuckDB 1.5.6 fails on every
+ * cast here except ' 0', which it accepts (KNOWN-GQE-LIMITS B-42).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
 {
@@ -1091,7 +1090,22 @@ TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
     std::string_view sql;
     std::string_view error;
   };
-  constexpr std::array<rejected_case, 5> cases{{
+  constexpr std::array<rejected_case, 9> cases{{
+    // Codex F21a r1: ClickBench q28's optional group before an overlapping class, and an ambiguous
+    // quantified group, stay outside the grammar.
+    {"SELECT regexp_replace('http://www.' || n_name || '/', '^https?://(?:www\\.)?([^/]+)/.*$', "
+     "'\\1') AS h FROM nation",
+     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 3 arguments"},
+    {"SELECT regexp_replace(CAST(n_nationkey + 2451000 AS TEXT), '24?(?:[0-9][0-9])+', '0', 'g') "
+     "AS r FROM nation",
+     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
+    // Codex F21a r1: beyond INT64_MIN by one digit and by one.
+    {"SELECT CAST('-9223372036854775808' || CAST(n_nationkey - n_nationkey AS TEXT) AS BIGINT) AS "
+     "v FROM nation",
+     "Conversion Error"},
+    {"SELECT CAST('-922337203685477580' || CAST(n_nationkey - n_nationkey + 9 AS TEXT) AS BIGINT) "
+     "AS v FROM nation",
+     "Conversion Error"},
     {"SELECT regexp_replace(n_name, 'A|B', '_', 'g') AS r FROM nation",
      "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
     {"SELECT regexp_replace(n_name, 'A*', '_', 'g') AS r FROM nation",
