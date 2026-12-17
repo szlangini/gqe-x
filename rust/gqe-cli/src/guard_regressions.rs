@@ -250,7 +250,28 @@ fn context_with(types: Types, manifest: bool) -> SessionContext {
         "hits",
         vec![
             field("userid", "BIGINT", DataType::Int64, types, manifest),
-            field("eventtime", "TIMESTAMP", micros, types, manifest),
+            field("eventtime", "TIMESTAMP", micros.clone(), types, manifest),
+        ],
+    );
+    // F19a: the trading tables (DOUBLE prices, rule-L2 TIMESTAMP stamps), the columns used.
+    register(
+        &ctx,
+        "books",
+        vec![
+            field("timestamp", "TIMESTAMP", micros.clone(), types, manifest),
+            field("symbol", "VARCHAR", DataType::Utf8, types, manifest),
+            field("a1price", "DOUBLE", DataType::Float64, types, manifest),
+            field("b1price", "DOUBLE", DataType::Float64, types, manifest),
+        ],
+    );
+    register(
+        &ctx,
+        "trades",
+        vec![
+            field("timestamp", "TIMESTAMP", micros, types, manifest),
+            field("symbol", "VARCHAR", DataType::Utf8, types, manifest),
+            field("price", "DOUBLE", DataType::Float64, types, manifest),
+            field("side", "VARCHAR", DataType::Utf8, types, manifest),
         ],
     );
     ctx
@@ -323,11 +344,63 @@ const WINDOW_ARG: &str = "as a window function over a value outside the verified
 const TOO_LARGE: &str = "too large to verify";
 const MANIFEST: &str = "GQE verifies new shapes only over load-manifest tables";
 const NULLIF: &str = "GQE supports nullif only";
+const ORDERED: &str = "GQE supports ordered windows only";
+const LN: &str = "GQE supports ln only";
+const STDDEV: &str = "GQE supports STDDEV only";
 
 /// The reasons of the policies.
-const REASONS: [&str; 8] = [
-    SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG, MANIFEST, NULLIF,
+const REASONS: [&str; 11] = [
+    SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG, MANIFEST, NULLIF, ORDERED, LN, STDDEV,
 ];
+
+/// The closing records of the trading queries: the last books row of each 5-minute interval.
+macro_rules! closing_books {
+    () => {
+        "(SELECT time_bucket(INTERVAL '5 minutes', timestamp) AS five_min, MAX(timestamp) AS \
+         max_ts FROM books WHERE timestamp >= TIMESTAMP '2022-06-18 00:00:00' AND timestamp < \
+         TIMESTAMP '2022-06-19 00:00:00' AND symbol = 'BTC-USD' GROUP BY five_min) AS last_books \
+         INNER JOIN books ON books.timestamp = last_books.max_ts AND books.symbol = 'BTC-USD'"
+    };
+}
+
+/// The closing trades of the trading queries.
+macro_rules! closing_trades {
+    () => {
+        "(SELECT time_bucket(INTERVAL '5 minutes', timestamp) AS five_min, MAX(timestamp) AS \
+         max_ts FROM trades WHERE timestamp >= TIMESTAMP '2022-06-18 00:00:00' AND timestamp < \
+         TIMESTAMP '2022-06-19 00:00:00' AND symbol = 'BTC-USD' GROUP BY five_min) AS last_trades \
+         INNER JOIN trades ON trades.timestamp = last_trades.max_ts AND trades.symbol = 'BTC-USD'"
+    };
+}
+
+/// Trading C-R: log returns of the closing mid-quotes (LAG of the midpoint, ln).
+const C_R: &str = concat!(
+    "SELECT last_books.five_min AS interval, books.symbol, LN(books.a1price / 2 + books.b1price / \
+     2) - LN(LAG(books.a1price / 2 + books.b1price / 2) OVER (ORDER BY books.timestamp, \
+     books.a1price, books.b1price)) AS mid_return FROM ",
+    closing_books!(),
+    " ORDER BY books.timestamp, books.a1price, books.b1price"
+);
+
+/// Trading C-VO1: the hourly STDDEV of C-R's returns.
+const C_VO1: &str = concat!(
+    "SELECT time_bucket(INTERVAL '1 hour', log_diffs.timestamp) AS one_hour, \
+     STDDEV(log_diffs.log_return) AS volatility FROM (SELECT books.timestamp, LN(books.a1price / 2 \
+     + books.b1price / 2) - LN(LAG(books.a1price / 2 + books.b1price / 2) OVER (ORDER BY \
+     books.timestamp, books.a1price, books.b1price)) AS log_return FROM ",
+    closing_books!(),
+    ") AS log_diffs GROUP BY one_hour ORDER BY one_hour"
+);
+
+/// Trading C-VT: the hourly STDDEV of the closing trade prices' log returns.
+const C_VT: &str = concat!(
+    "SELECT time_bucket(INTERVAL '1 hour', log_diffs.timestamp) AS one_hour, \
+     STDDEV(log_diffs.log_return) AS volatility FROM (SELECT trades.timestamp, LN(trades.price) - \
+     LN(LAG(trades.price) OVER (ORDER BY trades.timestamp, trades.price, trades.side)) AS \
+     log_return FROM ",
+    closing_trades!(),
+    ") AS log_diffs GROUP BY one_hour ORDER BY one_hour"
+);
 
 /// Prod-DS query_40's NULLIF: a ratio of two keyless COUNTs, the divisor's zero made NULL.
 const Q40: &str = "SELECT CAST(CAST(amc AS DECIMAL(15, 4)) AS DOUBLE) / CAST(NULLIF(CAST(pmc AS \
@@ -1224,6 +1297,120 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F17 design review #9",
         "SELECT CAST(NULLIF(CAST(c_acctbal AS DOUBLE), 0) AS DOUBLE) AS b FROM customer",
         Fails(NULLIF),
+    ),
+    // ---------------------------------------------------------------- F19a: ordered windows
+    // The trading targets (Codex F19 design review: LAG offset 1 of the two manifest DOUBLE forms,
+    // ln, STDDEV_SAMP of the log returns grouped by a TIMESTAMP bucket).
+    ("trading C-R", C_R, Plans),
+    ("trading C-VO1", C_VO1, Plans),
+    ("trading C-VT", C_VT, Plans),
+    // RANK and ROW_NUMBER over integer and string keys (#1, #3), also DESC and a repeated key.
+    (
+        "F19 design review #3",
+        "SELECT n_nationkey, rank() OVER (PARTITION BY n_regionkey ORDER BY n_name DESC) AS r \
+         FROM nation",
+        Plans,
+    ),
+    (
+        "F19 design review #12",
+        "SELECT n_nationkey, rank() OVER (PARTITION BY n_regionkey ORDER BY n_regionkey, \
+         n_nationkey) AS r FROM nation",
+        Plans,
+    ),
+    (
+        "F19 design review #1",
+        "SELECT n_name, row_number() OVER (ORDER BY n_nationkey) AS rn FROM nation",
+        Plans,
+    ),
+    // LAG with the written offset 1.
+    (
+        "F19 design review #10",
+        "SELECT LAG(price, 1) OVER (ORDER BY timestamp, price, side) AS p FROM trades",
+        Plans,
+    ),
+    // RANK over DOUBLE or stored DECIMAL keys (Prod-DS q4, q35 shapes): refused until exact
+    // numeric ranking (#4).
+    (
+        "F19 design review #4",
+        "SELECT rank() OVER (ORDER BY price) AS r FROM trades",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #4",
+        "SELECT c_custkey, rank() OVER (PARTITION BY c_nationkey ORDER BY c_acctbal DESC) AS r \
+         FROM customer",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #4",
+        "SELECT c_custkey, row_number() OVER (PARTITION BY c_acctbal ORDER BY c_custkey) AS r \
+         FROM customer",
+        Fails(ORDERED),
+    ),
+    // LAG: only offset 1, no default, no PARTITION BY, only the two trading forms (#10, #11).
+    (
+        "F19 design review #10",
+        "SELECT LAG(price, 2) OVER (ORDER BY timestamp, price, side) AS p FROM trades",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #10",
+        "SELECT LAG(price, 1, 0.0) OVER (ORDER BY timestamp, price, side) AS p FROM trades",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #11",
+        "SELECT LAG(price) OVER (PARTITION BY side ORDER BY timestamp, price) AS p FROM trades",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #11",
+        "SELECT LAG(c_acctbal) OVER (ORDER BY c_custkey) AS p FROM customer",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #11",
+        "SELECT LAG(a1price + b1price) OVER (ORDER BY timestamp) AS p FROM books",
+        Fails(ORDERED),
+    ),
+    (
+        "F19 design review #11",
+        "SELECT LAG(n_nationkey) OVER (ORDER BY n_name) AS p FROM nation",
+        Fails(ORDERED),
+    ),
+    // ln: only of the trading forms (DuckDB raises on zero and negatives, the engine checks).
+    ("F19 ln", "SELECT ln(p_size) AS l FROM part", Fails(LN)),
+    (
+        "F19 ln",
+        "SELECT ln(c_acctbal) AS l FROM customer",
+        Fails(LN),
+    ),
+    (
+        "F19 ln",
+        "SELECT ln(a1price + b1price) AS l FROM books",
+        Fails(LN),
+    ),
+    ("F19 ln", "SELECT ln(price) AS l FROM trades", Plans),
+    // STDDEV: only STDDEV_SAMP of the log returns, grouped by keys.
+    (
+        "F19 stddev",
+        "SELECT side, stddev_pop(ln(price)) AS s FROM trades GROUP BY side",
+        Fails(STDDEV),
+    ),
+    (
+        "F19 stddev",
+        "SELECT stddev(p_size) AS s FROM part",
+        Fails(STDDEV),
+    ),
+    (
+        "F19 stddev",
+        "SELECT price, stddev(ln(price)) AS s FROM trades GROUP BY price",
+        Fails(STDDEV),
+    ),
+    (
+        "F19 stddev",
+        "SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side",
+        Plans,
     ),
 ];
 

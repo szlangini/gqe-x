@@ -23,6 +23,7 @@
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
+#include <gqe/expression/unary_op.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
@@ -458,6 +459,62 @@ TEST_P(EvalExpressionsTest, AbsOfTheSmallestIntegerOverflows)
                    std::overflow_error)
         << expression->to_string();
     }
+  }
+}
+
+// F19a: `ln` of DOUBLE values as DuckDB 1.5.6: NULL stays NULL, NaN gives NaN, +inf gives +inf;
+// zero (also -0.0), negative values and -inf raise "cannot take logarithm of ...".
+TEST_P(EvalExpressionsTest, LnFollowsDuckDbOnItsDomain)
+{
+  auto const inf = std::numeric_limits<double>::infinity();
+  auto values = column_wrapper<double>({1.0, std::exp(2.0), 0.0, inf}, {true, true, false, true});
+  auto table  = cudf::table_view{{values}};
+  auto ln     = gqe::ln_expression(std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> const expressions{&ln};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    column_wrapper<double>({0.0, 2.0, 0.0, inf}, {true, true, false, true}),
+    evaluated.evaluated_result[0]);
+
+  auto nan_values = column_wrapper<double>{std::numeric_limits<double>::quiet_NaN()};
+  auto nan_table  = cudf::table_view{{nan_values}};
+  auto nan_result =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(nan_table), expressions);
+  auto host = cudf::test::to_host<double>(nan_result.evaluated_result[0]);
+  ASSERT_EQ(host.first.size(), 1u);
+  EXPECT_TRUE(std::isnan(host.first[0]));
+
+  for (double const bad : {0.0, -0.0, -1.0, -inf}) {
+    auto bad_values = column_wrapper<double>{2.0, bad};
+    auto bad_table  = cudf::table_view{{bad_values}};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(bad_table), expressions),
+                 std::domain_error)
+      << bad;
+  }
+}
+
+// F19a: `stddev_sqrt` (the root of the decomposed STDDEV_SAMP) of a NULL stays NULL; a negative,
+// NaN or infinite variance raises DuckDB's "STDDEV_SAMP is out of range!".
+TEST_P(EvalExpressionsTest, StddevSqrtRefusesNonFiniteVariances)
+{
+  auto values = column_wrapper<double>({2.25, 0.0, 9.0}, {true, true, false});
+  auto table  = cudf::table_view{{values}};
+  auto root   = gqe::stddev_sqrt_expression(std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> const expressions{&root};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(column_wrapper<double>({1.5, 0.0, 0.0}, {true, true, false}),
+                                      evaluated.evaluated_result[0]);
+  for (double const bad :
+       {-1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    auto bad_values = column_wrapper<double>{bad};
+    auto bad_table  = cudf::table_view{{bad_values}};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(bad_table), expressions),
+                 std::domain_error)
+      << bad;
   }
 }
 

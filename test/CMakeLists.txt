@@ -428,6 +428,16 @@ add_test(NAME qep_merge_sort_evidence COMMAND qep_merge_sort_task_test
 set_tests_properties(qep_merge_sort_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                       GQE_EVIDENCE=set:1)
 
+add_executable(qep_ordered_window_task_test qep/operator/ordered_window_task_test.cpp)
+target_include_directories(qep_ordered_window_task_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_ordered_window_task_test PUBLIC gqe)
+target_link_libraries(qep_ordered_window_task_test PUBLIC GTest::gtest_main
+                                                          GTest::gmock)
+target_link_libraries(qep_ordered_window_task_test PUBLIC cudf::cudftestutil
+                                                          cudf::cudftestutil_impl)
+add_test(NAME qep_ordered_window COMMAND qep_ordered_window_task_test)
+
 add_executable(qep_join_materialization_test
                qep/operator/join_materialization_test.cpp)
 target_include_directories(qep_join_materialization_test
@@ -556,6 +566,16 @@ target_link_libraries(qep_sort_integration_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_sort_integration_test PUBLIC cudf::cudftestutil
                                                        cudf::cudftestutil_impl)
 add_test(NAME qep_sort_integration COMMAND qep_sort_integration_test)
+
+add_executable(qep_window_integration_test executor/qep_window_integration_test.cpp)
+target_include_directories(qep_window_integration_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_window_integration_test PUBLIC gqe)
+target_link_libraries(qep_window_integration_test PUBLIC GTest::gtest_main
+                                                         GTest::gmock)
+target_link_libraries(qep_window_integration_test PUBLIC cudf::cudftestutil
+                                                         cudf::cudftestutil_impl)
+add_test(NAME qep_window_integration COMMAND qep_window_integration_test)
 
 add_executable(qep_top_k_integration_test
                executor/qep_top_k_integration_test.cpp)
@@ -1201,6 +1221,14 @@ target_link_libraries(mean_decomposition_test PUBLIC GTest::gtest_main
                                                      GTest::gmock)
 add_test(NAME mean_decomposition_test COMMAND mean_decomposition_test)
 
+add_executable(stddev_decomposition_test optimizer/stddev_decomposition_test.cpp)
+target_include_directories(stddev_decomposition_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(stddev_decomposition_test PUBLIC gqe)
+target_link_libraries(stddev_decomposition_test PUBLIC GTest::gtest_main
+                                                       GTest::gmock)
+add_test(NAME stddev_decomposition_test COMMAND stddev_decomposition_test)
+
 add_executable(normalize_decimal_widths_test
                optimizer/normalize_decimal_widths_test.cpp)
 target_include_directories(normalize_decimal_widths_test
@@ -1580,7 +1608,7 @@ target_compile_definitions(flight_sql_tpch_test
 # run only in their own entry, which sets the fixture; a skipped test fails it. The ordinary entry
 # runs the other tests against the configured TPC-H data.
 set(GQEX_SEMANTICS_TESTS
-    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans:QepFlightSqlTpchTest.ExecutesKeylessJoins:QepFlightSqlTpchTest.ExecutesKeylessExistsJoins:QepFlightSqlTpchTest.RejectsKeylessJoinsOverCountOnlyInputs:QepFlightSqlTpchTest.ExecutesInnerJoinsWithNonAstResiduals:QepFlightSqlTpchTest.ExecutesJoinResidualsWithIntegerCasts:QepFlightSqlTpchTest.RefusesMixedCastResidualsAfterTheJoin:QepFlightSqlTpchTest.RefusesInexactCastsAndIntegerDivisionAfterTheJoin:QepFlightSqlTpchTest.ExecutesRound:QepFlightSqlTpchTest.RejectsRoundOutsideTheGrammar:QepFlightSqlTpchTest.ExecutesAbsAndPartitionWindows:QepFlightSqlTpchTest.RejectsAbsOverflow:QepFlightSqlTpchTest.RejectsAbsOverflowInUnselectedRows:QepFlightSqlTpchTest.RejectsAvgWindowsOutsideTheGrammar:QepFlightSqlTpchTest.RejectsInexactWindowDomains:QepFlightSqlTpchTest.ExecutesFullOuterJoins:QepFlightSqlTpchTest.ExecutesComputedSortKeys:QepFlightSqlTpchTest.RejectsFullJoinsWithWidenedCasts:QepFlightSqlTpchTest.RejectsTruncatingSortKeysAndFullResiduals:QepFlightSqlTpchTest.ExecutesStringConcatenation:QepFlightSqlTpchTest.ExecutesStringLengths:QepFlightSqlTpchTest.ExecutesGroupingSets:QepFlightSqlTpchTest.ExecutesKeylessAggregatesOverEmptyInput:QepFlightSqlTpchTest.ExecutesGroupingFunction:QepFlightSqlTpchTest.RejectsOtherCastsToVarchar:QepFlightSqlTpchTest.RejectsUnsupportedGroupingSets:QepFlightSqlTpchTest.ExecutesCastsToVarchar:QepFlightSqlTpchTest.ExecutesResultsInSeveralMessages:QepFlightSqlTpchTest.ExecutesGlobalStringWindows:QepFlightSqlTpchTest.RejectsFrameOnlyWindowsOutsideTheShape:QepFlightSqlTpchTest.ExecutesNullIf:QepFlightSqlTpchTest.RejectsNullIfOutsideTheShape"
+    "QepFlightSqlTpchTest.ExecutesAnyValueAggregates:QepFlightSqlTpchTest.ExecutesDistinctAggregates:QepFlightSqlTpchTest.ExecutesWindowsWithNullPartitions:QepFlightSqlTpchTest.RejectsDistinctOverLossyCasts:QepFlightSqlTpchTest.ExecutesTimestampCasts:QepFlightSqlTpchTest.RejectsTimestampCastOverflow:QepFlightSqlTpchTest.ExecutesUnionAll:QepFlightSqlTpchTest.ExecutesDeepPlans:QepFlightSqlTpchTest.ExecutesKeylessJoins:QepFlightSqlTpchTest.ExecutesKeylessExistsJoins:QepFlightSqlTpchTest.RejectsKeylessJoinsOverCountOnlyInputs:QepFlightSqlTpchTest.ExecutesInnerJoinsWithNonAstResiduals:QepFlightSqlTpchTest.ExecutesJoinResidualsWithIntegerCasts:QepFlightSqlTpchTest.RefusesMixedCastResidualsAfterTheJoin:QepFlightSqlTpchTest.RefusesInexactCastsAndIntegerDivisionAfterTheJoin:QepFlightSqlTpchTest.ExecutesRound:QepFlightSqlTpchTest.RejectsRoundOutsideTheGrammar:QepFlightSqlTpchTest.ExecutesAbsAndPartitionWindows:QepFlightSqlTpchTest.RejectsAbsOverflow:QepFlightSqlTpchTest.RejectsAbsOverflowInUnselectedRows:QepFlightSqlTpchTest.RejectsAvgWindowsOutsideTheGrammar:QepFlightSqlTpchTest.RejectsInexactWindowDomains:QepFlightSqlTpchTest.ExecutesFullOuterJoins:QepFlightSqlTpchTest.ExecutesComputedSortKeys:QepFlightSqlTpchTest.RejectsFullJoinsWithWidenedCasts:QepFlightSqlTpchTest.RejectsTruncatingSortKeysAndFullResiduals:QepFlightSqlTpchTest.ExecutesStringConcatenation:QepFlightSqlTpchTest.ExecutesStringLengths:QepFlightSqlTpchTest.ExecutesGroupingSets:QepFlightSqlTpchTest.ExecutesKeylessAggregatesOverEmptyInput:QepFlightSqlTpchTest.ExecutesGroupingFunction:QepFlightSqlTpchTest.RejectsOtherCastsToVarchar:QepFlightSqlTpchTest.RejectsUnsupportedGroupingSets:QepFlightSqlTpchTest.ExecutesCastsToVarchar:QepFlightSqlTpchTest.ExecutesResultsInSeveralMessages:QepFlightSqlTpchTest.ExecutesGlobalStringWindows:QepFlightSqlTpchTest.RejectsFrameOnlyWindowsOutsideTheShape:QepFlightSqlTpchTest.ExecutesNullIf:QepFlightSqlTpchTest.RejectsNullIfOutsideTheShape:QepFlightSqlTpchTest.ExecutesOrderedWindows:QepFlightSqlTpchTest.RejectsOrderedWindowsOutsideTheScope"
 )
 # The semantics entry must pass exactly the tests of its filter; the count is derived from the
 # filter so that it cannot go stale.

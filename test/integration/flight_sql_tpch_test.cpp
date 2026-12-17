@@ -792,6 +792,186 @@ TEST_F(QepFlightSqlTpchTest, ExecutesUnionAll)
   EXPECT_EQ(rows, expected_rows) << output;
 }
 
+/**
+ * F19a: RANK and ROW_NUMBER over integer and string keys (Codex F19 design review #1, #3, #8,
+ * #12), lowered to a merge sort by (partition keys, order keys) and qep::ordered_window_task. Peers
+ * share the minimum rank, descending string keys, two order keys, a repeated key, a filter on the
+ * rank, a window without PARTITION BY (a constant partition key), BIGINT results. The expected
+ * tables come from the DuckDB oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesOrderedWindows)
+{
+  constexpr std::array<exact_case, 7> cases{{
+    // rank_desc: PARTITION BY an integer, ORDER BY a string DESC
+    {"SELECT n_regionkey AS g, n_name, rank() OVER (PARTITION BY n_regionkey ORDER BY n_name "
+     "DESC) AS r FROM nation WHERE n_regionkey < 2 ORDER BY g, r",
+     "Results (10 rows):\n"
+     "+---+---------------+---+\n"
+     "| g | n_name        | r |\n"
+     "+---+---------------+---+\n"
+     "| 0 | MOZAMBIQUE    | 1 |\n"
+     "| 0 | MOROCCO       | 2 |\n"
+     "| 0 | KENYA         | 3 |\n"
+     "| 0 | ETHIOPIA      | 4 |\n"
+     "| 0 | ALGERIA       | 5 |\n"
+     "| 1 | UNITED STATES | 1 |\n"
+     "| 1 | PERU          | 2 |\n"
+     "| 1 | CANADA        | 3 |\n"
+     "| 1 | BRAZIL        | 4 |\n"
+     "| 1 | ARGENTINA     | 5 |\n"
+     "+---+---------------+---+\n"},
+    // rank_peers: peers share the minimum rank, the next rank skips them
+    {"SELECT c_nationkey AS k, c_mktsegment AS s, r, count(*) AS c FROM (SELECT c_nationkey, "
+     "c_mktsegment, rank() OVER (PARTITION BY c_nationkey ORDER BY c_mktsegment) AS r FROM "
+     "customer WHERE c_nationkey < 2) AS t GROUP BY c_nationkey, c_mktsegment, r ORDER BY k, r",
+     "Results (10 rows):\n"
+     "+---+------------+----+----+\n"
+     "| k | s          | r  | c  |\n"
+     "+---+------------+----+----+\n"
+     "| 0 | AUTOMOBILE | 1  | 11 |\n"
+     "| 0 | BUILDING   | 12 | 18 |\n"
+     "| 0 | FURNITURE  | 30 | 12 |\n"
+     "| 0 | HOUSEHOLD  | 42 | 10 |\n"
+     "| 0 | MACHINERY  | 52 | 10 |\n"
+     "| 1 | AUTOMOBILE | 1  | 10 |\n"
+     "| 1 | BUILDING   | 11 | 18 |\n"
+     "| 1 | FURNITURE  | 29 | 12 |\n"
+     "| 1 | HOUSEHOLD  | 41 | 8  |\n"
+     "| 1 | MACHINERY  | 49 | 11 |\n"
+     "+---+------------+----+----+\n"},
+    // rank_two_keys: a DESC string key and an integer key
+    {"SELECT o_orderstatus AS st, o_orderpriority AS p, o_shippriority AS sp, r, count(*) AS c "
+     "FROM (SELECT o_orderstatus, o_orderpriority, o_shippriority, rank() OVER (PARTITION BY "
+     "o_orderstatus ORDER BY o_orderpriority DESC, o_shippriority) AS r FROM orders) AS t "
+     "GROUP BY o_orderstatus, o_orderpriority, o_shippriority, r ORDER BY st, r",
+     "Results (15 rows):\n"
+     "+----+-----------------+----+------+------+\n"
+     "| st | p               | sp | r    | c    |\n"
+     "+----+-----------------+----+------+------+\n"
+     "| F  | 5-LOW           | 0  | 1    | 1443 |\n"
+     "| F  | 4-NOT SPECIFIED | 0  | 1444 | 1465 |\n"
+     "| F  | 3-MEDIUM        | 0  | 2909 | 1445 |\n"
+     "| F  | 2-HIGH          | 0  | 4354 | 1483 |\n"
+     "| F  | 1-URGENT        | 0  | 5837 | 1468 |\n"
+     "| O  | 5-LOW           | 0  | 1    | 1436 |\n"
+     "| O  | 4-NOT SPECIFIED | 0  | 1437 | 1482 |\n"
+     "| O  | 3-MEDIUM        | 0  | 2919 | 1421 |\n"
+     "| O  | 2-HIGH          | 0  | 4340 | 1506 |\n"
+     "| O  | 1-URGENT        | 0  | 5846 | 1488 |\n"
+     "| P  | 5-LOW           | 0  | 1    | 71   |\n"
+     "| P  | 4-NOT SPECIFIED | 0  | 72   | 77   |\n"
+     "| P  | 3-MEDIUM        | 0  | 149  | 75   |\n"
+     "| P  | 2-HIGH          | 0  | 224  | 76   |\n"
+     "| P  | 1-URGENT        | 0  | 300  | 64   |\n"
+     "+----+-----------------+----+------+------+\n"},
+    // rank_repeated_key: an order key repeating the partition key (#12)
+    {"SELECT n_nationkey AS k, rank() OVER (PARTITION BY n_regionkey ORDER BY n_regionkey, "
+     "n_nationkey) AS r FROM nation WHERE n_regionkey = 3 ORDER BY k",
+     "Results (5 rows):\n"
+     "+----+---+\n"
+     "| k  | r |\n"
+     "+----+---+\n"
+     "| 6  | 1 |\n"
+     "| 7  | 2 |\n"
+     "| 19 | 3 |\n"
+     "| 22 | 4 |\n"
+     "| 23 | 5 |\n"
+     "+----+---+\n"},
+    // rank_top1: a filter on the rank above the window
+    {"SELECT g, n_name FROM (SELECT n_regionkey AS g, n_name, rank() OVER (PARTITION BY "
+     "n_regionkey ORDER BY n_nationkey DESC) AS r FROM nation) AS t WHERE r = 1 ORDER BY g",
+     "Results (5 rows):\n"
+     "+---+----------------+\n"
+     "| g | n_name         |\n"
+     "+---+----------------+\n"
+     "| 0 | MOZAMBIQUE     |\n"
+     "| 1 | UNITED STATES  |\n"
+     "| 2 | VIETNAM        |\n"
+     "| 3 | UNITED KINGDOM |\n"
+     "| 4 | SAUDI ARABIA   |\n"
+     "+---+----------------+\n"},
+    // row_number_global: no PARTITION BY (#9)
+    {"SELECT n_name, row_number() OVER (ORDER BY n_nationkey) AS rn FROM nation WHERE "
+     "n_regionkey = 1 ORDER BY rn",
+     "Results (5 rows):\n"
+     "+---------------+----+\n"
+     "| n_name        | rn |\n"
+     "+---------------+----+\n"
+     "| ARGENTINA     | 1  |\n"
+     "| BRAZIL        | 2  |\n"
+     "| CANADA        | 3  |\n"
+     "| PERU          | 4  |\n"
+     "| UNITED STATES | 5  |\n"
+     "+---------------+----+\n"},
+    // row_number_partition: unique (partition, order) values (#1)
+    {"SELECT n_regionkey AS g, n_name, row_number() OVER (PARTITION BY n_regionkey ORDER BY "
+     "n_name) AS rn FROM nation WHERE n_regionkey > 2 ORDER BY g, rn",
+     "Results (10 rows):\n"
+     "+---+----------------+----+\n"
+     "| g | n_name         | rn |\n"
+     "+---+----------------+----+\n"
+     "| 3 | FRANCE         | 1  |\n"
+     "| 3 | GERMANY        | 2  |\n"
+     "| 3 | ROMANIA        | 3  |\n"
+     "| 3 | RUSSIA         | 4  |\n"
+     "| 3 | UNITED KINGDOM | 5  |\n"
+     "| 4 | EGYPT          | 1  |\n"
+     "| 4 | IRAN           | 2  |\n"
+     "| 4 | IRAQ           | 3  |\n"
+     "| 4 | JORDAN         | 4  |\n"
+     "| 4 | SAUDI ARABIA   | 5  |\n"
+     "+---+----------------+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F19a: ordered windows outside the scope fail loudly, before execution (the guard framework's
+ * OrderedWindow, Ln and Stddev policies) or on the GPU: RANK over a stored DECIMAL (exact numeric
+ * ranking comes later, Codex F19 design review #4), LAG of a stored DECIMAL or with the offset 2
+ * (#10, #11), ln and STDDEV of a stored DECIMAL, ROW_NUMBER over tied order values (#1; DuckDB
+ * numbers peers in an arbitrary order) and ROW_NUMBER ordered only by its partition key. A window
+ * over no rows gives an empty result (#9).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsOrderedWindowsOutsideTheScope)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::array<rejected_case, 7> cases{{
+    {"SELECT c_custkey, rank() OVER (PARTITION BY c_nationkey ORDER BY c_acctbal DESC) AS r FROM "
+     "customer",
+     "GQE supports ordered windows only"},
+    {"SELECT o_orderkey, lag(o_totalprice) OVER (ORDER BY o_orderkey) AS p FROM orders",
+     "GQE supports ordered windows only"},
+    {"SELECT n_nationkey, lag(n_nationkey, 2) OVER (ORDER BY n_nationkey) AS p FROM nation",
+     "GQE supports ordered windows only"},
+    {"SELECT ln(c_acctbal) AS l FROM customer", "GQE supports ln only"},
+    {"SELECT c_nationkey, stddev(c_acctbal) AS s FROM customer GROUP BY c_nationkey",
+     "GQE supports STDDEV only"},
+    {"SELECT n_name, row_number() OVER (ORDER BY n_regionkey) AS rn FROM nation",
+     "need unique (PARTITION BY, ORDER BY) values"},
+    {"SELECT n_name, row_number() OVER (PARTITION BY n_regionkey ORDER BY n_regionkey) AS rn FROM "
+     "nation",
+     "have no defined order"},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+
+  auto [exit_code, output] = run_sql(
+    g_config.client_bin,
+    g_server.port(),
+    "SELECT n_name, row_number() OVER (ORDER BY n_nationkey) AS rn FROM nation WHERE n_nationkey "
+    "< 0");
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_NE(output.find("Results (0 rows):\n"), std::string::npos) << output;
+}
+
 namespace {
 
 /** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */

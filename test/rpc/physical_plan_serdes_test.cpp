@@ -457,6 +457,45 @@ TEST(PhysicalPlanSerdesTest, Window_RoundTripUseLikeShiftAnd_True)
   EXPECT_TRUE(w->use_like_shift_and());
 }
 
+/**
+ * F19a: an ordered window keeps its kind, operands, directions, cuDF null precedences and kept
+ * columns; a plain window stays a plain one.
+ */
+TEST(PhysicalPlanSerdesTest, OrderedWindow_RoundTrip)
+{
+  auto const column = [](cudf::size_type index) {
+    std::vector<std::unique_ptr<expression>> out;
+    out.push_back(std::make_unique<column_reference_expression>(index));
+    return out;
+  };
+  auto original = std::make_shared<physical::window_relation>(
+    make_read(2),
+    cudf::aggregation::Kind::LAG,
+    column(1),
+    column(0),
+    column(1),
+    std::vector<cudf::order>{cudf::order::DESCENDING},
+    std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+    1);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* w       = dynamic_cast<physical::window_relation*>(restored.root().get());
+  ASSERT_NE(w, nullptr);
+  EXPECT_EQ(w->aggr_func(), cudf::aggregation::Kind::LAG);
+  ASSERT_EQ(w->kept_columns(), std::optional<cudf::size_type>{1});
+  EXPECT_EQ(w->order_dirs(), std::vector<cudf::order>{cudf::order::DESCENDING});
+  EXPECT_EQ(w->null_precedences(), std::vector<cudf::null_order>{cudf::null_order::BEFORE});
+  ASSERT_EQ(w->arguments_unsafe().size(), 1u);
+  ASSERT_EQ(w->partition_by_unsafe().size(), 1u);
+  ASSERT_EQ(w->order_by_unsafe().size(), 1u);
+  EXPECT_EQ(w->output_data_types(), original->output_data_types());
+
+  auto plain          = make_window(false);
+  auto plain_restored = deserialize_physical_plan(serialize_plan(plain));
+  auto* p             = dynamic_cast<physical::window_relation*>(plain_restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_FALSE(p->kept_columns().has_value());
+}
+
 // A relation reached from more than one parent must survive the round trip as one
 // relation. `task_graph_builder` caches the tasks it generates against the relation
 // pointer, so a relation restored once per parent generates its tasks once per parent
