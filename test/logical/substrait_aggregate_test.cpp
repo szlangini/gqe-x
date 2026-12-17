@@ -31,6 +31,7 @@
 #include <gqe/logical/fetch.hpp>
 #include <gqe/logical/from_substrait.hpp>
 #include <gqe/logical/project.hpp>
+#include <gqe/logical/read.hpp>
 #include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/physical/aggregate.hpp>
@@ -149,6 +150,7 @@ std::string const key_argument =
   R"({"value": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}}})";
 std::string const nullable_string = R"({"string": {"nullability": "NULLABILITY_NULLABLE"}})";
 std::string const nullable_i64    = R"({"i64": {"nullability": "NULLABILITY_NULLABLE"}})";
+std::string const nullable_i32    = R"({"i32": {"nullability": "NULLABILITY_NULLABLE"}})";
 
 /** @brief A literal argument. */
 std::string literal(std::string const& literal)
@@ -287,14 +289,68 @@ TEST_F(SubstraitAggregateTest, DecimalFunctionsCarryTheirParameter)
   }
 }
 
+/** @brief Whether `expression` is a NULL literal of one of the F17 test types. */
+bool is_null_literal(gqe::expression const* expression)
+{
+  if (auto const* l = dynamic_cast<gqe::literal_expression<int32_t> const*>(expression)) {
+    return l->is_null();
+  }
+  if (auto const* l = dynamic_cast<gqe::literal_expression<int64_t> const*>(expression)) {
+    return l->is_null();
+  }
+  if (auto const* l = dynamic_cast<gqe::literal_expression<double> const*>(expression)) {
+    return l->is_null();
+  }
+  if (auto const* l = dynamic_cast<gqe::literal_expression<std::string> const*>(expression)) {
+    return l->is_null();
+  }
+  // A catalog DECIMAL column (optimization parameters with decimal_type decimal).
+  if (auto const* l = dynamic_cast<gqe::literal_expression<numeric::decimal32> const*>(expression)) {
+    return l->is_null();
+  }
+  if (auto const* l = dynamic_cast<gqe::literal_expression<numeric::decimal64> const*>(expression)) {
+    return l->is_null();
+  }
+  if (auto const* l =
+        dynamic_cast<gqe::literal_expression<numeric::decimal128> const*>(expression)) {
+    return l->is_null();
+  }
+  return false;
+}
+
+/**
+ * @brief The parts (condition, THEN, ELSE) of a parsed `nullif`, empty if `result` does not have
+ * the form `if_then_else(a = b, NULL, copy of a)` (each deviation is a test failure).
+ */
+std::vector<gqe::expression*> nullif_parts(gqe::expression const* result)
+{
+  auto const* conditional = dynamic_cast<gqe::if_then_else_expression const*>(result);
+  EXPECT_NE(conditional, nullptr) << result->to_string();
+  if (conditional == nullptr) { return {}; }
+  auto const parts = conditional->children();
+  EXPECT_EQ(parts.size(), 3u);
+  if (parts.size() != 3u) { return {}; }
+  auto const* equal = dynamic_cast<gqe::equal_expression const*>(parts[0]);
+  EXPECT_NE(equal, nullptr) << parts[0]->to_string();
+  if (equal == nullptr) { return {}; }
+  // The ELSE value is a copy of the compared operand, not the same node.
+  EXPECT_EQ(equal->children()[0]->to_string(), parts[2]->to_string());
+  EXPECT_NE(equal->children()[0], parts[2]);
+  // The THEN value is a NULL literal (Codex F17 r1 #2).
+  EXPECT_TRUE(is_null_literal(parts[1])) << parts[1]->to_string();
+  return parts;
+}
+
 /**
  * F17: `nullif(a, b)` is DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`: an
  * if_then_else of `a = b`, a NULL of a's type (from the project's input types) and `a` itself. A
- * NULL comparison (either operand NULL) takes the ELSE branch, `a`. The DECIMAL operand of Prod-DS
- * query_40 (`CAST(... AS DECIMAL(24, 4))` against a DECIMAL zero) is FLOAT64 in GQE.
+ * NULL comparison (either operand NULL) takes the ELSE branch, `a`. The catalog's n_nationkey is
+ * INT32 (an explicit cast makes the INT64 case); the DECIMAL operand of Prod-DS query_40
+ * (`CAST(... AS DECIMAL(24, 4))` against a DECIMAL zero) is FLOAT64 in GQE.
  */
 TEST_F(SubstraitAggregateTest, NullIfIsAnEqualityCaseWithATypedNull)
 {
+  ASSERT_EQ(catalog.column_type("nation", "n_nationkey").id(), cudf::type_id::INT32);
   auto const decimal_operand =
     R"({"value": {"cast": {"failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION",
         "input": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}},
@@ -302,9 +358,16 @@ TEST_F(SubstraitAggregateTest, NullIfIsAnEqualityCaseWithATypedNull)
                              "scale": 4}}}}})";
   auto const decimal_zero = literal(
     R"({"decimal": {"precision": 24, "scale": 4, "value": "AAAAAAAAAAAAAAAAAAAAAA=="}})");
+  auto const int64_operand =
+    R"({"value": {"cast": {"failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION",
+        "input": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}},
+        "type": {"i64": {"nullability": "NULLABILITY_NULLABLE"}}}}})";
   for (auto const& [expression, type] :
        {std::pair<std::string, cudf::type_id>{
-          call(key_argument + ", " + literal(R"({"i64": "0"})"), nullable_i64),
+          call(key_argument + ", " + literal(R"({"i32": 0})"), nullable_i32),
+          cudf::type_id::INT32},
+        std::pair<std::string, cudf::type_id>{
+          call(std::string(int64_operand) + ", " + literal(R"({"i64": "0"})"), nullable_i64),
           cudf::type_id::INT64},
         std::pair<std::string, cudf::type_id>{
           call(name_argument + ", " + literal(R"({"string": "CHINA"})"), nullable_string),
@@ -321,19 +384,81 @@ TEST_F(SubstraitAggregateTest, NullIfIsAnEqualityCaseWithATypedNull)
       dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
     ASSERT_NE(project, nullptr);
     auto const* result = project->output_expressions_unsafe().front();
-    auto const* conditional = dynamic_cast<gqe::if_then_else_expression const*>(result);
-    ASSERT_NE(conditional, nullptr) << result->to_string();
-    auto const parts = conditional->children();
-    ASSERT_EQ(parts.size(), 3u);
-    auto const* equal = dynamic_cast<gqe::equal_expression const*>(parts[0]);
-    ASSERT_NE(equal, nullptr) << parts[0]->to_string();
-    // The ELSE value is a copy of the compared operand, not the same node.
-    EXPECT_EQ(equal->children()[0]->to_string(), parts[2]->to_string());
-    EXPECT_NE(equal->children()[0], parts[2]);
-    EXPECT_EQ(parts[1]->type(), gqe::expression::expression_type::literal);
+    auto const parts   = nullif_parts(result);
+    ASSERT_EQ(parts.size(), 3u) << expression;
     auto const input_types = project->children_unsafe()[0]->data_types();
     EXPECT_EQ(parts[1]->data_type(input_types).id(), type) << expression;
     EXPECT_EQ(result->data_type(input_types).id(), type) << expression;
+  }
+}
+
+/**
+ * @brief `SELECT l_orderkey FROM lineitem WHERE <filter>` with the filter in the ReadRel over the
+ * full base schema, l_comment included (the TPC-H test catalog omits it). Extension function 0 is
+ * `is_null`, 1 is `nullif`, 2 is `lt`.
+ */
+std::string lineitem_read_plan(std::string const& filter)
+{
+  return R"({"extensions": [{"extensionFunction": {"name": "is_null"}},
+    {"extensionFunction": {"functionAnchor": 1, "name": "nullif"}},
+    {"extensionFunction": {"functionAnchor": 2, "name": "lt"}}],
+  "relations": [{"root": {"input": {"read": {
+    "baseSchema": {"names": ["l_orderkey", "l_partkey", "l_suppkey", "l_linenumber", "l_quantity",
+      "l_extendedprice", "l_discount", "l_tax", "l_returnflag", "l_linestatus", "l_shipdate",
+      "l_commitdate", "l_receiptdate", "l_shipinstruct", "l_shipmode", "l_comment"]},
+    "filter": )" +
+         filter + R"(,
+    "namedTable": {"names": ["lineitem"]},
+    "projection": {"select": {"structItems": [{}]}}}},
+    "names": ["l_orderkey"]}}]})";
+}
+
+/** @brief A function argument referencing base-schema column `field`. */
+std::string field_argument(int field)
+{
+  return R"({"value": {"selection": {"directReference": {"structField": {"field": )" +
+         std::to_string(field) + R"(}}, "rootReference": {}}}})";
+}
+
+/**
+ * F17 r2 (Codex F17 r1 #1): a ReadRel filter resolves only the base-schema columns that a typed
+ * expression references. A filter without nullif resolves none (l_comment, absent from the
+ * catalog, is never looked up); a nullif of l_quantity (ordinal 4) or l_shipmode (ordinal 14) is
+ * typed from the catalog at its base-schema ordinal.
+ */
+TEST_F(SubstraitAggregateTest, ReadFiltersResolveOnlyTheTypedColumns)
+{
+  ASSERT_ANY_THROW(static_cast<void>(catalog.column_type("lineitem", "l_comment")));
+  {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const filter = R"({"scalarFunction": {"functionReference": 2, "arguments": [)" +
+                        field_argument(4) + ", " + literal(R"({"i32": 24})") +
+                        R"(], "outputType": {"bool": {"nullability": "NULLABILITY_NULLABLE"}}}})";
+    EXPECT_EQ(parser.from_json(lineitem_read_plan(filter)).size(), 1u);
+  }
+  for (auto const& [field, other, column] :
+       {std::tuple<int, std::string, std::string>{4, R"({"i32": 0})", "l_quantity"},
+        std::tuple<int, std::string, std::string>{14, R"({"string": "AIR"})", "l_shipmode"}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const nullif =
+      R"({"value": {"scalarFunction": {"functionReference": 1, "arguments": [)" +
+      field_argument(field) + ", " + literal(other) +
+      R"(], "outputType": {"string": {"nullability": "NULLABILITY_NULLABLE"}}}}})";
+    auto const filter = R"({"scalarFunction": {"arguments": [)" + nullif +
+                        R"(], "outputType": {"bool": {"nullability": "NULLABILITY_REQUIRED"}}}})";
+    auto const queries = parser.from_json(lineitem_read_plan(filter));
+    ASSERT_EQ(queries.size(), 1u) << column;
+    auto const* read = dynamic_cast<gqe::logical::read_relation const*>(queries[0].relation.get());
+    ASSERT_NE(read, nullptr) << column;
+    auto const* is_null = read->partial_filter_unsafe();
+    ASSERT_NE(is_null, nullptr) << column;
+    ASSERT_EQ(is_null->children().size(), 1u) << is_null->to_string();
+    auto const parts = nullif_parts(is_null->children()[0]);
+    ASSERT_EQ(parts.size(), 3u) << column;
+    // Only the referenced column carries a type; its NULL has the catalog type.
+    std::vector<cudf::data_type> types(16);
+    types[static_cast<std::size_t>(field)] = catalog.column_type("lineitem", column);
+    EXPECT_EQ(parts[1]->data_type(types), types[static_cast<std::size_t>(field)]) << column;
   }
 }
 

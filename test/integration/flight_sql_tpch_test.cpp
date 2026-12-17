@@ -2190,20 +2190,24 @@ TEST_F(QepFlightSqlTpchTest, ExecutesGlobalStringWindows)
      "| 2  | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
      "| 1  | AMERICA | UNITED STATES | ARGENTINA | AMERICA    |\n"
      "+----+---------+---------------+-----------+------------+\n"},
-    // w_nulls: NULL arguments are ignored; an all-NULL argument is NULL on every row
-    {"SELECT k, max(v) OVER () AS mx, min(v) OVER () AS mn, max(w) OVER () AS all_null FROM "
-     "(SELECT n_nationkey AS k, CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE n_name END AS v, "
-     "CASE WHEN n_name = 'NOWHERE' THEN n_name ELSE NULL END AS w FROM nation WHERE "
-     "n_nationkey < 4) AS t ORDER BY k",
+    // w_nulls: NULL arguments are ignored; an all-NULL argument is NULL on every row, checked
+    // with IS NULL (a blank cell would also print for an empty string; the empty string itself is
+    // LogicalToExecution.GlobalStringWindowKeepsEmptyStringsAndNulls, since VARCHAR literals are
+    // outside gqe-cli's verified grammar and the fixture data has no empty string)
+    {"SELECT k, mx, mn, all_null, CASE WHEN all_null IS NULL THEN 1 ELSE 0 END AS "
+     "all_null_is_null FROM (SELECT k, max(v) OVER () AS mx, min(v) OVER () AS mn, max(w) OVER "
+     "() AS all_null FROM (SELECT n_nationkey AS k, CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE "
+     "n_name END AS v, CASE WHEN n_name = 'NOWHERE' THEN n_name ELSE NULL END AS w FROM nation "
+     "WHERE n_nationkey < 4) AS t) AS u ORDER BY k",
      "Results (4 rows):\n"
-     "+---+--------+---------+----------+\n"
-     "| k | mx     | mn      | all_null |\n"
-     "+---+--------+---------+----------+\n"
-     "| 0 | CANADA | ALGERIA |          |\n"
-     "| 1 | CANADA | ALGERIA |          |\n"
-     "| 2 | CANADA | ALGERIA |          |\n"
-     "| 3 | CANADA | ALGERIA |          |\n"
-     "+---+--------+---------+----------+\n"},
+     "+---+--------+---------+----------+------------------+\n"
+     "| k | mx     | mn      | all_null | all_null_is_null |\n"
+     "+---+--------+---------+----------+------------------+\n"
+     "| 0 | CANADA | ALGERIA |          | 1                |\n"
+     "| 1 | CANADA | ALGERIA |          | 1                |\n"
+     "| 2 | CANADA | ALGERIA |          | 1                |\n"
+     "| 3 | CANADA | ALGERIA |          | 1                |\n"
+     "+---+--------+---------+----------+------------------+\n"},
     // w_empty: a filter that selects no row at run time: no rows
     {"SELECT n_nationkey AS k, max(n_name) OVER () AS m FROM nation WHERE n_nationkey < "
      "n_regionkey - 100 ORDER BY k",

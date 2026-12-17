@@ -47,6 +47,7 @@
 #include <cudf/types.hpp>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 // Global environment for temporary files
@@ -348,6 +349,104 @@ TEST_F(LogicalToExecution, Window)
 
   CUDF_TEST_EXPECT_TABLE_PROPERTIES_EQUAL(execute_result_sorted->view(), ref_table->view());
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(execute_result_sorted->view(), ref_table->view());
+}
+
+/**
+ * F17 (Codex F17 r1 #4): `MIN`/`MAX(s) OVER ()` of a STRING column, the frame-only shape that
+ * plan_window lowers to an aggregate on a constant key joined back. Compared with validity: the
+ * empty string is a valid minimum (not NULL), NULLs are skipped, and an all-NULL argument gives NULL
+ * on every row (not an empty string). DuckDB 1.5.6: min('', NULL, 'b', 'a') = '', max = 'b',
+ * max of only NULLs = NULL.
+ */
+TEST_F(LogicalToExecution, GlobalStringWindowKeepsEmptyStringsAndNulls)
+{
+  auto const file = temp_env->get_temp_filepath("global_string_window.parquet");
+  {
+    cudf::test::fixed_width_column_wrapper<int32_t> keys({1, 2, 3, 4});
+    cudf::test::strings_column_wrapper values({"", "", "b", "a"}, {true, false, true, true});
+    cudf::test::strings_column_wrapper nulls({"x", "x", "x", "x"}, {false, false, false, false});
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(keys.release());
+    columns.push_back(values.release());
+    columns.push_back(nulls.release());
+    auto const table = std::make_unique<cudf::table>(std::move(columns));
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("k");
+    metadata.column_metadata[1].set_name("s");
+    metadata.column_metadata[2].set_name("n");
+    auto options =
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info(file), table->view());
+    options.metadata(metadata);
+    cudf::io::write_parquet(options);
+  }
+  std::vector<cudf::data_type> const types{cudf::data_type(cudf::type_id::INT32),
+                                           cudf::data_type(cudf::type_id::STRING),
+                                           cudf::data_type(cudf::type_id::STRING)};
+  gqe::catalog catalog{get_task_manager_ctx()};
+  catalog.register_table("strings",
+                         {{"k", types[0]}, {"s", types[1]}, {"n", types[2]}},
+                         gqe::storage_kind::parquet_file{{file}},
+                         gqe::partitioning_schema_kind::automatic{});
+
+  struct window_case {
+    cudf::aggregation::Kind kind;
+    cudf::size_type column;
+    std::string value;
+    bool valid;
+  };
+  for (auto const& [kind, column, value, valid] :
+       {window_case{cudf::aggregation::MIN, 1, "", true},
+        window_case{cudf::aggregation::MAX, 1, "b", true},
+        window_case{cudf::aggregation::MAX, 2, "", false}}) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(kind)) + " of column " + std::to_string(column));
+    auto read_relation = std::make_shared<gqe::logical::read_relation>(
+      std::vector<std::shared_ptr<gqe::logical::relation>>(),
+      std::vector<std::string>({"k", "s", "n"}),
+      types,
+      "strings",
+      nullptr);
+    std::vector<std::unique_ptr<gqe::expression>> arguments;
+    arguments.emplace_back(std::make_unique<gqe::column_reference_expression>(column));
+    auto window_relation = std::make_shared<gqe::logical::window_relation>(
+      std::move(read_relation),
+      std::vector<std::shared_ptr<gqe::logical::relation>>(),
+      kind,
+      std::move(arguments),
+      std::vector<std::unique_ptr<gqe::expression>>(),  // no ORDER BY
+      std::vector<std::unique_ptr<gqe::expression>>(),  // no PARTITION BY
+      std::vector<cudf::order>(),
+      gqe::window_frame_bound::unbounded{},
+      gqe::window_frame_bound::unbounded{});
+
+    gqe::physical_plan_builder plan_builder(&catalog);
+    auto physical_plan = plan_builder.build(window_relation.get());
+    gqe::task_graph_builder graph_builder(ctx_ref, &catalog);
+    auto task_graph = graph_builder.build(physical_plan.get());
+    gqe::execute_task_graph_single_gpu(ctx_ref, task_graph.get());
+
+    cudf::test::fixed_width_column_wrapper<int32_t> ref_keys({1, 2, 3, 4});
+    cudf::test::strings_column_wrapper ref_values({"", "", "b", "a"}, {true, false, true, true});
+    cudf::test::strings_column_wrapper ref_nulls({"x", "x", "x", "x"},
+                                                 {false, false, false, false});
+    cudf::test::strings_column_wrapper ref_window({value, value, value, value},
+                                                  {valid, valid, valid, valid});
+    std::vector<std::unique_ptr<cudf::column>> ref_columns;
+    ref_columns.push_back(ref_keys.release());
+    ref_columns.push_back(ref_values.release());
+    ref_columns.push_back(ref_nulls.release());
+    ref_columns.push_back(ref_window.release());
+    auto const ref_table = std::make_unique<cudf::table>(std::move(ref_columns));
+
+    ASSERT_EQ(task_graph->root_tasks.size(), 1);
+    auto execute_result = task_graph->root_tasks[0]->result();
+    ASSERT_EQ(execute_result.has_value(), true);
+    // The keys are unique: sorting orders the rows by k.
+    auto const sorted = cudf::sort(*execute_result);
+    CUDF_TEST_EXPECT_TABLE_PROPERTIES_EQUAL(sorted->view(), ref_table->view());
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sorted->view(), ref_table->view());
+    // Validity of the window column, explicitly: NULL only for the all-NULL argument.
+    EXPECT_EQ(sorted->view().column(3).null_count(), valid ? 0 : 4);
+  }
 }
 
 TEST_F(LogicalToExecution, WindowWithOrderBy)
