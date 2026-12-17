@@ -131,6 +131,7 @@ add_library(
   optimizer/rules/aggregate_perfect_hash.cpp
   optimizer/rules/join_unique_keys.cpp
   optimizer/rules/mean_decomposition.cpp
+  optimizer/rules/stddev_decomposition.cpp
   optimizer/rules/join_perfect_hash.cpp
   optimizer/rules/not_not.cpp
   optimizer/rules/uniqueness_propagation.cpp
@@ -191,6 +192,7 @@ add_library(
   qep/operator/mark_join/tasks.cpp
   qep/operator/materialized_chunks.cpp
   qep/operator/merge_sort.cpp
+  qep/operator/ordered_window.cpp
   qep/operator/perfect_hash_aggregate.cpp
   qep/operator/perfect_hash_join.cpp
   qep/operator/reduce_aggregate.cpp

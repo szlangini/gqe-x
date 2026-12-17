@@ -1041,7 +1041,17 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         return std::make_unique<gqe::is_null_expression>(std::move(input));
       else if (function_name == "abs")
         return std::make_unique<gqe::abs_expression>(std::move(input));
-      else if (function_name == "is_not_null")
+      else if (function_name == "ln") {
+        // F19a: `ln` of a FLOAT64 value (DataFusion casts the argument to Float64); the evaluator
+        // checks its domain on the device (`gqe::ln_expression`).
+        if (_expression_input_types == nullptr ||
+            input->data_type((*_expression_input_types)(*input)).id() != cudf::type_id::FLOAT64) {
+          throw std::invalid_argument(
+            "SubstraitParser: ln is supported only of a FLOAT64 value, not of " +
+            input->to_string());
+        }
+        return std::make_unique<gqe::ln_expression>(std::move(input));
+      } else if (function_name == "is_not_null")
         return std::make_unique<gqe::not_expression>(
           std::move(std::make_unique<gqe::is_null_expression>(std::move(input))));
       else
@@ -1243,18 +1253,57 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_window_func
   std::vector<std::unique_ptr<expression>> order_by;
   std::vector<std::unique_ptr<expression>> partition_by;
   std::vector<cudf::order> order_dirs;
-  // NULL precedences are currently set but not used
-  // TODO: Add to window relation
-  [[maybe_unused]] std::vector<cudf::null_order> null_precedences;
+  // The SQL placement of NULL order keys (`parse_sorts`: BEFORE for NULLS FIRST, AFTER for NULLS
+  // LAST, whatever the direction). The window relation keeps it; the physical planner translates
+  // it into cuDF's null precedence for the F19a windows (Codex F19 design review #2).
+  std::vector<cudf::null_order> null_precedences;
 
   window_frame_bound::type window_lower_bound =
     parse_window_bound(window_function_expression.lower_bound());
   window_frame_bound::type window_upper_bound =
     parse_window_bound(window_function_expression.upper_bound());
 
-  if (function_name == "rank") {
-    assert(nargs == 0);
-    aggr_func = cudf::aggregation::Kind::RANK;
+  // F19a: RANK, ROW_NUMBER and LAG with the offset 1 (the default, or a written integer 1). Their
+  // frame does not change them (SQL, DuckDB 1.5.6), so the frame and its bounds type are not read.
+  // DataFusion serializes LAG's offset and default value as arguments: a second argument must be
+  // an integer literal 1 (an FP64 offset such as 1.5, which DuckDB rounds, is refused, Codex F19
+  // design review #10), and a default value is refused.
+  bool const is_distinct = window_function_expression.invocation() ==
+                           substrait::AggregateFunction::AGGREGATION_INVOCATION_DISTINCT;
+  if (function_name == "rank" || function_name == "row_number" || function_name == "lag") {
+    if (is_distinct) {
+      throw std::invalid_argument("SubstraitParser cannot parse window function \"" +
+                                  function_name + "\" with DISTINCT");
+    }
+  }
+  if (function_name == "rank" || function_name == "row_number") {
+    if (nargs != 0) {
+      throw std::invalid_argument("SubstraitParser: window function \"" + function_name +
+                                  "\" takes no argument");
+    }
+    aggr_func =
+      function_name == "rank" ? cudf::aggregation::Kind::RANK : cudf::aggregation::Kind::ROW_NUMBER;
+  } else if (function_name == "lag") {
+    auto const is_integer_one = [](substrait::Expression const& offset) {
+      if (!offset.has_literal()) { return false; }
+      auto const& literal = offset.literal();
+      switch (literal.literal_type_case()) {
+        case substrait::Expression_Literal::LiteralTypeCase::kI8: return literal.i8() == 1;
+        case substrait::Expression_Literal::LiteralTypeCase::kI16: return literal.i16() == 1;
+        case substrait::Expression_Literal::LiteralTypeCase::kI32: return literal.i32() == 1;
+        case substrait::Expression_Literal::LiteralTypeCase::kI64: return literal.i64() == 1;
+        default: return false;
+      }
+    };
+    if (nargs < 1 || nargs > 2 ||
+        (nargs == 2 && !is_integer_one(window_function_expression.arguments().Get(1).value()))) {
+      throw std::invalid_argument(
+        "SubstraitParser supports window function \"lag\" only with the offset 1 and without a "
+        "default value");
+    }
+    aggr_func = cudf::aggregation::Kind::LAG;
+    arguments.push_back(
+      parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
   } else if (function_name == "sum") {
     assert(nargs == 1);
     // The window relation has no distinct mode. Reject `SUM(DISTINCT x) OVER (...)` instead of
@@ -1306,7 +1355,8 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_window_func
                                                          std::move(partition_by),
                                                          std::move(order_dirs),
                                                          window_lower_bound,
-                                                         window_upper_bound);
+                                                         window_upper_bound,
+                                                         std::move(null_precedences));
 }
 
 std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_filter_relation(

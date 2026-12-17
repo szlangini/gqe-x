@@ -108,8 +108,11 @@ namespace {
       // `abs` is excluded: the AST `ABS` does not check overflow (an integer's smallest value has
       // no absolute value), and the operand types are not known here. The expression evaluator
       // checks it (`check_abs_range`).
+      // F19a: `ln` and the STDDEV square root are excluded too: they check their domain on the
+      // device first (`gqe::is_domain_checked_unary`).
       return unary != nullptr && children.size() == 1 &&
              unary->unary_operator() != cudf::unary_operator::ABS &&
+             !is_domain_checked_unary(unary->unary_operator()) &&
              has_supported_ast_operator(unary->unary_operator()) && children_are_supported();
     }
     case expression_type::is_null: return children.size() == 1 && children_are_supported();
@@ -182,6 +185,10 @@ class predicate_rewriter : public expression_visitor {
     GQE_EXPECTS(expression->unary_operator() != cudf::unary_operator::ABS,
                 "make_join_predicate: abs is not supported in a join predicate (the cuDF AST ABS "
                 "does not check overflow)",
+                std::logic_error);
+    GQE_EXPECTS(!is_domain_checked_unary(expression->unary_operator()),
+                "make_join_predicate: ln is not supported in a join predicate (the cuDF AST LOG "
+                "does not check its domain)",
                 std::logic_error);
     auto const* child = rewrite(*children[0]);
     retain(std::make_unique<cudf::ast::operation>(

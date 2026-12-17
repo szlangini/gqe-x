@@ -77,6 +77,8 @@ enum class lowering_role : std::uint8_t {
 
   read_resolve,      ///< Resolve source references into deferred columns.
   join_materialize,  ///< Gather selective sources of the completed join output.
+
+  window,  ///< F19a: compute the relation's ordered window on its sorted input.
 };
 
 /**

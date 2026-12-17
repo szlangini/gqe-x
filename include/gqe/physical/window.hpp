@@ -25,6 +25,7 @@
 #include <cudf/aggregation.hpp>
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -85,6 +86,42 @@ class window_relation : public relation {
   {
   }
 
+  /**
+   * @brief F19a: construct an ordered window (RANK, ROW_NUMBER or LAG with the offset 1) that the
+   * QEP computes on its sorted input, without a row identifier or a join back.
+   *
+   * The input's columns are the relation's input columns `[0, kept_columns)` followed by the
+   * materialized operands. Every partition key, order key and argument is a bare column reference
+   * of the input; a window without PARTITION BY has a constant partition key column. The output
+   * is the first `kept_columns` input columns, in the order of the sort by (partition keys, order
+   * keys), and the window column (BIGINT for RANK and ROW_NUMBER, the argument's type for LAG).
+   *
+   * @param[in] null_precedences cuDF's null precedence of each order key (already translated from
+   * the SQL placement for the key's direction).
+   * @param[in] kept_columns The number of leading input columns of the output.
+   */
+  window_relation(std::shared_ptr<relation> input,
+                  cudf::aggregation::Kind aggr_func,
+                  std::vector<std::unique_ptr<expression>> arguments,
+                  std::vector<std::unique_ptr<expression>> partition_by,
+                  std::vector<std::unique_ptr<expression>> order_by,
+                  std::vector<cudf::order> order_dirs,
+                  std::vector<cudf::null_order> null_precedences,
+                  cudf::size_type kept_columns)
+    : relation({std::move(input)}, {}),
+      _aggr_func(aggr_func),
+      _arguments(std::move(arguments)),
+      _partition_by(std::move(partition_by)),
+      _order_by(std::move(order_by)),
+      _order_dirs(std::move(order_dirs)),
+      _window_lower_bound(window_frame_bound::unbounded{}),
+      _window_upper_bound(window_frame_bound::unbounded{}),
+      _use_like_shift_and(false),
+      _null_precedences(std::move(null_precedences)),
+      _kept_columns(kept_columns)
+  {
+  }
+
  private:
   cudf::aggregation::Kind _aggr_func;
   std::vector<std::unique_ptr<expression>> _ident_cols;
@@ -95,6 +132,8 @@ class window_relation : public relation {
   window_frame_bound::type _window_lower_bound;
   window_frame_bound::type _window_upper_bound;
   bool _use_like_shift_and;
+  std::vector<cudf::null_order> _null_precedences;  ///< F19a: cuDF precedence per order key.
+  std::optional<cudf::size_type> _kept_columns;     ///< F19a: set for an ordered window.
 
  public:
   cudf::aggregation::Kind aggr_func() const { return _aggr_func; }
@@ -108,6 +147,10 @@ class window_relation : public relation {
   std::vector<cudf::order> order_dirs() const { return _order_dirs; }
   window_frame_bound::type window_lower_bound() const { return _window_lower_bound; }
   window_frame_bound::type window_upper_bound() const { return _window_upper_bound; }
+  /** @brief F19a: cuDF's null precedence of each order key (an ordered window only). */
+  std::vector<cudf::null_order> null_precedences() const { return _null_precedences; }
+  /** @brief F19a: the leading input columns of the output, set only for an ordered window. */
+  std::optional<cudf::size_type> kept_columns() const { return _kept_columns; }
 
   /**
    * @brief Return whether to use the shift-and algorithm for LIKE middle-pattern matching when

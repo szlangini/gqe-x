@@ -47,6 +47,13 @@ class window_relation : public relation {
    * @param[in] upper_window_bound Number of rows by which window frame extends above the current
    * row index. Has type window_frame_bound::unbounded if the window extends to the boundary of the
    * partition and window_frame_bound::bounded otherwise.
+   * @param[in] null_placements F19a: the SQL placement of NULL order keys, one per `order_by`
+   * entry (`BEFORE`: NULLS FIRST, `AFTER`: NULLS LAST, in the output order, whatever the
+   * direction), or empty if unknown. This is not cuDF's null precedence, which cuDF reverses
+   * with a DESCENDING order (Codex F19 design review #2); the physical planner translates it.
+   *
+   * F19a window functions without an argument (RANK, ROW_NUMBER) are BIGINT, as in DuckDB 1.5.6;
+   * LAG has the type of its argument.
    */
   window_relation(std::shared_ptr<relation> input_relation,
                   std::vector<std::shared_ptr<relation>> subquery_relations,
@@ -56,7 +63,8 @@ class window_relation : public relation {
                   std::vector<std::unique_ptr<expression>> partition_by,
                   std::vector<cudf::order> order_dirs,
                   window_frame_bound::type window_lower_bound,
-                  window_frame_bound::type window_upper_bound);
+                  window_frame_bound::type window_upper_bound,
+                  std::vector<cudf::null_order> null_placements = {});
 
   /**
    * @copydoc relation::type()
@@ -82,6 +90,8 @@ class window_relation : public relation {
   [[nodiscard]] std::vector<cudf::order> order_dirs() const noexcept;
   [[nodiscard]] window_frame_bound::type window_lower_bound() const noexcept;
   [[nodiscard]] window_frame_bound::type window_upper_bound() const noexcept;
+  /** @brief F19a: the SQL placement of NULL order keys (see the constructor), or empty. */
+  [[nodiscard]] std::vector<cudf::null_order> null_placements() const noexcept;
 
   /**
    * @copydoc relation::operator==(const relation& other)
@@ -96,6 +106,7 @@ class window_relation : public relation {
   std::vector<cudf::order> _order_dirs;
   window_frame_bound::type _window_lower_bound;
   window_frame_bound::type _window_upper_bound;
+  std::vector<cudf::null_order> _null_placements;
 };
 
 }  // namespace logical

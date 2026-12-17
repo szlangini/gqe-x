@@ -29,6 +29,7 @@
 
 #include <cudf/utilities/traits.hpp>
 
+#include <algorithm>
 #include <numeric>
 #include <stdexcept>
 
@@ -75,6 +76,105 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
     return std::make_unique<literal_expression<int32_t>>(0);
   }();
   if (whole_input_key != nullptr) { partition_by.push_back(whole_input_key.get()); }
+
+  // F19a: RANK, ROW_NUMBER and LAG (offset 1) with an ORDER BY are computed by the QEP on their
+  // input sorted by (partition keys, order keys), without a row identifier or a join back
+  // (physical_qep_transformation.cpp, qep::ordered_window_task). Their frame does not change them.
+  bool const is_ordered_window = aggr_func == cudf::aggregation::RANK ||
+                                 aggr_func == cudf::aggregation::ROW_NUMBER ||
+                                 aggr_func == cudf::aggregation::LAG;
+  if (is_ordered_window) {
+    GQE_EXPECTS(!order_by.empty(),
+                "plan_window: RANK, ROW_NUMBER and LAG need an ORDER BY",
+                std::invalid_argument);
+    GQE_EXPECTS(arguments.size() == (aggr_func == cudf::aggregation::LAG ? 1u : 0u),
+                "plan_window: LAG takes one argument, RANK and ROW_NUMBER none",
+                std::invalid_argument);
+    auto const null_placements = node.null_placements();
+    GQE_EXPECTS(null_placements.size() == order_by.size() && order_dirs.size() == order_by.size(),
+                "plan_window: an ordered window needs a direction and a NULL placement per order "
+                "key",
+                std::invalid_argument);
+    auto const num_input_cols = children_logical[0]->num_columns();
+
+    // Operands as bare columns after the input columns; a computed operand is materialized by a
+    // project (as in the partition branch below).
+    std::vector<std::unique_ptr<expression>> materialized;
+    auto const as_column = [&](expression const* operand) -> std::unique_ptr<expression> {
+      if (operand->type() == expression::expression_type::column_reference) {
+        return operand->clone();
+      }
+      materialized.push_back(operand->clone());
+      return std::make_unique<column_reference_expression>(
+        num_input_cols + static_cast<cudf::size_type>(materialized.size()) - 1);
+    };
+    auto const repeats = [](std::vector<expression const*> const& earlier, expression const* e) {
+      return std::ranges::any_of(earlier, [&](expression const* x) { return *x == *e; });
+    };
+    // A repeated partition key, and an order key that repeats a partition key or an earlier order
+    // key, does not change the order or the peers; cuDF's merge rejects repeated key columns
+    // (Codex F19 design review #12).
+    std::vector<expression const*> seen;
+    std::vector<std::unique_ptr<expression>> partition_columns;
+    for (auto const* key : partition_by) {
+      if (repeats(seen, key)) { continue; }
+      seen.push_back(key);
+      partition_columns.push_back(as_column(key));
+    }
+    // A window without PARTITION BY has one partition: a constant INT32 key column (a zero-column
+    // cuDF key table has no rows, Codex F19 design review #9).
+    std::unique_ptr<expression> const constant_key =
+      std::make_unique<literal_expression<int32_t>>(0);
+    if (partition_columns.empty()) { partition_columns.push_back(as_column(constant_key.get())); }
+    std::vector<std::unique_ptr<expression>> order_columns;
+    std::vector<cudf::order> kept_orders;
+    std::vector<cudf::null_order> null_precedences;
+    for (std::size_t i = 0; i < order_by.size(); ++i) {
+      if (repeats(seen, order_by[i])) { continue; }
+      seen.push_back(order_by[i]);
+      order_columns.push_back(as_column(order_by[i]));
+      kept_orders.push_back(order_dirs[i]);
+      // SQL placement (BEFORE: NULLS FIRST in the output) to cuDF precedence: cuDF reverses the
+      // precedence of a DESCENDING key (Codex F19 design review #2).
+      bool const nulls_first = null_placements[i] == cudf::null_order::BEFORE;
+      bool const descending  = order_dirs[i] == cudf::order::DESCENDING;
+      null_precedences.push_back(nulls_first != descending ? cudf::null_order::BEFORE
+                                                           : cudf::null_order::AFTER);
+    }
+    // ROW_NUMBER and LAG ordered only by their partition keys order peers arbitrarily.
+    GQE_EXPECTS(aggr_func == cudf::aggregation::RANK || !order_columns.empty(),
+                "plan_window: ROW_NUMBER and LAG ordered only by their PARTITION BY keys have no "
+                "defined order",
+                std::invalid_argument);
+    std::vector<std::unique_ptr<expression>> argument_columns;
+    for (auto const* argument : arguments) {
+      argument_columns.push_back(as_column(argument));
+    }
+
+    auto input = std::move(children_physical[0]);
+    if (!materialized.empty()) {
+      bool const use_like_shift_and = _params && _params->filter_use_like_shift_and;
+      std::vector<std::unique_ptr<expression>> project_expressions;
+      for (cudf::size_type column = 0; column < num_input_cols; ++column) {
+        project_expressions.push_back(std::make_unique<column_reference_expression>(column));
+      }
+      for (auto& operand : materialized) {
+        project_expressions.push_back(std::move(operand));
+      }
+      input = std::make_shared<physical::project_relation>(std::move(input),
+                                                           std::move(subqueries_physical),
+                                                           std::move(project_expressions),
+                                                           use_like_shift_and);
+    }
+    return std::make_shared<physical::window_relation>(std::move(input),
+                                                       aggr_func,
+                                                       std::move(argument_columns),
+                                                       std::move(partition_columns),
+                                                       std::move(order_columns),
+                                                       std::move(kept_orders),
+                                                       std::move(null_precedences),
+                                                       num_input_cols);
+  }
 
   if ((std::holds_alternative<gqe::window_frame_bound::bounded>(window_lower_bound) ||
        std::holds_alternative<gqe::window_frame_bound::bounded>(window_upper_bound)) &&

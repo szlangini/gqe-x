@@ -89,6 +89,9 @@ std::vector<aggregate_relation::measure_type> aggregate_relation::measures_unsaf
 
       data_types.emplace_back(
         arithmetic_output_type(cudf::binary_operator::DIV, sum_type, count_type));
+    } else if (aggregation_kind == cudf::aggregation::STD) {
+      // F19a: STDDEV_SAMP is DOUBLE (DuckDB); the `stddev_decomposition` rule computes it.
+      data_types.emplace_back(cudf::type_id::FLOAT64);
     } else {
       // All other aggregations do not need post-processing, so the output type is the data type of
       // the second aggregation in apply-concat-apply.

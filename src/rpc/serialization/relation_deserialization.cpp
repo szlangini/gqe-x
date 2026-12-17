@@ -349,6 +349,25 @@ class plan_deserializer {
                        ? deserialize_bound(msg.upper_bound())
                        : window_frame_bound::type{window_frame_bound::unbounded{}};
 
+        if (msg.ordered()) {
+          if (!subqueries.empty() || !msg.ident_cols().empty()) {
+            throw std::logic_error(
+              "An ordered window relation has no subqueries and no identity columns");
+          }
+          std::vector<cudf::null_order> null_precedences;
+          for (auto p : msg.null_precedences())
+            null_precedences.push_back(static_cast<cudf::null_order>(p));
+          return std::make_shared<physical::window_relation>(
+            std::move(child),
+            static_cast<cudf::aggregation::Kind>(msg.aggregation_kind()),
+            std::move(arguments),
+            std::move(partition_by),
+            std::move(order_by),
+            std::move(order_dirs),
+            std::move(null_precedences),
+            msg.kept_columns());
+        }
+
         return std::make_shared<physical::window_relation>(
           std::move(child),
           std::move(subqueries),

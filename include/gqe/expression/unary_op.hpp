@@ -139,4 +139,102 @@ class abs_expression : public unary_op_expression {
   }
 };
 
+/**
+ * @brief SQL `ln(x)` of a FLOAT64 `x` (F19a): the natural logarithm, FLOAT64; NULL stays NULL.
+ *
+ * DuckDB 1.5.6 raises "cannot take logarithm of zero" for 0 and -0.0 and "cannot take logarithm of
+ * a negative number" for x < 0 (also -infinity), and returns +infinity for +infinity and NaN for
+ * NaN. cuDF's `LOG` returns -infinity or NaN instead of raising, so the expression evaluator runs
+ * `ln` as `cudf::unary_operation` after checking on the device that no valid value is <= 0
+ * (`check_unary_domain`, two dispatches: `compute_column` and `reduce`), and join predicates
+ * exclude it. The input must be FLOAT64 (DataFusion casts the argument of `ln` to Float64).
+ */
+class ln_expression : public unary_op_expression {
+ public:
+  ln_expression(std::shared_ptr<expression> input)
+    : unary_op_expression(cudf::unary_operator::LOG, std::move(input))
+  {
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::FLOAT64);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    auto child_exprs = children();
+    assert(child_exprs.size() == 1);
+    return "ln(" + child_exprs[0]->to_string() + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<ln_expression>(*this);
+  }
+};
+
+/**
+ * @brief The square root of a FLOAT64 variance (F19a STDDEV_SAMP): FLOAT64; NULL stays NULL.
+ *
+ * Built only by the `stddev_decomposition` optimizer rule, over `M2 / (n - 1)` (NULL for n < 2).
+ * DuckDB 1.5.6 raises "STDDEV_SAMP is out of range!" when the result is not finite (an infinite or
+ * NaN input, or an overflow), so the expression evaluator runs it as `cudf::unary_operation` after
+ * checking on the device that every valid value is finite and >= 0 (`check_unary_domain`), and
+ * join predicates exclude it.
+ */
+class stddev_sqrt_expression : public unary_op_expression {
+ public:
+  stddev_sqrt_expression(std::shared_ptr<expression> input)
+    : unary_op_expression(cudf::unary_operator::SQRT, std::move(input))
+  {
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::FLOAT64);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    auto child_exprs = children();
+    assert(child_exprs.size() == 1);
+    return "stddev_sqrt(" + child_exprs[0]->to_string() + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<stddev_sqrt_expression>(*this);
+  }
+};
+
+/**
+ * @brief Whether `op` is a unary operator that GQE evaluates only after a device domain check
+ * (F19a: `ln`, the STDDEV square root): never in a cuDF AST, never in a join predicate.
+ */
+[[nodiscard]] inline bool is_domain_checked_unary(cudf::unary_operator op) noexcept
+{
+  return op == cudf::unary_operator::LOG || op == cudf::unary_operator::SQRT;
+}
+
 }  // namespace gqe

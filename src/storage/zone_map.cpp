@@ -430,6 +430,12 @@ void gqe::zone_map_expression_transformer::visit(const unary_op_expression* expr
       GQE_LOG_DEBUG("Ignoring abs expression during zone map filter transformation");
       _transformation_map.emplace(expression, std::nullopt);
       break;
+    case cudf::unary_operator::LOG:
+    case cudf::unary_operator::SQRT:
+      // F19a: `ln` and the STDDEV square root raise outside their domain; no pruning bound.
+      GQE_LOG_DEBUG("Ignoring ln/sqrt expression during zone map filter transformation");
+      _transformation_map.emplace(expression, std::nullopt);
+      break;
     default: expression_visitor::visit(expression);
   }
 }

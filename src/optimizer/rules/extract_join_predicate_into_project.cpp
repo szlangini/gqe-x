@@ -65,9 +65,12 @@ bool contains_ast_unsupported_expr(gqe::expression const* expr,
 
   // Join predicates exclude `abs` (`is_join_predicate_supported`): the AST `ABS` does not check
   // overflow. A project evaluates it with the check.
+  // F19a: `ln` and the STDDEV square root too, which check their domain first.
   if (expr->type() == expr_type::unary_op &&
-      static_cast<gqe::unary_op_expression const*>(expr)->unary_operator() ==
-        cudf::unary_operator::ABS) {
+      (static_cast<gqe::unary_op_expression const*>(expr)->unary_operator() ==
+         cudf::unary_operator::ABS ||
+       gqe::is_domain_checked_unary(
+         static_cast<gqe::unary_op_expression const*>(expr)->unary_operator()))) {
     return true;
   }
 

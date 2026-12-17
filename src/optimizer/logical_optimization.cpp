@@ -46,6 +46,7 @@
 #include <gqe/optimizer/rules/not_not.hpp>
 #include <gqe/optimizer/rules/projection_pushdown.hpp>
 #include <gqe/optimizer/rules/sort_fetch_to_top_k.hpp>
+#include <gqe/optimizer/rules/stddev_decomposition.hpp>
 #include <gqe/optimizer/rules/string_to_int_literal.hpp>
 #include <gqe/optimizer/rules/uniqueness_propagation.hpp>
 #include <gqe/physical/join.hpp>
@@ -112,6 +113,8 @@ std::unique_ptr<gqe::optimizer::optimization_rule> gqe::optimizer::logical_optim
       return std::make_unique<sort_fetch_to_top_k>(cat);
     case logical_optimization_rule_type::full_join_expansion:
       return std::make_unique<full_join_expansion>(cat);
+    case logical_optimization_rule_type::stddev_decomposition:
+      return std::make_unique<stddev_decomposition>(cat);
     default:
       throw std::runtime_error("Logical Optimizer: logical_optimization_rule_type " +
                                std::to_string(static_cast<size_t>(rule_type)) + " not supported");

@@ -43,6 +43,7 @@ enum class logical_optimization_rule_type {
   identity_project_elimination,
   sort_fetch_to_top_k,
   full_join_expansion,
+  stddev_decomposition,
   num_rules
 };
 

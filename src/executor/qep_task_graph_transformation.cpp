@@ -82,6 +82,7 @@ namespace {
     case qep::lowering_role::join_scan: return "join_scan";
     case qep::lowering_role::read_resolve: return "read_resolve";
     case qep::lowering_role::join_materialize: return "join_materialize";
+    case qep::lowering_role::window: return "window";
   }
   return "unknown_role";
 }

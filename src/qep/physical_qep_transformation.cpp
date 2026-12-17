@@ -40,6 +40,7 @@
 #include <gqe/physical/set.hpp>
 #include <gqe/physical/sort.hpp>
 #include <gqe/physical/top_k.hpp>
+#include <gqe/physical/window.hpp>
 #include <gqe/physical/write.hpp>
 #include <gqe/qep/operator/bounded_hash_aggregate.hpp>
 #include <gqe/qep/operator/conditional_inner_join.hpp>
@@ -55,6 +56,7 @@
 #include <gqe/qep/operator/mark_join.hpp>
 #include <gqe/qep/operator/merge_sort.hpp>
 #include <gqe/qep/operator/mixed_semi_anti_join.hpp>
+#include <gqe/qep/operator/ordered_window.hpp>
 #include <gqe/qep/operator/perfect_hash_aggregate.hpp>
 #include <gqe/qep/operator/perfect_hash_join.hpp>
 #include <gqe/qep/operator/project.hpp>
@@ -1354,7 +1356,89 @@ class qep_lowering_visitor : public physical::relation_visitor {
     _result = {union_ptr, std::move(*output_data_types)};
   }
   void visit(physical::user_defined_relation*) override { throw_unsupported("user_defined"); }
-  void visit(physical::window_relation*) override { throw_unsupported("window"); }
+  /**
+   * @brief F19a: lower an ordered window (RANK, ROW_NUMBER, LAG) to a merge sort by (partition
+   * keys, order keys) and an `ordered_window_task` on the sorted result.
+   *
+   * The physical planner materialized every operand as a bare column after the kept input
+   * columns (`plan_window`); a window without PARTITION BY has a constant partition key. The
+   * partition keys sort ascending, NULLs first (any consistent order groups them); the order keys
+   * sort in their directions with cuDF null precedences already translated from the SQL
+   * placement. Every other window (the task-graph path with a row identifier) stays unsupported.
+   */
+  void visit(physical::window_relation* rel) override
+  {
+    if (!rel->kept_columns().has_value()) { throw_unsupported("window"); }
+    auto const children = rel->children_unsafe();
+    GQE_EXPECTS(children.size() == 1,
+                "physical_qep_transformation: window_relation must have exactly one child");
+    auto const input_types  = children[0]->output_data_types();
+    auto const column_index = [&](expression const* operand) {
+      GQE_EXPECTS(
+        operand != nullptr && operand->type() == expression::expression_type::column_reference,
+        "physical_qep_transformation: ordered window operands must be bare column "
+        "references (plan_window materializes them)",
+        std::invalid_argument);
+      auto const index = static_cast<column_reference_expression const*>(operand)->column_idx();
+      GQE_EXPECTS(index >= 0 && static_cast<std::size_t>(index) < input_types.size(),
+                  "physical_qep_transformation: ordered window column index is out of range",
+                  std::invalid_argument);
+      return index;
+    };
+    std::vector<cudf::size_type> partition_indices;
+    for (auto const* key : rel->partition_by_unsafe()) {
+      partition_indices.push_back(column_index(key));
+    }
+    std::vector<cudf::size_type> order_indices;
+    for (auto const* key : rel->order_by_unsafe()) {
+      order_indices.push_back(column_index(key));
+    }
+    auto const column_orders    = rel->order_dirs();
+    auto const null_precedences = rel->null_precedences();
+    GQE_EXPECTS(order_indices.size() == column_orders.size() &&
+                  order_indices.size() == null_precedences.size(),
+                "physical_qep_transformation: ordered window keys, directions and null "
+                "precedences must have equal lengths",
+                std::invalid_argument);
+    std::optional<cudf::size_type> argument_index;
+    auto const arguments = rel->arguments_unsafe();
+    if (!arguments.empty()) {
+      GQE_EXPECTS(arguments.size() == 1,
+                  "physical_qep_transformation: an ordered window has at most one argument",
+                  std::invalid_argument);
+      argument_index = column_index(arguments[0]);
+    }
+
+    std::vector<cudf::size_type> sort_keys(partition_indices);
+    std::vector<cudf::order> sort_orders(partition_indices.size(), cudf::order::ASCENDING);
+    std::vector<cudf::null_order> sort_nulls(partition_indices.size(), cudf::null_order::BEFORE);
+    sort_keys.insert(sort_keys.end(), order_indices.begin(), order_indices.end());
+    sort_orders.insert(sort_orders.end(), column_orders.begin(), column_orders.end());
+    sort_nulls.insert(sort_nulls.end(), null_precedences.begin(), null_precedences.end());
+
+    auto window            = std::make_unique<ordered_window_task>(rel->aggr_func(),
+                                                        std::move(partition_indices),
+                                                        std::move(order_indices),
+                                                        column_orders,
+                                                        argument_index,
+                                                        *rel->kept_columns(),
+                                                        input_types);
+    auto output_data_types = window->output_data_types();
+    GQE_EXPECTS(output_data_types == rel->output_data_types(),
+                "physical_qep_transformation: ordered window output types do not match the "
+                "relation",
+                std::logic_error);
+
+    // Merge-sort accepts only ordinary-table input.
+    auto upstream = gather_for_ordinary_boundary(lower(children[0]), rel);
+    auto sort     = std::make_unique<merge_sort_task>(
+      std::move(sort_keys), std::move(sort_orders), std::move(sort_nulls), input_types);
+    auto* sort_ptr = add_task(std::move(sort), rel, input_types, lowering_role::sort);
+    _qep_builder->add_successor(upstream.terminal, sort_ptr);
+    auto* window_ptr = add_task(std::move(window), rel, output_data_types, lowering_role::window);
+    _qep_builder->add_successor(sort_ptr, window_ptr);
+    _result = {window_ptr, std::move(output_data_types)};
+  }
   void visit(physical::gen_ident_col_relation*) override { throw_unsupported("gen_ident_col"); }
   void visit(physical::shuffle_relation*) override { throw_unsupported("shuffle"); }
 

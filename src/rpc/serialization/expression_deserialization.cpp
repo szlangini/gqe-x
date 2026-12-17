@@ -192,6 +192,12 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
       if (op == cudf::unary_operator::ABS) {
         return std::make_unique<abs_expression>(deserialize_expression_shared(msg.input()));
       }
+      if (op == cudf::unary_operator::LOG) {
+        return std::make_unique<ln_expression>(deserialize_expression_shared(msg.input()));
+      }
+      if (op == cudf::unary_operator::SQRT) {
+        return std::make_unique<stddev_sqrt_expression>(deserialize_expression_shared(msg.input()));
+      }
       throw std::logic_error("Unsupported unary operator for deserialization: " +
                              std::to_string(msg.op()));
     }

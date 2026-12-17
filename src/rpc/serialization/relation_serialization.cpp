@@ -268,6 +268,12 @@ class serialize_visitor : public physical::relation_visitor {
     *msg->mutable_lower_bound() = serialize_bound(rel->window_lower_bound());
     *msg->mutable_upper_bound() = serialize_bound(rel->window_upper_bound());
     msg->set_use_like_shift_and(rel->use_like_shift_and());
+    if (auto const kept = rel->kept_columns(); kept.has_value()) {
+      msg->set_ordered(true);
+      msg->set_kept_columns(*kept);
+      for (auto precedence : rel->null_precedences())
+        msg->add_null_precedences(static_cast<int32_t>(precedence));
+    }
   }
 
   void visit(physical::shuffle_relation* rel) override

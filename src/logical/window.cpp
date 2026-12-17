@@ -38,7 +38,8 @@ window_relation::window_relation(std::shared_ptr<relation> input_relation,
                                  std::vector<std::unique_ptr<expression>> partition_by,
                                  std::vector<cudf::order> order_dirs,
                                  window_frame_bound::type window_lower_bound,
-                                 window_frame_bound::type window_upper_bound)
+                                 window_frame_bound::type window_upper_bound,
+                                 std::vector<cudf::null_order> null_placements)
   : relation({std::move(input_relation)}, std::move(subquery_relations)),
     _aggr_func(aggr_func),
     _arguments(std::move(arguments)),
@@ -46,7 +47,8 @@ window_relation::window_relation(std::shared_ptr<relation> input_relation,
     _partition_by(std::move(partition_by)),
     _order_dirs(std::move(order_dirs)),
     _window_lower_bound(window_lower_bound),
-    _window_upper_bound(window_upper_bound)
+    _window_upper_bound(window_upper_bound),
+    _null_placements(std::move(null_placements))
 {
 }
 
@@ -98,6 +100,11 @@ window_frame_bound::type window_relation::window_upper_bound() const noexcept
   return _window_upper_bound;
 }
 
+std::vector<cudf::null_order> window_relation::null_placements() const noexcept
+{
+  return _null_placements;
+}
+
 bool window_relation::operator==(const relation& other) const
 {
   auto this_type = this->type();
@@ -143,6 +150,10 @@ bool window_relation::operator==(const relation& other) const
     utility::log_relation_comparison_message(this_type, "operator==(): order directions mismatch");
     return false;
   }
+  if (this->null_placements() != other_window_relation->null_placements()) {
+    utility::log_relation_comparison_message(this_type, "operator==(): null placements mismatch");
+    return false;
+  }
   if (this->data_types() != other_window_relation->data_types()) {
     utility::log_relation_comparison_message(this_type, "operator==(): data types mismatch");
     return false;
@@ -155,6 +166,18 @@ std::vector<cudf::data_type> window_relation::data_types() const
 {
   auto data_types = this->children_unsafe()[0]->data_types();
   auto args       = arguments_unsafe();
+  // F19a: RANK and ROW_NUMBER are BIGINT, as in DuckDB 1.5.6 (Codex F19 design review #8); LAG
+  // has the type of its argument.
+  if (_aggr_func == cudf::aggregation::RANK || _aggr_func == cudf::aggregation::ROW_NUMBER) {
+    data_types.emplace_back(cudf::type_id::INT64);
+    return data_types;
+  }
+  if (_aggr_func == cudf::aggregation::LAG) {
+    if (args.size() != 1) { throw std::runtime_error("LAG window needs exactly one argument."); }
+    auto const argument_type = args[0]->data_type(data_types);
+    data_types.push_back(argument_type);
+    return data_types;
+  }
   if (args.size() > 0) {
     cudf::data_type output_type =
       gqe::detail::compute_target_type(args[0]->data_type(data_types), _aggr_func);

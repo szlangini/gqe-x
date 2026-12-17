@@ -942,6 +942,9 @@ gqe::optimizer::optimization_configuration make_default_optimizer_rules()
      gqe::optimizer::logical_optimization_rule_type::aggregate_perfect_hash,
      gqe::optimizer::logical_optimization_rule_type::join_perfect_hash,
      gqe::optimizer::logical_optimization_rule_type::fix_partial_filter_column_references,
+     // F19a: after every rule that rewrites relations in place; it shares a project between the
+     // join of the group means and their aggregate (see the rule).
+     gqe::optimizer::logical_optimization_rule_type::stddev_decomposition,
      // Last: it shares the inputs of each FULL join between two joins (see the rule).
      gqe::optimizer::logical_optimization_rule_type::full_join_expansion},
     {});

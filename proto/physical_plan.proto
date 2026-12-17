@@ -189,6 +189,11 @@ message WindowRelation {
   WindowFrameBound lower_bound = 9;
   WindowFrameBound upper_bound = 10;
   bool use_like_shift_and = 11;
+  // F19a: an ordered window (RANK, ROW_NUMBER, LAG) computed on its sorted input. Set: the number
+  // of leading input columns of the output; the cuDF null precedence of each order key.
+  bool ordered = 12;
+  int32 kept_columns = 13;
+  repeated int32 null_precedences = 14;  // cudf::null_order
 }
 
 message ShuffleRelation {

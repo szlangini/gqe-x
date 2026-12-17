@@ -29,6 +29,21 @@ std::vector<cudf::data_type> window_relation::output_data_types() const
 {
   auto data_types = this->children_unsafe()[0]->output_data_types();
   auto args       = arguments_unsafe();
+  // F19a: the kept input columns and the window column (BIGINT for RANK and ROW_NUMBER, the
+  // argument's type for LAG).
+  if (_kept_columns.has_value()) {
+    if (*_kept_columns < 0 || static_cast<std::size_t>(*_kept_columns) > data_types.size()) {
+      throw std::runtime_error("Ordered window keeps more columns than its input has.");
+    }
+    cudf::data_type window_type{cudf::type_id::INT64};
+    if (_aggr_func == cudf::aggregation::LAG) {
+      if (args.size() != 1) { throw std::runtime_error("LAG window needs exactly one argument."); }
+      window_type = args[0]->data_type(data_types);
+    }
+    data_types.resize(static_cast<std::size_t>(*_kept_columns));
+    data_types.push_back(window_type);
+    return data_types;
+  }
   if (args.size() > 0) {
     cudf::data_type output_type =
       gqe::detail::compute_target_type(args[0]->data_type(data_types), _aggr_func);
@@ -58,6 +73,12 @@ std::string window_relation::to_string() const
     "\t\"partition_by\" : " + logical::utility::list_to_string(partition_by_unsafe()) + ",\n";
   window_relation_string +=
     "\t\"data types\" : " + logical::utility::list_to_string(output_data_types()) + ",\n";
+  if (_kept_columns.has_value()) {
+    window_relation_string += "\t\"kept columns\" : " + std::to_string(*_kept_columns) + ",\n";
+    window_relation_string +=
+      "\t\"null precedences\" : " +
+      logical::utility::list_to_string(_null_precedences.begin(), _null_precedences.end()) + ",\n";
+  }
   // Like shift-and
   window_relation_string += "\t\"use like shift and\" : \"" +
                             std::string(_use_like_shift_and ? "enabled" : "disabled") + "\",\n";

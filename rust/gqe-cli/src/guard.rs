@@ -67,7 +67,7 @@ use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, JoinType, Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::WindowFunction;
-use datafusion::logical_expr::{BinaryExpr, Case, Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::{BinaryExpr, Case, Expr, ExprSchemable, LogicalPlan, Operator};
 
 /// A newly supported shape and the values it accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,11 +89,19 @@ pub enum Policy {
     /// F17: `nullif` in Prod-DS query_40's shape only: `CAST(NULLIF(CAST(<COUNT> AS DECIMAL(p, s)),
     /// 0) AS DOUBLE)`.
     NullIf,
+    /// F19a: RANK over keys, ROW_NUMBER over keys (unique on the GPU), and LAG with the implicit
+    /// offset 1 of one of the two DOUBLE forms of the trading queries, each with ORDER BY.
+    OrderedWindow,
+    /// F19a: `ln` of the DOUBLE forms of the trading queries (a manifest DOUBLE column, the
+    /// midpoint of two, or an admitted LAG of either).
+    Ln,
+    /// F19a: STDDEV (STDDEV_SAMP) of a DOUBLE log return of the trading queries, grouped by keys.
+    Stddev,
 }
 
 impl Policy {
     /// Every policy.
-    pub const ALL: [Policy; 7] = [
+    pub const ALL: [Policy; 10] = [
         Policy::SortKey,
         Policy::FullJoin,
         Policy::Round,
@@ -101,6 +109,9 @@ impl Policy {
         Policy::WindowKey,
         Policy::StringWindow,
         Policy::NullIf,
+        Policy::OrderedWindow,
+        Policy::Ln,
+        Policy::Stddev,
     ];
 }
 
@@ -108,7 +119,8 @@ impl Policy {
 /// adds a shape activates its policy with the shape: F13 (`round` on the GPU) activates Round,
 /// F4'a (partition-only AVG/MIN/MAX windows) WindowArgument and WindowKey, F9 (computed sort keys,
 /// FULL OUTER joins) SortKey and FullJoin, F17 (`MIN`/`MAX(<VARCHAR column>) OVER ()`, `nullif`)
-/// StringWindow and NullIf.
+/// StringWindow and NullIf, F19a (ordered RANK/ROW_NUMBER/LAG windows, `ln`, STDDEV)
+/// OrderedWindow, Ln and Stddev.
 const ACTIVE: &[Policy] = &Policy::ALL;
 
 #[cfg(test)]
@@ -1676,6 +1688,20 @@ fn discover_expr(
                 return Err("a query too large to verify".into());
             }
         }
+        Expr::ScalarFunction(function) if function.name() == "ln" => {
+            if decisions.is_on(Policy::Ln) {
+                let verified = match function.args.as_slice() {
+                    [argument] => ln_argument(argument, input, phase, tracer, depth + 1),
+                    _ => Err(why!("{}, not one argument", render(e))),
+                };
+                if let Err(why) = verified {
+                    decisions.turn_off(Policy::Ln, why!("{LN_SHAPE}: {why}"));
+                }
+            }
+            if tracer.exhausted {
+                return Err("a query too large to verify".into());
+            }
+        }
         Expr::ScalarFunction(function) if function.name() == "round" => {
             if decisions.is_on(Policy::Round)
                 && let Some(why) = unverified_round(&function.args, e, input, phase, tracer, depth)
@@ -1717,6 +1743,321 @@ fn discover_expr(
             depth + 1,
         )
     })
+}
+
+/// The reason of the OrderedWindow policy (F19a).
+const ORDERED_WINDOW_SHAPE: &str = "GQE supports ordered windows only as RANK or ROW_NUMBER over \
+                                    integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a \
+                                    DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, \
+                                    ordered by keys and DOUBLE columns, without PARTITION BY";
+
+/// The reason of the Ln policy (F19a).
+const LN_SHAPE: &str = "GQE supports ln only of a DOUBLE column, the midpoint c1 / 2 + c2 / 2 of \
+                        two, or an admitted LAG of either";
+
+/// The reason of the Stddev policy (F19a).
+const STDDEV_SHAPE: &str = "GQE supports STDDEV only as STDDEV_SAMP of ln(a) - ln(b) or ln(a) of \
+                            the forms that ln admits, grouped by keys";
+
+/// F19a: a window that GQE computes in the ordered-window task: RANK, ROW_NUMBER or LAG with an
+/// ORDER BY. Every other ordered window keeps the base behavior (the engine refuses it).
+fn is_ordered_window(function: &WindowFunction) -> bool {
+    matches!(function.fun.name(), "rank" | "row_number" | "lag")
+        && !function.params.order_by.is_empty()
+}
+
+/// F19a: the STDDEV aggregates (DataFusion's `stddev` is STDDEV_SAMP; every variant is a
+/// candidate, only STDDEV_SAMP is admitted).
+fn is_stddev(name: &str) -> bool {
+    matches!(name, "stddev" | "stddev_samp" | "stddev_pop")
+}
+
+/// `e` without the casts that the analyzer adds in the coerced plan (to DOUBLE or DECIMAL, the
+/// planning types of a stored FLOAT64 column); in the written plan `e` itself.
+fn without_coercions(e: &Expr, phase: Phase) -> &Expr {
+    match (phase, strip_alias(e)) {
+        (Phase::Coerced, Expr::Cast(cast))
+            if matches!(cast.data_type, DataType::Float64 | DataType::Decimal128(..)) =>
+        {
+            without_coercions(&cast.expr, phase)
+        }
+        (_, e) => e,
+    }
+}
+
+/// `e` is a bare column whose source is a manifest DOUBLE column (not a stored DECIMAL), through
+/// projections of columns only.
+fn double_column(
+    e: &Expr,
+    plan: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    let column = without_coercions(e, phase);
+    if !matches!(column, Expr::Column(_)) {
+        return Err(why!("{}, not a column", render(e)));
+    }
+    match tracer.value(column, plan, phase, depth + 1)? {
+        v if v.class == Class::Double && !v.stored && !v.float_aggregate => Ok(()),
+        _ => Err(why!("{}, not a DOUBLE column", render(e))),
+    }
+}
+
+/// `e` is the literal 2, as written (an integer) or coerced (cast to DOUBLE or DECIMAL, or folded).
+fn literal_two(e: &Expr, phase: Phase) -> bool {
+    match without_coercions(e, phase) {
+        Expr::Literal(ScalarValue::Float64(Some(v)), _) => phase == Phase::Coerced && *v == 2.0,
+        Expr::Literal(ScalarValue::Decimal128(Some(v), _, s), _) => {
+            phase == Phase::Coerced
+                && *s >= 0
+                && 10i128.checked_pow(*s as u32).and_then(|f| f.checked_mul(2)) == Some(*v)
+        }
+        e => integer_literal(e) == Some(2),
+    }
+}
+
+/// `e` is one of the two DOUBLE forms of the trading queries: a manifest DOUBLE column `c`, or the
+/// midpoint `c1 / 2 + c2 / 2` of two. Both engines compute the midpoint with the same IEEE
+/// operations (a division by 2 and one addition of DOUBLEs).
+fn trading_value(
+    e: &Expr,
+    plan: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    tracer.visit(depth)?;
+    match without_coercions(e, phase) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Plus,
+            right,
+        }) => {
+            for half in [left, right] {
+                match without_coercions(half, phase) {
+                    Expr::BinaryExpr(BinaryExpr {
+                        left,
+                        op: Operator::Divide,
+                        right,
+                    }) if literal_two(right, phase) => {
+                        double_column(left, plan, phase, tracer, depth + 1)?
+                    }
+                    _ => return Err(why!("{}, not c / 2", render(half))),
+                }
+            }
+            Ok(())
+        }
+        _ => double_column(e, plan, phase, tracer, depth + 1),
+    }
+}
+
+/// The window function that defines column `e` of `plan` (through aliases, projections of
+/// columns, filters, sorts, limits and subquery aliases), with its input.
+fn window_column<'a>(
+    e: &'a Expr,
+    plan: &'a LogicalPlan,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(&'a WindowFunction, &'a LogicalPlan), String> {
+    let mut e = e;
+    let mut plan = plan;
+    loop {
+        tracer.visit(depth)?;
+        match strip_alias(e) {
+            Expr::WindowFunction(function) => return Ok((function, plan)),
+            Expr::Column(column) => {
+                let mut index = tracer
+                    .index_of_column(plan.schema(), column)?
+                    .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
+                loop {
+                    tracer.visit(depth)?;
+                    match Tracer::definition(plan, index)? {
+                        Definition::Column(input, i) => (plan, index) = (input, i),
+                        Definition::Expr(definition, input) => {
+                            (e, plan) = (definition, input);
+                            break;
+                        }
+                        _ => return Err(why!("{}, not a window output", show(column))),
+                    }
+                }
+            }
+            other => return Err(why!("{}, not a window output", render(other))),
+        }
+    }
+}
+
+/// Why the ordered window `function` over `input` is outside F19a, or `Ok`.
+fn verified_ordered_window(
+    function: &WindowFunction,
+    input: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    let params = &function.params;
+    if params.distinct || params.filter.is_some() || params.null_treatment.is_some() {
+        return Err("DISTINCT, FILTER or a null treatment".into());
+    }
+    match (function.fun.name(), params.args.as_slice()) {
+        ("rank" | "row_number", []) => {
+            // RANK gives peers one rank whatever their order; ROW_NUMBER needs unique (partition,
+            // order) tuples, which the engine checks on the GPU (Codex F19 design review #1).
+            for key in &params.partition_by {
+                tracer.key(key, input, phase, depth + 1)?;
+            }
+            for sort in &params.order_by {
+                tracer.key(&sort.expr, input, phase, depth + 1)?;
+            }
+            Ok(())
+        }
+        ("lag", [argument, offset @ ..]) => {
+            // Only the implicit offset 1 or a written integer 1 (Codex F19 design review #10).
+            match offset {
+                [] => {}
+                [one] if integer_literal(without_coercions(one, phase)) == Some(1) => {}
+                _ => return Err("an offset other than 1 or a default value".into()),
+            }
+            if !params.partition_by.is_empty() {
+                return Err("a PARTITION BY".into());
+            }
+            // Order keys: keys, or DOUBLE columns, which the engine checks on the GPU for NaN,
+            // infinities and -0.0 (Codex F19 design review #7), as it checks the argument.
+            for sort in &params.order_by {
+                if tracer.key(&sort.expr, input, phase, depth + 1).is_err() {
+                    double_column(&sort.expr, input, phase, tracer, depth + 1)?;
+                }
+            }
+            trading_value(argument, input, phase, tracer, depth + 1)
+        }
+        _ => Err("a function or argument list outside F19a".into()),
+    }
+}
+
+/// The argument of an admitted `ln` (cast to DOUBLE by the analyzer): a trading value, or a column
+/// defined by an admitted LAG of one.
+fn ln_argument(
+    e: &Expr,
+    plan: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    let e = without_coercions(e, phase);
+    if trading_value(e, plan, phase, tracer, depth + 1).is_ok() {
+        return Ok(());
+    }
+    if tracer.exhausted {
+        return Err("a query too large to verify".into());
+    }
+    let (function, input) = window_column(e, plan, tracer, depth + 1)?;
+    if function.fun.name() != "lag" || !is_ordered_window(function) {
+        return Err(why!("{}, not a trading value or a LAG of one", render(e)));
+    }
+    verified_ordered_window(function, input, phase, tracer, depth + 1)
+}
+
+/// The argument of an admitted STDDEV: `ln(a) - ln(b)` or `ln(a)` of admitted `ln` arguments, as
+/// an expression or a column defined by one.
+fn log_return(
+    e: &Expr,
+    plan: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    tracer.visit(depth)?;
+    let ln = |e: &Expr, tracer: &mut Tracer| -> Result<(), String> {
+        match without_coercions(e, phase) {
+            Expr::ScalarFunction(function) if function.name() == "ln" => {
+                match function.args.as_slice() {
+                    [argument] => ln_argument(argument, plan, phase, tracer, depth + 1),
+                    _ => Err(why!("{}, not ln of one argument", render(e))),
+                }
+            }
+            _ => Err(why!("{}, not ln", render(e))),
+        }
+    };
+    match without_coercions(e, phase) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Minus,
+            right,
+        }) => {
+            ln(left, tracer)?;
+            ln(right, tracer)
+        }
+        Expr::ScalarFunction(_) => ln(e, tracer),
+        Expr::Column(column) => {
+            let index = tracer
+                .index_of_column(plan.schema(), column)?
+                .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
+            match Tracer::definition(plan, index)? {
+                Definition::Column(input, i) => {
+                    let field = input.schema().qualified_field(i);
+                    let column = Expr::Column(Column::from(field));
+                    log_return(&column, input, phase, tracer, depth + 1)
+                }
+                Definition::Expr(definition, input) => {
+                    log_return(definition, input, phase, tracer, depth + 1)
+                }
+                _ => Err(why!("{}, not a log return", show(column))),
+            }
+        }
+        other => Err(why!("{}, not a log return", render(other))),
+    }
+}
+
+/// Why the STDDEV `function` of `aggregate` is outside F19a, or `Ok`.
+fn verified_stddev(
+    aggregate: &datafusion::logical_expr::Aggregate,
+    function: &datafusion::logical_expr::expr::AggregateFunction,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    let params = &function.params;
+    if !matches!(function.func.name(), "stddev" | "stddev_samp") {
+        return Err("only STDDEV_SAMP".into());
+    }
+    if params.distinct
+        || params.filter.is_some()
+        || !params.order_by.is_empty()
+        || params.null_treatment.is_some()
+    {
+        return Err("DISTINCT, FILTER, ORDER BY or a null treatment".into());
+    }
+    // The engine joins the group means back on the keys, null-safely, so a key must equal itself
+    // in the join as in the grouping: integer, DATE, TIMESTAMP or VARCHAR keys (no DOUBLE, whose
+    // NaN is not equal to itself, and no stored FLOAT64 that the server advertises as DECIMAL),
+    // no grouping sets. The keys are computed as in every base aggregate; only their type is
+    // checked here.
+    for key in &aggregate.group_expr {
+        tracer.visit(depth + 1)?;
+        if matches!(key, Expr::GroupingSet(_)) {
+            return Err("a grouping set".into());
+        }
+        let joinable = match key.get_type(aggregate.input.schema()) {
+            Ok(t) => {
+                t.is_integer()
+                    || matches!(
+                        t,
+                        DataType::Date32 | DataType::Timestamp(..) | DataType::Utf8
+                    )
+            }
+            Err(_) => false,
+        };
+        if !joinable {
+            return Err(why!(
+                "the key {}, not an integer, DATE, TIMESTAMP or VARCHAR",
+                render(key)
+            ));
+        }
+    }
+    match params.args.as_slice() {
+        [argument] => log_return(argument, &aggregate.input, phase, tracer, depth + 1),
+        _ => Err("not one argument".into()),
+    }
 }
 
 /// The reason of the NullIf policy.
@@ -1800,18 +2141,11 @@ fn decide_node(
     depth: usize,
 ) {
     let mut off: Vec<(Policy, String)> = vec![];
-    let [
-        sort_key,
-        full_join,
-        window_argument,
-        window_key,
-        string_window,
-    ] = [
+    let [sort_key, full_join, window_argument, window_key] = [
         Policy::SortKey,
         Policy::FullJoin,
         Policy::WindowArgument,
         Policy::WindowKey,
-        Policy::StringWindow,
     ]
     .map(|p| decisions.is_on(p));
     let depth = depth + 1;
@@ -1891,87 +2225,136 @@ fn decide_node(
                 ));
             }
         }
-        LogicalPlan::Window(window) if window_argument || window_key => {
+        LogicalPlan::Window(window) if decisions.is_on(Policy::OrderedWindow) => {
             for expr in &window.window_expr {
                 let Expr::WindowFunction(function) = strip_alias(expr) else {
                     continue;
                 };
-                if !is_new_window(function) {
+                if !is_ordered_window(function) {
                     continue;
                 }
-                let name = function.fun.name();
-                let params = &function.params;
-                for key in params.partition_by.iter().filter(|_| window_key) {
-                    if let Err(why) = tracer.key(key, &window.input, phase, depth) {
-                        off.push((
-                            Policy::WindowKey,
-                            why!(
-                                "GQE does not support a window partition key outside the \
-                                 verified grammar: {why}"
-                            ),
-                        ));
-                        break;
-                    }
-                }
-                let why = match params.args.as_slice() {
-                    _ if !window_argument => None,
-                    _ if !whole_partition(function) => {
-                        Some(why!("{} over a bounded frame", render(expr)))
-                    }
-                    _ if params.distinct
-                        || params.filter.is_some()
-                        || params.null_treatment.is_some() =>
-                    {
-                        Some(why!(
-                            "{} with DISTINCT, FILTER or a null treatment",
-                            render(expr)
-                        ))
-                    }
-                    [argument] => match tracer.value(argument, &window.input, phase, depth) {
-                        Ok(v) if v.float_aggregate => Some(why!(
-                            "{}, a DOUBLE result of an aggregate",
-                            render(argument)
-                        )),
-                        Ok(v) if name == "avg" && v.class == Class::Decimal => None,
-                        // No DOUBLE: NaN is the largest value in DuckDB (r4).
-                        Ok(v)
-                            if name != "avg"
-                                && matches!(v.class, Class::Integer | Class::Decimal) =>
-                        {
-                            None
-                        }
-                        // F17: a bare VARCHAR column over the whole input; DuckDB compares
-                        // VARCHAR bytewise without a collation, as cuDF does.
-                        Ok(v)
-                            if v.class == Class::Varchar
-                                && string_window
-                                && whole_input_min_max(function) =>
-                        {
-                            None
-                        }
-                        Ok(_) => Some(why!(
-                            "{}, not a value that {name} computes as DuckDB does",
-                            render(argument)
-                        )),
-                        Err(why) => Some(why),
-                    },
-                    _ => Some(render(expr)),
-                };
-                if let Some(why) = why {
+                if let Err(why) =
+                    verified_ordered_window(function, &window.input, phase, tracer, depth)
+                {
                     off.push((
-                        Policy::WindowArgument,
-                        why!(
-                            "GQE does not support {name} as a window function over a value \
-                             outside the verified grammar: {why}"
-                        ),
+                        Policy::OrderedWindow,
+                        why!("{ORDERED_WINDOW_SHAPE}: {why} in {}", render(expr)),
                     ));
+                    break;
                 }
             }
+            if window_argument || window_key {
+                decide_partition_windows(window, phase, &mut off, tracer, depth, decisions);
+            }
+        }
+        LogicalPlan::Aggregate(aggregate) if decisions.is_on(Policy::Stddev) => {
+            for expr in &aggregate.aggr_expr {
+                let Expr::AggregateFunction(function) = strip_alias(expr) else {
+                    continue;
+                };
+                if !is_stddev(function.func.name()) {
+                    continue;
+                }
+                if let Err(why) = verified_stddev(aggregate, function, phase, tracer, depth) {
+                    off.push((
+                        Policy::Stddev,
+                        why!("{STDDEV_SHAPE}: {why} in {}", render(expr)),
+                    ));
+                    break;
+                }
+            }
+        }
+        LogicalPlan::Window(window) if window_argument || window_key => {
+            decide_partition_windows(window, phase, &mut off, tracer, depth, decisions);
         }
         _ => {}
     }
     for (policy, why) in off {
         decisions.turn_off(policy, why);
+    }
+}
+
+/// The partition-only AVG/MIN/MAX windows of `window` (F4'a, F17).
+fn decide_partition_windows(
+    window: &datafusion::logical_expr::Window,
+    phase: Phase,
+    off: &mut Vec<(Policy, String)>,
+    tracer: &mut Tracer,
+    depth: usize,
+    decisions: &Decisions,
+) {
+    let [window_argument, window_key, string_window] = [
+        Policy::WindowArgument,
+        Policy::WindowKey,
+        Policy::StringWindow,
+    ]
+    .map(|p| decisions.is_on(p));
+    for expr in &window.window_expr {
+        let Expr::WindowFunction(function) = strip_alias(expr) else {
+            continue;
+        };
+        if !is_new_window(function) {
+            continue;
+        }
+        let name = function.fun.name();
+        let params = &function.params;
+        for key in params.partition_by.iter().filter(|_| window_key) {
+            if let Err(why) = tracer.key(key, &window.input, phase, depth) {
+                off.push((
+                    Policy::WindowKey,
+                    why!(
+                        "GQE does not support a window partition key outside the \
+                                 verified grammar: {why}"
+                    ),
+                ));
+                break;
+            }
+        }
+        let why = match params.args.as_slice() {
+            _ if !window_argument => None,
+            _ if !whole_partition(function) => Some(why!("{} over a bounded frame", render(expr))),
+            _ if params.distinct || params.filter.is_some() || params.null_treatment.is_some() => {
+                Some(why!(
+                    "{} with DISTINCT, FILTER or a null treatment",
+                    render(expr)
+                ))
+            }
+            [argument] => match tracer.value(argument, &window.input, phase, depth) {
+                Ok(v) if v.float_aggregate => Some(why!(
+                    "{}, a DOUBLE result of an aggregate",
+                    render(argument)
+                )),
+                Ok(v) if name == "avg" && v.class == Class::Decimal => None,
+                // No DOUBLE: NaN is the largest value in DuckDB (r4).
+                Ok(v) if name != "avg" && matches!(v.class, Class::Integer | Class::Decimal) => {
+                    None
+                }
+                // F17: a bare VARCHAR column over the whole input; DuckDB compares
+                // VARCHAR bytewise without a collation, as cuDF does.
+                Ok(v)
+                    if v.class == Class::Varchar
+                        && string_window
+                        && whole_input_min_max(function) =>
+                {
+                    None
+                }
+                Ok(_) => Some(why!(
+                    "{}, not a value that {name} computes as DuckDB does",
+                    render(argument)
+                )),
+                Err(why) => Some(why),
+            },
+            _ => Some(render(expr)),
+        };
+        if let Some(why) = why {
+            off.push((
+                Policy::WindowArgument,
+                why!(
+                    "GQE does not support {name} as a window function over a value \
+                             outside the verified grammar: {why}"
+                ),
+            ));
+        }
     }
 }
 
@@ -2040,13 +2423,14 @@ pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
     }
     let nullif = decisions.reason(Policy::NullIf);
     let round = decisions.reason(Policy::Round);
+    let ln = decisions.reason(Policy::Ln);
     let mut failure: Option<String> = None;
     plan.apply_with_subqueries(|node| {
         if let Some(why) = shape_failure(node, decisions) {
             failure = Some(why);
             return Ok(TreeNodeRecursion::Stop);
         }
-        for (name, reason) in [("round", round), ("nullif", nullif)] {
+        for (name, reason) in [("round", round), ("nullif", nullif), ("ln", ln)] {
             let Some(why) = reason else {
                 continue;
             };
@@ -2127,10 +2511,17 @@ fn shape_failure(node: &LogicalPlan, decisions: &Decisions) -> Option<String> {
             decisions.reason(Policy::FullJoin).map(str::to_string)
         }
         LogicalPlan::Window(window) => {
-            let new = window.window_expr.iter().any(|e| {
-                matches!(strip_alias(e), Expr::WindowFunction(function) if is_new_window(function))
-            });
-            if !new {
+            let any = |f: fn(&WindowFunction) -> bool| {
+                window.window_expr.iter().any(
+                    |e| matches!(strip_alias(e), Expr::WindowFunction(function) if f(function)),
+                )
+            };
+            if let Some(why) = decisions.reason(Policy::OrderedWindow)
+                && any(is_ordered_window)
+            {
+                return Some(why.to_string());
+            }
+            if !any(is_new_window) {
                 return None;
             }
             decisions
@@ -2138,6 +2529,16 @@ fn shape_failure(node: &LogicalPlan, decisions: &Decisions) -> Option<String> {
                 .or_else(|| decisions.reason(Policy::WindowKey))
                 .map(str::to_string)
         }
+        LogicalPlan::Aggregate(aggregate) => decisions.reason(Policy::Stddev).and_then(|why| {
+            aggregate
+                .aggr_expr
+                .iter()
+                .any(|e| {
+                    matches!(strip_alias(e), Expr::AggregateFunction(function)
+                        if is_stddev(function.func.name()))
+                })
+                .then(|| why.to_string())
+        }),
         _ => None,
     }
 }

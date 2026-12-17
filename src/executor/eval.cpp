@@ -899,6 +899,66 @@ void check_abs_range(cudf::column_view const& input,
   }
 }
 
+/**
+ * @brief Throws if a valid value of `input` is outside the domain of the domain-checked unary
+ * operator `op` (F19a, `gqe::is_domain_checked_unary`).
+ *
+ * - `LOG` (`ln`): a value <= 0, -0.0 and -infinity included, raises as DuckDB 1.5.6 ("cannot take
+ *   logarithm of zero" or "of a negative number"); NaN and +infinity pass (DuckDB returns NaN and
+ *   +infinity, as cuDF's `LOG`).
+ * - `SQRT` (the STDDEV_SAMP root over `M2 / (n - 1)`): a value that is NaN, infinite or negative
+ *   raises as DuckDB's "STDDEV_SAMP is out of range!".
+ *
+ * The check runs on the device: one `cudf::compute_column` of the violation predicate (NULL for a
+ * NULL value) and one `ANY` reduction; only the scalar outcome is read on the host. Each dispatch
+ * takes its expression dispatch mark (`compute_column`, `reduce`).
+ *
+ * @throws std::invalid_argument If `input` is not FLOAT64.
+ * @throws std::domain_error If a valid value of `input` is outside the domain.
+ */
+void check_unary_domain(cudf::column_view const& input,
+                        cudf::unary_operator op,
+                        cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(input.type().id() == cudf::type_id::FLOAT64,
+              "The input of ln and of the STDDEV square root must be FLOAT64, not " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::invalid_argument);
+  using cudf::ast::ast_operator;
+  cudf::numeric_scalar<double> zero(0.0, true, stream);
+  cudf::ast::tree tree;
+  auto const& value        = tree.push(cudf::ast::column_reference(0));
+  auto const& zero_literal = tree.push(cudf::ast::literal(zero));
+  if (op == cudf::unary_operator::LOG) {
+    tree.push(cudf::ast::operation(ast_operator::LESS_EQUAL, value, zero_literal));
+  } else {
+    // x - x is 0 exactly for every finite x, NaN for NaN and the infinities.
+    auto const& difference = tree.push(cudf::ast::operation(ast_operator::SUB, value, value));
+    auto const& finite =
+      tree.push(cudf::ast::operation(ast_operator::EQUAL, difference, zero_literal));
+    auto const& not_finite = tree.push(cudf::ast::operation(ast_operator::NOT, finite));
+    auto const& negative = tree.push(cudf::ast::operation(ast_operator::LESS, value, zero_literal));
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, not_finite, negative));
+  }
+  utility::evidence_expr_dispatch("compute_column");
+  auto const violations = cudf::compute_column(cudf::table_view({input}), tree.back(), stream, mr);
+  utility::evidence_expr_dispatch("reduce");
+  auto const any = cudf::reduce(violations->view(),
+                                *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
+                                cudf::data_type(cudf::type_id::BOOL8),
+                                stream,
+                                mr);
+  bool const violated =
+    any->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream);
+  if (!violated) { return; }
+  if (op == cudf::unary_operator::LOG) {
+    throw std::domain_error(
+      "Out of Range Error: cannot take logarithm of zero or of a negative number");
+  }
+  throw std::domain_error("Out of Range Error: STDDEV_SAMP is out of range!");
+}
+
 }  // namespace
 
 [[nodiscard]] std::optional<cudf::ast::ast_operator> cast_to_ast_operator(cudf::data_type type)
@@ -1225,6 +1285,10 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               children[0]->to_string());
           }
 
+          if (is_domain_checked_unary(op->unary_operator())) {
+            check_unary_domain(
+              table.column(col_ref->column_idx()), op->unary_operator(), _stream, _temporary_mr);
+          }
           utility::evidence_expr_dispatch("unary_operation");
           if (op->unary_operator() == cudf::unary_operator::ABS) {
             check_abs_range(table.column(col_ref->column_idx()), _stream, _temporary_mr);
@@ -1526,7 +1590,16 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
       switch (expression->type()) {
         case gqe::expression::expression_type::literal: plan.push_back("fill"); break;
         case gqe::expression::expression_type::binary_op: plan.push_back("binary_operation"); break;
-        case gqe::expression::expression_type::unary_op: plan.push_back("unary_operation"); break;
+        case gqe::expression::expression_type::unary_op: {
+          // F19a: `ln` and the STDDEV square root check their domain first (`check_unary_domain`).
+          auto const* unary = dynamic_cast<gqe::unary_op_expression const*>(expression);
+          if (unary != nullptr && is_domain_checked_unary(unary->unary_operator())) {
+            plan.push_back("compute_column");
+            plan.push_back("reduce");
+          }
+          plan.push_back("unary_operation");
+          break;
+        }
         case gqe::expression::expression_type::if_then_else: plan.push_back("copy_if_else"); break;
         case gqe::expression::expression_type::cast: {
           auto const* child_ref =
@@ -1768,10 +1841,13 @@ void expression_evaluator::visit(unary_op_expression const* expression)
     // cuDF's AST `ABS` does not check overflow, so `abs` of a signed integer or fixed-point input
     // runs as `cudf::unary_operation` after `check_abs_range`.
     bool const is_checked_abs = is_abs && abs_can_overflow(context.result_data_type);
+    // F19a: `ln` and the STDDEV square root run as `cudf::unary_operation` after a device domain
+    // check (`check_unary_domain`), never in an AST.
+    bool const is_domain_checked = is_domain_checked_unary(expression->unary_operator());
     // Gate on the child actually having an AST-usable representation: subqueries,
     // scalar functions, etc. populate only cudf_scalar / require a materialized
     // column.
-    bool const can_use_cudf_ast = !is_checked_abs &&
+    bool const can_use_cudf_ast = !is_checked_abs && !is_domain_checked &&
                                   cudf::is_fixed_width(context.result_data_type) &&
                                   (child_is_column || child_has_ast);
 
