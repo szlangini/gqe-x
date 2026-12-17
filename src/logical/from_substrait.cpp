@@ -320,6 +320,22 @@ std::unique_ptr<gqe::expression> typed_null_literal(cudf::data_type type)
   }
 }
 
+/**
+ * @brief Whether every column reference in `expression` is an index into `num_columns` input
+ * columns (so `data_type` over the input types is defined).
+ */
+bool column_references_within(gqe::expression const& expression, std::size_t num_columns)
+{
+  if (auto const* column = dynamic_cast<gqe::column_reference_expression const*>(&expression)) {
+    return column->column_idx() >= 0 &&
+           static_cast<std::size_t>(column->column_idx()) < num_columns;
+  }
+  auto const children = expression.children();
+  return std::ranges::all_of(children, [num_columns](auto const* child) {
+    return column_references_within(*child, num_columns);
+  });
+}
+
 }  // namespace
 
 class gqe::substrait_parser::expression_input_scope {
@@ -338,6 +354,36 @@ class gqe::substrait_parser::expression_input_scope {
   std::vector<cudf::data_type> _types;
   std::vector<cudf::data_type> const* _previous;
 };
+
+std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_nullif(
+  std::unique_ptr<gqe::expression> value, std::unique_ptr<gqe::expression> other) const
+{
+  // DuckDB 1.5.6 defines `nullif(a, b)` as the macro `CASE WHEN a = b THEN NULL ELSE a END`
+  // (duckdb_functions()): a NULL comparison (either operand NULL) takes the ELSE branch, a.
+  // `cudf::copy_if_else` treats a NULL condition as false, which is that branch. The comparison
+  // and the ELSE branch hold copies of `a` (optimizer rules rewrite expression nodes in place, so
+  // no node is shared); GQE expressions are deterministic, so both copies give the same values.
+  // The THEN NULL has the type of `a` as the producer coerced it (DataFusion
+  // casts both operands to their common type); gqe-cli's NullIf policy admits only operands whose
+  // coerced and written types are the same in GQE and a result that is cast to DOUBLE at once.
+  auto const* input_types = _expression_input_types;
+  if (input_types == nullptr || !column_references_within(*value, input_types->size())) {
+    throw std::invalid_argument("SubstraitParser: the type of nullif is unknown (" +
+                                value->to_string() + " references columns outside the input)");
+  }
+  auto const type = value->data_type(*input_types);
+  auto null_value = typed_null_literal(type);
+  if (null_value == nullptr) {
+    throw std::invalid_argument("SubstraitParser: nullif of type " +
+                                gqe::utility::data_type_to_string(type) +
+                                " is not supported (no NULL literal of that type)");
+  }
+  auto else_value = value->clone();
+  return std::make_unique<gqe::if_then_else_expression>(
+    std::make_shared<gqe::equal_expression>(std::move(value), std::move(other)),
+    std::move(null_value),
+    std::move(else_value));
+}
 
 std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_expression(
   substrait::Expression const& expression,
@@ -997,6 +1043,8 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         return std::make_unique<gqe::multiply_expression>(std::move(lhs), std::move(rhs));
       else if (function_name == "divide")
         return std::make_unique<gqe::divide_expression>(std::move(lhs), std::move(rhs));
+      else if (function_name == "nullif")
+        return parse_nullif(std::move(lhs), std::move(rhs));
       else
         throw std::invalid_argument("SubstraitParser cannot parse binary scalar function \"" +
                                     function_name + "\"");

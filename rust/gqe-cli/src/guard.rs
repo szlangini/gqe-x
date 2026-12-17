@@ -86,25 +86,29 @@ pub enum Policy {
     /// F17: `MIN`/`MAX` of one bare VARCHAR column over the whole input, `OVER ()` (Prod-DS
     /// query_30), decided with WindowArgument: it only widens what WindowArgument admits.
     StringWindow,
+    /// F17: `nullif` in Prod-DS query_40's shape only: `CAST(NULLIF(CAST(<COUNT> AS DECIMAL(p, s)),
+    /// 0) AS DOUBLE)`.
+    NullIf,
 }
 
 impl Policy {
     /// Every policy.
-    pub const ALL: [Policy; 6] = [
+    pub const ALL: [Policy; 7] = [
         Policy::SortKey,
         Policy::FullJoin,
         Policy::Round,
         Policy::WindowArgument,
         Policy::WindowKey,
         Policy::StringWindow,
+        Policy::NullIf,
     ];
 }
 
 /// The policies that the planner enforces. The policy framework activates none; each fix that
 /// adds a shape activates its policy with the shape: F13 (`round` on the GPU) activates Round,
 /// F4'a (partition-only AVG/MIN/MAX windows) WindowArgument and WindowKey, F9 (computed sort keys,
-/// FULL OUTER joins) SortKey and FullJoin, F17 (`MIN`/`MAX(<VARCHAR column>) OVER ()`)
-/// StringWindow.
+/// FULL OUTER joins) SortKey and FullJoin, F17 (`MIN`/`MAX(<VARCHAR column>) OVER ()`, `nullif`)
+/// StringWindow and NullIf.
 const ACTIVE: &[Policy] = &Policy::ALL;
 
 #[cfg(test)]
@@ -1195,6 +1199,48 @@ impl Tracer {
         }
     }
 
+    /// `e` over `plan` is the output of a `count` aggregate without DISTINCT, FILTER or ORDER BY,
+    /// through aliases, projections, filters, sorts, limits, subquery aliases and joins only.
+    fn count(&mut self, e: &Expr, plan: &LogicalPlan, depth: usize) -> Result<(), String> {
+        self.visit(depth)?;
+        match e {
+            Expr::Alias(alias) => self.count(&alias.expr, plan, depth + 1),
+            Expr::Column(column) => {
+                let mut index = self
+                    .index_of_column(plan.schema(), column)?
+                    .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
+                let mut plan = plan;
+                loop {
+                    self.visit(depth)?;
+                    match Self::definition(plan, index)? {
+                        Definition::Column(input, i) => (plan, index) = (input, i),
+                        Definition::Expr(e, input) => return self.count(e, input, depth + 1),
+                        Definition::Aggregate(e, input, ..) => {
+                            return self.count(e, input, depth + 1);
+                        }
+                        _ => return Err(why!("{}, not a COUNT", show(column))),
+                    }
+                }
+            }
+            Expr::AggregateFunction(function) => {
+                let params = &function.params;
+                match function.func.name() {
+                    "count"
+                        if !params.distinct
+                            && params.filter.is_none()
+                            && params.order_by.is_empty()
+                            && params.null_treatment.is_none() =>
+                    {
+                        Ok(())
+                    }
+                    "sum" => Err(why!("{}, a SUM, not a COUNT", render(e))),
+                    _ => Err(why!("{}, not a COUNT", render(e))),
+                }
+            }
+            _ => Err(why!("{}, not a COUNT", render(e))),
+        }
+    }
+
     fn aggregate(
         &mut self,
         name: &str,
@@ -1597,15 +1643,17 @@ fn discover(
     }
     let input = expression_plan(plan);
     each_expression(plan, |e| {
-        discover_expr(e, input, phase, decisions, tracer, depth + 1)
+        discover_expr(e, false, input, phase, decisions, tracer, depth + 1)
     })?;
     each_input(plan, |child| {
         discover(child, phase, decisions, tracer, depth + 1)
     })
 }
 
+/// `as_double`: `e` is the operand of a cast to DOUBLE.
 fn discover_expr(
     e: &Expr,
+    as_double: bool,
     input: &LogicalPlan,
     phase: Phase,
     decisions: &mut Decisions,
@@ -1614,6 +1662,20 @@ fn discover_expr(
 ) -> Result<(), String> {
     tracer.visit(depth)?;
     match e {
+        Expr::ScalarFunction(function) if function.name() == "nullif" => {
+            if decisions.is_on(Policy::NullIf)
+                && let Err(why) =
+                    verified_nullif(&function.args, as_double, input, phase, tracer, depth)
+            {
+                decisions.turn_off(
+                    Policy::NullIf,
+                    why!("{NULLIF_SHAPE}: {why} in {}", render(e)),
+                );
+            }
+            if tracer.exhausted {
+                return Err("a query too large to verify".into());
+            }
+        }
         Expr::ScalarFunction(function) if function.name() == "round" => {
             if decisions.is_on(Policy::Round)
                 && let Some(why) = unverified_round(&function.args, e, input, phase, tracer, depth)
@@ -1643,9 +1705,90 @@ fn discover_expr(
         )?,
         _ => {}
     }
+    let casts_to_double = matches!(e, Expr::Cast(cast) if cast.data_type == DataType::Float64);
     each_child(e, |c| {
-        discover_expr(c, input, phase, decisions, tracer, depth + 1)
+        discover_expr(
+            c,
+            casts_to_double,
+            input,
+            phase,
+            decisions,
+            tracer,
+            depth + 1,
+        )
     })
+}
+
+/// The reason of the NullIf policy.
+const NULLIF_SHAPE: &str = "GQE supports nullif only of an integer COUNT cast to DECIMAL, compared \
+                            with zero and cast to DOUBLE at once (Prod-DS query_40)";
+
+/// The first operand of an admitted `nullif` without the cast to DECIMAL: `CAST(x AS DECIMAL(p,
+/// s))`, which the analyzer may widen to `DECIMAL(p', s)` (p' >= p) for the comparison. GQE stores
+/// both DECIMALs as FLOAT64 (`decimal_type` double_), so the written and the coerced result types
+/// are the same column, and the DOUBLE cast above the call removes the type (Codex F17 design
+/// review #6).
+fn decimal_cast_operand(value: &Expr) -> Option<&Expr> {
+    fn decimal(e: &Expr) -> Option<(&datafusion::logical_expr::Cast, u8, i8)> {
+        match e {
+            Expr::Cast(cast) => match cast.data_type {
+                DataType::Decimal128(p, s) if s >= 0 && (s as u8) <= p => Some((cast, p, s)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let (cast, p, s) = decimal(value)?;
+    match decimal(&cast.expr) {
+        Some((inner, q, t)) if t == s && q <= p => Some(&inner.expr),
+        Some(_) => None,
+        None => Some(&cast.expr),
+    }
+}
+
+/// A literal zero: an integer 0 or a DECIMAL 0 of any scale, exact in FLOAT64 (Codex F17 design
+/// review #7: no other literal).
+/// The analyzer coerces the zero to the common DECIMAL type of the comparison.
+fn zero_literal(value: &Expr) -> bool {
+    match value {
+        Expr::Literal(ScalarValue::Decimal128(Some(0), _, _), _) => true,
+        Expr::Cast(cast) if matches!(cast.data_type, DataType::Decimal128(..)) => {
+            zero_literal(&cast.expr)
+        }
+        e => integer_literal(e) == Some(0),
+    }
+}
+
+/// Whether `nullif(args)` has Prod-DS query_40's shape: the operand is an integer COUNT cast to
+/// DECIMAL (traced to the `count` aggregate output; a SUM, MIN/MAX, UNION, DISTINCT or table
+/// column is not one, Codex F17 design review #8), the other operand is zero, and the result is
+/// cast to DOUBLE at once (`as_double`). The COUNT is also a grammar value, so the keys of its
+/// aggregate are checked. A COUNT of at least 10^(p - s) makes DuckDB's cast raise, GQE's not:
+/// the inherited cast (class B).
+fn verified_nullif(
+    args: &[Expr],
+    as_double: bool,
+    plan: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<(), String> {
+    if !as_double {
+        return Err("a result that is not cast to DOUBLE at once".into());
+    }
+    let [value, other] = args else {
+        return Err("not two operands".into());
+    };
+    if !zero_literal(other) {
+        return Err(why!("the operand {}, not a literal zero", render(other)));
+    }
+    let count = decimal_cast_operand(value)
+        .ok_or_else(|| why!("the operand {}, not a cast to DECIMAL", render(value)))?;
+    match tracer.value(count, plan, phase, depth + 1)? {
+        v if v.class == Class::Integer => {}
+        _ => return Err(why!("the value {}, not an integer", render(count))),
+    }
+    tracer.count(count, plan, depth + 1)
 }
 
 /// The sort keys, FULL join conditions and partition-only AVG/MIN/MAX windows of `node`.
@@ -1889,9 +2032,13 @@ fn unverified_round(
 /// `decisions` turned off. It traces nothing and has no budget (Codex framework r3): a plan
 /// without a surviving new shape always plans.
 pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
+    if decisions.is_on(Policy::NullIf) {
+        check_nullif_shapes(plan)?;
+    }
     if decisions.off.is_empty() {
         return Ok(());
     }
+    let nullif = decisions.reason(Policy::NullIf);
     let round = decisions.reason(Policy::Round);
     let mut failure: Option<String> = None;
     plan.apply_with_subqueries(|node| {
@@ -1899,11 +2046,14 @@ pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
             failure = Some(why);
             return Ok(TreeNodeRecursion::Stop);
         }
-        if let Some(why) = round {
+        for (name, reason) in [("round", round), ("nullif", nullif)] {
+            let Some(why) = reason else {
+                continue;
+            };
             node.apply_expressions(|e| {
                 e.apply(|e| {
                     Ok(match e {
-                        Expr::ScalarFunction(function) if function.name() == "round" => {
+                        Expr::ScalarFunction(function) if function.name() == name => {
                             failure = Some(why.to_string());
                             TreeNodeRecursion::Stop
                         }
@@ -1916,6 +2066,48 @@ pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
             }
         }
         Ok(TreeNodeRecursion::Continue)
+    })?;
+    match failure {
+        Some(why) => plan_err!("{why}"),
+        None => Ok(()),
+    }
+}
+
+/// With NullIf on: every `nullif` of the final plan still has query_40's form after the
+/// optimizer (a DOUBLE cast above it, a DECIMAL cast of its operand, a zero), checked without
+/// tracing; its COUNT was traced in phase 1 on the written and the coerced plan.
+fn check_nullif_shapes(plan: &LogicalPlan) -> Result<()> {
+    fn walk(e: &Expr, as_double: bool, failure: &mut Option<String>) {
+        if failure.is_some() {
+            return;
+        }
+        if let Expr::ScalarFunction(function) = e
+            && function.name() == "nullif"
+        {
+            let admitted = as_double
+                && matches!(function.args.as_slice(), [value, other]
+                    if zero_literal(other) && decimal_cast_operand(value).is_some());
+            if !admitted {
+                *failure = Some(why!("{NULLIF_SHAPE}: {}", render(e)));
+                return;
+            }
+        }
+        let casts_to_double = matches!(e, Expr::Cast(cast) if cast.data_type == DataType::Float64);
+        let _ = each_child(e, |c| {
+            walk(c, casts_to_double, failure);
+            Ok(())
+        });
+    }
+    let mut failure: Option<String> = None;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|e| {
+            walk(e, false, &mut failure);
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(match failure {
+            Some(_) => TreeNodeRecursion::Stop,
+            None => TreeNodeRecursion::Continue,
+        })
     })?;
     match failure {
         Some(why) => plan_err!("{why}"),

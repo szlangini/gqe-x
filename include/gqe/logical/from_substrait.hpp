@@ -158,6 +158,15 @@ class substrait_parser {
   mutable std::vector<cudf::data_type> const* _expression_input_types = nullptr;
 
   /**
+   * @brief `nullif(value, other)` as `CASE WHEN value = other THEN NULL ELSE value END`, the NULL
+   * typed as `value` over the input types of the enclosing relation (`expression_input_scope`).
+   *
+   * @throw std::invalid_argument if the type of `value` is unknown or has no GQE NULL literal.
+   */
+  std::unique_ptr<gqe::expression> parse_nullif(std::unique_ptr<gqe::expression> value,
+                                                std::unique_ptr<gqe::expression> other) const;
+
+  /**
    * @brief Shared logic for processing a deserialized Substrait Plan.
    *
    * Registers function references and parses relation trees.
