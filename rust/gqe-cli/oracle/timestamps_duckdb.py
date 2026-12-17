@@ -365,8 +365,9 @@ ok("SELECT extract(minute FROM ts) AS m, count(*) FROM t GROUP BY m ORDER BY m")
 # the whole Int64 range, so no bound is needed (SNB bi-1 has only an upper bound).
 ok("SELECT k, extract(year FROM ts), extract(month FROM ts), date_part('year', ts), "
    "date_part('month', ts) FROM t")
+# Explicit NULLS LAST: the default NULL order of DESC differs (KNOWN-GQE-LIMITS B-11).
 ok("SELECT extract(year FROM ts) AS y, extract(month FROM ts) AS m, count(*) FROM t "
-   "GROUP BY y, m ORDER BY y DESC, m")
+   "GROUP BY y, m ORDER BY y DESC NULLS LAST, m")
 ok("SELECT k FROM t WHERE extract(year FROM ts) = 2016 AND extract(month FROM ts) = 1")
 ok("SELECT extract(year FROM ts) AS y, count(*) FROM t "
    "WHERE ts < '2010-08-01 12:12:48'::timestamp GROUP BY y ORDER BY y DESC")

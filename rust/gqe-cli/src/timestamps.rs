@@ -27,9 +27,9 @@
 //!   microseconds;
 //! - `time_bucket(width, t)` (DuckDB, sub-day widths) is `t - pmod(t - origin, width)`, origin
 //!   2000-01-03 00:00:00 UTC, with `pmod` built from GQE's truncating Int64 division (GQE has no
-//!   modulus); `date_trunc` (second to day) and `date_part` (minute, hour) of a timestamp without
-//!   time zone are integer arithmetic as well. DuckDB truncates and extracts a TIMESTAMP WITH TIME
-//!   ZONE in its session time zone, so neither is lowered for one.
+//!   modulus); `date_trunc` (second to day) and `date_part` (minute, hour; F20a: year, month) of
+//!   a timestamp without time zone are integer arithmetic as well. DuckDB truncates and extracts a
+//!   TIMESTAMP WITH TIME ZONE in its session time zone, so neither is lowered for one.
 //!
 //! Every other timestamp expression is rejected, and so is any timestamp type left in the
 //! lowered plan. [`check_coerced_timestamps`] rejects, before DataFusion folds them, the
@@ -554,7 +554,7 @@ fn check_typed_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Resu
                 return plan_err!("GQE supports {name} only with a constant unit");
             };
             let allowed: &[&str] =
-                if trunc { &["second", "minute", "hour", "day"] } else { &["minute", "hour"] };
+                if trunc { &["second", "minute", "hour", "day"] } else { &["minute", "hour", "year", "month"] };
             if !allowed.contains(&unit.to_ascii_lowercase().as_str()) {
                 return plan_err!(
                     "GQE supports {name} only with the units {allowed:?}, not '{unit}'"
@@ -1306,11 +1306,21 @@ fn lower_scalar_function(
                      its session time zone"
                 );
             }
+            if unit == "year" || unit == "month" {
+                // F20a: exact for every Int64 (no bound is needed), BIGINT as in DuckDB.
+                let Some(column) = column_of(t) else {
+                    return plan_err!("GQE supports {name} only of a column, not of {t}");
+                };
+                let t = lower_expr(&Expr::Column(column.clone()), schema, input)?;
+                return Ok(civil_part(t, unit == "year"));
+            }
             let (period, unit_micros) = match unit.as_str() {
                 "minute" => (3600 * MICROS_PER_SECOND, 60 * MICROS_PER_SECOND),
                 "hour" => (MICROS_PER_DAY, 3600 * MICROS_PER_SECOND),
                 other => {
-                    return plan_err!("GQE supports date_part only of minute or hour, not '{other}'");
+                    return plan_err!(
+                        "GQE supports date_part only of minute, hour, year or month, not '{other}'"
+                    );
                 }
             };
             // The remainder is in [0, period) for every Int64, so no bound is needed. The result is
@@ -1354,7 +1364,7 @@ fn temporal_part<'a>(
 
 /// The lowered column argument `t` of `function`, which must be a column whose values in
 /// `input` are provably within [[`SAFE_MIN_MICROS`], [`SAFE_MAX_MICROS`]] by filters with constant
-/// bounds below it. Without both bounds the lowered Int64 arithmetic could return a value (or
+/// bounds below it, or (F20a) by the data that the scan reads ([`crate::data_bounds`]). Without both bounds the lowered Int64 arithmetic could return a value (or
 /// wrap) where DuckDB fails, so the query is rejected.
 fn bounded_column(
     t: &Expr,
@@ -1400,7 +1410,19 @@ fn bound(plan: &LogicalPlan, column: &datafusion::common::Column, lower: bool) -
                     .into_iter()
                     .filter_map(|c| conjunct_bound(c, column, lower))
             });
-            if lower { own.max() } else { own.min() }
+            let own = if lower { own.max() } else { own.min() };
+            // F20a: the bound of the values that the loader loaded (Parquet footers of the
+            // manifest's parts), only as a bound of the range.
+            let source = scan.source.schema();
+            let data = source
+                .field_with_name(&column.name)
+                .ok()
+                .and_then(|f| crate::data_bounds::field_bounds(f, &crate::l2::data_token()))
+                .map(|(least, greatest)| if lower { least } else { greatest });
+            match (own, data) {
+                (Some(a), Some(b)) => Some(if lower { a.max(b) } else { a.min(b) }),
+                (a, b) => a.or(b),
+            }
         }
         LogicalPlan::Projection(projection) => {
             column_of(&projection.expr[index]).and_then(|c| bound(&projection.input, c, lower))
@@ -1531,6 +1553,45 @@ fn literal_micros(e: &Expr, floor: bool) -> Option<i64> {
             Some(if floor || v.rem_euclid(1000) == 0 { micros } else { micros + 1 })
         }
         _ => None,
+    }
+}
+
+/// F20a: `date_part('year' | 'month', t)` of Int64 microseconds `t`, as DuckDB computes it
+/// (proleptic Gregorian calendar, astronomical years: 1 BC is year 0): H. Hinnant's
+/// `civil_from_days` with GQE's truncating Int64 division, every literal Int64.
+///
+/// The day is `floor(t / DAY) = q + (r + DAY) / DAY - 1` with `q = t / DAY` and
+/// `r = t - q * DAY` in (-DAY, DAY). The day number is shifted by `SHIFT_ERAS` eras of 146097
+/// days (800), more than the 106752 days of the Int64 range, so that every later dividend is
+/// non-negative and truncation is the floor; every intermediate stays below 2^28 in magnitude
+/// (after `t / DAY`). So the result is exact for every Int64 `t` and needs no bound.
+fn civil_part(t: Expr, year: bool) -> Expr {
+    const SHIFT_ERAS: i64 = 800;
+    let n = |v: i64| lit(ScalarValue::Int64(Some(v)));
+    let add = |a: Expr, b: Expr| binary(a, Operator::Plus, b);
+    let mul = |a: Expr, k: i64| binary(a, Operator::Multiply, n(k));
+    let q = div(t.clone(), MICROS_PER_DAY);
+    let r = sub(t, mul(q.clone(), MICROS_PER_DAY));
+    let days = sub(add(q, div(add(r, n(MICROS_PER_DAY)), MICROS_PER_DAY)), n(1));
+    // Days since 0000-03-01, shifted: in [0, 2^28).
+    let z = add(days, n(719_468 + SHIFT_ERAS * 146_097));
+    let era = div(z.clone(), 146_097);
+    let doe = sub(z, mul(era.clone(), 146_097));
+    let yoe = div(
+        add(
+            sub(doe.clone(), div(doe.clone(), 1460)),
+            sub(div(doe.clone(), 36_524), div(doe.clone(), 146_096)),
+        ),
+        365,
+    );
+    let doy = sub(doe, add(mul(yoe.clone(), 365), sub(div(yoe.clone(), 4), div(yoe.clone(), 100))));
+    // Months since March, in [0, 11]; January and February belong to the next year.
+    let mp = div(add(mul(doy, 5), n(2)), 153);
+    let jan_feb = div(mp.clone(), 10);
+    if year {
+        add(add(yoe, mul(era, 400)), sub(jan_feb, n(SHIFT_ERAS * 400)))
+    } else {
+        sub(add(mp, n(3)), mul(jan_feb, 12))
     }
 }
 
@@ -1819,6 +1880,57 @@ mod tests {
             let error = lowered_rows(VALUES, sql).await.unwrap_err().to_string();
             assert!(error.contains("'2016-01-02 11:22:40.646325 +0000'"), "{error}");
         });
+    }
+
+    /// The most intermediates that cuDF's AST parser (`expression_parser::visit(operation)`,
+    /// cuDF 26.x) allocates for `e` as a non-root operand: each binary operation releases its
+    /// operands' intermediates, then takes the first free one. GQE evaluates an Int64 arithmetic
+    /// tree as one `cudf::compute_column`, whose per-thread shared memory is 16 bytes (with nulls)
+    /// per intermediate: block size = min(MAX_BLOCK_SIZE, shared memory / (16 * count)).
+    fn cudf_ast_intermediates(e: &Expr) -> (usize, usize) {
+        fn visit(e: &Expr, used: &mut std::collections::BTreeSet<usize>, max: &mut usize, ops: &mut usize) -> Option<usize> {
+            match e {
+                Expr::BinaryExpr(BinaryExpr { left, right, .. }) => {
+                    *ops += 1;
+                    let a = visit(left, used, max, ops);
+                    let b = visit(right, used, max, ops);
+                    for i in [a, b].into_iter().flatten() {
+                        used.remove(&i);
+                    }
+                    let free = (0..).find(|i| !used.contains(i)).unwrap();
+                    used.insert(free);
+                    *max = (*max).max(free + 1);
+                    Some(free)
+                }
+                Expr::Column(_) | Expr::Literal(..) => None,
+                other => panic!("not an Int64 arithmetic tree: {other}"),
+            }
+        }
+        let (mut used, mut max, mut ops) = (Default::default(), 0, 0);
+        visit(e, &mut used, &mut max, &mut ops);
+        (max, ops)
+    }
+
+    /// F20a: the YEAR and MONTH lowerings use only Int64 literals (cuDF's AST requires operands
+    /// of one type; an Int32 literal would leave the AST path) and few cuDF AST intermediates, far
+    /// from the shared-memory limit (48 KiB per block: 3072 intermediates at one thread), though
+    /// the trees are large (SNB bi-1: one YEAR per row).
+    #[test]
+    fn year_and_month_are_small_int64_ast_trees() {
+        let t = Expr::Column(datafusion::common::Column::from_name("t"));
+        for (year, max_intermediates) in [(true, 9), (false, 9)] {
+            let e = civil_part(t.clone(), year);
+            e.apply(|x| {
+                if let Expr::Literal(value, _) = x {
+                    assert!(matches!(value, ScalarValue::Int64(Some(_))), "{value:?} in {e}");
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            let (intermediates, ops) = cudf_ast_intermediates(&e);
+            eprintln!("year={year}: {intermediates} intermediates, {ops} operations");
+            assert!(intermediates <= max_intermediates, "{intermediates} intermediates");
+        }
     }
 
     #[test]

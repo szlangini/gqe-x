@@ -249,7 +249,7 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
         divergence: None,
     })),
     // DuckDB types ['BIGINT', 'BIGINT', 'BIGINT']
-    ("SELECT extract(year FROM ts) AS y, extract(month FROM ts) AS m, count(*) FROM t GROUP BY y, m ORDER BY y DESC, m", Ok(Expected {
+    ("SELECT extract(year FROM ts) AS y, extract(month FROM ts) AS m, count(*) FROM t GROUP BY y, m ORDER BY y DESC NULLS LAST, m", Ok(Expected {
         types: &["Int64", "Int64", "Int64"],
         ordered: true,
         rows: &["294247|1|1", "2022|6|3", "2022|7|2", "2016|1|4", "2015|12|1", "2000|1|5", "2000|2|1", "2000|3|1", "1970|1|6", "1969|12|2", "1939|11|1", "1900|3|1", "1|1|1", "0|12|1", "-290308|12|3", "NULL|NULL|1"],

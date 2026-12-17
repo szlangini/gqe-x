@@ -101,6 +101,10 @@ pub struct L2Types {
     /// `duckdb_ident` is `schema."table"` (or `schema.table`) and its `gqe_name` is
     /// `schema_table`: `train_order` -> (`train`, `order`). See [`L2Types::qualified_names`].
     qualified: HashMap<String, (String, String)>,
+    /// F20a: the parts and COPY sources of each table that lists them
+    /// ([`crate::data_bounds::TableData`]), carried on its L2 fields for the range proof of
+    /// `date_trunc` and `time_bucket`.
+    data: HashMap<String, crate::data_bounds::TableData>,
 }
 
 /// The (schema, table) of a two-part DuckDB identifier `schema."table"` or `schema.table` whose
@@ -346,6 +350,9 @@ impl L2Types {
             {
                 types.qualified.insert(name.to_string(), qualified);
             }
+            if let Some(data) = crate::data_bounds::TableData::from_manifest_table(name, table) {
+                types.data.insert(name.to_string(), data);
+            }
             types.columns.insert(name.to_string(), names);
         }
         Ok(types)
@@ -479,7 +486,25 @@ impl L2Types {
             .iter()
             .map(|f| {
                 let field = match columns.get(f.name()) {
-                    Some(t) => f.as_ref().clone().with_data_type(t.clone()),
+                    Some(t) => {
+                        let mut field = f.as_ref().clone().with_data_type(t.clone());
+                        // F20a: the table's parts, for a bound of the L2 column's values.
+                        let mut metadata = field.metadata().clone();
+                        metadata.remove(crate::data_bounds::DATA_KEY);
+                        metadata.remove(crate::data_bounds::DATA_TOKEN_KEY);
+                        if let Some(data) = self.data.get(table) {
+                            metadata.insert(
+                                crate::data_bounds::DATA_KEY.to_string(),
+                                data.metadata_value(f.name()),
+                            );
+                            metadata.insert(
+                                crate::data_bounds::DATA_TOKEN_KEY.to_string(),
+                                data_token(),
+                            );
+                        }
+                        field = field.with_metadata(metadata);
+                        field
+                    }
                     None => f.as_ref().clone(),
                 };
                 match sources.and_then(|s| s.get(f.name())) {
@@ -520,6 +545,11 @@ fn qualified_token() -> u64 {
         hasher.write_u64(std::process::id().into());
         hasher.finish()
     })
+}
+
+/// F20a: this process's token as the value of [`crate::data_bounds::DATA_TOKEN_KEY`].
+pub(crate) fn data_token() -> String {
+    qualified_token().to_string()
 }
 
 /// F19 (MLFE): registers, for every table of `ctx`'s default schema whose planning schema carries
