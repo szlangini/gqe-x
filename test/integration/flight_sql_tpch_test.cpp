@@ -1095,10 +1095,10 @@ TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
     // quantified group, stay outside the grammar.
     {"SELECT regexp_replace('http://www.' || n_name || '/', '^https?://(?:www\\.)?([^/]+)/.*$', "
      "'\\1') AS h FROM nation",
-     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 3 arguments"},
+     "Cannot find matching multi-argument scalar function \\\"regexp_replace\\\" with 3 arguments"},
     {"SELECT regexp_replace(CAST(n_nationkey + 2451000 AS TEXT), '24?(?:[0-9][0-9])+', '0', 'g') "
      "AS r FROM nation",
-     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
+     "Cannot find matching multi-argument scalar function \\\"regexp_replace\\\" with 4 arguments"},
     // Codex F21a r1: beyond INT64_MIN by one digit and by one.
     {"SELECT CAST('-9223372036854775808' || CAST(n_nationkey - n_nationkey AS TEXT) AS BIGINT) AS "
      "v FROM nation",
@@ -1107,9 +1107,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
      "AS v FROM nation",
      "Conversion Error"},
     {"SELECT regexp_replace(n_name, 'A|B', '_', 'g') AS r FROM nation",
-     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
+     "Cannot find matching multi-argument scalar function \\\"regexp_replace\\\" with 4 arguments"},
     {"SELECT regexp_replace(n_name, 'A*', '_', 'g') AS r FROM nation",
-     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
+     "Cannot find matching multi-argument scalar function \\\"regexp_replace\\\" with 4 arguments"},
     {"SELECT CAST(regexp_replace(c_phone, '[^0-9-]', '', 'g') AS BIGINT) AS v FROM customer",
      "Conversion Error"},
     {"SELECT CAST(regexp_replace(c_phone, '[^0-9]', '', 'g') || '00000000' AS BIGINT) AS v FROM "
