@@ -20,7 +20,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Date32Array, Int32Array, Int64Array, RecordBatch};
+use datafusion::arrow::array::{
+    ArrayRef, Date32Array, Int32Array, Int64Array, RecordBatch, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::MemTable;
@@ -49,8 +51,8 @@ fn table(ctx: &SessionContext, name: &str, columns: Vec<(&str, DataType, ArrayRe
     .unwrap();
 }
 
-/// a(k BIGINT, k32 INT): (1, 1), (2, 2). b(k BIGINT, v BIGINT): (1, 5), (1, NULL).
-/// dd(d DATE, y INT): 2001-01-01, 2001-12-31 in 2001 and 2002-06-01 in 2002.
+/// a(k BIGINT, k32 INT): (1, 1), (2, 2), (1, 1), (NULL, NULL) (duplicate and NULL correlation
+/// keys). b(k BIGINT, v BIGINT, w VARCHAR): (1, 5, p), (1, NULL, p), (3, 7, p).
 fn context() -> SessionContext {
     let ctx = SessionContext::new();
     gqe_cli::functions::register_gqe_functions(&ctx);
@@ -58,11 +60,15 @@ fn context() -> SessionContext {
         &ctx,
         "a",
         vec![
-            ("k", DataType::Int64, Arc::new(Int64Array::from(vec![1, 2]))),
+            (
+                "k",
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(1), None])),
+            ),
             (
                 "k32",
                 DataType::Int32,
-                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(1), None])),
             ),
         ],
     );
@@ -70,11 +76,20 @@ fn context() -> SessionContext {
         &ctx,
         "b",
         vec![
-            ("k", DataType::Int64, Arc::new(Int64Array::from(vec![1, 1]))),
+            (
+                "k",
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![1, 1, 3])),
+            ),
             (
                 "v",
                 DataType::Int64,
-                Arc::new(Int64Array::from(vec![Some(5), None])),
+                Arc::new(Int64Array::from(vec![Some(5), None, Some(7)])),
+            ),
+            (
+                "w",
+                DataType::Utf8,
+                Arc::new(StringArray::from(vec!["p", "p", "p"])),
             ),
         ],
     );
@@ -149,22 +164,48 @@ fn correlated_scalar_subqueries_compute_duckdb_rows() {
         (
             "SELECT a.k, (SELECT count(*) FROM b WHERE b.k = a.k) AS x, (SELECT count(*) FROM b \
              WHERE b.k = a.k) AS y FROM a",
-            &["1|2|2", "2|0|0"],
+            &["1|2|2", "1|2|2", "2|0|0", "NULL|0|0"],
         ),
         (
             "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k) AS m, (SELECT count(DISTINCT \
              b.v) FROM b WHERE b.k = a.k) AS c, (SELECT count(*) FROM b WHERE b.k = a.k) AS n \
              FROM a",
-            &["1|5|1|2", "2|NULL|0|0"],
+            &["1|5|1|2", "1|5|1|2", "2|NULL|0|0", "NULL|NULL|0|0"],
         ),
         (
             "SELECT a.k FROM a WHERE (SELECT count(*) FROM b WHERE b.k = a.k) = 0 AND (SELECT \
              count(b.v) FROM b WHERE b.k = a.k) = 0",
-            &["2"],
+            &["2", "NULL"],
         ),
     ];
     for (sql, rows) in cases {
         assert_eq!(execute(&ctx, sql), rows, "{sql}");
+    }
+}
+
+/// query_72's shape: COUNT(DISTINCT) of two arguments beside a hoisted subquery. The DISTINCT
+/// rewrite duplicates the hoisted join into a branch that does not use it.
+const Q72_SHAPE: &str = "SELECT b.k, count(DISTINCT b.v) AS dv, count(DISTINCT b.w) AS dw, \
+                         max(CAST((SELECT max(d) FROM dd WHERE y = 2001) AS TIMESTAMP)) AS m FROM b \
+                         GROUP BY b.k";
+
+/// GQE has no BOOLEAN literal expression and reads only named tables (Codex F18 r1 #1, #2): the
+/// serialized plans carry neither a BOOLEAN literal (DataFusion's `__always_true` marker) nor a
+/// virtual table (a pruned one-row join input).
+#[test]
+fn serialized_plans_have_no_boolean_literal_or_virtual_table() {
+    let ctx = context();
+    for sql in [
+        "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k) AS m, (SELECT count(DISTINCT b.v) \
+         FROM b WHERE b.k = a.k) AS c, (SELECT count(*) FROM b WHERE b.k = a.k) AS n FROM a",
+        Q72_SHAPE,
+    ] {
+        let substrait = runtime().block_on(async {
+            let plan = plan_async(&ctx, sql).await.unwrap();
+            format!("{:?}", to_substrait_plan(&plan, &ctx.state()).unwrap())
+        });
+        assert!(!substrait.contains("Boolean("), "{sql}: {substrait}");
+        assert!(!substrait.contains("VirtualTable("), "{sql}: {substrait}");
     }
 }
 
@@ -173,13 +214,14 @@ fn correlated_scalar_subqueries_compute_duckdb_rows() {
 #[test]
 fn aggregate_argument_subqueries_compute_duckdb_rows() {
     let ctx = context();
-    let cases: [(&str, &[&str]); 3] = [
+    let cases: [(&str, &[&str]); 4] = [
         (
             "SELECT a.k, max(CAST((SELECT max(d) FROM dd WHERE y = 2001) AS TIMESTAMP)) AS m, \
              min((SELECT min(d) FROM dd WHERE y = 2001)) AS n FROM a GROUP BY a.k",
             &[
                 "1|2001-12-31T00:00:00|2001-01-01",
                 "2|2001-12-31T00:00:00|2001-01-01",
+                "NULL|2001-12-31T00:00:00|2001-01-01",
             ],
         ),
         (
@@ -189,6 +231,11 @@ fn aggregate_argument_subqueries_compute_duckdb_rows() {
         (
             "SELECT a.k, max((SELECT max(d) FROM dd)) AS m FROM a WHERE a.k > 9 GROUP BY a.k",
             &[],
+        ),
+        // query_72's shape: COUNT(DISTINCT) of two arguments beside the hoisted subquery.
+        (
+            Q72_SHAPE,
+            &["1|1|1|2001-12-31T00:00:00", "3|1|1|2001-12-31T00:00:00"],
         ),
     ];
     for (sql, rows) in cases {
@@ -202,10 +249,19 @@ fn aggregate_argument_subqueries_compute_duckdb_rows() {
 #[test]
 fn other_shapes_keep_the_base_error() {
     let ctx = context();
+    // Codex's shared reproducer: X beside two more correlated subqueries.
+    let shared = |x: &str| {
+        format!(
+            "SELECT x FROM (SELECT ({x}) AS x, (SELECT max(v) FROM b c WHERE c.k = a.k) AS m, \
+             (SELECT count(*) FROM b d WHERE d.k = a.k) AS y FROM a WHERE a.k32 = 1) q"
+        )
+    };
     let ambiguous = "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nSchema error: \
                      Ambiguous reference to unqualified field __always_true";
     let substrait = "This feature is not implemented: Cannot convert <subquery> to Substrait";
-    let cases: [(&str, &str); 6] = [
+    let no_field = "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nSchema error: No \
+                    field named t.k. Valid fields are t.n.";
+    let cases: [(&str, &str); 10] = [
         (
             "SELECT a.k, (SELECT count(*) FROM b WHERE CAST(b.k AS DOUBLE) = CAST(a.k AS \
              DOUBLE)) AS x, (SELECT max(v) FROM b WHERE b.k = a.k) AS y FROM a",
@@ -237,9 +293,33 @@ fn other_shapes_keep_the_base_error() {
              '2001-01-01'))) AS m FROM a",
             substrait,
         ),
+        // Codex F18 r1 #3-#5 (shared reproducer): a correlation across a window, across a second
+        // aggregate, and a derived projection above the correlated aggregate.
+        (
+            &shared(
+                "SELECT max(n) FROM (SELECT bb.k, sum(bb.v) OVER (PARTITION BY bb.w) AS n FROM b bb WHERE bb.k = a.k) t",
+            ),
+            ambiguous,
+        ),
+        (
+            &shared(
+                "SELECT max(n) FROM (SELECT count(*) AS n FROM b bb WHERE bb.k = a.k AND bb.v > 100) t",
+            ),
+            no_field,
+        ),
+        (
+            &shared("SELECT count(*) * 0 FROM b bb WHERE bb.k = a.k AND bb.v > 100"),
+            ambiguous,
+        ),
+        // Codex F18 r1 #6: a LIMIT pushed into Sort.fetch.
+        (
+            "SELECT a.k, max((SELECT max(d) FROM (SELECT d FROM dd WHERE y = 2001 ORDER BY d \
+             LIMIT 1) t)) AS m FROM a GROUP BY a.k",
+            substrait,
+        ),
     ];
-    for (sql, error) in cases {
+    for (sql, error) in &cases {
         let got = plan(&ctx, sql).map(|_| ()).unwrap_err().to_string();
-        assert_eq!(got, error, "{sql}");
+        assert_eq!(&got, error, "{sql}");
     }
 }
