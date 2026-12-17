@@ -61,6 +61,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -321,29 +322,63 @@ std::unique_ptr<gqe::expression> typed_null_literal(cudf::data_type type)
 }
 
 /**
- * @brief Whether every column reference in `expression` is an index into `num_columns` input
+ * @brief The input columns that `expression` references, each an index into `num_columns` input
  * columns (so `data_type` over the input types is defined).
+ *
+ * @throw std::invalid_argument if a reference is outside the input.
  */
-bool column_references_within(gqe::expression const& expression, std::size_t num_columns)
+void referenced_columns(gqe::expression const& expression,
+                        std::size_t num_columns,
+                        std::vector<std::size_t>& columns)
 {
   if (auto const* column = dynamic_cast<gqe::column_reference_expression const*>(&expression)) {
-    return column->column_idx() >= 0 &&
-           static_cast<std::size_t>(column->column_idx()) < num_columns;
+    if (column->column_idx() < 0 || static_cast<std::size_t>(column->column_idx()) >= num_columns) {
+      throw std::invalid_argument("SubstraitParser: the type of " + expression.to_string() +
+                                  " is unknown (a column outside the " +
+                                  std::to_string(num_columns) + " input columns)");
+    }
+    columns.push_back(static_cast<std::size_t>(column->column_idx()));
+    return;
   }
-  auto const children = expression.children();
-  return std::ranges::all_of(children, [num_columns](auto const* child) {
-    return column_references_within(*child, num_columns);
-  });
+  for (auto const* child : expression.children()) {
+    referenced_columns(*child, num_columns, columns);
+  }
+}
+
+/// The types of `relations`' output columns, concatenated, computed at the first call.
+std::function<std::vector<cudf::data_type>(gqe::expression const&)> resolve_relation_types(
+  std::vector<gqe::logical::relation const*> relations)
+{
+  auto cache = std::make_shared<std::optional<std::vector<cudf::data_type>>>();
+  return [relations = std::move(relations), cache](gqe::expression const& expression) {
+    if (!cache->has_value()) {
+      std::vector<cudf::data_type> types;
+      for (auto const* relation : relations) {
+        auto const relation_types = relation->data_types();
+        types.insert(types.end(), relation_types.begin(), relation_types.end());
+      }
+      *cache = std::move(types);
+    }
+    std::vector<std::size_t> columns;
+    referenced_columns(expression, (*cache)->size(), columns);
+    return **cache;
+  };
 }
 
 }  // namespace
 
 class gqe::substrait_parser::expression_input_scope {
  public:
-  expression_input_scope(substrait_parser const& parser, std::vector<cudf::data_type> types)
-    : _parser(parser), _types(std::move(types)), _previous(parser._expression_input_types)
+  expression_input_scope(substrait_parser const& parser, input_types_resolver resolver)
+    : _parser(parser), _resolver(std::move(resolver)), _previous(parser._expression_input_types)
   {
-    _parser._expression_input_types = &_types;
+    _parser._expression_input_types = &_resolver;
+  }
+  /// The output columns of `relations` (not owned; they outlive the scope), concatenated.
+  expression_input_scope(substrait_parser const& parser,
+                         std::vector<gqe::logical::relation const*> relations)
+    : expression_input_scope(parser, resolve_relation_types(std::move(relations)))
+  {
   }
   expression_input_scope(expression_input_scope const&)            = delete;
   expression_input_scope& operator=(expression_input_scope const&) = delete;
@@ -351,8 +386,8 @@ class gqe::substrait_parser::expression_input_scope {
 
  private:
   substrait_parser const& _parser;
-  std::vector<cudf::data_type> _types;
-  std::vector<cudf::data_type> const* _previous;
+  input_types_resolver _resolver;
+  input_types_resolver const* _previous;
 };
 
 std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_nullif(
@@ -366,12 +401,11 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_nullif(
   // The THEN NULL has the type of `a` as the producer coerced it (DataFusion
   // casts both operands to their common type); gqe-cli's NullIf policy admits only operands whose
   // coerced and written types are the same in GQE and a result that is cast to DOUBLE at once.
-  auto const* input_types = _expression_input_types;
-  if (input_types == nullptr || !column_references_within(*value, input_types->size())) {
+  if (_expression_input_types == nullptr) {
     throw std::invalid_argument("SubstraitParser: the type of nullif is unknown (" +
-                                value->to_string() + " references columns outside the input)");
+                                value->to_string() + " outside a relation)");
   }
-  auto const type = value->data_type(*input_types);
+  auto const type = value->data_type((*_expression_input_types)(*value));
   auto null_value = typed_null_literal(type);
   if (null_value == nullptr) {
     throw std::invalid_argument("SubstraitParser: nullif of type " +
@@ -1280,7 +1314,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_filter_rela
 {
   auto input_relation = parse_relation(filter_relation.input());
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
-  expression_input_scope const scope(*this, input_relation->data_types());
+  expression_input_scope const scope(*this, {input_relation.get()});
   auto condition = parse_expression(filter_relation.condition(), subquery_relations);
 
   auto const num_output_columns = input_relation->num_columns();
@@ -1409,7 +1443,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_aggregate_r
   // Parse aggregation key(s)
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
   std::vector<std::unique_ptr<expression>> keys;
-  expression_input_scope const scope(*this, input_relation->data_types());
+  expression_input_scope const scope(*this, {input_relation.get()});
   if (aggregate_relation.groupings_size() > 1)
     throw std::invalid_argument("Does not support groupby with multiple keys");
 
@@ -1493,7 +1527,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_sort_relati
   null_precedences.reserve(num_sorts);
   expressions.reserve(num_sorts);
 
-  expression_input_scope const scope(*this, input_relation->data_types());
+  expression_input_scope const scope(*this, {input_relation.get()});
   parse_sorts(
     sort_relation.sorts(), expressions, column_orders, null_precedences, subquery_relations);
 
@@ -1521,7 +1555,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_project_rel
     //       For example, if the Substrait plan contains an expression in the form of `f(window0,
     //       window1)`. To handle relation nested in expression, we can most likely use the same
     //       logic as subquery relations.
-    expression_input_scope const scope(*this, input_relation->data_types());
+    expression_input_scope const scope(*this, {input_relation.get()});
     if (expression.has_window_function()) {
       input_relation = parse_window_function_expression(
         expression.window_function(), std::move(input_relation), subquery_relations);
@@ -1616,11 +1650,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_join_relati
   std::unique_ptr<gqe::expression> join_condition;
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
   // The condition and the post-join filter reference the left columns, then the right columns.
-  auto join_input_types = left_relation->data_types();
-  for (auto const type : right_relation->data_types()) {
-    join_input_types.push_back(type);
-  }
-  expression_input_scope const scope(*this, std::move(join_input_types));
+  expression_input_scope const scope(*this, {left_relation.get(), right_relation.get()});
   // The Substrait output columns of the join: all columns of both inputs (left only for semi and
   // anti joins).
   auto const num_output_columns =
@@ -1710,12 +1740,20 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_read_relati
   std::vector<std::shared_ptr<gqe::logical::relation>> subquery_relations;
   std::unique_ptr<expression> partial_filter;
   if (read_relation.has_filter()) {
-    // The filter references the base schema.
-    std::vector<cudf::data_type> base_types;
-    for (auto const& column_name : read_relation.base_schema().names()) {
-      base_types.push_back(_catalog->column_type(table_name, column_name));
-    }
-    expression_input_scope const scope(*this, std::move(base_types));
+    // The filter references the base schema. Only the columns that a typed expression references
+    // are looked up in the catalog (a base schema may name columns that the catalog lacks, e.g.
+    // l_comment of the TPC-H test catalog); the others stay EMPTY, base-schema ordinals kept.
+    auto const& names = read_relation.base_schema().names();
+    expression_input_scope const scope(
+      *this, [this, &names, &table_name](gqe::expression const& expression) {
+        std::vector<std::size_t> columns;
+        referenced_columns(expression, static_cast<std::size_t>(names.size()), columns);
+        std::vector<cudf::data_type> types(static_cast<std::size_t>(names.size()));
+        for (auto const column : columns) {
+          types[column] = _catalog->column_type(table_name, names.at(static_cast<int>(column)));
+        }
+        return types;
+      });
     partial_filter = parse_expression(read_relation.filter(), subquery_relations);
   }
 

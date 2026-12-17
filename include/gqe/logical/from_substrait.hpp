@@ -27,6 +27,7 @@
 #include <substrait/algebra.pb.h>
 #include <substrait/plan.pb.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -149,13 +150,23 @@ class substrait_parser {
 
  private:
   /**
-   * @brief Sets the input column types of the expressions parsed in its lifetime and restores the
-   * previous ones (subqueries nest).
+   * @brief Sets how the input column types of the expressions parsed in its lifetime are resolved
+   * and restores the previous resolver (subqueries nest). Nothing is resolved until an expression
+   * needs its type (only `nullif` does).
    */
   class expression_input_scope;
 
-  /// Input column types of the relation whose expressions are being parsed, or `nullptr`.
-  mutable std::vector<cudf::data_type> const* _expression_input_types = nullptr;
+  /**
+   * @brief Resolves the input column types that `expression`'s column references need: a vector
+   * indexed by input column, valid at least at the referenced columns.
+   *
+   * @throw std::invalid_argument if a reference is outside the input.
+   */
+  using input_types_resolver =
+    std::function<std::vector<cudf::data_type>(gqe::expression const& expression)>;
+
+  /// The resolver of the relation whose expressions are being parsed, or `nullptr`.
+  mutable input_types_resolver const* _expression_input_types = nullptr;
 
   /**
    * @brief `nullif(value, other)` as `CASE WHEN value = other THEN NULL ELSE value END`, the NULL
