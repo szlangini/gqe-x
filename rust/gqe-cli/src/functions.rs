@@ -234,6 +234,9 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));
+    ctx.add_optimizer_rule(Arc::new(
+        crate::subqueries::RemoveUnusedOneRowJoins::new(),
+    ));
     ctx.add_optimizer_rule(Arc::new(RejectUnsupportedModifiers::optimized()));
 }
 

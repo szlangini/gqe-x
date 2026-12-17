@@ -25,14 +25,19 @@
 //!   below the aggregate, which the rule above turns into a join. The value is the same for every
 //!   row, so the aggregate is the same, also over an empty input. Otherwise the Substrait
 //!   producer fails ("Cannot convert <subquery> to Substrait").
+//! - [`RemoveUnusedOneRowJoins`] removes a keyless join whose right input has one row and no
+//!   column: projection pruning leaves one where a rewrite duplicated a hoisted join into a branch
+//!   that does not use it (query_72's DISTINCT expansion), and GQE cannot read its one-row
+//!   `VALUES` input (Codex F18 r1 #2).
 //!
 //! A subquery is admitted (Codex F18 design review #5-#8) if:
-//! - its root, under projections and aliases, is an aggregate without grouping keys, so it has
-//!   exactly one row per correlation (no HAVING above it);
-//! - its plan has no LIMIT, no further scalar subquery (also none already joined in as
-//!   `__scalar_sq_N`) and no volatile expression;
+//! - its root, under aliases and projections of plain output columns, is an aggregate without
+//!   grouping keys, so it has exactly one row per correlation (no HAVING above it);
+//! - its plan has no LIMIT (also none pushed into a sort or scan), no further scalar subquery
+//!   (also none already joined in as `__scalar_sq_N`) and no volatile expression;
 //! - every outer reference is one side of a conjunct `inner column = outer column` of a filter of
-//!   its own plan, both of the same type (no cast);
+//!   its own plan, both of the same type (no cast), and that plan has no window and no second
+//!   aggregate;
 //! - for the hoist, it has no outer reference.
 
 use std::sync::Arc;
@@ -41,8 +46,8 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
-    Subquery, col,
+    Aggregate, BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Operator, Subquery, col,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
@@ -52,10 +57,16 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 pub const SCALAR_SUBQUERY_TO_JOIN: &str = "scalar_subquery_to_join";
 
 /// Whether `plan` has exactly one row per correlation: an aggregate without grouping keys under
-/// projections and aliases.
+/// aliases and projections of its plain output columns (Codex F18 r1 #5: a derived value such as
+/// `count(*) * 0` would lose its empty-input value).
 fn one_row(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Projection(p) => one_row(&p.input),
+        LogicalPlan::Projection(p) => {
+            p.expr.iter().all(|e| match e {
+                Expr::Alias(a) => matches!(a.expr.as_ref(), Expr::Column(_)),
+                e => matches!(e, Expr::Column(_)),
+            }) && one_row(&p.input)
+        }
         LogicalPlan::SubqueryAlias(s) => one_row(&s.input),
         LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
         _ => false,
@@ -97,8 +108,11 @@ fn admitted(subquery: &Subquery, correlated: bool) -> bool {
     let _ = plan.apply_with_subqueries(|node| {
         // A scalar subquery that the optimizer already joined in (it rewrites subqueries
         // first) is a further scalar subquery too.
+        // A LIMIT pushed into a sort or scan is a LIMIT too (Codex F18 r1 #6, as distinct.rs).
         match node {
             LogicalPlan::Limit(_) => ok = false,
+            LogicalPlan::Sort(sort) if sort.fetch.is_some() => ok = false,
+            LogicalPlan::TableScan(scan) if scan.fetch.is_some() => ok = false,
             LogicalPlan::SubqueryAlias(a) if a.alias.table().starts_with("__scalar_sq") => {
                 ok = false
             }
@@ -130,19 +144,28 @@ fn admitted(subquery: &Subquery, correlated: bool) -> bool {
     if !correlated {
         return false;
     }
-    // The subquery's own filters (not nested subqueries): each outer reference in a plain
-    // correlation conjunct.
+    // The subquery's own plan (not nested subqueries): each outer reference in a plain
+    // correlation conjunct of a filter; no window and no second aggregate, across which the
+    // pulled-up correlation would change partitions or lose an empty-input row (Codex F18 r1 #3,
+    // #4).
     let mut plain = 0usize;
+    let mut aggregates = 0usize;
+    let mut window = false;
     let _ = plan.apply(|node| {
-        if let LogicalPlan::Filter(f) = node {
-            plain += split_conjunction(&f.predicate)
-                .into_iter()
-                .filter(|c| plain_correlation(c, f.input.schema()))
-                .count();
+        match node {
+            LogicalPlan::Filter(f) => {
+                plain += split_conjunction(&f.predicate)
+                    .into_iter()
+                    .filter(|c| plain_correlation(c, f.input.schema()))
+                    .count()
+            }
+            LogicalPlan::Aggregate(_) => aggregates += 1,
+            LogicalPlan::Window(_) => window = true,
+            _ => {}
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    plain == outer
+    plain == outer && aggregates == 1 && !window
 }
 
 /// The scalar subqueries of `expr` that DataFusion's rule extracts (not those inside them).
@@ -272,5 +295,62 @@ impl OptimizerRule for HoistAggregateSubqueries {
         Ok(Transformed::yes(LogicalPlan::Aggregate(
             Aggregate::try_new(Arc::new(input), a.group_expr.clone(), aggr_expr)?,
         )))
+    }
+}
+
+/// Whether `plan` produces exactly one row whatever its input: a one-row empty relation or an
+/// aggregate without grouping keys, under projections and aliases.
+fn exactly_one_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::EmptyRelation(e) => e.produce_one_row,
+        LogicalPlan::Projection(p) => exactly_one_row(&p.input),
+        LogicalPlan::SubqueryAlias(s) => exactly_one_row(&s.input),
+        LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        _ => false,
+    }
+}
+
+/// Removes `left JOIN right ON true` (inner or left) where `right` has exactly one row and no
+/// column: every left row then joins exactly once and keeps its columns, so the join is `left`.
+#[derive(Debug, Default)]
+pub struct RemoveUnusedOneRowJoins;
+
+impl RemoveUnusedOneRowJoins {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl OptimizerRule for RemoveUnusedOneRowJoins {
+    fn name(&self) -> &str {
+        "gqe_remove_unused_one_row_joins"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        match plan {
+            LogicalPlan::Join(j)
+                if matches!(j.join_type, JoinType::Inner | JoinType::Left)
+                    && j.on.is_empty()
+                    && j.filter.is_none()
+                    && j.right.schema().fields().is_empty()
+                    && exactly_one_row(&j.right)
+                    && j.schema.fields().len() == j.left.schema().fields().len() =>
+            {
+                Ok(Transformed::yes(j.left.as_ref().clone()))
+            }
+            plan => Ok(Transformed::no(plan)),
+        }
     }
 }

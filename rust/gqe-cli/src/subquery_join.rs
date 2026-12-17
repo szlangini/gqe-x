@@ -16,12 +16,14 @@
 // under the License.
 
 //! DataFusion 52.5's `ScalarSubqueryToJoin` (datafusion-optimizer 52.5.0,
-//! src/scalar_subquery_to_join.rs), copied for GQE with three changes, each marked `GQE`:
+//! src/scalar_subquery_to_join.rs), copied for GQE with these changes, each marked `GQE`:
 //! - the count-bug CASE refers to `__always_true` and to the subquery's result qualified by the
 //!   subquery alias (DataFusion: unqualified, ambiguous with two subqueries);
 //! - the replacements are keyed by those qualified columns (DataFusion: by name);
 //! - the Projection path applies every occurrence's replacements to all rewritten expressions
-//!   (DataFusion: one expression per structurally equal subquery).
+//!   (DataFusion: one expression per structurally equal subquery);
+//! - the count-bug marker is an INT32 literal projected above the aggregate (DataFusion: a
+//!   BOOLEAN grouping key).
 //! [`crate::subqueries`] runs it only for the shapes it admits; every other plan goes through
 //! DataFusion's own rule.
 
@@ -54,7 +56,9 @@ use datafusion::common::{Column, Result, ScalarValue, assert_or_internal_err, pl
 use datafusion::logical_expr::expr_rewriter::create_col_from_scalar_expr;
 use datafusion::logical_expr::logical_plan::{JoinType, Subquery};
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, expr};
+use datafusion::logical_expr::{
+    Aggregate, EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, Projection, expr,
+};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
 /// Optimizer rule for rewriting subquery filters to joins
@@ -233,6 +237,52 @@ impl OptimizerRule for ScalarSubqueryToJoin {
     }
 }
 
+/// GQE: DataFusion's pulled-up subquery groups by `true AS __always_true` and projects that
+/// column, so that a left join can tell matched rows (true) from unmatched ones (NULL). GQE has no
+/// BOOLEAN literal expression (Codex F18 r1 #1). The aggregate is grouped by the correlation keys
+/// anyway, so the marker is dropped from its keys and projected as `Int32(1) AS __always_true`
+/// above it, which is non-NULL exactly on the same rows.
+fn int32_marker(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let is_marker = |e: &Expr| matches!(e, Expr::Alias(a) if a.name == UN_MATCHED_ROW_INDICATOR);
+    plan.transform_up(|node| match node {
+        LogicalPlan::Aggregate(a) if a.group_expr.iter().any(is_marker) => {
+            let groups = a
+                .group_expr
+                .iter()
+                .filter(|e| !is_marker(e))
+                .cloned()
+                .collect();
+            Ok(Transformed::yes(LogicalPlan::Aggregate(
+                Aggregate::try_new(a.input.clone(), groups, a.aggr_expr.clone())?,
+            )))
+        }
+        LogicalPlan::Projection(p) => {
+            let marker =
+                |e: &Expr| matches!(e, Expr::Column(c) if c.name == UN_MATCHED_ROW_INDICATOR);
+            if p.expr.iter().any(marker) {
+                let exprs = p
+                    .expr
+                    .iter()
+                    .map(|e| match marker(e) {
+                        true => Expr::Literal(ScalarValue::Int32(Some(1)), None)
+                            .alias(UN_MATCHED_ROW_INDICATOR),
+                        false => e.clone(),
+                    })
+                    .collect();
+                Ok(Transformed::yes(LogicalPlan::Projection(
+                    Projection::try_new(exprs, p.input.clone())?,
+                )))
+            } else {
+                Ok(Transformed::yes(
+                    LogicalPlan::Projection(p).recompute_schema()?,
+                ))
+            }
+        }
+        node => Ok(Transformed::yes(node.recompute_schema()?)),
+    })
+    .data()
+}
+
 /// Returns true if the expression has a scalar subquery somewhere in it
 /// false otherwise
 fn contains_scalar_subquery(expr: &Expr) -> bool {
@@ -318,6 +368,11 @@ fn build_join(
     }
 
     let collected_count_expr_map = pull_up.collected_count_expr_map.get(&new_plan).cloned();
+    // GQE: an INT32 marker instead of DataFusion's BOOLEAN one, which GQE cannot evaluate.
+    let new_plan = match collected_count_expr_map {
+        Some(_) => int32_marker(new_plan)?,
+        None => new_plan,
+    };
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
         .alias(subquery_alias.to_string())?
         .build()?;
