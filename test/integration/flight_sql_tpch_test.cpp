@@ -972,6 +972,145 @@ TEST_F(QepFlightSqlTpchTest, RejectsOrderedWindowsOutsideTheScope)
   EXPECT_NE(output.find("Results (0 rows):\n"), std::string::npos) << output;
 }
 
+/**
+ * F21a: regexp_replace of the closed grammar (gqe-cli `regexp.rs`) on cuDF's replace_re and
+ * replace_with_backrefs, and CAST(VARCHAR AS BIGINT) of [+-]digits within range. The expected
+ * tables are DuckDB 1.5.6's on the fixture. re_url is the GPU check of ClickBench q28's optional
+ * group `(?:www\.)?` before `([^/]+)` (leftmost-first: `www.www.INDIA` gives `www.INDIA`);
+ * re_url_newline checks that `$` (cuDF `\Z`) does not match before a final newline.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
+{
+  constexpr std::array<exact_case, 7> cases{{
+    // re_prodds
+    {"SELECT o_orderkey AS k, CAST(regexp_replace(CAST(o_orderkey - 3 AS TEXT), "
+     "'[^0-9-]', '', 'g') AS BIGINT) AS v FROM orders WHERE o_orderkey < 6 ORDER BY k",
+     "Results (5 rows):\n"
+     "+---+----+\n"
+     "| k | v  |\n"
+     "+---+----+\n"
+     "| 1 | -2 |\n"
+     "| 2 | -1 |\n"
+     "| 3 | 0  |\n"
+     "| 4 | 1  |\n"
+     "| 5 | 2  |\n"
+     "+---+----+\n"},
+    // re_phone
+    {"SELECT c_custkey AS k, regexp_replace(c_phone, '[^0-9]', '', 'g') AS d, "
+     "CAST(regexp_replace(c_phone, '[^0-9]', '', 'g') AS BIGINT) AS v FROM customer "
+     "WHERE c_custkey <= 3 ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+--------------+--------------+\n"
+     "| k | d            | v            |\n"
+     "+---+--------------+--------------+\n"
+     "| 1 | 259897412988 | 259897412988 |\n"
+     "| 2 | 237686873665 | 237686873665 |\n"
+     "| 3 | 117197483364 | 117197483364 |\n"
+     "+---+--------------+--------------+\n"},
+    // re_first
+    {"SELECT n_nationkey AS k, regexp_replace(n_name, '^[A-Z]', '_') AS r FROM nation "
+     "WHERE n_nationkey < 4 ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+-----------+\n"
+     "| k | r         |\n"
+     "+---+-----------+\n"
+     "| 0 | _LGERIA   |\n"
+     "| 1 | _RGENTINA |\n"
+     "| 2 | _RAZIL    |\n"
+     "| 3 | _ANADA    |\n"
+     "+---+-----------+\n"},
+    // re_class_plus
+    {"SELECT n_nationkey AS k, regexp_replace(n_name, '[^A-Z0-9_]+', '_', 'g') AS r "
+     "FROM nation WHERE n_nationkey IN (20, 23, 24) ORDER BY k",
+     "Results (3 rows):\n"
+     "+----+----------------+\n"
+     "| k  | r              |\n"
+     "+----+----------------+\n"
+     "| 20 | SAUDI_ARABIA   |\n"
+     "| 23 | UNITED_KINGDOM |\n"
+     "| 24 | UNITED_STATES  |\n"
+     "+----+----------------+\n"},
+    // re_null
+    {"SELECT count(*) AS c, count(regexp_replace(CASE WHEN n_nationkey < 3 THEN NULL "
+     "ELSE n_name END, '[^A-Z]+', '_', 'g')) AS nn FROM nation",
+     "Results (1 rows):\n"
+     "+----+----+\n"
+     "| c  | nn |\n"
+     "+----+----+\n"
+     "| 25 | 22 |\n"
+     "+----+----+\n"},
+    // re_url
+    {"SELECT n_nationkey AS k, regexp_replace(CASE WHEN n_regionkey = 0 THEN "
+     "'http://www.' || n_name || '/p/q' WHEN n_regionkey = 1 THEN 'https://' || n_name "
+     "|| '/' WHEN n_regionkey = 2 THEN 'https://www.www.' || n_name || '/x' ELSE "
+     "'ftp://' || n_name || '/x' END, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h "
+     "FROM nation WHERE n_nationkey < 10 ORDER BY k",
+     "Results (10 rows):\n"
+     "+---+-----------------+\n"
+     "| k | h               |\n"
+     "+---+-----------------+\n"
+     "| 0 | ALGERIA         |\n"
+     "| 1 | ARGENTINA       |\n"
+     "| 2 | BRAZIL          |\n"
+     "| 3 | CANADA          |\n"
+     "| 4 | ftp://EGYPT/x   |\n"
+     "| 5 | ETHIOPIA        |\n"
+     "| 6 | ftp://FRANCE/x  |\n"
+     "| 7 | ftp://GERMANY/x |\n"
+     "| 8 | www.INDIA       |\n"
+     "| 9 | www.INDONESIA   |\n"
+     "+---+-----------------+\n"},
+    // re_url_newline
+    {"SELECT n_nationkey AS k, strlen(regexp_replace('http://' || n_name || '/p' || "
+     "'\n', '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')) AS l, "
+     "strlen(regexp_replace('http://' || n_name || '/p', "
+     "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1')) AS m FROM nation WHERE n_nationkey < 3 "
+     "ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+----+---+\n"
+     "| k | l  | m |\n"
+     "+---+----+---+\n"
+     "| 0 | 17 | 7 |\n"
+     "| 1 | 19 | 9 |\n"
+     "| 2 | 16 | 6 |\n"
+     "+---+----+---+\n"},
+
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F21a: a regexp_replace outside the grammar keeps the base error (gqe-cli sends it as written);
+ * CAST(VARCHAR AS BIGINT) fails loudly on any string other than [+-]digits within the BIGINT
+ * range. DuckDB 1.5.6 fails on the first two casts too; it accepts ' 0' (KNOWN-GQE-LIMITS, F21a).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::array<rejected_case, 5> cases{{
+    {"SELECT regexp_replace(n_name, 'A|B', '_', 'g') AS r FROM nation",
+     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
+    {"SELECT regexp_replace(n_name, 'A*', '_', 'g') AS r FROM nation",
+     "Cannot find matching multi-argument scalar function \"regexp_replace\" with 4 arguments"},
+    {"SELECT CAST(regexp_replace(c_phone, '[^0-9-]', '', 'g') AS BIGINT) AS v FROM customer",
+     "Conversion Error"},
+    {"SELECT CAST(regexp_replace(c_phone, '[^0-9]', '', 'g') || '00000000' AS BIGINT) AS v FROM "
+     "customer",
+     "Conversion Error"},
+    {"SELECT CAST(' ' || CAST(n_nationkey AS TEXT) AS BIGINT) AS v FROM nation",
+     "Conversion Error"},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 namespace {
 
 /** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */
