@@ -289,11 +289,11 @@ TEST_P(EvalExpressionsTest, DecimalScaleRecoversTheScaledInteger)
     expected_values.push_back(0);
     auto expected =
       column_wrapper<std::int64_t>(expected_values.begin(), expected_values.end(), valid.begin());
-    auto table = cudf::table_view{{input}};
-    auto lowered =
-      gqe::decimal_function_expression(gqe::scalar_function_expression::function_kind::decimal_scale,
-                                       {std::make_shared<gqe::column_reference_expression>(0)},
-                                       scale);
+    auto table   = cudf::table_view{{input}};
+    auto lowered = gqe::decimal_function_expression(
+      gqe::scalar_function_expression::function_kind::decimal_scale,
+      {std::make_shared<gqe::column_reference_expression>(0)},
+      scale);
     std::vector<gqe::expression const*> const expressions{&lowered};
     auto evaluated =
       gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
@@ -325,9 +325,10 @@ TEST_P(EvalExpressionsTest, DecimalScaleOfANonDoubleFailsLoudly)
 TEST_P(EvalExpressionsTest, DecimalUnscaleIsExactUpTo2To53)
 {
   constexpr std::int64_t limit = std::int64_t{1} << 53;
-  auto values = column_wrapper<std::int64_t>({30, -10, 0, 20, limit, -limit, limit * 8},
-                                             {true, true, true, true, true, true, false});
-  auto table  = cudf::table_view{{values}};
+  auto values                  = column_wrapper<std::int64_t>(
+    std::initializer_list<std::int64_t>{30, -10, 0, 20, limit, -limit, limit * 8},
+    {true, true, true, true, true, true, false});
+  auto table    = cudf::table_view{{values}};
   auto unscaled = gqe::decimal_function_expression(
     gqe::scalar_function_expression::function_kind::decimal_unscale,
     {std::make_shared<gqe::column_reference_expression>(0)},
@@ -336,13 +337,18 @@ TEST_P(EvalExpressionsTest, DecimalUnscaleIsExactUpTo2To53)
   auto evaluated =
     gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    column_wrapper<double>({0.3, -0.1, 0.0, 0.2, static_cast<double>(limit) / 100.0,
-                            -static_cast<double>(limit) / 100.0, 0.0},
+    column_wrapper<double>({0.3,
+                            -0.1,
+                            0.0,
+                            0.2,
+                            static_cast<double>(limit) / 100.0,
+                            -static_cast<double>(limit) / 100.0,
+                            0.0},
                            {true, true, true, true, true, true, false}),
     evaluated.evaluated_result[0]);
 
   for (auto const beyond : {limit + 1, -limit - 1, std::numeric_limits<std::int64_t>::min()}) {
-    auto large       = column_wrapper<std::int64_t>{0, beyond};
+    auto large       = column_wrapper<std::int64_t>{std::int64_t{0}, beyond};
     auto large_table = cudf::table_view{{large}};
     EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                    optimization_params, gqe::expression_input(large_table), expressions),
@@ -357,16 +363,16 @@ TEST_P(EvalExpressionsTest, DecimalUnscaleIsExactUpTo2To53)
 TEST_P(EvalExpressionsTest, DecimalCheckedSumFailsAboveItsCount)
 {
   constexpr std::int64_t limit = 4611;
-  auto sums       = column_wrapper<std::int64_t>({5, -7, 0}, {true, true, false});
-  auto counts     = column_wrapper<std::int64_t>{limit, 1, 0};
-  auto too_many   = column_wrapper<std::int64_t>{limit, limit + 1, 0};
-  auto checked    = gqe::decimal_function_expression(
+  auto sums                    = column_wrapper<std::int64_t>({5, -7, 0}, {true, true, false});
+  auto counts   = column_wrapper<std::int64_t>{limit, std::int64_t{1}, std::int64_t{0}};
+  auto too_many = column_wrapper<std::int64_t>{limit, limit + 1, std::int64_t{0}};
+  auto checked  = gqe::decimal_function_expression(
     gqe::scalar_function_expression::function_kind::decimal_checked_sum,
     {std::make_shared<gqe::column_reference_expression>(0),
-     std::make_shared<gqe::column_reference_expression>(1)},
+      std::make_shared<gqe::column_reference_expression>(1)},
     limit);
   std::vector<gqe::expression const*> const expressions{&checked};
-  auto table     = cudf::table_view{{sums, counts}};
+  auto table = cudf::table_view{{sums, counts}};
   auto evaluated =
     gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<std::int64_t>({5, -7, 0}, {true, true, false}),

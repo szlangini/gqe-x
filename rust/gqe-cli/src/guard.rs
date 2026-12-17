@@ -554,7 +554,7 @@ enum Phase {
 }
 
 /// `DECIMAL(p,s)` / `NUMERIC(p,s)` fully parsed, or `None`.
-fn decimal_type(name: &str) -> Option<(u32, u32)> {
+pub(crate) fn decimal_type(name: &str) -> Option<(u32, u32)> {
     let name = name.trim();
     let rest = name
         .strip_prefix("DECIMAL")

@@ -96,6 +96,17 @@ bool gqe::round_expression::operator==(const expression& other) const
   return utility::compare_pointer_vectors(this->children(), other_round_expr.children());
 }
 
+bool gqe::decimal_function_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_decimal = dynamic_cast<const decimal_function_expression*>(&other);
+  if (other_decimal == nullptr || this->fn_kind() != other_decimal->fn_kind() ||
+      this->parameter() != other_decimal->parameter()) {
+    return false;
+  }
+  return utility::compare_pointer_vectors(this->children(), other_decimal->children());
+}
+
 bool gqe::substr_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }

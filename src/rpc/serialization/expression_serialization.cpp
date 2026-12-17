@@ -207,6 +207,13 @@ class serialize_expression_visitor : public expression_visitor {
         msg->set_length(ss->length());
         break;
       }
+      case scalar_function_expression::function_kind::decimal_scale:
+      case scalar_function_expression::function_kind::decimal_unscale:
+      case scalar_function_expression::function_kind::decimal_checked_sum: {
+        auto const* df = static_cast<decimal_function_expression const*>(expr);
+        msg->set_int64_parameter(df->parameter());
+        break;
+      }
       case scalar_function_expression::function_kind::str_concat:
       case scalar_function_expression::function_kind::octet_length:
       case scalar_function_expression::function_kind::character_length:

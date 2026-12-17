@@ -250,6 +250,17 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         case scalar_function_expression::function_kind::octet_length:
         case scalar_function_expression::function_kind::character_length:
           return std::make_unique<string_length_expression>(fn_kind, deserialize_unary_argument());
+        case scalar_function_expression::function_kind::decimal_scale:
+        case scalar_function_expression::function_kind::decimal_unscale:
+        case scalar_function_expression::function_kind::decimal_checked_sum: {
+          // The constructor checks the arity and the parameter.
+          std::vector<std::shared_ptr<expression>> arguments;
+          for (auto const& argument : msg.arguments()) {
+            arguments.push_back(deserialize_expression_shared(argument));
+          }
+          return std::make_unique<decimal_function_expression>(
+            fn_kind, std::move(arguments), msg.int64_parameter());
+        }
         default:
           throw std::logic_error("Unknown scalar function kind: " +
                                  std::to_string(msg.function_kind()));

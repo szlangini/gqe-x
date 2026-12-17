@@ -53,6 +53,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -619,6 +620,147 @@ std::unique_ptr<cudf::column> round_like_duckdb(cudf::column_view const& input,
   utility::evidence_expr_dispatch(round_dispatches[4]);
   if (negative) { return cudf::copy_if_else(zero, result->view(), mask->view(), stream, mr); }
   return cudf::copy_if_else(input, result->view(), mask->view(), stream, mr);
+}
+
+/**
+ * @brief The cuDF calls of the F16 decimal functions, in order, for the evidence plan. Each range
+ * check is a `cudf::minmax` reduction (also over an all-NULL or empty input).
+ */
+constexpr std::array<char const*, 4> decimal_scale_dispatches{
+  "binary_operation", "round", "minmax", "cast"};
+constexpr std::array<char const*, 3> decimal_unscale_dispatches{
+  "minmax", "cast", "binary_operation"};
+constexpr std::array<char const*, 2> decimal_checked_sum_dispatches{"minmax", "cast_copy"};
+
+/** @brief The non-NULL minimum and maximum of an INT64 or FLOAT64 column, or nullopt if none. */
+template <typename T>
+[[nodiscard]] std::optional<std::pair<T, T>> column_range(cudf::column_view const& input,
+                                                          cuda::stream_ref stream,
+                                                          rmm::device_async_resource_ref mr)
+{
+  auto const [minimum, maximum] = cudf::minmax(input, stream, mr);
+  if (!minimum->is_valid(stream) || !maximum->is_valid(stream)) { return std::nullopt; }
+  return std::pair<T, T>{static_cast<cudf::numeric_scalar<T> const&>(*minimum).value(stream),
+                         static_cast<cudf::numeric_scalar<T> const&>(*maximum).value(stream)};
+}
+
+/**
+ * @brief F16 `decimal_scale(x, s)`: the INT64 A of a DECIMAL(p, s) value, p <= 15, stored as the
+ * FLOAT64 x = RN(A / 10^s).
+ *
+ * K = round half away from zero of RN(x * 10^s). |RN(x * 10^s) - A| <= 2.0001u|A| < 0.23 for
+ * |A| < 10^15 (u = 2^-53), so K = A. The rounded values are checked to lie within 10^15 (the
+ * largest DECIMAL(15, s) integer is 10^15 - 1) before the INT64 cast, so no out-of-range FLOAT64
+ * is cast; a value outside that range is no stored DECIMAL(15, s) and fails loudly.
+ *
+ * @throws std::logic_error If `input` is not FLOAT64 or `scale` is not in [0, 15].
+ * @throws std::overflow_error If a value is outside the DECIMAL(15, s) range.
+ */
+std::unique_ptr<cudf::column> decimal_scale(cudf::column_view const& input,
+                                            std::int64_t scale,
+                                            cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(input.type().id() == cudf::type_id::FLOAT64,
+              "decimal_scale() is supported for DOUBLE only, not for " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::logic_error);
+  GQE_EXPECTS(scale >= 0 && scale <= 15,
+              "decimal_scale() supports the scales 0 to 15, not " + std::to_string(scale),
+              std::logic_error);
+  auto const float64 = cudf::data_type{cudf::type_id::FLOAT64};
+  cudf::numeric_scalar<double> const factor{
+    std::pow(10.0, static_cast<double>(scale)), true, stream, mr};
+  utility::evidence_expr_dispatch(decimal_scale_dispatches[0]);
+  auto scaled =
+    cudf::binary_operation(input, factor, cudf::binary_operator::MUL, float64, stream, mr);
+  utility::evidence_expr_dispatch(decimal_scale_dispatches[1]);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  // The 0-places HALF_UP form is `::round` (half away from zero), as in `round_like_duckdb`.
+  auto rounded = cudf::round(scaled->view(), 0, cudf::rounding_method::HALF_UP, stream, mr);
+#pragma GCC diagnostic pop
+  scaled.reset();
+  utility::evidence_expr_dispatch(decimal_scale_dispatches[2]);
+  // NaN compares false: a NaN extreme is out of range too.
+  if (auto const range = column_range<double>(rounded->view(), stream, mr);
+      range.has_value() && !(range->first > -1e15 && range->second < 1e15)) {
+    throw std::overflow_error(
+      "decimal_scale(): a value is outside the range of a stored DECIMAL(15, " +
+      std::to_string(scale) + ")");
+  }
+  utility::evidence_expr_dispatch(decimal_scale_dispatches[3]);
+  return cudf::cast(rounded->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+}
+
+/**
+ * @brief F16 `decimal_unscale(k, s)`: the FLOAT64 RN(k / 10^s), DuckDB's CAST of the DECIMAL
+ * k / 10^s to DOUBLE. Both IEEE steps are exact or correctly rounded only for |k| <= 2^53, so a
+ * larger |k| fails loudly instead of rounding twice.
+ *
+ * @throws std::logic_error If `input` is not INT64 or `scale` is not in [0, 15].
+ * @throws std::overflow_error If |k| > 2^53 for a non-NULL k.
+ */
+std::unique_ptr<cudf::column> decimal_unscale(cudf::column_view const& input,
+                                              std::int64_t scale,
+                                              cuda::stream_ref stream,
+                                              rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(input.type().id() == cudf::type_id::INT64,
+              "decimal_unscale() is supported for BIGINT only, not for " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::logic_error);
+  GQE_EXPECTS(scale >= 0 && scale <= 15,
+              "decimal_unscale() supports the scales 0 to 15, not " + std::to_string(scale),
+              std::logic_error);
+  constexpr std::int64_t limit = std::int64_t{1} << 53;
+  utility::evidence_expr_dispatch(decimal_unscale_dispatches[0]);
+  if (auto const range = column_range<std::int64_t>(input, stream, mr);
+      range.has_value() && (range->first < -limit || range->second > limit)) {
+    throw std::overflow_error(
+      "decimal_unscale(): a DECIMAL value beyond 2^53 scaled units has no exact DOUBLE");
+  }
+  auto const float64 = cudf::data_type{cudf::type_id::FLOAT64};
+  utility::evidence_expr_dispatch(decimal_unscale_dispatches[1]);
+  auto const converted = cudf::cast(input, float64, stream, mr);
+  cudf::numeric_scalar<double> const factor{
+    std::pow(10.0, static_cast<double>(scale)), true, stream, mr};
+  utility::evidence_expr_dispatch(decimal_unscale_dispatches[2]);
+  return cudf::binary_operation(
+    converted->view(), factor, cudf::binary_operator::DIV, float64, stream, mr);
+}
+
+/**
+ * @brief F16 `decimal_checked_sum(sum, count, limit)`: `sum` (INT64), if every group summed at
+ * most `limit` values (`count`). The planner sets limit = floor((2^62 - 1) / B) for values with
+ * |K| <= B, so every accepted sum has |K| <= 2^62 - 1 and its INT64 accumulation (which wraps
+ * modulo 2^64 when an intermediate overflows) is exact.
+ *
+ * @throws std::logic_error If `sum` or `count` is not INT64.
+ * @throws std::overflow_error If a count exceeds `limit`.
+ */
+std::unique_ptr<cudf::column> decimal_checked_sum(cudf::column_view const& sum,
+                                                  cudf::column_view const& count,
+                                                  std::int64_t limit,
+                                                  cuda::stream_ref stream,
+                                                  rmm::device_async_resource_ref mr)
+{
+  auto const int64 = cudf::data_type{cudf::type_id::INT64};
+  GQE_EXPECTS(sum.type() == int64 && count.type() == int64,
+              "decimal_checked_sum() expects a BIGINT sum and count, not " +
+                gqe::utility::data_type_to_string(sum.type()) + " and " +
+                gqe::utility::data_type_to_string(count.type()),
+              std::logic_error);
+  utility::evidence_expr_dispatch(decimal_checked_sum_dispatches[0]);
+  if (auto const range = column_range<std::int64_t>(count, stream, mr);
+      range.has_value() && range->second > limit) {
+    throw std::overflow_error(
+      "decimal_checked_sum(): a DECIMAL sum outside the exact INT64 range (more than " +
+      std::to_string(limit) + " values in a group)");
+  }
+  // A same-type cast copies the column.
+  utility::evidence_expr_dispatch(decimal_checked_sum_dispatches[1]);
+  return cudf::cast(sum, int64, stream, mr);
 }
 
 /** @brief The nanoseconds of one tick of a timestamp type, or nullopt for another type. */
@@ -1246,6 +1388,34 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                                               output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::decimal_scale:
+            case gqe::scalar_function_expression::function_kind::decimal_unscale: {
+              auto const decimal_expr =
+                dynamic_cast<gqe::decimal_function_expression*>(scalar_func);
+              auto const& input = table.column(col_ref->column_idx());
+              append_result(
+                scalar_func->fn_kind() ==
+                    gqe::scalar_function_expression::function_kind::decimal_scale
+                  ? decimal_scale(input, decimal_expr->parameter(), _stream, output_mr)
+                  : decimal_unscale(input, decimal_expr->parameter(), _stream, output_mr));
+              break;
+            }
+            case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
+              auto const decimal_expr =
+                dynamic_cast<gqe::decimal_function_expression*>(scalar_func);
+              auto const* count_ref =
+                dynamic_cast<gqe::column_reference_expression const*>(children[1]);
+              GQE_EXPECTS(count_ref != nullptr,
+                          "The count of `decimal_checked_sum` must be a column reference but is " +
+                            children[1]->to_string(),
+                          std::logic_error);
+              append_result(decimal_checked_sum(table.column(col_ref->column_idx()),
+                                                table.column(count_ref->column_idx()),
+                                                decimal_expr->parameter(),
+                                                _stream,
+                                                output_mr));
+              break;
+            }
             case gqe::scalar_function_expression::function_kind::str_concat: {
               std::vector<cudf::column_view> arguments;
               for (auto const* child : children) {
@@ -1394,6 +1564,19 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               break;
             case gqe::scalar_function_expression::function_kind::str_concat:
               plan.push_back("concatenate");
+              break;
+            case gqe::scalar_function_expression::function_kind::decimal_scale:
+              plan.insert(
+                plan.end(), decimal_scale_dispatches.begin(), decimal_scale_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::decimal_unscale:
+              plan.insert(
+                plan.end(), decimal_unscale_dispatches.begin(), decimal_unscale_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::decimal_checked_sum:
+              plan.insert(plan.end(),
+                          decimal_checked_sum_dispatches.begin(),
+                          decimal_checked_sum_dispatches.end());
               break;
             // The INT32 count is always cast to INT64 (BIGINT): a mandatory `cast`.
             case gqe::scalar_function_expression::function_kind::octet_length:

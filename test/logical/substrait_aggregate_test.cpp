@@ -245,15 +245,20 @@ TEST_F(SubstraitAggregateTest, DecimalFunctionsCarryTheirParameter)
   using kind = gqe::scalar_function_expression::function_kind;
   for (auto const& [function, arguments, expected_kind, parameter] :
        {std::tuple<std::string, std::string, kind, std::int64_t>{
-          "gqe_decimal_scale", key_argument + ", " + literal(R"({"i64": "2"})"),
-          kind::decimal_scale, 2},
+          "gqe_decimal_scale",
+          key_argument + ", " + literal(R"({"i64": "2"})"),
+          kind::decimal_scale,
+          2},
         std::tuple<std::string, std::string, kind, std::int64_t>{
-          "gqe_decimal_unscale", key_argument + ", " + literal(R"({"i64": "3"})"),
-          kind::decimal_unscale, 3},
+          "gqe_decimal_unscale",
+          key_argument + ", " + literal(R"({"i64": "3"})"),
+          kind::decimal_unscale,
+          3},
         std::tuple<std::string, std::string, kind, std::int64_t>{
           "gqe_decimal_checked_sum",
           key_argument + ", " + key_argument + ", " + literal(R"({"i64": "4611"})"),
-          kind::decimal_checked_sum, 4611}}) {
+          kind::decimal_checked_sum,
+          4611}}) {
     gqe::substrait_parser parser(&catalog, &opms);
     auto const queries = parser.from_json(project_plan(function, call(arguments, nullable_i64)));
     ASSERT_EQ(queries.size(), 1u);
@@ -269,7 +274,8 @@ TEST_F(SubstraitAggregateTest, DecimalFunctionsCarryTheirParameter)
   }
   for (auto const& [function, arguments] :
        {std::pair<std::string, std::string>{"gqe_decimal_scale", key_argument},
-        std::pair<std::string, std::string>{"gqe_decimal_scale", key_argument + ", " + key_argument},
+        std::pair<std::string, std::string>{"gqe_decimal_scale",
+                                            key_argument + ", " + key_argument},
         std::pair<std::string, std::string>{"gqe_decimal_checked_sum",
                                             key_argument + ", " + literal(R"({"i64": "1"})")}}) {
     gqe::substrait_parser parser(&catalog, &opms);

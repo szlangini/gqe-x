@@ -210,6 +210,19 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
     case gqe::scalar_function_expression::function_kind::character_length:
       add_expression_type_key_value_pair("character_length_expression");
       break;
+    case gqe::scalar_function_expression::function_kind::decimal_scale:
+    case gqe::scalar_function_expression::function_kind::decimal_unscale:
+    case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
+      const auto decimal_expression =
+        dynamic_cast<const gqe::decimal_function_expression*>(expression);
+      add_expression_type_key_value_pair(
+        expression->fn_kind() == gqe::scalar_function_expression::function_kind::decimal_scale
+          ? "decimal_scale_expression"
+        : expression->fn_kind() == gqe::scalar_function_expression::function_kind::decimal_unscale
+          ? "decimal_unscale_expression"
+          : "decimal_checked_sum_expression");
+      add_key_value_pair("parameter", std::to_string(decimal_expression->parameter()));
+    } break;
     default: expression_visitor::visit(expression);
   }
   const auto children = expression->children();

@@ -25,6 +25,8 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -62,7 +64,14 @@ class scalar_function_expression : public expression {
     // octet_length(input): the number of bytes of each string (DuckDB `strlen`)
     octet_length,
     // character_length(input): the number of UTF-8 characters (code points) of each string
-    character_length
+    character_length,
+    // F16 (gqe-cli `decimal.rs`): exact DECIMAL keys as scaled INT64 integers.
+    // decimal_scale(x, s): the INT64 round(x * 10^s) of a FLOAT64 stored DECIMAL of scale s
+    decimal_scale,
+    // decimal_unscale(k, s): the FLOAT64 k / 10^s; fails if |k| > 2^53
+    decimal_unscale,
+    // decimal_checked_sum(sum, count, limit): the INT64 sum; fails if a count exceeds limit
+    decimal_checked_sum
   };
 
   /**
@@ -460,6 +469,104 @@ class string_length_expression : public scalar_function_expression {
     if (input == nullptr) { throw std::invalid_argument("string_length_expression: null input"); }
     return input;
   }
+};
+
+/**
+ * @brief An F16 exact DECIMAL function (`decimal_scale`, `decimal_unscale` or
+ * `decimal_checked_sum`) with its integer parameter (the scale, or the count limit).
+ *
+ * gqe-cli lowers the computed DECIMAL grouping keys of Prod-DS query_3 and query_95 to scaled
+ * INT64 integers (experiment/design/F16-DECIMAL-EXACT.md): a stored DECIMAL(p, s), p <= 15, is
+ * the FLOAT64 x = RN(A / 10^s), and `decimal_scale(x, s)` recovers A exactly. Sums of such
+ * integers are checked by `decimal_checked_sum` and the output is `decimal_unscale(K, s)`.
+ */
+class decimal_function_expression : public scalar_function_expression {
+ public:
+  /**
+   * @brief Construct a new decimal function expression
+   *
+   * @param fn_kind `decimal_scale`, `decimal_unscale` (one argument) or `decimal_checked_sum`
+   * (the sum and the count)
+   * @param arguments The arguments, not null
+   * @param parameter The scale (0 to 15), or the largest accepted count (non-negative)
+   *
+   * @throw std::invalid_argument for another kind, arity or parameter
+   */
+  decimal_function_expression(function_kind fn_kind,
+                              std::vector<std::shared_ptr<expression>> arguments,
+                              std::int64_t parameter)
+    : scalar_function_expression(fn_kind, checked_arguments(fn_kind, std::move(arguments))),
+      _parameter(parameter)
+  {
+    bool const scaled = fn_kind != function_kind::decimal_checked_sum;
+    if ((scaled && (parameter < 0 || parameter > 15)) || parameter < 0) {
+      throw std::invalid_argument("decimal_function_expression: parameter " +
+                                  std::to_string(parameter) + " out of range");
+    }
+  }
+
+  /**
+   * @brief The scale of `decimal_scale` and `decimal_unscale`, the count limit of
+   * `decimal_checked_sum`
+   */
+  [[nodiscard]] std::int64_t parameter() const noexcept { return _parameter; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(fn_kind() == function_kind::decimal_unscale ? cudf::type_id::FLOAT64
+                                                                       : cudf::type_id::INT64);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    std::string text = fn_kind() == function_kind::decimal_scale     ? "decimal_scale("
+                       : fn_kind() == function_kind::decimal_unscale ? "decimal_unscale("
+                                                                     : "decimal_checked_sum(";
+    for (auto const* child : children()) {
+      text += child->to_string() + ", ";
+    }
+    return text + std::to_string(_parameter) + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<decimal_function_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  static std::vector<std::shared_ptr<expression>> checked_arguments(
+    function_kind fn_kind, std::vector<std::shared_ptr<expression>> arguments)
+  {
+    std::size_t const arity = fn_kind == function_kind::decimal_checked_sum ? 2 : 1;
+    if (fn_kind != function_kind::decimal_scale && fn_kind != function_kind::decimal_unscale &&
+        fn_kind != function_kind::decimal_checked_sum) {
+      throw std::invalid_argument("decimal_function_expression: not a decimal function kind");
+    }
+    if (arguments.size() != arity) {
+      throw std::invalid_argument("decimal_function_expression: expected " + std::to_string(arity) +
+                                  " arguments, got " + std::to_string(arguments.size()));
+    }
+    for (auto const& argument : arguments) {
+      if (argument == nullptr) {
+        throw std::invalid_argument("decimal_function_expression: null argument");
+      }
+    }
+    return arguments;
+  }
+
+  std::int64_t _parameter;
 };
 
 }  // namespace gqe

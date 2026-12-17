@@ -213,7 +213,7 @@ TEST_F(ExpressionEqualTest, RoundScalarFunction)
 
 TEST_F(ExpressionEqualTest, DecimalScalarFunctions)
 {
-  using kind = gqe::scalar_function_expression::function_kind;
+  using kind   = gqe::scalar_function_expression::function_kind;
   auto scale_0 = std::make_unique<gqe::decimal_function_expression>(
     kind::decimal_scale, std::vector<std::shared_ptr<gqe::expression>>{col_0}, 2);
   auto scale_1 = std::make_unique<gqe::decimal_function_expression>(

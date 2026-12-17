@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod client;
+pub mod decimal;
 pub mod distinct;
 pub mod flight_ext;
 pub mod functions;

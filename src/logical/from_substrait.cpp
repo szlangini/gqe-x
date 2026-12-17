@@ -758,7 +758,12 @@ name_to_fkind_map() noexcept
     // Bytes: `octet_length`, and DuckDB's `strlen` through the gqe-cli alias.
     {"octet_length", gqe::scalar_function_expression::function_kind::octet_length},
     // UTF-8 characters (code points): `character_length`, `char_length` and `length`.
-    {"character_length", gqe::scalar_function_expression::function_kind::character_length}};
+    {"character_length", gqe::scalar_function_expression::function_kind::character_length},
+    // F16: exact DECIMAL keys as scaled integers (gqe-cli `decimal.rs`).
+    {"gqe_decimal_scale", gqe::scalar_function_expression::function_kind::decimal_scale},
+    {"gqe_decimal_unscale", gqe::scalar_function_expression::function_kind::decimal_unscale},
+    {"gqe_decimal_checked_sum",
+     gqe::scalar_function_expression::function_kind::decimal_checked_sum}};
   return map;
 }
 
@@ -864,6 +869,21 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
                     std::invalid_argument);
         return std::make_unique<gqe::round_expression>(
           std::move(input), static_cast<cudf::size_type>(decimal_places));
+      }
+      case gqe::scalar_function_expression::function_kind::decimal_scale:
+      case gqe::scalar_function_expression::function_kind::decimal_unscale:
+      case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
+        // The integer parameter is the last argument, a literal; the others are the inputs.
+        int const inputs =
+          fn_kind == gqe::scalar_function_expression::function_kind::decimal_checked_sum ? 2 : 1;
+        GQE_EXPECTS(nargs == inputs + 1,
+                    function_name + "() expects " + std::to_string(inputs + 1) +
+                      " arguments. Got " + std::to_string(nargs) + " arguments",
+                    std::invalid_argument);
+        auto const parameter = try_get_literal_value<std::int64_t>(parsed_arguments[inputs]);
+        parsed_arguments.pop_back();
+        return std::make_unique<gqe::decimal_function_expression>(
+          fn_kind, std::move(parsed_arguments), parameter);
       }
       case gqe::scalar_function_expression::function_kind::str_concat: {
         GQE_EXPECTS(

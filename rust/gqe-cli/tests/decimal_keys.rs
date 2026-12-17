@@ -381,6 +381,18 @@ fn other_computed_decimal_keys_are_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Only the lineage of a lowered key is lowered: a SUM beside it stays as the base plans it.
+#[test]
+fn only_the_key_lineage_is_lowered() {
+    let ctx = context(Types::Server, true);
+    let sql = "SELECT rev, count(*) AS n, max(other) AS m FROM (SELECT k, SUM(t2.price) AS rev, \
+               SUM(returned) AS other FROM t2 JOIN sales USING (k) GROUP BY k) d GROUP BY rev";
+    let plan = plan(&ctx, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let text = plan.display_indent().to_string();
+    assert_eq!(text.matches("gqe_decimal_checked_sum").count(), 1, "{text}");
+    assert!(text.contains("sum(sales.returned)"), "{text}");
+}
+
 /// Keys whose FLOAT64 values are injective images of the DECIMAL values plan as on the base.
 #[test]
 fn bare_and_cast_keys_are_not_lowered() {
@@ -447,9 +459,11 @@ fn checked_sums_fail_loudly() {
     assert!(error.contains("exact INT64 range"), "{error}");
     let output = "SELECT s, count(*) AS n FROM (SELECT k, SUM(v) AS s FROM big GROUP BY k) d \
                   GROUP BY s";
+    // RN(8999999999999991 / 100), the DOUBLE of DuckDB's 89999999999999.91, printed shortest.
+    assert_eq!(89999999999999.91f64, 89999999999999.9f64);
     assert_eq!(
         execute(&data_context(9), output).unwrap(),
-        ["89999999999999.91|1"]
+        ["89999999999999.9|1"]
     );
     let error = execute(&data_context(10), output).unwrap_err().to_string();
     assert!(error.contains("2^53"), "{error}");

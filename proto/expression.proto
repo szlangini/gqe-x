@@ -88,6 +88,7 @@ message ScalarFunctionExpr {
   int32 decimal_places = 6;      // round: decimal places
   int32 start = 7;               // substr: start index
   int32 length = 8;              // substr: length
+  int64 int64_parameter = 9;     // decimal_scale/decimal_unscale: scale; decimal_checked_sum: limit
 
   repeated Expression arguments = 10;
 }

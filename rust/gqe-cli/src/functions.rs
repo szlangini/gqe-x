@@ -203,6 +203,10 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udf(crate::timestamps::time_bucket_udf());
     ctx.register_udf(strlen_udf());
     ctx.register_udf(character_length_udf());
+    // F16: the exact DECIMAL key functions (crate::decimal); SQL cannot call them.
+    for udf in crate::decimal::decimal_udfs() {
+        ctx.register_udf(udf);
+    }
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {

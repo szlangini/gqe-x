@@ -167,10 +167,13 @@ pub async fn plan_statement(
     }
     // The policies of new shapes verify intervals on the SQL text (crate::guard).
     let intervals = crate::guard::WrittenIntervals::of(statement);
+    let numerics = crate::decimal::WrittenNumerics::of(statement);
+    crate::decimal::check_statement_functions(statement)?;
     let (mut state, plan) = ctx.execute_logical_plan(plan).await?.into_parts();
     state
         .config_mut()
         .set_extension(std::sync::Arc::new(intervals));
+    state.config_mut().set_extension(std::sync::Arc::new(numerics));
     Ok(datafusion::prelude::DataFrame::new(state, plan))
 }
 
@@ -232,9 +235,11 @@ pub async fn plan_sql(
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     if !crate::guard::any_active() {
         let written = df.logical_plan().clone();
+        let state = df.task_ctx();
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
         let plan = crate::timestamps::lower_timestamps(optimized)?;
+        let plan = lower_decimal_keys(plan, &state, &written)?;
         check_plan(&plan, Pass::Optimized)?;
         return Ok(plan);
     }
@@ -262,9 +267,46 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
     // framework r2 #1).
     let plan = crate::timestamps::lower_timestamps(plan)?;
-    crate::guard::check_shapes(&plan, &decisions)?;
+    if let Err(error) = crate::guard::check_shapes(&plan, &decisions) {
+        // A refused query keeps the reason it had before F16 deferred its key.
+        return Err(crate::decimal::key_refusal_first(&plan, error));
+    }
+    let plan = lower_decimal_keys(plan, &state.task_ctx(), &query)?;
     check_plan(&plan, Pass::Optimized)?;
     Ok(plan)
+}
+
+/// F16 ([`crate::decimal`]): the optimized `plan` with its deferred DECIMAL keys lowered. The
+/// statement's gate is the session extension that [`plan_statement`] attached (none: refused), the
+/// coerced plan is `query` analyzed again (only if a key was deferred).
+fn lower_decimal_keys(
+    plan: LogicalPlan,
+    task: &datafusion::execution::TaskContext,
+    query: &LogicalPlan,
+) -> Result<LogicalPlan> {
+    let numerics = task
+        .session_config()
+        .get_extension::<crate::decimal::WrittenNumerics>()
+        .map(|n| *n)
+        .unwrap_or_default();
+    let mut coerced = None;
+    if crate::decimal::has_deferred_keys(&plan) && numerics.exact {
+        let state = datafusion::execution::session_state::SessionStateBuilder::new()
+            .with_config(task.session_config().clone())
+            .with_default_features()
+            .build();
+        let query = match query {
+            LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
+            query => query.clone(),
+        };
+        // DataFusion's own analyzer rules: the coerced alternatives, not GQE's checks.
+        coerced = Some(state.analyzer().execute_and_check(
+            query,
+            state.config_options(),
+            |_, _| {},
+        )?);
+    }
+    crate::decimal::lower_decimal_keys(plan, numerics, coerced.as_ref())
 }
 
 /// The encoded Substrait plan of `sql`: `datafusion_substrait::serializer::serialize_bytes`, with
@@ -625,6 +667,26 @@ pub enum Pass {
 /// Returns an error for the first expression of `plan` (including subqueries) that GQE would
 /// execute with different semantics.
 pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
+    check_plan_deferring(plan, pass, false)
+}
+
+/// [`check_plan`] in the planning rules ([`RejectUnsupportedModifiers`]): a computed DECIMAL
+/// grouping key that F16 recognizes ([`crate::decimal::deferrable_key`]) is left to
+/// [`crate::decimal::lower_decimal_keys`], which [`gqe_plan`] calls before its final check without
+/// deferral, if it is the only reason to reject the plan; otherwise the first reason without
+/// deferral is returned, as before F16.
+fn check_plan_in_rule(plan: &LogicalPlan, pass: Pass) -> Result<()> {
+    match check_plan_deferring(plan, pass, false) {
+        Ok(()) => Ok(()),
+        Err(error) => match check_plan_deferring(plan, pass, true) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(error),
+        },
+    }
+}
+
+/// [`check_plan`]; with `defer`, the F16 deferral of [`check_plan_in_rule`].
+fn check_plan_deferring(plan: &LogicalPlan, pass: Pass, defer: bool) -> Result<()> {
     let allowed_casts = if pass == Pass::Coerced {
         comparison_casts(plan)
     } else {
@@ -658,7 +720,14 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
                     key => vec![key],
                 };
                 for key in keys {
-                    check_physical_domain(key, &aggregate.input, "a grouping key")?;
+                    let checked = check_physical_domain(key, &aggregate.input, "a grouping key");
+                    if checked.is_err()
+                        && defer
+                        && crate::decimal::deferrable_key(key, &aggregate.input)
+                    {
+                        continue;
+                    }
+                    checked?;
                 }
             }
         }
@@ -1806,7 +1875,7 @@ impl RejectUnsupportedModifiers {
 
 impl AnalyzerRule for RejectUnsupportedModifiers {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        check_plan(&plan, self.pass)?;
+        check_plan_in_rule(&plan, self.pass)?;
         Ok(plan)
     }
 
@@ -1832,7 +1901,7 @@ impl OptimizerRule for RejectUnsupportedModifiers {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        check_plan(&plan, self.pass)?;
+        check_plan_in_rule(&plan, self.pass)?;
         Ok(Transformed::no(plan))
     }
 }
