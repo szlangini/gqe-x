@@ -218,6 +218,17 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
             // GROUPING() becomes a literal per grouping set before DataFusion's analyzer resolves it.
             analyzer.rules.insert(0, Arc::new(ResolveGroupingPerSet));
         }
+        // F18: DataFusion's scalar_subquery_to_join is replaced in place by GQE's (several
+        // correlated scalar subqueries), with the aggregate-argument hoist right before it.
+        if let Some(optimizer) = builder.optimizer() {
+            let name = crate::subqueries::SCALAR_SUBQUERY_TO_JOIN;
+            if let Some(i) = optimizer.rules.iter().position(|r| r.name() == name) {
+                optimizer.rules[i] = Arc::new(crate::subqueries::ScalarSubqueriesToJoins::new());
+                optimizer
+                    .rules
+                    .insert(i, Arc::new(crate::subqueries::HoistAggregateSubqueries::new()));
+            }
+        }
         *state = builder.build();
     }
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));

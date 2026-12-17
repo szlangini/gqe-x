@@ -1,0 +1,276 @@
+// Copyright 2026 NVIDIA Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Scalar subqueries that DataFusion 52.5 cannot plan for GQE (F18, design
+//! `F18-BUNDLE-B.md` v2; Prod-DS query_29, query_72, query_96).
+//!
+//! - [`ScalarSubqueriesToJoins`] replaces DataFusion's `scalar_subquery_to_join`. A Filter or
+//!   Projection with two or more scalar subqueries, all admitted, goes through the copy in
+//!   [`crate::subquery_join`], whose count-bug CASE columns are qualified. DataFusion's rule
+//!   fails there with "Ambiguous reference to unqualified field __always_true". Every other node
+//!   goes through DataFusion's rule itself, so its plans and errors stay the same.
+//! - [`HoistAggregateSubqueries`] moves an admitted uncorrelated scalar subquery out of an
+//!   aggregate argument (`max(cast((select max(d_date) ...) as timestamp))`) into a projection
+//!   below the aggregate, which the rule above turns into a join. The value is the same for every
+//!   row, so the aggregate is the same, also over an empty input. Otherwise the Substrait
+//!   producer fails ("Cannot convert <subquery> to Substrait").
+//!
+//! A subquery is admitted (Codex F18 design review #5-#8) if:
+//! - its root, under projections and aliases, is an aggregate without grouping keys, so it has
+//!   exactly one row per correlation (no HAVING above it);
+//! - its plan has no LIMIT, no further scalar subquery (also none already joined in as
+//!   `__scalar_sq_N`) and no volatile expression;
+//! - every outer reference is one side of a conjunct `inner column = outer column` of a filter of
+//!   its own plan, both of the same type (no cast);
+//! - for the hoist, it has no outer reference.
+
+use std::sync::Arc;
+
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, Result};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{
+    Aggregate, BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
+    Subquery, col,
+};
+use datafusion::optimizer::optimizer::ApplyOrder;
+use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
+use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+
+/// The name of DataFusion's rule, which [`ScalarSubqueriesToJoins`] replaces.
+pub const SCALAR_SUBQUERY_TO_JOIN: &str = "scalar_subquery_to_join";
+
+/// Whether `plan` has exactly one row per correlation: an aggregate without grouping keys under
+/// projections and aliases.
+fn one_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => one_row(&p.input),
+        LogicalPlan::SubqueryAlias(s) => one_row(&s.input),
+        LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `e` is `inner = outer` of two columns of the same type, `inner` a column of `schema`.
+fn plain_correlation(e: &Expr, schema: &DFSchema) -> bool {
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = e
+    else {
+        return false;
+    };
+    let pair = match (left.as_ref(), right.as_ref()) {
+        (inner @ Expr::Column(_), Expr::OuterReferenceColumn(field, _))
+        | (Expr::OuterReferenceColumn(field, _), inner @ Expr::Column(_)) => Some((inner, field)),
+        _ => None,
+    };
+    pair.is_some_and(|(inner, field)| {
+        inner
+            .get_type(schema)
+            .is_ok_and(|t| &t == field.data_type())
+    })
+}
+
+/// Whether `subquery` is admitted (module documentation); `correlated` allows outer references.
+fn admitted(subquery: &Subquery, correlated: bool) -> bool {
+    let plan = subquery.subquery.as_ref();
+    if !one_row(plan) {
+        return false;
+    }
+    // Every node, nested subqueries included: no LIMIT, no scalar subquery, nothing volatile;
+    // count the outer references.
+    let mut ok = true;
+    let mut outer = 0usize;
+    let _ = plan.apply_with_subqueries(|node| {
+        // A scalar subquery that the optimizer already joined in (it rewrites subqueries
+        // first) is a further scalar subquery too.
+        match node {
+            LogicalPlan::Limit(_) => ok = false,
+            LogicalPlan::SubqueryAlias(a) if a.alias.table().starts_with("__scalar_sq") => {
+                ok = false
+            }
+            _ => {}
+        }
+        let _ = node.apply_expressions(|e| {
+            e.apply(|x| {
+                match x {
+                    Expr::ScalarSubquery(_) => ok = false,
+                    Expr::OuterReferenceColumn(..) => outer += 1,
+                    x if x.is_volatile_node() => ok = false,
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        });
+        Ok(if ok {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    });
+    if !ok {
+        return false;
+    }
+    if outer == 0 {
+        return true;
+    }
+    if !correlated {
+        return false;
+    }
+    // The subquery's own filters (not nested subqueries): each outer reference in a plain
+    // correlation conjunct.
+    let mut plain = 0usize;
+    let _ = plan.apply(|node| {
+        if let LogicalPlan::Filter(f) = node {
+            plain += split_conjunction(&f.predicate)
+                .into_iter()
+                .filter(|c| plain_correlation(c, f.input.schema()))
+                .count();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    plain == outer
+}
+
+/// The scalar subqueries of `expr` that DataFusion's rule extracts (not those inside them).
+fn scalar_subqueries(expr: &Expr) -> Vec<&Subquery> {
+    let mut found = vec![];
+    let _ = expr.apply(|e| {
+        Ok(match e {
+            Expr::ScalarSubquery(s) => {
+                found.push(s);
+                TreeNodeRecursion::Jump
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+    found
+}
+
+/// DataFusion's `scalar_subquery_to_join`, with GQE's copy for two or more admitted subqueries.
+#[derive(Debug, Default)]
+pub struct ScalarSubqueriesToJoins {
+    datafusion: ScalarSubqueryToJoin,
+    gqe: crate::subquery_join::ScalarSubqueryToJoin,
+}
+
+impl ScalarSubqueriesToJoins {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl OptimizerRule for ScalarSubqueriesToJoins {
+    fn name(&self) -> &str {
+        SCALAR_SUBQUERY_TO_JOIN
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.datafusion.apply_order()
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let subqueries: Vec<&Subquery> = match &plan {
+            LogicalPlan::Filter(f) => scalar_subqueries(&f.predicate),
+            LogicalPlan::Projection(p) => p.expr.iter().flat_map(scalar_subqueries).collect(),
+            _ => vec![],
+        };
+        if subqueries.len() >= 2 && subqueries.iter().all(|s| admitted(s, true)) {
+            self.gqe.rewrite(plan, config)
+        } else {
+            self.datafusion.rewrite(plan, config)
+        }
+    }
+}
+
+/// Moves admitted uncorrelated scalar subqueries out of aggregate arguments (module
+/// documentation).
+#[derive(Debug, Default)]
+pub struct HoistAggregateSubqueries;
+
+impl HoistAggregateSubqueries {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl OptimizerRule for HoistAggregateSubqueries {
+    fn name(&self) -> &str {
+        "gqe_hoist_aggregate_subqueries"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(a) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let subqueries: Vec<&Subquery> = a.aggr_expr.iter().flat_map(scalar_subqueries).collect();
+        if subqueries.is_empty() || !subqueries.iter().all(|s| admitted(s, false)) {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(a)));
+        }
+        let mut hoisted: Vec<Expr> = vec![];
+        let mut aggr_expr = vec![];
+        for e in &a.aggr_expr {
+            let name = e.schema_name().to_string();
+            let t = e.clone().transform_down(|x| match x {
+                Expr::ScalarSubquery(s) => {
+                    let alias = config.alias_generator().next("__gqe_sq_arg");
+                    hoisted.push(Expr::ScalarSubquery(s).alias(alias.clone()));
+                    Ok(Transformed::new(col(alias), true, TreeNodeRecursion::Jump))
+                }
+                x => Ok(Transformed::no(x)),
+            })?;
+            // The aggregate keeps its output names.
+            aggr_expr.push(match t.transformed {
+                true => t.data.alias(name),
+                false => t.data,
+            });
+        }
+        let mut columns: Vec<Expr> = a
+            .input
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect();
+        columns.extend(hoisted);
+        let input = LogicalPlanBuilder::from(a.input.as_ref().clone())
+            .project(columns)?
+            .build()?;
+        Ok(Transformed::yes(LogicalPlan::Aggregate(
+            Aggregate::try_new(Arc::new(input), a.group_expr.clone(), aggr_expr)?,
+        )))
+    }
+}

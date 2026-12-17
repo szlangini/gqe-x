@@ -25,6 +25,8 @@ pub mod guard;
 pub mod l2;
 pub mod server;
 pub mod sql_dialect;
+pub mod subqueries;
+mod subquery_join;
 pub mod substrait_ext;
 pub mod timestamps;
 pub mod validate;
