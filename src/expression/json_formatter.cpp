@@ -210,6 +210,14 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
     case gqe::scalar_function_expression::function_kind::character_length:
       add_expression_type_key_value_pair("character_length_expression");
       break;
+    case gqe::scalar_function_expression::function_kind::regexp_replace: {
+      const auto regexp_expression =
+        dynamic_cast<const gqe::regexp_replace_expression*>(expression);
+      add_expression_type_key_value_pair("regexp_replace_expression");
+      add_key_value_pair("pattern", regexp_expression->pattern());
+      add_key_value_pair("replacement", regexp_expression->replacement());
+      add_key_value_pair("max_count", std::to_string(regexp_expression->max_count()));
+    } break;
     case gqe::scalar_function_expression::function_kind::decimal_scale:
     case gqe::scalar_function_expression::function_kind::decimal_unscale:
     case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {

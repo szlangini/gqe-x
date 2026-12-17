@@ -867,7 +867,10 @@ name_to_fkind_map() noexcept
     {"gqe_decimal_scale", gqe::scalar_function_expression::function_kind::decimal_scale},
     {"gqe_decimal_unscale", gqe::scalar_function_expression::function_kind::decimal_unscale},
     {"gqe_decimal_checked_sum",
-     gqe::scalar_function_expression::function_kind::decimal_checked_sum}};
+     gqe::scalar_function_expression::function_kind::decimal_checked_sum},
+    // F21a: regexp_replace of the closed grammar (gqe-cli `regexp.rs`). DuckDB's own
+    // `regexp_replace` stays unsupported.
+    {"gqe_regexp_replace", gqe::scalar_function_expression::function_kind::regexp_replace}};
   return map;
 }
 
@@ -988,6 +991,18 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         parsed_arguments.pop_back();
         return std::make_unique<gqe::decimal_function_expression>(
           fn_kind, std::move(parsed_arguments), parameter);
+      }
+      case gqe::scalar_function_expression::function_kind::regexp_replace: {
+        GQE_EXPECTS(
+          nargs == 4,
+          "gqe_regexp_replace() expects 4 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        // The constructor checks the grammar.
+        return std::make_unique<gqe::regexp_replace_expression>(
+          parsed_arguments[0],
+          try_get_literal_value<std::string>(parsed_arguments[1]),
+          try_get_literal_value<std::string>(parsed_arguments[2]),
+          try_get_literal_value<std::int64_t>(parsed_arguments[3]));
       }
       case gqe::scalar_function_expression::function_kind::str_concat: {
         GQE_EXPECTS(

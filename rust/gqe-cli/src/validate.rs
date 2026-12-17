@@ -172,6 +172,7 @@ pub async fn plan_statement(
     let intervals = crate::guard::WrittenIntervals::of(statement);
     let numerics = crate::decimal::WrittenNumerics::of(statement);
     crate::decimal::check_statement_functions(statement)?;
+    crate::regexp::check_statement_functions(statement)?;
     let (mut state, plan) = ctx.execute_logical_plan(plan).await?.into_parts();
     state
         .config_mut()
@@ -283,6 +284,8 @@ fn plan_for_gqe(
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
         let plan = crate::timestamps::lower_timestamps(optimized)?;
+        // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
+        let plan = crate::regexp::lower_regexp_replace(plan)?;
         let plan = match deferral {
             Some(deferral) => match lower_decimal_keys(plan, &state, &written, None, deferral)? {
                 Some(plan) => plan,
@@ -317,6 +320,8 @@ fn plan_for_gqe(
     // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
     // framework r2 #1).
     let plan = crate::timestamps::lower_timestamps(plan)?;
+    // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
+    let plan = crate::regexp::lower_regexp_replace(plan)?;
     crate::guard::check_shapes(&plan, &decisions)?;
     let plan = match deferral {
         Some(deferral) => {

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
@@ -346,6 +347,49 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripStringFunctions)
     EXPECT_EQ(restored_outputs[i]->to_string(), expected[i]);
     EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]);
   }
+}
+
+// F21a: regexp_replace keeps its pattern, replacement and max_count (the grammar is checked again
+// on deserialization), and CAST(VARCHAR AS BIGINT) of it is typed INT64.
+TEST(PhysicalPlanSerdesTest, Project_RoundTripRegexpReplace)
+{
+  auto const column = std::make_shared<column_reference_expression>(0);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<regexp_replace_expression>(
+    column, R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1));
+  outputs.push_back(std::make_unique<regexp_replace_expression>(column, "^[A-Z]", "_", 1));
+  outputs.push_back(std::make_unique<cast_expression>(
+    std::make_shared<regexp_replace_expression>(column, "[^0-9-]", "", -1),
+    cudf::data_type(cudf::type_id::INT64)));
+  std::vector<std::string> expected;
+  for (auto const& output : outputs) {
+    expected.push_back(output->to_string());
+  }
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(1, cudf::type_id::STRING),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::STRING),
+                                                    cudf::data_type(cudf::type_id::STRING),
+                                                    cudf::data_type(cudf::type_id::INT64)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 3u);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(restored_outputs[i]->to_string(), expected[i]);
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]);
+  }
+  auto const* first = dynamic_cast<regexp_replace_expression const*>(restored_outputs[0]);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->replacement(), R"(\1)");
+  EXPECT_EQ(first->max_count(), -1);
+  auto const* second = dynamic_cast<regexp_replace_expression const*>(restored_outputs[1]);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second->max_count(), 1);
 }
 
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)

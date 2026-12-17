@@ -256,6 +256,10 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         case scalar_function_expression::function_kind::octet_length:
         case scalar_function_expression::function_kind::character_length:
           return std::make_unique<string_length_expression>(fn_kind, deserialize_unary_argument());
+        case scalar_function_expression::function_kind::regexp_replace:
+          // The constructor checks the grammar.
+          return std::make_unique<regexp_replace_expression>(
+            deserialize_unary_argument(), msg.pattern(), msg.replacement(), msg.int64_parameter());
         case scalar_function_expression::function_kind::decimal_scale:
         case scalar_function_expression::function_kind::decimal_unscale:
         case scalar_function_expression::function_kind::decimal_checked_sum: {

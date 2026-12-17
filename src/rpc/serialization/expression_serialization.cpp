@@ -214,6 +214,13 @@ class serialize_expression_visitor : public expression_visitor {
         msg->set_int64_parameter(df->parameter());
         break;
       }
+      case scalar_function_expression::function_kind::regexp_replace: {
+        auto const* rr = static_cast<regexp_replace_expression const*>(expr);
+        msg->set_pattern(rr->pattern());
+        msg->set_replacement(rr->replacement());
+        msg->set_int64_parameter(rr->max_count());
+        break;
+      }
       case scalar_function_expression::function_kind::str_concat:
       case scalar_function_expression::function_kind::octet_length:
       case scalar_function_expression::function_kind::character_length:

@@ -71,7 +71,10 @@ class scalar_function_expression : public expression {
     // decimal_unscale(k, s): the FLOAT64 k / 10^s; fails if |k| > 2^53
     decimal_unscale,
     // decimal_checked_sum(sum, count, limit): the INT64 sum; fails if a count exceeds limit
-    decimal_checked_sum
+    decimal_checked_sum,
+    // F21a (gqe-cli `regexp.rs`): regexp_replace(input, pattern, replacement, max_count) of the
+    // closed grammar, `pattern` in cuDF's syntax; every match (-1) or the first (1)
+    regexp_replace
   };
 
   /**
@@ -567,6 +570,64 @@ class decimal_function_expression : public scalar_function_expression {
   }
 
   std::int64_t _parameter;
+};
+
+/**
+ * @brief F21a: regexp_replace of the closed grammar of gqe-cli's `regexp.rs` (design note
+ * F21-MLFE-REGEXP), whose cuDF 26.10 result equals DuckDB 1.5.6's (RE2) on every input.
+ *
+ * The pattern is in cuDF's syntax: RE2's final `$` is `\Z`. The replacement is a literal without
+ * `\` and `$` (cuDF `replace_re`), or exactly `\n` for an unquantified capture group n (cuDF
+ * `replace_with_backrefs`). `max_count` is -1 (every match) or 1 (the first; the pattern starts
+ * with `^`). The constructor checks the grammar again, so a plan from any client is in it.
+ */
+class regexp_replace_expression : public scalar_function_expression {
+ public:
+  /**
+   * @throw std::invalid_argument if `input` is null or the call is outside the grammar
+   */
+  regexp_replace_expression(std::shared_ptr<expression> input,
+                            std::string pattern,
+                            std::string replacement,
+                            std::int64_t max_count);
+
+  [[nodiscard]] std::string const& pattern() const noexcept { return _pattern; }
+  [[nodiscard]] std::string const& replacement() const noexcept { return _replacement; }
+  [[nodiscard]] std::int64_t max_count() const noexcept { return _max_count; }
+  /** @brief Whether the replacement is a back-reference (`replace_with_backrefs`). */
+  [[nodiscard]] bool uses_backreference() const noexcept
+  {
+    return _replacement.size() == 2 && _replacement[0] == '\\';
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::STRING);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<regexp_replace_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  std::string _pattern;
+  std::string _replacement;
+  std::int64_t _max_count;
 };
 
 }  // namespace gqe

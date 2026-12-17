@@ -207,6 +207,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     for udf in crate::decimal::decimal_udfs() {
         ctx.register_udf(udf);
     }
+    // F21a: regexp_replace of the closed grammar for GQE (crate::regexp); SQL cannot call it.
+    ctx.register_udf(crate::regexp::regexp_replace_udf());
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {

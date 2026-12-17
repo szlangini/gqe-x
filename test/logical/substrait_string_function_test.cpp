@@ -31,6 +31,7 @@
 
 #include <cudf/types.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -235,4 +236,113 @@ TEST_F(SubstraitStringFunctionTest, LengthArityIsCheckedWithValidOutputTypes)
       std::ignore = parse(plan_json_with_arguments(name, column_argument, output_type));
     }
   }
+}
+
+namespace {
+
+/** @brief The arguments of `gqe_regexp_replace(s, pattern, replacement, max_count)`. */
+std::string regexp_arguments(std::string const& pattern,
+                             std::string const& replacement,
+                             std::string const& max_count)
+{
+  return R"(,{"value":{"literal":{"string":")" + pattern + R"("}}})" +
+         R"(,{"value":{"literal":{"string":")" + replacement + R"("}}})" +
+         R"(,{"value":{"literal":{"i64":")" + max_count + R"("}}})";
+}
+
+}  // namespace
+
+/**
+ * F21a: gqe-cli's `gqe_regexp_replace` parses into a STRING regexp_replace_expression; DuckDB's own
+ * `regexp_replace` keeps the base error, and a call outside the grammar fails loudly.
+ */
+TEST_F(SubstraitStringFunctionTest, RegexpReplaceOfTheGrammar)
+{
+  // JSON escapes: "\\1" is \1 and "\\Z" is \Z.
+  EXPECT_EQ(
+    parse(plan_json("gqe_regexp_replace",
+                    regexp_arguments(R"(^https?://(?:www\\.)?([^/]+)/.*\\Z)", R"(\\1)", "-1"),
+                    "")),
+    gqe::regexp_replace_expression(std::make_shared<gqe::column_reference_expression>(0),
+                                   R"(^https?://(?:www\.)?([^/]+)/.*\Z)",
+                                   R"(\1)",
+                                   -1)
+      .to_string());
+  ASSERT_EQ(types.size(), 1u);
+  EXPECT_EQ(types[0].id(), cudf::type_id::STRING);
+  EXPECT_EQ(parse(plan_json(
+              "gqe_regexp_replace", regexp_arguments("[^0-9-]", "", "-1"), R"({"string":{}})")),
+            gqe::regexp_replace_expression(
+              std::make_shared<gqe::column_reference_expression>(0), "[^0-9-]", "", -1)
+              .to_string());
+  try {
+    std::ignore =
+      parse(plan_json("regexp_replace", regexp_arguments("[^0-9-]", "", "-1"), R"({"string":{}})"));
+    ADD_FAILURE() << "regexp_replace parsed";
+  } catch (std::invalid_argument const& error) {
+    EXPECT_NE(std::string(error.what())
+                .find("Cannot find matching multi-argument scalar function \"regexp_replace\""),
+              std::string::npos)
+      << error.what();
+  }
+  for (auto const& [pattern, replacement, max_count] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{{"a|b", "", "-1"},
+                                                                      {"x*", "", "-1"},
+                                                                      {"[a-z]", "", "1"},
+                                                                      {"^(x)?y", R"(\\1)", "1"},
+                                                                      {"(x)y", R"(\\2)", "-1"},
+                                                                      {"x$", "", "-1"},
+                                                                      {"x", "", "2"}}) {
+    EXPECT_THROW(std::ignore = parse(plan_json(
+                   "gqe_regexp_replace", regexp_arguments(pattern, replacement, max_count), "")),
+                 std::invalid_argument)
+      << pattern << " " << replacement << " " << max_count;
+  }
+  EXPECT_THROW(std::ignore = parse(
+                 plan_json("gqe_regexp_replace", R"(,{"value":{"literal":{"string":"x"}}})", "")),
+               std::invalid_argument);
+}
+
+/**
+ * F21a: the constructor checks the grammar of gqe-cli's `regexp.rs` (cuDF syntax), so a plan from
+ * any client is in it.
+ */
+TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
+{
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  for (auto const& [pattern, replacement, max_count] :
+       std::vector<std::tuple<std::string, std::string, std::int64_t>>{
+         {"[^0-9-]", "", -1},
+         {"[^0-9]", "", -1},
+         {"^[A-Z]", "_", 1},
+         {"[^A-Z0-9_]+", "_", -1},
+         {R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1},
+         {R"(\.com)", "", -1},
+         {"a-b", "x", -1},
+         {"[-a]", "", -1},
+         {"[a-]", "", -1},
+         {R"(x\Z)", "", -1}}) {
+    gqe::regexp_replace_expression const expression(column, pattern, replacement, max_count);
+    EXPECT_EQ(expression.pattern(), pattern);
+    EXPECT_EQ(expression.uses_backreference(), replacement == R"(\1)");
+  }
+  for (auto const& [pattern, replacement, max_count] :
+       std::vector<std::tuple<std::string, std::string, std::int64_t>>{
+         {"", "", -1},         {"x*", "", -1},        {"(x?)", "", -1},
+         {"^", "", -1},        {R"(\Z)", "", -1},     {"a|b", "", -1},
+         {"x{2}", "", -1},     {"x**", "", -1},       {"x+?", "", -1},
+         {"((x))", "", -1},    {"()", "", -1},        {"[]", "", -1},
+         {"[a-]x]", "", -1},   {"[a-b-c]", "", -1},   {"[z-a]", "", -1},
+         {R"([\d])", "", -1},  {R"(\d)", "", -1},     {R"(\w)", "", -1},
+         {R"(\Zx)", "", -1},   {R"((x\Z))", "", -1},  {"x$", "", -1},
+         {"$", "", -1},        {"a^b", "", -1},       {"x<y", "", -1},
+         {"x\n", "", -1},      {"\xc3\xa4", "", -1},  {"x", "", 1},
+         {"^x", "", 2},        {"^x", "", 0},         {"x", "$1", -1},
+         {"x", R"(\1)", -1},   {"(x)", R"(\2)", -1},  {"(x)?y", R"(\1)", -1},
+         {"(x)", R"(\0)", -1}, {"(x)", R"(a\1)", -1}, {"(x)", R"(\\)", -1}}) {
+    EXPECT_THROW(gqe::regexp_replace_expression(column, pattern, replacement, max_count),
+                 std::invalid_argument)
+      << pattern << " " << replacement << " " << max_count;
+  }
+  EXPECT_THROW(gqe::regexp_replace_expression(nullptr, "x", "", -1), std::invalid_argument);
 }

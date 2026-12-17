@@ -2173,6 +2173,143 @@ TEST_P(EvalExpressionsTest, ScalarFunctionStringLengths)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_chars, evaluated.evaluated_result[1]);
 }
 
+/**
+ * F21a: regexp_replace of the closed grammar on cuDF equals DuckDB 1.5.6 (the expected columns):
+ * ClickBench q28's optional group and back-reference (`$` as `\Z`: no match before a final
+ * newline; leftmost-first `www.www.c` gives `www.c`), Prod-DS's class with every match, a first
+ * match with `^`, and a class with `+`; NULL stays NULL, and matching is on code points.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionRegexpReplace)
+{
+  using strings     = cudf::test::strings_column_wrapper;
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  struct regexp_case {
+    strings input;
+    gqe::regexp_replace_expression expression;
+    strings expected;
+  };
+  std::vector<regexp_case> cases;
+  cases.push_back(
+    {strings({"http://www.a.com/x",
+              "https://b.org/",
+              "https://www.www.c/p",
+              "http://d/p\n",
+              "",
+              "",
+              "ftp://e/x",
+              "http://www.f/",
+              "https://\xc3\xa9.fr/\xc3\xbc"},
+             {1, 1, 1, 1, 1, 0, 1, 1, 1}),
+     gqe::regexp_replace_expression(column, R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1),
+     strings({"a.com", "b.org", "www.c", "http://d/p\n", "", "", "ftp://e/x", "f", "\xc3\xa9.fr"},
+             {1, 1, 1, 1, 1, 0, 1, 1, 1})});
+  cases.push_back({strings({"a-1b2", "", "", "\xc3\xa4x9", "--", "a\nb-3"}, {1, 1, 0, 1, 1, 1}),
+                   gqe::regexp_replace_expression(column, "[^0-9-]", "", -1),
+                   strings({"-12", "", "", "9", "--", "-3"}, {1, 1, 0, 1, 1, 1})});
+  cases.push_back({strings({"ABC",
+                            "aBC",
+                            "",
+                            "",
+                            "\xc3\x84"
+                            "B"},
+                           {1, 1, 1, 0, 1}),
+                   gqe::regexp_replace_expression(column, "^[A-Z]", "_", 1),
+                   strings({"_BC",
+                            "aBC",
+                            "",
+                            "",
+                            "\xc3\x84"
+                            "B"},
+                           {1, 1, 1, 0, 1})});
+  cases.push_back({strings({"UNITED STATES", "  A  B ", "\xc3\xbc", "", ""}, {1, 1, 1, 1, 0}),
+                   gqe::regexp_replace_expression(column, "[^A-Z0-9_]+", "_", -1),
+                   strings({"UNITED_STATES", "_A_B_", "_", "", ""}, {1, 1, 1, 1, 0})});
+  for (auto const& [input, expression, expected] : cases) {
+    auto const table = cudf::table_view{{input}};
+    std::vector<gqe::expression const*> const expressions{&expression};
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    EXPECT_EQ(expression.data_type({cudf::data_type(cudf::type_id::STRING)}).id(),
+              cudf::type_id::STRING);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, evaluated.evaluated_result[0]);
+  }
+}
+
+/**
+ * F21a: CAST(VARCHAR AS BIGINT) of [+-]digits within the BIGINT range equals DuckDB 1.5.6, also
+ * of a regexp_replace result; NULL stays NULL. Every other string fails loudly ("Conversion
+ * Error"): those DuckDB refuses ('', '-', '+', overflow, '12a', non-ASCII digits) and those it
+ * accepts and GQE does not (' 1', '1 ', '1_000', '1e3', '1.0', '0x1'; KNOWN-GQE-LIMITS).
+ */
+TEST_P(EvalExpressionsTest, CastStringToBigint)
+{
+  using strings     = cudf::test::strings_column_wrapper;
+  auto const bigint = cudf::data_type(cudf::type_id::INT64);
+  strings const text(
+    {"0", "-12", "007", "+5", "-0", "-9223372036854775808", "9223372036854775807", "x"},
+    {1, 1, 1, 1, 1, 1, 1, 0});
+  gqe::cast_expression const cast(std::make_shared<gqe::column_reference_expression>(0), bigint);
+  // CAST(regexp_replace(s, '[^0-9-]', '', 'g') AS BIGINT): the Prod-DS shape.
+  strings const dirty({"a-1b2", "x", "7 ", ""}, {1, 0, 1, 0});
+  gqe::cast_expression const nested(
+    std::make_shared<gqe::regexp_replace_expression>(
+      std::make_shared<gqe::column_reference_expression>(0), "[^0-9-]", "", -1),
+    bigint);
+  auto const evaluate = [this](cudf::column_view const& input, gqe::expression const& expression) {
+    auto const table = cudf::table_view{{input}};
+    std::vector<gqe::expression const*> const expressions{&expression};
+    return gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+  };
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({int64_t{0},
+                                                          int64_t{-12},
+                                                          int64_t{7},
+                                                          int64_t{5},
+                                                          int64_t{0},
+                                                          std::numeric_limits<int64_t>::min(),
+                                                          std::numeric_limits<int64_t>::max(),
+                                                          int64_t{0}},
+                                                         {1, 1, 1, 1, 1, 1, 1, 0}),
+                                 evaluate(text, cast).evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({-12, 0, 7, 0}, {1, 0, 1, 0}),
+                                 evaluate(dirty, nested).evaluated_result[0]);
+  // No rows and only NULL rows convert.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>{},
+    evaluate(strings(std::initializer_list<std::string>{}), cast).evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0}, {0, 0}),
+                                 evaluate(strings({"a", "b"}, {0, 0}), cast).evaluated_result[0]);
+
+  for (std::string const value : {"",
+                                  "-",
+                                  "+",
+                                  "12a",
+                                  "9223372036854775808",
+                                  "-9223372036854775809",
+                                  "\xd9\xa1",
+                                  " 1",
+                                  "1 ",
+                                  "1_000",
+                                  "1e3",
+                                  "1.0",
+                                  "0x1"}) {
+    strings const invalid({"1", value.c_str(), "2"}, {1, 1, 0});
+    try {
+      std::ignore = evaluate(invalid, cast);
+      ADD_FAILURE() << "'" << value << "' converted";
+    } catch (std::domain_error const& error) {
+      EXPECT_TRUE(std::string_view(error.what()).starts_with("Conversion Error")) << error.what();
+    }
+  }
+  // '7 ' after the regexp_replace of '[^0-9-]' keeps no space; '1 2' becomes '12'. A '--' fails.
+  try {
+    std::ignore = evaluate(strings({"a-1b2", "--"}), nested);
+    ADD_FAILURE() << "'--' converted";
+  } catch (std::domain_error const& error) {
+    EXPECT_TRUE(std::string_view(error.what()).starts_with("Conversion Error")) << error.what();
+  }
+}
+
 TEST_P(EvalExpressionsTest, ScalarFunctionDatepart)
 {
   auto t1 = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>(0);
@@ -2824,4 +2961,74 @@ TEST(EvalExpressionsEvidenceTest, StringLengthsDispatchCountAndCast)
   std::string const planned = kinds.substr(kinds.find(':'));
   EXPECT_EQ(joined + ":cast?", planned) << kinds;
   EXPECT_EQ(std::to_string(dispatched.size()), kinds.substr(0, kinds.find(':')));
+}
+
+/**
+ * F21a: regexp_replace dispatches `replace_re` or, for a back-reference, `replace_with_backrefs`;
+ * CAST(VARCHAR AS BIGINT) dispatches `is_integer`, `reduce` and `to_integers`, of a column and of
+ * an intermediate regexp_replace result. The plan declares them in that order. Run with
+ * GQE_EVIDENCE unset (no events) and set (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernels)
+{
+  cudf::test::strings_column_wrapper const strings({"http://www.a/x", "12", "-3"}, {1, 1, 0});
+  // `literal` of `strings`: "", "12", NULL.
+  cudf::test::strings_column_wrapper const digits({"12", "-3", "x"}, {1, 1, 0});
+  cudf::table_view const table{{strings, digits}};
+  auto const params = gqe::make_optimization_parameters(true);
+  auto const bigint = cudf::data_type(cudf::type_id::INT64);
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  gqe::regexp_replace_expression const backrefs(
+    column, R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1);
+  gqe::regexp_replace_expression const literal(column, "[^0-9-]", "", -1);
+  gqe::cast_expression const cast(std::make_shared<gqe::column_reference_expression>(1), bigint);
+  // A different column than `literal`, so that the evaluation does not share the subexpression.
+  gqe::cast_expression const nested(
+    std::make_shared<gqe::regexp_replace_expression>(
+      std::make_shared<gqe::column_reference_expression>(1), "[^0-9-]", "", -1),
+    bigint);
+  std::vector<gqe::expression const*> const expressions{&backrefs, &literal, &cast, &nested};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r9.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 4u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    cudf::test::strings_column_wrapper({"a", "12", ""}, {1, 1, 0}), evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({12, -3, 0}, {1, 1, 0}),
+                                 evaluated.evaluated_result[2]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({12, -3, 0}, {1, 1, 0}),
+                                 evaluated.evaluated_result[3]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  for (auto const& [ordinal, planned] : std::vector<std::pair<std::string, std::string>>{
+         {"0", "1:replace_with_backrefs:cast?"},
+         {"1", "1:replace_re:cast?"},
+         {"2", "3:is_integer:reduce:to_integers:cast?"},
+         {"3", "4:replace_re:is_integer:reduce:to_integers:cast?"}}) {
+    std::string const site        = "r9.project#0:" + ordinal;
+    std::string const plan_prefix = "gqe_evidence:expr_plan:" + site + ":";
+    auto const plan = std::find_if(events.begin(), events.end(), [&](auto const& event) {
+      return event.first == evidence_event::mark && event.second.starts_with(plan_prefix);
+    });
+    ASSERT_NE(plan, events.end()) << site;
+    EXPECT_EQ(plan->second.substr(plan_prefix.size()), planned) << site;
+    std::string const dispatch_prefix = "gqe_evidence:expr_dispatch:" + site + ":";
+    std::string dispatched;
+    for (auto const& event : events) {
+      if (event.first == evidence_event::mark && event.second.starts_with(dispatch_prefix)) {
+        auto const rest = event.second.substr(dispatch_prefix.size());
+        dispatched += rest.substr(rest.find(':') + 1) + ":";
+      }
+    }
+    EXPECT_EQ(dispatched + "cast?", planned.substr(planned.find(':') + 1)) << site;
+  }
 }

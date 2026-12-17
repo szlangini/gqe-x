@@ -38,6 +38,8 @@
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
+#include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
@@ -959,6 +961,77 @@ void check_unary_domain(cudf::column_view const& input,
   throw std::domain_error("Out of Range Error: STDDEV_SAMP is out of range!");
 }
 
+/**
+ * @brief F21a: CAST(VARCHAR AS BIGINT) of strings that are [+-]digits within the BIGINT range,
+ * where cuDF's `to_integers` equals DuckDB 1.5.6. DuckDB also accepts surrounding whitespace,
+ * `_` between digits, exponents, decimals and hexadecimal; GQE fails loudly on every string
+ * that is not [+-]digits in range (KNOWN-GQE-LIMITS, F21a), as DuckDB does on the empty string,
+ * a lone sign, other characters and an overflow. NULL gives NULL.
+ *
+ * One `is_integer` (range-checked for INT64), one `ALL` reduction (NULL rows skipped), and
+ * `to_integers`; each dispatch takes its expression dispatch mark.
+ *
+ * @throws std::domain_error If a valid string is not [+-]digits within the BIGINT range.
+ */
+std::unique_ptr<cudf::column> strings_to_bigint(cudf::column_view const& input,
+                                                cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref temporary_mr,
+                                                rmm::device_async_resource_ref mr)
+{
+  cudf::strings_column_view const strings{input};
+  auto const bigint = cudf::data_type(cudf::type_id::INT64);
+  utility::evidence_expr_dispatch("is_integer");
+  auto const valid = cudf::strings::is_integer(strings, bigint, stream, temporary_mr);
+  utility::evidence_expr_dispatch("reduce");
+  auto const all = cudf::reduce(valid->view(),
+                                *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
+                                cudf::data_type(cudf::type_id::BOOL8),
+                                stream,
+                                temporary_mr);
+  if (all->is_valid(stream) &&
+      !static_cast<cudf::numeric_scalar<bool> const&>(*all).value(stream)) {
+    throw std::domain_error(
+      "Conversion Error: GQE casts VARCHAR to BIGINT only from [+-]digits within the BIGINT "
+      "range");
+  }
+  utility::evidence_expr_dispatch("to_integers");
+  return cudf::strings::to_integers(strings, bigint, stream, mr);
+}
+
+/**
+ * @brief Whether a cast of `in` to `out` is `strings_to_bigint` (F21a).
+ */
+[[nodiscard]] bool is_string_to_bigint_cast(cudf::data_type in, cudf::data_type out) noexcept
+{
+  return in.id() == cudf::type_id::STRING && out.id() == cudf::type_id::INT64;
+}
+
+/**
+ * @brief F21a: regexp_replace of the closed grammar (`regexp_replace_expression`): cuDF's
+ * `replace_with_backrefs` for a back-reference, else `replace_re` with every match (-1) or the
+ * first (1). The program has cuDF's default flags (`.` without `\n`, `^` at the start only, `\Z`
+ * at the end only).
+ */
+std::unique_ptr<cudf::column> regexp_replace(cudf::column_view const& input,
+                                             gqe::regexp_replace_expression const& expression,
+                                             cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref temporary_mr,
+                                             rmm::device_async_resource_ref mr)
+{
+  auto const program = cudf::strings::regex_program::create(expression.pattern());
+  cudf::strings_column_view const strings{input};
+  if (expression.uses_backreference()) {
+    utility::evidence_expr_dispatch("replace_with_backrefs");
+    return cudf::strings::replace_with_backrefs(
+      strings, *program, expression.replacement(), stream, mr);
+  }
+  cudf::string_scalar const replacement(expression.replacement(), true, stream, temporary_mr);
+  auto const max_count = expression.max_count() == 1 ? std::optional<cudf::size_type>{1}
+                                                     : std::optional<cudf::size_type>{};
+  utility::evidence_expr_dispatch("replace_re");
+  return cudf::strings::replace_re(strings, *program, replacement, max_count, stream, mr);
+}
+
 }  // namespace
 
 [[nodiscard]] std::optional<cudf::ast::ast_operator> cast_to_ast_operator(cudf::data_type type)
@@ -1376,6 +1449,12 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               ": the text of other types could differ from SQL's");
           }
 
+          // F21a: VARCHAR to BIGINT (cuDF's `cast` takes fixed-width inputs only).
+          if (is_string_to_bigint_cast(input.type(), out_type)) {
+            append_result(strings_to_bigint(input, _stream, _temporary_mr, output_mr));
+            break;
+          }
+
           // A same-type cast copies the column instead of converting it.
           utility::evidence_expr_dispatch(input.type() == out_type ? "cast_copy" : "cast");
           check_timestamp_cast_range(input, out_type, _stream, _temporary_mr);
@@ -1515,6 +1594,16 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 count->view(), cudf::data_type(cudf::type_id::INT64), _stream, output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::regexp_replace: {
+              auto const* regexp_expr =
+                dynamic_cast<gqe::regexp_replace_expression const*>(scalar_func);
+              append_result(regexp_replace(table.column(col_ref->column_idx()),
+                                           *regexp_expr,
+                                           _stream,
+                                           _temporary_mr,
+                                           output_mr));
+              break;
+            }
             case gqe::scalar_function_expression::function_kind::character_length: {
               utility::evidence_expr_dispatch("count_characters");
               // cuDF counts in INT32; the expression is INT64 (BIGINT, DuckDB).
@@ -1605,8 +1694,15 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
           auto const* child_ref =
             dynamic_cast<gqe::column_reference_expression const*>(children[0]);
           auto const out_type = dynamic_cast<gqe::cast_expression*>(expression)->out_type();
-          if (child_ref == nullptr || child_ref->column_idx() < 0 ||
-              static_cast<std::size_t>(child_ref->column_idx()) >= _column_types.size()) {
+          // F21a: a string (a column or an intermediate result, never an AST result) has its type
+          // in the child context.
+          if (context->child_contexts.size() == 1 &&
+              is_string_to_bigint_cast(context->child_contexts[0]->data_type(), out_type)) {
+            plan.push_back("is_integer");
+            plan.push_back("reduce");
+            plan.push_back("to_integers");
+          } else if (child_ref == nullptr || child_ref->column_idx() < 0 ||
+                     static_cast<std::size_t>(child_ref->column_idx()) >= _column_types.size()) {
             plan.push_back(out_type.id() == cudf::type_id::STRING ? "cast_to_string_any"
                                                                   : "cast_any");
           } else {
@@ -1660,6 +1756,14 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               plan.push_back("count_characters");
               plan.push_back("cast");
               break;
+            case gqe::scalar_function_expression::function_kind::regexp_replace: {
+              auto const* regexp_expr =
+                dynamic_cast<gqe::regexp_replace_expression const*>(scalar_func);
+              plan.push_back(regexp_expr != nullptr && regexp_expr->uses_backreference()
+                               ? "replace_with_backrefs"
+                               : "replace_re");
+              break;
+            }
             default: plan.push_back("unsupported"); break;
           }
           break;
@@ -2109,8 +2213,10 @@ void expression_evaluator::visit(cast_expression const* expression)
     auto const cudf_ast_operator = cast_to_ast_operator(expression->out_type());
 
     context.result_data_type = expression->out_type();
+    // F21a: a cast of a string is not an AST operation (`strings_to_bigint`).
+    bool const child_is_string = child_context.data_type().id() == cudf::type_id::STRING;
     bool const can_use_cudf_ast =
-      cudf_ast_operator.has_value() && (child_is_column || child_has_ast);
+      cudf_ast_operator.has_value() && (child_is_column || child_has_ast) && !child_is_string;
 
     if (can_use_cudf_ast) {
       // same logic as in visit(unary_op_expression const*)
