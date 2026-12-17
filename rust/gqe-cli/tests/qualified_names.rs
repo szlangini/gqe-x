@@ -20,6 +20,7 @@
 //! manifest, the two-part name resolves to the loaded table: the SQL is planned as written and
 //! the Substrait reads `train_order`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -27,6 +28,7 @@ use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::l2::L2Types;
+use gqe_cli::validate::plan_sql;
 
 const MANIFEST: &str = r#"{"format": "gqe-x/load_manifest/3", "tables": [
     {"gqe_name": "train_order", "duckdb_ident": "train.\"order\"", "columns": [
@@ -39,7 +41,10 @@ const MANIFEST: &str = r#"{"format": "gqe-x/load_manifest/3", "tables": [
     {"gqe_name": "plain", "duckdb_ident": "plain", "columns": [
         {"name": "x", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "rule": null}]}]}"#;
 
-async fn context() -> SessionContext {
+/// The tables as a client registers them (gqe-cli's `register_planning_table`, gqe-batch-client's
+/// `ensure_ctx`): each under its GQE name with its planning schema, and nothing else. The two-part
+/// names come from planning itself (`validate::plan_statement`).
+fn context() -> SessionContext {
     let ctx = SessionContext::new();
     let types = L2Types::from_manifest(MANIFEST).unwrap();
     for (table, columns) in [
@@ -52,20 +57,31 @@ async fn context() -> SessionContext {
             .iter()
             .map(|c| Field::new(*c, DataType::Int32, true))
             .collect();
-        let schema = Arc::new(Schema::new(fields));
+        // A server schema that claims another two-part name is not trusted.
+        let server = Schema::new_with_metadata(
+            fields,
+            HashMap::from([
+                ("gqex.duckdb_schema".to_string(), "serve".to_string()),
+                ("gqex.duckdb_table".to_string(), "x".to_string()),
+            ]),
+        );
+        let schema = types.server_table(table, &server).unwrap().unwrap();
         ctx.register_table(
             table,
             Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()),
         )
         .unwrap();
     }
-    types.register_qualified_names(&ctx).await.unwrap();
     ctx
 }
 
 /// The table names of every ReadRel of the Substrait plan of `sql`.
 async fn read_names(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
-    let plan = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
+    let plan = plan_sql(ctx, sql)
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
     let substrait = to_substrait_plan(&plan, &ctx.state()).unwrap();
     let text = format!("{substrait:?}");
     let mut names = vec![];
@@ -85,7 +101,7 @@ async fn read_names(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
 
 #[tokio::test]
 async fn two_part_names_read_the_loaded_tables() {
-    let ctx = context().await;
+    let ctx = context();
     for sql in [
         r#"SELECT count(*) FROM train."order""#,
         "SELECT count(*) FROM train.order",
@@ -106,7 +122,9 @@ async fn two_part_names_read_the_loaded_tables() {
         vec![vec!["train_order".to_string()], vec!["train_product".to_string()]]
     );
     // Column names and qualifiers are those of the written reference.
-    let df = ctx.sql(r#"SELECT * FROM train."order""#).await.unwrap();
+    let df = plan_sql(&ctx, r#"SELECT * FROM train."order""#)
+        .await
+        .unwrap();
     let fields: Vec<_> = df
         .schema()
         .fields()
@@ -118,14 +136,14 @@ async fn two_part_names_read_the_loaded_tables() {
 
 #[tokio::test]
 async fn only_the_manifest_mapping_resolves() {
-    let ctx = context().await;
+    let ctx = context();
     // `lineitem2` is not `train_lineitem`: no name `train.lineitem`.
     for sql in [
         r#"SELECT count(*) FROM train."lineitem""#,
         "SELECT count(*) FROM train.plain",
         "SELECT count(*) FROM serve.order",
     ] {
-        assert!(ctx.sql(sql).await.is_err(), "{sql}");
+        assert!(plan_sql(&ctx, sql).await.is_err(), "{sql}");
     }
     // The bare loaded names still resolve.
     assert_eq!(
@@ -139,5 +157,53 @@ async fn only_the_manifest_mapping_resolves() {
             ("train_order", "train", "order"),
             ("train_product", "train", "product")
         ]
+    );
+}
+
+/// Codex F19a r1 #2: the persistent batch client caches its planning context and builds it again
+/// after a statement that may change the tables. Planning resolves the two-part names in the
+/// cached context every time and in each new context; a context without the manifest's planning
+/// schemas has none.
+#[tokio::test]
+async fn every_planning_context_resolves_the_names() {
+    let ctx = context();
+    for _ in 0..3 {
+        assert_eq!(
+            read_names(&ctx, r#"SELECT count(*) FROM train."order""#).await,
+            vec![vec!["train_order".to_string()]]
+        );
+    }
+    let rediscovered = context();
+    assert_eq!(
+        read_names(&rediscovered, "SELECT count(*) FROM train.product").await,
+        vec![vec!["train_product".to_string()]]
+    );
+    // The server's own claim (`serve.x`) was dropped.
+    assert!(
+        plan_sql(&ctx, "SELECT count(*) FROM serve.x")
+            .await
+            .is_err()
+    );
+    // Without the manifest (the server's schemas as they are), no two-part name.
+    let bare = SessionContext::new();
+    bare.register_table(
+        "train_order",
+        Arc::new(
+            MemTable::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "store",
+                    DataType::Int32,
+                    true,
+                )])),
+                vec![vec![]],
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert!(
+        plan_sql(&bare, r#"SELECT count(*) FROM train."order""#)
+            .await
+            .is_err()
     );
 }

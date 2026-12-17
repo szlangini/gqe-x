@@ -163,9 +163,15 @@ TEST_F(StddevDecompositionTest, GroupedStddevWithOtherMeasure)
     dynamic_cast<gqe::logical::aggregate_relation const*>(join->children_safe()[1].get());
   ASSERT_NE(first, nullptr);
   auto const first_measures = first->measures_unsafe();
-  ASSERT_EQ(first_measures.size(), 2u);
+  ASSERT_EQ(first_measures.size(), 4u);
   EXPECT_EQ(first_measures[0].first, cudf::aggregation::SUM);
   EXPECT_EQ(first_measures[1].first, cudf::aggregation::COUNT_VALID);
+  EXPECT_EQ(first_measures[2].first, cudf::aggregation::MIN);
+  EXPECT_EQ(first_measures[3].first, cudf::aggregation::MAX);
+  // Codex F19a r1 #3: the squared deviation is x - x in a constant group (MIN = MAX).
+  auto const* squared =
+    static_cast<gqe::logical::project_relation const*>(deviations)->output_expressions_unsafe()[1];
+  EXPECT_EQ(squared->type(), expr_t::if_then_else);
   // P0 is shared by the join and A1.
   EXPECT_EQ(join->children_safe()[0], first->children_safe()[0]);
 }

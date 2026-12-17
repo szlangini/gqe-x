@@ -37,6 +37,7 @@
 #include <gqe/physical/join.hpp>
 #include <gqe/physical/plan.hpp>
 #include <gqe/physical/project.hpp>
+#include <gqe/physical/window.hpp>
 #include <gqe/qep/physical_qep_transformation.hpp>
 #include <gqe/storage/parquet.hpp>
 #include <gqe/storage/table_provider.hpp>
@@ -579,6 +580,103 @@ TEST_F(PlanJoinHashMapCacheTest, FrameOnlyWindowsOutsideTheShapeKeepTheBaseRefus
   for (auto const& window : windows) {
     gqe::physical_plan_builder builder(catalog.get(), &params);
     EXPECT_THROW(static_cast<void>(builder.build(window.get())), std::runtime_error);
+  }
+}
+
+/**
+ * Codex F19a r1 #1: `RANK() OVER (PARTITION BY CASE WHEN s = '' THEN 0 ELSE a END ORDER BY CASE
+ * WHEN s = '' THEN NULL ELSE a END)` (ClickBench). The keys differ only in a zero and a typed NULL
+ * literal, which expression equality does not tell apart: both stay keys (materialized as two
+ * columns), and only a repeated bare column is dropped. Without an ORDER BY, ROW_NUMBER and LAG
+ * fail like the frame-only windows.
+ */
+TEST_F(PlanJoinHashMapCacheTest, OrderedWindowKeepsKeysThatDifferOnlyInNullLiterals)
+{
+  register_tables();
+  catalog->register_table(
+    "string_table",
+    {{"a", cudf::data_type(cudf::type_id::INT64)}, {"s", cudf::data_type(cudf::type_id::STRING)}},
+    gqe::storage_kind::system_memory{},
+    gqe::partitioning_schema_kind::none{},
+    std::vector<std::vector<std::string>>{});
+  auto const read = [] {
+    return std::make_shared<gqe::logical::read_relation>(
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<std::string>{"a", "s"},
+      std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64),
+                                   cudf::data_type(cudf::type_id::STRING)},
+      "string_table",
+      nullptr);
+  };
+  auto const key = [](bool null_branch) -> std::unique_ptr<gqe::expression> {
+    auto const empty = std::make_shared<gqe::equal_expression>(
+      std::make_shared<gqe::column_reference_expression>(1),
+      std::make_shared<gqe::literal_expression<std::string>>(""));
+    std::shared_ptr<gqe::expression> const then =
+      std::make_shared<gqe::literal_expression<int64_t>>(0, null_branch);
+    return std::make_unique<gqe::if_then_else_expression>(
+      empty, then, std::make_shared<gqe::column_reference_expression>(0));
+  };
+  auto const make_window = [&](cudf::aggregation::Kind kind,
+                               std::vector<std::unique_ptr<gqe::expression>> partition_by,
+                               std::vector<std::unique_ptr<gqe::expression>> order_by) {
+    auto const keys = order_by.size();
+    return std::make_shared<gqe::logical::window_relation>(
+      read(),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      kind,
+      std::vector<std::unique_ptr<gqe::expression>>{},
+      std::move(order_by),
+      std::move(partition_by),
+      std::vector<cudf::order>(keys, cudf::order::ASCENDING),
+      gqe::window_frame_bound::unbounded(),
+      gqe::window_frame_bound::unbounded(),
+      std::vector<cudf::null_order>(keys, cudf::null_order::AFTER));
+  };
+  auto params = gqe::make_optimization_parameters(true);
+
+  std::vector<std::unique_ptr<gqe::expression>> partition_by;
+  partition_by.push_back(key(false));
+  std::vector<std::unique_ptr<gqe::expression>> order_by;
+  order_by.push_back(key(true));
+  auto window = make_window(cudf::aggregation::RANK, std::move(partition_by), std::move(order_by));
+  gqe::physical_plan_builder builder(catalog.get(), &params);
+  auto physical       = builder.build(window.get());
+  auto const* ordered = dynamic_cast<gqe::physical::window_relation const*>(physical.get());
+  ASSERT_NE(ordered, nullptr);
+  ASSERT_TRUE(ordered->kept_columns().has_value());
+  ASSERT_EQ(ordered->partition_by_unsafe().size(), 1u);
+  ASSERT_EQ(ordered->order_by_unsafe().size(), 1u);
+  auto const column_of = [](gqe::expression const* e) {
+    return static_cast<gqe::column_reference_expression const*>(e)->column_idx();
+  };
+  EXPECT_EQ(column_of(ordered->partition_by_unsafe()[0]), 2);
+  EXPECT_EQ(column_of(ordered->order_by_unsafe()[0]), 3);
+
+  // A repeated bare column is dropped.
+  std::vector<std::unique_ptr<gqe::expression>> column_partition;
+  column_partition.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  std::vector<std::unique_ptr<gqe::expression>> column_order;
+  column_order.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  column_order.push_back(std::make_unique<gqe::column_reference_expression>(1));
+  auto repeated =
+    make_window(cudf::aggregation::RANK, std::move(column_partition), std::move(column_order));
+  gqe::physical_plan_builder repeated_builder(catalog.get(), &params);
+  auto repeated_physical = repeated_builder.build(repeated.get());
+  auto const* repeated_window =
+    dynamic_cast<gqe::physical::window_relation const*>(repeated_physical.get());
+  ASSERT_NE(repeated_window, nullptr);
+  ASSERT_EQ(repeated_window->order_by_unsafe().size(), 1u);
+  EXPECT_EQ(column_of(repeated_window->order_by_unsafe()[0]), 1);
+
+  // ROW_NUMBER and LAG without an ORDER BY.
+  for (auto const kind : {cudf::aggregation::ROW_NUMBER, cudf::aggregation::LAG}) {
+    auto arguments = kind == cudf::aggregation::LAG
+                       ? column_argument(0)
+                       : std::vector<std::unique_ptr<gqe::expression>>{};
+    auto unordered = make_frame_only_window(kind, std::move(arguments));
+    gqe::physical_plan_builder unordered_builder(catalog.get(), &params);
+    EXPECT_THROW(static_cast<void>(unordered_builder.build(unordered.get())), std::runtime_error);
   }
 }
 

@@ -251,6 +251,8 @@ fn context_with(types: Types, manifest: bool) -> SessionContext {
         vec![
             field("userid", "BIGINT", DataType::Int64, types, manifest),
             field("eventtime", "TIMESTAMP", micros.clone(), types, manifest),
+            field("searchphrase", "VARCHAR", DataType::Utf8, types, manifest),
+            field("paramprice", "BIGINT", DataType::Int64, types, manifest),
         ],
     );
     // F19a: the trading tables (DOUBLE prices, rule-L2 TIMESTAMP stamps), the columns used.
@@ -271,6 +273,7 @@ fn context_with(types: Types, manifest: bool) -> SessionContext {
             field("timestamp", "TIMESTAMP", micros, types, manifest),
             field("symbol", "VARCHAR", DataType::Utf8, types, manifest),
             field("price", "DOUBLE", DataType::Float64, types, manifest),
+            field("amount", "DOUBLE", DataType::Float64, types, manifest),
             field("side", "VARCHAR", DataType::Utf8, types, manifest),
         ],
     );
@@ -1410,6 +1413,85 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F19 stddev",
         "SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side",
+        Plans,
+    ),
+    // ---------------------------------------------------------------- Codex F19a r1
+    // #1: keys that differ only in a zero and a NULL literal (ClickBench). The engine keeps both
+    // (plan_join_test OrderedWindowKeepsKeysThatDifferOnlyInNullLiterals); the guard admits them.
+    (
+        "Codex F19a r1 #1",
+        "SELECT rank() OVER (PARTITION BY CASE WHEN searchphrase = '' THEN 0 ELSE paramprice END \
+         ORDER BY CASE WHEN searchphrase = '' THEN NULL ELSE paramprice END) AS r FROM hits",
+        Plans,
+    ),
+    // #3: a STDDEV result is only output: no HAVING, sort key or later grouping over it.
+    (
+        "Codex F19a r1 #3",
+        "SELECT date_trunc('hour', timestamp) AS h, stddev(ln(price)) AS vol FROM trades \
+         WHERE symbol = 'ETH-USD' AND price = 1043 AND timestamp >= TIMESTAMP '2022-06-19' \
+         AND timestamp < TIMESTAMP '2022-06-21' GROUP BY h HAVING stddev(ln(price)) > 0",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r1 #3",
+        "SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side ORDER BY s",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r1 #3",
+        "SELECT s, count(*) AS c FROM (SELECT side, stddev(ln(price)) AS s FROM trades \
+         GROUP BY side) t GROUP BY s",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r1 #3",
+        "SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side ORDER BY side",
+        Plans,
+    ),
+    // #4: the LAG argument and order keys and the ln and STDDEV arguments are manifest DOUBLE
+    // columns through bare column definitions, never a derived value.
+    (
+        "Codex F19a r1 #4",
+        "SELECT ln(p) - ln(lag(p) OVER (ORDER BY timestamp, p, side)) AS r \
+         FROM (SELECT timestamp, side, price / amount AS p FROM trades) t",
+        Fails(LN),
+    ),
+    (
+        "Codex F19a r1 #4",
+        "SELECT lag(price) OVER (ORDER BY timestamp, p, side) AS l \
+         FROM (SELECT timestamp, side, price, price / amount AS p FROM trades) t",
+        Fails(ORDERED),
+    ),
+    (
+        "Codex F19a r1 #4",
+        "SELECT lag(p) OVER (ORDER BY timestamp, price, side) AS l \
+         FROM (SELECT timestamp, side, price, COALESCE(price, amount) AS p FROM trades) t",
+        Fails(ORDERED),
+    ),
+    (
+        "Codex F19a r1 #4",
+        "SELECT side, stddev(ln(p)) AS s FROM (SELECT side, price / amount AS p FROM trades) t \
+         GROUP BY side",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r1 #4",
+        "SELECT side, stddev(ln(p)) AS s \
+         FROM (SELECT side, CASE WHEN amount > 0 THEN price ELSE amount END AS p FROM trades) t \
+         GROUP BY side",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r1 #4",
+        "SELECT ln(p) - ln(lag(p) OVER (ORDER BY timestamp, p, side)) AS r \
+         FROM (SELECT timestamp, side, price AS p FROM trades) t",
+        Plans,
+    ),
+    // #5: RANK() OVER () is no F19a window and plans as on the base; the engine keeps the base
+    // frame-only refusal (plan_join_test FrameOnlyWindowsOutsideTheShapeKeepTheBaseRefusal).
+    (
+        "Codex F19a r1 #5",
+        "SELECT rank() OVER () AS r FROM nation",
         Plans,
     ),
 ];
