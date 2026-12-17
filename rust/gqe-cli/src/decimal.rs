@@ -234,6 +234,23 @@ pub fn gate(numerics: WrittenNumerics, coerced: &LogicalPlan) -> bool {
             Some(input) => input.schema().clone(),
             None => node.schema().clone(),
         };
+        // A DECIMAL SUM argument is proven here too, through every UNION input, also inputs that
+        // the optimizer removes later (Codex F16 r3: a `WHERE false` branch of AVGs).
+        if let LogicalPlan::Aggregate(a) = node {
+            for e in &a.aggr_expr {
+                if let Expr::AggregateFunction(f) = strip_alias(e)
+                    && f.func.name() == "sum"
+                    && f.params
+                        .args
+                        .iter()
+                        .any(|x| decimal_typed(x, a.input.schema()))
+                    && class_of(e, &a.input, 0).is_none()
+                {
+                    ok = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
         let _ = node.apply_expressions(|expr| {
             expr.apply(|e| {
                 if !gate_expr(e, &schema, input, numerics) {
@@ -249,7 +266,13 @@ pub fn gate(numerics: WrittenNumerics, coerced: &LogicalPlan) -> bool {
             TreeNodeRecursion::Stop
         })
     });
-    ok
+    // Every deferred key of this plan, before the optimizer removes any (Codex F16 r3: one key's
+    // MAX consumer under LIMIT 0 beside a surviving key), must be lowerable with all its consumers.
+    ok && match deferred_keys(coerced) {
+        Ok(0) => true,
+        Ok(_) => lower_decimal_keys(coerced.clone()).is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Whether the type of `e` is DECIMAL (an expression without a type counts as DECIMAL).
