@@ -669,6 +669,21 @@ TEST_F(PlanJoinHashMapCacheTest, OrderedWindowKeepsKeysThatDifferOnlyInNullLiter
   ASSERT_EQ(repeated_window->order_by_unsafe().size(), 1u);
   EXPECT_EQ(column_of(repeated_window->order_by_unsafe()[0]), 1);
 
+  // Codex F19a r2 #4: RANK with a PARTITION BY and no ORDER BY (every row ranks 1 in DuckDB) is
+  // refused before the partition branch builds an aggregate without measures.
+  std::vector<std::unique_ptr<gqe::expression>> rank_partition;
+  rank_partition.push_back(std::make_unique<gqe::column_reference_expression>(1));
+  auto partition_only = make_window(cudf::aggregation::RANK, std::move(rank_partition), {});
+  gqe::physical_plan_builder partition_only_builder(catalog.get(), &params);
+  try {
+    static_cast<void>(partition_only_builder.build(partition_only.get()));
+    ADD_FAILURE() << "a partition-only RANK was planned";
+  } catch (std::runtime_error const& error) {
+    EXPECT_NE(std::string(error.what()).find("RANK with PARTITION BY needs an ORDER BY in GQE"),
+              std::string::npos)
+      << error.what();
+  }
+
   // ROW_NUMBER and LAG without an ORDER BY.
   for (auto const kind : {cudf::aggregation::ROW_NUMBER, cudf::aggregation::LAG}) {
     auto arguments = kind == cudf::aggregation::LAG

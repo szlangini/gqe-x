@@ -207,3 +207,33 @@ async fn every_planning_context_resolves_the_names() {
             .is_err()
     );
 }
+
+/// Codex F19a r2 #5: a table whose schema carries the two-part-name metadata without coming from
+/// this process's manifest (`L2Types::planning_schema`) is not aliased: here `train_order` with
+/// exactly the matching keys and no manifest.
+#[tokio::test]
+async fn metadata_outside_the_manifest_is_not_trusted() {
+    let ctx = SessionContext::new();
+    let schema = Schema::new_with_metadata(
+        vec![Field::new("store", DataType::Int32, true)],
+        HashMap::from([
+            ("gqex.duckdb_schema".to_string(), "train".to_string()),
+            ("gqex.duckdb_table".to_string(), "order".to_string()),
+        ]),
+    );
+    ctx.register_table(
+        "train_order",
+        Arc::new(MemTable::try_new(Arc::new(schema), vec![vec![]]).unwrap()),
+    )
+    .unwrap();
+    assert!(
+        plan_sql(&ctx, r#"SELECT count(*) FROM train."order""#)
+            .await
+            .is_err()
+    );
+    assert!(
+        plan_sql(&ctx, "SELECT count(*) FROM train_order")
+            .await
+            .is_ok()
+    );
+}

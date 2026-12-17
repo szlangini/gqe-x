@@ -1448,6 +1448,77 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side ORDER BY side",
         Plans,
     ),
+    // Codex F19a r2: a STDDEV result is only a plain output (an allowlist on the final plan). The
+    // four ETH-USD trades of 22:56:19 and 22:56:20 hold the same two prices in opposite orders:
+    // DuckDB's STDDEVs differ in the last bits, GQE's two-pass ones are equal.
+    (
+        "Codex F19a r2 #1",
+        "SELECT DISTINCT stddev(ln(price)) AS s FROM trades WHERE symbol = 'ETH-USD' AND timestamp >= TIMESTAMP '2022-06-20 22:56:19' \
+         AND timestamp < TIMESTAMP '2022-06-20 22:56:21' \
+         GROUP BY date_trunc('second', timestamp)",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #2",
+        "SELECT date_trunc('second', timestamp) AS h, \
+         stddev(ln(price)) > 0.000050263043688 AS high_vol FROM trades WHERE symbol = 'ETH-USD' AND timestamp >= TIMESTAMP '2022-06-20 22:56:19' \
+         AND timestamp < TIMESTAMP '2022-06-20 22:56:21' GROUP BY h ORDER BY h",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #2",
+        "SELECT side, CASE WHEN stddev(ln(price)) > 0 THEN 1 ELSE 0 END AS c FROM trades \
+         GROUP BY side",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #2",
+        "SELECT side, stddev(ln(price)) * 100 AS s FROM trades GROUP BY side",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #3",
+        "SELECT count(*) AS c FROM trades WHERE symbol = 'ETH-USD' AND timestamp >= TIMESTAMP '2022-06-20 22:56:19' \
+         AND timestamp < TIMESTAMP '2022-06-20 22:56:21' \
+         AND (SELECT stddev(ln(price)) FROM trades WHERE symbol = 'ETH-USD' \
+         AND timestamp >= TIMESTAMP '2022-06-20 22:56:19' \
+         AND timestamp < TIMESTAMP '2022-06-20 22:56:20') \
+         < (SELECT stddev(ln(price)) FROM trades WHERE symbol = 'ETH-USD' \
+         AND timestamp >= TIMESTAMP '2022-06-20 22:56:20' \
+         AND timestamp < TIMESTAMP '2022-06-20 22:56:21')",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #3",
+        "SELECT side FROM trades t WHERE EXISTS (SELECT stddev(ln(price)) AS s FROM trades u \
+         WHERE u.side = t.side)",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #3",
+        "SELECT side FROM trades WHERE ln(price) IN (SELECT stddev(ln(price)) FROM trades \
+         GROUP BY side)",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #3",
+        "WITH v AS (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) \
+         SELECT t.side, v.s FROM trades t JOIN v ON t.side = v.side",
+        Fails(STDDEV),
+    ),
+    (
+        "Codex F19a r2 #3",
+        "SELECT stddev(ln(price)) AS s FROM trades UNION ALL SELECT stddev(ln(price)) FROM trades",
+        Fails(STDDEV),
+    ),
+    // A plain output through a subquery alias, a projection, a sort on another key and a limit.
+    (
+        "Codex F19a r2",
+        "SELECT h, vol FROM (SELECT date_trunc('hour', timestamp) AS h, stddev(ln(price)) AS vol \
+         FROM trades WHERE timestamp >= TIMESTAMP '2022-06-19' \
+         AND timestamp < TIMESTAMP '2022-06-21' GROUP BY h) t ORDER BY h LIMIT 5",
+        Plans,
+    ),
     // #4: the LAG argument and order keys and the ln and STDDEV arguments are manifest DOUBLE
     // columns through bare column definitions, never a derived value.
     (
