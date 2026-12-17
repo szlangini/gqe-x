@@ -1127,6 +1127,206 @@ TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
 
 namespace {
 
+/**
+ * @brief Points gqe-cli at the fixture's F22 load manifest (`load_manifest_f22.json`: o_totalprice,
+ * c_acctbal, s_acctbal and p_retailprice as rule-L1 DECIMAL(15,2) sources, stored as DOUBLE) for
+ * one scope, and restores the previous manifest afterwards.
+ */
+class scoped_f22_manifest {
+ public:
+  scoped_f22_manifest()
+  {
+    if (auto const* previous = std::getenv("GQEX_LOAD_MANIFEST")) { _previous = previous; }
+    auto const manifest = std::filesystem::path(g_config.data_path) / "load_manifest_f22.json";
+    setenv("GQEX_LOAD_MANIFEST", manifest.c_str(), 1);
+  }
+  ~scoped_f22_manifest()
+  {
+    if (_previous.has_value()) {
+      setenv("GQEX_LOAD_MANIFEST", _previous->c_str(), 1);
+    } else {
+      unsetenv("GQEX_LOAD_MANIFEST");
+    }
+  }
+  scoped_f22_manifest(scoped_f22_manifest const&)            = delete;
+  scoped_f22_manifest& operator=(scoped_f22_manifest const&) = delete;
+
+ private:
+  std::optional<std::string> _previous;
+};
+
+}  // namespace
+
+/**
+ * F22a (experiment/design/F22-DECIMAL-RANK.md): RANK over exact DOUBLE values of rule-L1 DECIMAL
+ * sources (the fixture's F22 manifest). gqe-cli lowers AVG to `gqe_decimal_avg` (DuckDB's x87
+ * double rounding of the exact sum of cents over 100 N) and `CAST(CAST(SUM(x) AS DECIMAL(15,4))
+ * AS DOUBLE)` to a checked SUM of scaled integers behind `gqe_decimal_range` and an exact unscale.
+ * The expected tables come from the DuckDB oracle over the fixture's DECIMAL(15,2) columns.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExactDecimalRanks)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 3> cases{{
+    // f22_q4: Prod-DS query_4's shape: AVG of an L1 DECIMAL ranked ASC and DESC, joined on the rank
+    {"SELECT asceding.rnk, n1.n_name AS best_performing, n2.n_name AS worst_performing FROM "
+     "(SELECT * FROM (SELECT k, rank() OVER (ORDER BY a ASC) AS rnk FROM (SELECT c_nationkey "
+     "AS k, avg(c_acctbal) AS a FROM customer GROUP BY c_nationkey HAVING avg(c_acctbal) > 0) "
+     "AS v1) AS v11 WHERE rnk < 11) AS asceding, (SELECT * FROM (SELECT k, rank() OVER (ORDER "
+     "BY a DESC) AS rnk FROM (SELECT c_nationkey AS k, avg(c_acctbal) AS a FROM customer GROUP "
+     "BY c_nationkey HAVING avg(c_acctbal) > 0) AS v2) AS v21 WHERE rnk < 11) AS descending, "
+     "nation AS n1, nation AS n2 WHERE asceding.rnk = descending.rnk AND n1.n_nationkey = "
+     "asceding.k AND n2.n_nationkey = descending.k GROUP BY asceding.rnk, n1.n_name, n2.n_name "
+     "ORDER BY 1, 2, 3",
+     "Results (10 rows):\n"
+     "+-----+-----------------+------------------+\n"
+     "| rnk | best_performing | worst_performing |\n"
+     "+-----+-----------------+------------------+\n"
+     "| 1   | ETHIOPIA        | SAUDI ARABIA     |\n"
+     "| 2   | BRAZIL          | MOROCCO          |\n"
+     "| 3   | UNITED KINGDOM  | CHINA            |\n"
+     "| 4   | FRANCE          | INDONESIA        |\n"
+     "| 5   | ROMANIA         | JAPAN            |\n"
+     "| 6   | ALGERIA         | KENYA            |\n"
+     "| 7   | CANADA          | ARGENTINA        |\n"
+     "| 8   | EGYPT           | VIETNAM          |\n"
+     "| 9   | JORDAN          | IRAQ             |\n"
+     "| 10  | IRAN            | MOZAMBIQUE       |\n"
+     "+-----+-----------------+------------------+\n"},
+    // f22_averages: the AVGs themselves; DuckDB's 3-MEDIUM value 141279.31552533153 is not the
+    // correctly rounded quotient (x87 double rounding)
+    {"SELECT o_orderpriority AS p, a, r FROM (SELECT o_orderpriority, a, rank() OVER (ORDER BY "
+     "a DESC) AS r FROM (SELECT o_orderpriority, avg(o_totalprice) AS a FROM orders GROUP BY "
+     "o_orderpriority HAVING avg(o_totalprice) > 0) AS v) AS w ORDER BY r, p",
+     "Results (5 rows):\n"
+     "+-----------------+--------------------+---+\n"
+     "| p               | a                  | r |\n"
+     "+-----------------+--------------------+---+\n"
+     "| 5-LOW           | 143451.75408813558 | 1 |\n"
+     "| 2-HIGH          | 141659.93861990212 | 2 |\n"
+     "| 4-NOT SPECIFIED | 141592.31847222222 | 3 |\n"
+     "| 3-MEDIUM        | 141279.31552533153 | 4 |\n"
+     "| 1-URGENT        | 141175.1011821192  | 5 |\n"
+     "+-----------------+--------------------+---+\n"},
+    // f22_q48: Prod-DS query_48's shape: RANK of quotients of INTEGER and DECIMAL SUMs cast through
+    // DECIMAL(15,4), peers (0.0, 1.0), UNION DISTINCT, the rank filter
+    {"SELECT channel, item, return_ratio, return_rank, currency_rank FROM (SELECT 'supplier' "
+     "AS channel, sup.item, sup.return_ratio, sup.return_rank, sup.currency_rank FROM (SELECT "
+     "item, return_ratio, currency_ratio, RANK() OVER (ORDER BY return_ratio) AS return_rank, "
+     "RANK() OVER (ORDER BY currency_ratio) AS currency_rank FROM (SELECT s.s_nationkey AS "
+     "item, (CAST(CAST(SUM(COALESCE(p.p_size, 0)) AS DECIMAL(15,4)) AS DOUBLE) / "
+     "CAST(CAST(SUM(COALESCE(p.p_size, 1)) AS DECIMAL(15,4)) AS DOUBLE)) AS return_ratio, "
+     "(CAST(CAST(SUM(COALESCE(s.s_acctbal, 0)) AS DECIMAL(15,4)) AS DOUBLE) / "
+     "CAST(CAST(SUM(COALESCE(p.p_retailprice, 1)) AS DECIMAL(15,4)) AS DOUBLE)) AS "
+     "currency_ratio FROM supplier AS s LEFT OUTER JOIN part AS p ON (s.s_suppkey = "
+     "p.p_partkey AND p.p_size < 25) WHERE s.s_acctbal > 0 GROUP BY s.s_nationkey) AS in_sup) "
+     "AS sup WHERE (sup.return_rank <= 10 OR sup.currency_rank <= 10) UNION SELECT 'customer' "
+     "AS channel, cus.item, cus.return_ratio, cus.return_rank, cus.currency_rank FROM (SELECT "
+     "item, return_ratio, currency_ratio, RANK() OVER (ORDER BY return_ratio) AS return_rank, "
+     "RANK() OVER (ORDER BY currency_ratio) AS currency_rank FROM (SELECT c.c_nationkey AS "
+     "item, (CAST(CAST(SUM(COALESCE(o.o_shippriority, 0)) AS DECIMAL(15,4)) AS DOUBLE) / "
+     "CAST(CAST(SUM(COALESCE(o.o_shippriority, 1)) AS DECIMAL(15,4)) AS DOUBLE)) AS "
+     "return_ratio, (CAST(CAST(SUM(COALESCE(o.o_totalprice, 0)) AS DECIMAL(15,4)) AS DOUBLE) / "
+     "CAST(CAST(SUM(COALESCE(c.c_acctbal, 1)) AS DECIMAL(15,4)) AS DOUBLE)) AS currency_ratio "
+     "FROM customer AS c LEFT OUTER JOIN orders AS o ON (c.c_custkey = o.o_custkey AND "
+     "o.o_orderpriority = '1-URGENT') WHERE c.c_acctbal > 0 GROUP BY c.c_nationkey) AS in_cus) "
+     "AS cus WHERE (cus.return_rank <= 10 OR cus.currency_rank <= 10)) ORDER BY 1, 4, 5, 2",
+     "Results (45 rows):\n"
+     "+----------+------+--------------------+-------------+---------------+\n"
+     "| channel  | item | return_ratio       | return_rank | currency_rank |\n"
+     "+----------+------+--------------------+-------------+---------------+\n"
+     "| customer | 15   | 0.0                | 1           | 1             |\n"
+     "| customer | 18   | 0.0                | 1           | 2             |\n"
+     "| customer | 20   | 0.0                | 1           | 3             |\n"
+     "| customer | 22   | 0.0                | 1           | 4             |\n"
+     "| customer | 1    | 0.0                | 1           | 5             |\n"
+     "| customer | 9    | 0.0                | 1           | 6             |\n"
+     "| customer | 16   | 0.0                | 1           | 7             |\n"
+     "| customer | 14   | 0.0                | 1           | 8             |\n"
+     "| customer | 12   | 0.0                | 1           | 9             |\n"
+     "| customer | 7    | 0.0                | 1           | 10            |\n"
+     "| customer | 11   | 0.0                | 1           | 11            |\n"
+     "| customer | 3    | 0.0                | 1           | 12            |\n"
+     "| customer | 8    | 0.0                | 1           | 13            |\n"
+     "| customer | 17   | 0.0                | 1           | 14            |\n"
+     "| customer | 6    | 0.0                | 1           | 15            |\n"
+     "| customer | 2    | 0.0                | 1           | 16            |\n"
+     "| customer | 4    | 0.0                | 1           | 17            |\n"
+     "| customer | 13   | 0.0                | 1           | 18            |\n"
+     "| customer | 19   | 0.0                | 1           | 19            |\n"
+     "| customer | 10   | 0.0                | 1           | 20            |\n"
+     "| customer | 21   | 0.0                | 1           | 21            |\n"
+     "| customer | 24   | 0.0                | 1           | 22            |\n"
+     "| customer | 5    | 0.0                | 1           | 23            |\n"
+     "| customer | 23   | 0.0                | 1           | 24            |\n"
+     "| customer | 0    | 0.0                | 1           | 25            |\n"
+     "| supplier | 20   | 0.0                | 1           | 22            |\n"
+     "| supplier | 23   | 0.0                | 1           | 23            |\n"
+     "| supplier | 2    | 0.0                | 1           | 24            |\n"
+     "| supplier | 6    | 0.0                | 1           | 25            |\n"
+     "| supplier | 3    | 0.3333333333333333 | 5           | 19            |\n"
+     "| supplier | 24   | 0.625              | 6           | 21            |\n"
+     "| supplier | 19   | 0.8                | 7           | 18            |\n"
+     "| supplier | 4    | 0.8125             | 8           | 14            |\n"
+     "| supplier | 8    | 0.8181818181818182 | 9           | 20            |\n"
+     "| supplier | 22   | 0.8333333333333334 | 10          | 11            |\n"
+     "| supplier | 17   | 0.9                | 12          | 8             |\n"
+     "| supplier | 16   | 0.90625            | 13          | 10            |\n"
+     "| supplier | 18   | 0.95               | 15          | 9             |\n"
+     "| supplier | 14   | 0.9607843137254902 | 19          | 5             |\n"
+     "| supplier | 12   | 0.9782608695652174 | 20          | 7             |\n"
+     "| supplier | 21   | 0.9803921568627451 | 21          | 6             |\n"
+     "| supplier | 13   | 1.0                | 22          | 1             |\n"
+     "| supplier | 10   | 1.0                | 22          | 2             |\n"
+     "| supplier | 11   | 1.0                | 22          | 3             |\n"
+     "| supplier | 5    | 1.0                | 22          | 4             |\n"
+     "+----------+------+--------------------+-------------+---------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F22a: outside the lineage or the exact range the ranks fail loudly: a RANK over a DECIMAL SUM
+ * (F22b) is refused by gqe-cli; a SUM beyond the precision of its DECIMAL cast fails on the GPU
+ * as DuckDB's CAST fails; a NaN (0 / 0) or -0.0 (0 / negative) quotient fails the ordered window's
+ * check (DuckDB orders NaN last and -0.0 as 0.0).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsDecimalRanksOutsideTheLineage)
+{
+  scoped_f22_manifest const manifest;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::array<rejected_case, 4> cases{{
+    {"SELECT k, rank() OVER (ORDER BY s DESC) AS r FROM (SELECT c_nationkey AS k, sum(c_acctbal) "
+     "AS s FROM customer GROUP BY c_nationkey) AS t",
+     "GQE supports ordered windows only"},
+    {"SELECT x, rank() OVER (ORDER BY x) AS r FROM (SELECT o_orderstatus, CAST(CAST(SUM("
+     "o_totalprice) AS DECIMAL(15,9)) AS DOUBLE) AS x FROM orders GROUP BY o_orderstatus) AS t",
+     "outside the precision of a DECIMAL cast"},
+    {"SELECT k, x, rank() OVER (ORDER BY x) AS r FROM (SELECT c.c_nationkey AS k, CAST(CAST(SUM("
+     "COALESCE(o.o_shippriority, 0)) AS DECIMAL(15,4)) AS DOUBLE) / CAST(CAST(SUM(COALESCE("
+     "o.o_shippriority, 0)) AS DECIMAL(15,4)) AS DOUBLE) AS x FROM customer AS c LEFT OUTER JOIN "
+     "orders AS o ON (c.c_custkey = o.o_custkey) GROUP BY c.c_nationkey) AS t",
+     "holds a NaN, an infinity or -0.0"},
+    {"SELECT k, x, rank() OVER (ORDER BY x) AS r FROM (SELECT c.c_nationkey AS k, CAST(CAST(SUM("
+     "COALESCE(o.o_shippriority, 0)) AS DECIMAL(15,4)) AS DOUBLE) / CAST(CAST(SUM(c.c_acctbal) AS "
+     "DECIMAL(15,4)) AS DOUBLE) AS x FROM customer AS c LEFT OUTER JOIN orders AS o ON "
+     "(c.c_custkey "
+     "= o.o_custkey) WHERE c.c_acctbal < 0 GROUP BY c.c_nationkey) AS t",
+     "holds a NaN, an infinity or -0.0"},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+namespace {
+
 /** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */
 class scoped_client_env {
  public:

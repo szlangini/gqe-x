@@ -392,6 +392,36 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripRegexpReplace)
   EXPECT_EQ(second->max_count(), 1);
 }
 
+// F22a: decimal_avg (FLOAT64) and decimal_range (INT64) keep their kind, inputs and parameter
+// through the RPC plan (proto field `int64_parameter`).
+TEST(PhysicalPlanSerdesTest, Project_RoundTripDecimalAverageAndRange)
+{
+  using kind     = scalar_function_expression::function_kind;
+  auto const sum = std::make_shared<column_reference_expression>(0);
+  auto const n   = std::make_shared<column_reference_expression>(1);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<decimal_function_expression>(
+    kind::decimal_avg, std::vector<std::shared_ptr<expression>>{sum, n}, 2));
+  outputs.push_back(std::make_unique<decimal_function_expression>(
+    kind::decimal_range, std::vector<std::shared_ptr<expression>>{sum}, 10000000000000));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(2, cudf::type_id::INT64),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::FLOAT64),
+                                                    cudf::data_type(cudf::type_id::INT64)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 2u);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]) << i;
+  }
+}
+
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)
 {
   auto original = make_sort(true);

@@ -17,6 +17,7 @@
 
 #include "../../src/executor/masked_ast.hpp"
 
+#include <gqe/executor/decimal_avg.hpp>
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/column_reference.hpp>
@@ -47,12 +48,15 @@
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -402,6 +406,369 @@ TEST_P(EvalExpressionsTest, DecimalCheckedSumFailsAboveItsCount)
   EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                  optimization_params, gqe::expression_input(failing), expressions),
                std::overflow_error);
+}
+
+// F22a (experiment/design/F22-DECIMAL-RANK.md): DuckDB 1.5.6 averages a DECIMAL(p, s) as
+// `(double)((long double)S / (long double)(N * 10^s))` over the exact sum S of the scaled
+// integers: on x86-64 an x87 division rounded to 64 bits, then rounded to 53 bits. These pairs are
+// DuckDB AVGs of DECIMAL(7, 2) groups (S cents, N rows) whose value is not the correctly rounded
+// S / (100 N) (DuckDB 1.5.6 confirmed).
+struct duckdb_average {
+  std::int64_t sum;
+  std::int64_t count;
+  double average;
+};
+constexpr std::array<duckdb_average, 28> duckdb_averages{{
+  {-40409529606,
+   4271,
+   -0x1.7195be30c088cp+16},  // -94613.7429313978, correctly rounded -94613.74293139779
+  {14950139031,
+   4203,
+   0x1.15e452dfb384ap+15},  // 35570.161862955036, correctly rounded 35570.16186295503
+  {-1669338695,
+   3822,
+   -0x1.10fb5b7124c92p+12},  // -4367.70982469911, correctly rounded -4367.709824699111
+  {7839773484,
+   2409,
+   0x1.fc7ebc73a302ep+14},  // 32543.684034869242, correctly rounded 32543.68403486924
+  {-4744692195,
+   1163,
+   -0x1.3eba04d215384p+15},  // -40797.00941530525, correctly rounded -40797.00941530524
+  {-8567882584,
+   2467,
+   -0x1.0f53ee8891be2p+15},  // -34729.96588569113, correctly rounded -34729.96588569112
+  {-23859593371,
+   3508,
+   -0x1.09aecdead1c62p+16},  // -68014.80436431014, correctly rounded -68014.80436431016
+  {28032676509,
+   2852,
+   0x1.7ff34ac78b26ep+16},  // 98291.29210729312, correctly rounded 98291.29210729313
+  {4954861437,
+   1570,
+   0x1.ed1e8208f2d68p+14},  // 31559.626987261145, correctly rounded 31559.62698726115
+  {10024432496,
+   3647,
+   0x1.ad7b29794c996p+14},  // 27486.790501782285, correctly rounded 27486.79050178229
+  {-10483756052,
+   3940,
+   -0x1.9fc21253fa782p+14},  // -26608.517898477156, correctly rounded -26608.51789847716
+  {2930914648,
+   457,
+   0x1.f50b99772eceep+15},  // 64133.79973741794, correctly rounded 64133.79973741795
+  {5198131527,
+   4138,
+   0x1.888f88db4fab0p+13},  // 12561.941824552923, correctly rounded 12561.941824552925
+  {-13120096608,
+   2020,
+   -0x1.fb6df2554938ap+15},  // -64950.9733069307, correctly rounded -64950.97330693069
+  {-26042781268,
+   2875,
+   -0x1.61d79646e2bf6p+16},  // -90583.58701913044, correctly rounded -90583.58701913043
+  {25279992576,
+   3294,
+   0x1.2bc9935538af0p+16},  // 76745.57551912568, correctly rounded 76745.57551912569
+  {3999044390,
+   447,
+   0x1.5d78148f67e3ap+16},  // 89464.08031319911, correctly rounded 89464.0803131991
+  {16263007769,
+   2104,
+   0x1.2defaa0fa6ea8p+16},  // 77295.6643013308, correctly rounded 77295.66430133079
+  {4607582422,
+   4641,
+   0x1.363ff5819a5bep+13},  // 9927.994876104287, correctly rounded 9927.994876104289
+  {9134345302,
+   3393,
+   0x1.a4a496e7aa81cp+14},  // 26921.14736811082, correctly rounded 26921.147368110815
+  {-5943474960,
+   2459,
+   -0x1.79a92ba9a1edcp+14},  // -24170.292639284264, correctly rounded -24170.29263928426
+  {85774887,
+   3340,
+   0x1.00cfa03f2e712p+8},  // 256.8110389221557, correctly rounded 256.81103892215566
+  {-19671167303,
+   2412,
+   -0x1.3e936b84d929ap+16},  // -81555.41999585406, correctly rounded -81555.41999585407
+  {7769258319,
+   4061,
+   0x1.2aed917a64b20p+14},  // 19131.392068456043, correctly rounded 19131.392068456047
+  {-20011919859,
+   2116,
+   -0x1.716e4a5adcf1ap+16},  // -94574.2904489603, correctly rounded -94574.29044896031
+  {26269098050,
+   3635,
+   0x1.1a4b1eabb3182p+16},  // 72267.11980742778, correctly rounded 72267.11980742779
+  {-1300239218,
+   206,
+   -0x1.ed1cd1395d278p+15},  // -63118.4086407767, correctly rounded -63118.408640776695
+  {-19493301527,
+   4658,
+   -0x1.46f229077cd62p+15},  // -41849.08013525118, correctly rounded -41849.080135251184
+}};
+
+/**
+ * @brief The x87 model of DuckDB's AVG on the host: `long double` is the x87 80-bit format with a
+ * 64-bit significand on x86-64 Linux (numpy.longdouble is the same C type). nullopt elsewhere
+ * (aarch64: binary128), where the host is no oracle.
+ */
+std::optional<double> host_average(std::int64_t sum, std::int64_t divisor)
+{
+  if constexpr (std::numeric_limits<long double>::digits != 64) {
+    return std::nullopt;
+  } else {
+    return static_cast<double>(static_cast<long double>(sum) / static_cast<long double>(divisor));
+  }
+}
+
+/**
+ * @brief `count` (sum, divisor) pairs with |sum| <= 2^62 and 0 < divisor < 2^53 from a fixed seed:
+ * sums of uniform bit lengths, and sums whose quotient lies within one unit of a midpoint between
+ * two DOUBLEs (where rounding to 64 bits first can move the result).
+ */
+std::vector<std::pair<std::int64_t, std::int64_t>> average_pairs(std::size_t count,
+                                                                 std::uint64_t seed)
+{
+  std::mt19937_64 random(seed);
+  // Uniform in [0, bound).
+  auto below = [&](std::uint64_t bound) {
+    return std::uniform_int_distribution<std::uint64_t>(0, bound - 1)(random);
+  };
+  constexpr std::int64_t sum_limit     = std::int64_t{1} << 62;
+  constexpr std::int64_t divisor_limit = std::int64_t{1} << 53;
+  std::vector<std::pair<std::int64_t, std::int64_t>> pairs;
+  while (pairs.size() < count) {
+    // A divisor of a uniform bit length in [1, 53].
+    auto const width           = 1 + below(53);
+    std::int64_t const divisor = static_cast<std::int64_t>(
+      std::min<std::uint64_t>(below(std::uint64_t{1} << width) + 1, divisor_limit - 1));
+    std::int64_t sum = 0;
+    if (below(2) == 0) {
+      sum = static_cast<std::int64_t>(below((std::uint64_t{1} << below(63)) + 1));
+    } else {
+      // A midpoint m = (2M + 1) * 2^(e - 1) between two DOUBLEs, M a 53-bit significand: the
+      // nearest sum to m * divisor, then -1, 0 or +1.
+      int const room         = 62 - (64 - __builtin_clzll(static_cast<std::uint64_t>(divisor)));
+      int const e            = static_cast<int>(below(static_cast<std::uint64_t>(room + 40))) - 92;
+      auto const significand = (std::uint64_t{1} << 52) | below(std::uint64_t{1} << 52);
+      __int128 const scaled  = static_cast<__int128>(2 * significand + 1) * divisor;
+      int const shift        = 1 - e;  // m * divisor = scaled * 2^(e - 1)
+      __int128 const rounded = shift <= 0
+                                 ? scaled << -shift
+                                 : (scaled + (static_cast<__int128>(1) << (shift - 1))) >> shift;
+      if (rounded > sum_limit - 1) { continue; }
+      sum = static_cast<std::int64_t>(rounded) + static_cast<std::int64_t>(below(3)) - 1;
+    }
+    if (sum > sum_limit) { continue; }
+    if (below(2) == 0) { sum = -sum; }
+    pairs.emplace_back(sum, divisor);
+  }
+  return pairs;
+}
+
+// The host function of the kernel: DuckDB's 28 values, and the host x87 division over a million
+// seeded pairs (x86-64 only).
+TEST(DecimalAverageTest, HostFunctionRoundsLikeDuckDB)
+{
+  for (auto const& [sum, count, average] : duckdb_averages) {
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(gqe::duckdb_average(sum, count * 100)),
+              std::bit_cast<std::uint64_t>(average))
+      << sum << " / " << count;
+  }
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(gqe::duckdb_average(0, 7)), std::uint64_t{0});
+  if (!host_average(1, 3).has_value()) { GTEST_SKIP() << "long double is not the x87 format"; }
+  std::size_t double_rounded = 0;
+  for (auto const& [sum, divisor] : average_pairs(1'000'000, 22)) {
+    auto const expected = *host_average(sum, divisor);
+    ASSERT_EQ(std::bit_cast<std::uint64_t>(gqe::duckdb_average(sum, divisor)),
+              std::bit_cast<std::uint64_t>(expected))
+      << sum << " / " << divisor;
+    // The correctly rounded quotient (|sum|, divisor < 2^53 here: one IEEE division).
+    if (sum < (std::int64_t{1} << 53) && sum > -(std::int64_t{1} << 53) &&
+        static_cast<double>(sum) / static_cast<double>(divisor) != expected) {
+      ++double_rounded;
+    }
+  }
+  // Not a property of the function, a property of the sample: it reaches double roundings.
+  EXPECT_GT(double_rounded, 0u);
+}
+
+// `decimal_avg(sum, count, s)` on the GPU: DuckDB's 28 values, 10^5 seeded pairs against the host
+// x87 division (x86-64 only), NULL for a NULL sum, +0.0 for a zero sum (never -0.0), and the
+// extremes |S| = 2^62 and N * 10^s = 2^53 - 1.
+TEST_P(EvalExpressionsTest, DecimalAvgRoundsLikeDuckDB)
+{
+  using kind = gqe::scalar_function_expression::function_kind;
+  auto average =
+    gqe::decimal_function_expression(kind::decimal_avg,
+                                     {std::make_shared<gqe::column_reference_expression>(0),
+                                      std::make_shared<gqe::column_reference_expression>(1)},
+                                     2);
+  std::vector<gqe::expression const*> const expressions{&average};
+
+  std::vector<std::int64_t> sums;
+  std::vector<std::int64_t> counts;
+  std::vector<double> expected;
+  std::vector<bool> valid;
+  for (auto const& [sum, count, value] : duckdb_averages) {
+    sums.push_back(sum);
+    counts.push_back(count);
+    expected.push_back(value);
+    valid.push_back(true);
+  }
+  constexpr std::int64_t sum_limit = std::int64_t{1} << 62;
+  constexpr std::int64_t count_max = ((std::int64_t{1} << 53) - 1) / 100;
+  std::vector<std::pair<std::int64_t, std::int64_t>> const extremes{
+    {0, 3}, {sum_limit, 1}, {-sum_limit, count_max}, {1, count_max}, {-1, 1}};
+  for (auto const& [sum, count] : extremes) {
+    sums.push_back(sum);
+    counts.push_back(count);
+    expected.push_back(gqe::duckdb_average(sum, count * 100));
+    valid.push_back(true);
+  }
+  // A NULL sum (all its values NULL) over a count of 0.
+  sums.push_back(12345);
+  counts.push_back(0);
+  expected.push_back(0.0);
+  valid.push_back(false);
+  auto sum_column   = column_wrapper<std::int64_t>(sums.begin(), sums.end(), valid.begin());
+  auto count_column = column_wrapper<std::int64_t>(counts.begin(), counts.end());
+  auto table        = cudf::table_view{{sum_column, count_column}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<double>(expected.begin(), expected.end(), valid.begin()),
+    evaluated.evaluated_result[0]);
+  // +0.0, not -0.0: bitwise.
+  auto const host = cudf::test::to_host<double>(evaluated.evaluated_result[0]).first;
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(host[duckdb_averages.size()]), std::uint64_t{0});
+
+  if (!host_average(1, 3).has_value()) { GTEST_SKIP() << "long double is not the x87 format"; }
+  // Scale 0 (the divisor is the count) over 10^5 seeded pairs.
+  auto plain =
+    gqe::decimal_function_expression(kind::decimal_avg,
+                                     {std::make_shared<gqe::column_reference_expression>(0),
+                                      std::make_shared<gqe::column_reference_expression>(1)},
+                                     0);
+  std::vector<gqe::expression const*> const plain_expressions{&plain};
+  std::vector<std::int64_t> random_sums;
+  std::vector<std::int64_t> random_counts;
+  std::vector<std::uint64_t> random_expected;
+  for (auto const& [sum, divisor] : average_pairs(100'000, 48)) {
+    random_sums.push_back(sum);
+    random_counts.push_back(divisor);
+    random_expected.push_back(std::bit_cast<std::uint64_t>(*host_average(sum, divisor)));
+  }
+  auto random_sum_column = column_wrapper<std::int64_t>(random_sums.begin(), random_sums.end());
+  auto random_count_column =
+    column_wrapper<std::int64_t>(random_counts.begin(), random_counts.end());
+  auto random_table     = cudf::table_view{{random_sum_column, random_count_column}};
+  auto random_evaluated = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(random_table), plain_expressions);
+  auto const values =
+    cudf::test::to_host<double>(random_evaluated.evaluated_result[0]).first;
+  ASSERT_EQ(values.size(), random_expected.size());
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    ASSERT_EQ(std::bit_cast<std::uint64_t>(values[i]), random_expected[i])
+      << random_sums[i] << " / " << random_counts[i];
+  }
+}
+
+// Outside the exact range `decimal_avg` fails loudly: |S| > 2^62, N * 10^s >= 2^53, a negative
+// count, and a non-NULL sum over a count of 0. NULL rows are not checked.
+TEST_P(EvalExpressionsTest, DecimalAvgFailsOutsideItsRange)
+{
+  using kind = gqe::scalar_function_expression::function_kind;
+  auto average =
+    gqe::decimal_function_expression(kind::decimal_avg,
+                                     {std::make_shared<gqe::column_reference_expression>(0),
+                                      std::make_shared<gqe::column_reference_expression>(1)},
+                                     2);
+  std::vector<gqe::expression const*> const expressions{&average};
+  constexpr std::int64_t sum_limit = std::int64_t{1} << 62;
+  constexpr std::int64_t count_max = ((std::int64_t{1} << 53) - 1) / 100;
+  std::vector<std::pair<std::int64_t, std::int64_t>> const outside{
+    {sum_limit + 1, 1},
+    {-sum_limit - 1, 1},
+    {std::numeric_limits<std::int64_t>::min(), 1},
+    {1, count_max + 1},
+    {1, std::numeric_limits<std::int64_t>::max()},
+    {1, -1},
+    {1, 0}};
+  for (auto const& [sum, count] : outside) {
+    auto sums   = column_wrapper<std::int64_t>{std::int64_t{5}, sum};
+    auto counts = column_wrapper<std::int64_t>{std::int64_t{1}, count};
+    auto table  = cudf::table_view{{sums, counts}};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(table), expressions),
+                 std::overflow_error)
+      << sum << " / " << count;
+  }
+  // The same values in NULL rows pass.
+  auto sums   = column_wrapper<std::int64_t>({std::int64_t{5}, sum_limit + 1, std::int64_t{1}},
+                                             {true, false, false});
+  auto counts = column_wrapper<std::int64_t>{std::int64_t{1}, std::int64_t{1}, count_max + 1};
+  auto table  = cudf::table_view{{sums, counts}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<double>({0.05, 0.0, 0.0}, {true, false, false}),
+                                 evaluated.evaluated_result[0]);
+}
+
+// `decimal_range(k, L)` returns k while |k| < L (DuckDB's CAST to DECIMAL(p, t) of a value of
+// scale s has L = 10^(p - t + s)) and fails loudly at |k| >= L; NULL rows are not checked.
+TEST_P(EvalExpressionsTest, DecimalRangeChecksTheCastPrecision)
+{
+  constexpr std::int64_t limit = 100'000'000'000;  // 10^11: an INTEGER sum to DECIMAL(15, 4)
+  auto range =
+    gqe::decimal_function_expression(gqe::scalar_function_expression::function_kind::decimal_range,
+                                     {std::make_shared<gqe::column_reference_expression>(0)},
+                                     limit);
+  std::vector<gqe::expression const*> const expressions{&range};
+  auto values = column_wrapper<std::int64_t>({limit - 1, -(limit - 1), std::int64_t{0}, limit * 9},
+                                             {true, true, true, false});
+  auto table  = cudf::table_view{{values}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+  for (auto const beyond : {limit, -limit, std::numeric_limits<std::int64_t>::min()}) {
+    auto large       = column_wrapper<std::int64_t>{std::int64_t{0}, beyond};
+    auto large_table = cudf::table_view{{large}};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(large_table), expressions),
+                 std::overflow_error)
+      << beyond;
+  }
+}
+
+// The F22a kinds check their arity and parameter when constructed: decimal_avg (sum, count) with
+// a scale in [0, 15], decimal_range (k) with a limit >= 1.
+TEST(EvalExpressionsTest, DecimalAverageAndRangeRejectInvalidParameters)
+{
+  using kind      = gqe::scalar_function_expression::function_kind;
+  auto column     = [] { return std::make_shared<gqe::column_reference_expression>(0); };
+  using arguments = std::vector<std::shared_ptr<gqe::expression>>;
+  EXPECT_THROW(gqe::decimal_function_expression(kind::decimal_avg, arguments{column()}, 2),
+               std::invalid_argument);
+  EXPECT_THROW(
+    gqe::decimal_function_expression(kind::decimal_avg, arguments{column(), column()}, 16),
+    std::invalid_argument);
+  EXPECT_THROW(
+    gqe::decimal_function_expression(kind::decimal_avg, arguments{column(), column()}, -1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    gqe::decimal_function_expression(kind::decimal_range, arguments{column(), column()}, 10),
+    std::invalid_argument);
+  EXPECT_THROW(gqe::decimal_function_expression(kind::decimal_range, arguments{column()}, 0),
+               std::invalid_argument);
+  EXPECT_NO_THROW(
+    gqe::decimal_function_expression(kind::decimal_avg, arguments{column(), column()}, 15));
+  EXPECT_NO_THROW(gqe::decimal_function_expression(kind::decimal_range, arguments{column()}, 1));
+  auto const average =
+    gqe::decimal_function_expression(kind::decimal_avg, arguments{column(), column()}, 2);
+  EXPECT_EQ(average.data_type({cudf::data_type(cudf::type_id::INT64)}),
+            cudf::data_type(cudf::type_id::FLOAT64));
+  auto const range = gqe::decimal_function_expression(kind::decimal_range, arguments{column()}, 7);
+  EXPECT_EQ(range.data_type({cudf::data_type(cudf::type_id::INT64)}),
+            cudf::data_type(cudf::type_id::INT64));
 }
 
 // `abs` takes its type from its input's context, not from the logical column index: with the
@@ -3075,4 +3442,71 @@ TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernel
     }
     EXPECT_EQ(dispatched + "cast?", planned.substr(planned.find(':') + 1)) << site;
   }
+}
+
+/**
+ * F22a: `decimal_avg` dispatches its own kernel (evidence kind `decimal_avg`: one launch of
+ * `decimal_avg_kernel`, which also checks the range, and the copy of its error flag) and
+ * `decimal_range` a `minmax` check and the copy of its input (`cast_copy`). The plan declares them
+ * in that order and the dispatch marks follow it. Run with GQE_EVIDENCE unset (no events) and set
+ * (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, DecimalAverageAndRangeDispatchTheirKernels)
+{
+  auto sums   = column_wrapper<std::int64_t>({3, -7, 0}, {1, 1, 0});
+  auto counts = column_wrapper<std::int64_t>{std::int64_t{2}, std::int64_t{1}, std::int64_t{0}};
+  cudf::table_view const table{{sums, counts}};
+  auto const params = gqe::make_optimization_parameters(true);
+  using kind        = gqe::scalar_function_expression::function_kind;
+  auto const sum    = std::make_shared<gqe::column_reference_expression>(0);
+  auto const count  = std::make_shared<gqe::column_reference_expression>(1);
+  gqe::decimal_function_expression const average(kind::decimal_avg, {sum, count}, 2);
+  gqe::decimal_function_expression const range(kind::decimal_range, {sum}, 100'000'000'000);
+  std::vector<gqe::expression const*> const expressions{&average, &range};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r5.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 2u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<double>({0.015, -0.07, 0.0}, {1, 1, 0}),
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(sums, evaluated.evaluated_result[1]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  evidence_events expected{
+    {evidence_event::range_open, "gqe_task:r5.project#0:next:gqe::qep::project_task"},
+    {evidence_event::mark, "gqe_evidence:expr_inventory:r5.project#0:2"},
+  };
+  std::vector<std::pair<std::string, std::vector<std::string>>> const sites{
+    {"0", {"decimal_avg"}}, {"1", {"minmax", "cast_copy"}}};
+  for (auto const& [ordinal, kinds] : sites) {
+    std::string const site = "r5.project#0:" + ordinal;
+    std::string plan       = std::to_string(kinds.size());
+    for (auto const& k : kinds) {
+      plan += ":" + k;
+    }
+    expected.emplace_back(evidence_event::range_open,
+                          "gqe_expr:" + site + ":scalar_function:compute");
+    expected.emplace_back(evidence_event::mark,
+                          "gqe_evidence:expr_plan:" + site + ":" + plan + ":cast?");
+    for (std::size_t i = 0; i < kinds.size(); ++i) {
+      expected.emplace_back(
+        evidence_event::mark,
+        "gqe_evidence:expr_dispatch:" + site + ":" + std::to_string(i) + ":" + kinds[i]);
+    }
+    expected.emplace_back(
+      evidence_event::mark,
+      "gqe_evidence:expr_dispatches:" + site + ":" + std::to_string(kinds.size()));
+    expected.emplace_back(evidence_event::range_close, "");
+  }
+  ASSERT_GE(events.size(), expected.size());
+  EXPECT_EQ(evidence_events(events.begin(), events.begin() + expected.size()), expected);
 }

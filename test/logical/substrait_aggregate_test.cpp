@@ -289,6 +289,50 @@ TEST_F(SubstraitAggregateTest, DecimalFunctionsCarryTheirParameter)
   }
 }
 
+// F22a: `gqe_decimal_avg(sum, count, s)` and `gqe_decimal_range(k, limit)` carry their integer
+// parameter as a literal last argument, as the F16 functions do; another arity is rejected.
+TEST_F(SubstraitAggregateTest, DecimalAverageAndRangeCarryTheirParameter)
+{
+  using kind      = gqe::scalar_function_expression::function_kind;
+  using call_case = std::tuple<std::string, std::string, kind, std::int64_t, std::size_t>;
+  for (auto const& [function, arguments, expected_kind, parameter, inputs] :
+       {call_case{"gqe_decimal_avg",
+                  key_argument + ", " + key_argument + ", " + literal(R"({"i64": "2"})"),
+                  kind::decimal_avg,
+                  2,
+                  2},
+        call_case{"gqe_decimal_range",
+                  key_argument + ", " + literal(R"({"i64": "10000000000000"})"),
+                  kind::decimal_range,
+                  10000000000000,
+                  1}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries = parser.from_json(project_plan(function, call(arguments, nullable_i64)));
+    ASSERT_EQ(queries.size(), 1u);
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    auto const* lowered = dynamic_cast<gqe::decimal_function_expression const*>(
+      project->output_expressions_unsafe().front());
+    ASSERT_NE(lowered, nullptr) << function;
+    EXPECT_EQ(lowered->fn_kind(), expected_kind);
+    EXPECT_EQ(lowered->parameter(), parameter);
+    EXPECT_EQ(lowered->children().size(), inputs);
+  }
+  for (auto const& [function, arguments] :
+       {std::pair<std::string, std::string>{"gqe_decimal_avg",
+                                            key_argument + ", " + literal(R"({"i64": "2"})")},
+        std::pair<std::string, std::string>{"gqe_decimal_range", key_argument},
+        std::pair<std::string, std::string>{
+          "gqe_decimal_range",
+          key_argument + ", " + key_argument + ", " + literal(R"({"i64": "1"})")}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_ANY_THROW(
+      static_cast<void>(parser.from_json(project_plan(function, call(arguments, nullable_i64)))))
+      << function << "(" << arguments << ")";
+  }
+}
+
 /** @brief Whether `expression` is a NULL literal of one of the F17 test types. */
 bool is_null_literal(gqe::expression const* expression)
 {

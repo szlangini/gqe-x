@@ -233,6 +233,34 @@ TEST_F(ExpressionEqualTest, DecimalScalarFunctions)
   EXPECT_EQ(*checked, *checked->clone());
 }
 
+TEST_F(ExpressionEqualTest, DecimalAverageAndRange)
+{
+  using kind   = gqe::scalar_function_expression::function_kind;
+  using inputs = std::vector<std::shared_ptr<gqe::expression>>;
+  auto average_2 =
+    std::make_unique<gqe::decimal_function_expression>(kind::decimal_avg, inputs{col_0, col_1}, 2);
+  auto average_3 =
+    std::make_unique<gqe::decimal_function_expression>(kind::decimal_avg, inputs{col_0, col_1}, 3);
+  auto swapped =
+    std::make_unique<gqe::decimal_function_expression>(kind::decimal_avg, inputs{col_1, col_0}, 2);
+  auto checked = std::make_unique<gqe::decimal_function_expression>(
+    kind::decimal_checked_sum, inputs{col_0, col_1}, 2);
+  auto range_a =
+    std::make_unique<gqe::decimal_function_expression>(kind::decimal_range, inputs{col_0}, 100);
+  auto range_b =
+    std::make_unique<gqe::decimal_function_expression>(kind::decimal_range, inputs{col_0}, 1000);
+  auto unscale =
+    std::make_unique<gqe::decimal_function_expression>(kind::decimal_unscale, inputs{col_0}, 2);
+
+  EXPECT_FALSE(*average_2 == *average_3);  // different scale
+  EXPECT_FALSE(*average_2 == *swapped);    // different inputs
+  EXPECT_FALSE(*average_2 == *checked);    // different function, same inputs and parameter
+  EXPECT_FALSE(*range_a == *range_b);      // different limit
+  EXPECT_FALSE(*range_a == *unscale);
+  EXPECT_EQ(*average_2, *average_2->clone());
+  EXPECT_EQ(*range_a, *range_a->clone());
+}
+
 TEST_F(ExpressionEqualTest, SubstrScalarFunction)
 {
   auto substr_expr1 = std::make_unique<gqe::substr_expression>(col_0, 0, 10);
