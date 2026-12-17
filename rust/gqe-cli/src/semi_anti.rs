@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! F23a: the sources of semi and anti joins with a non-numeric key.
+//!
+//! Since F23a GQE runs a left semi/anti join with a non-numeric key and a smaller left input as the
+//! regular semi/anti hash join (`plan_join.cpp`; before, QEP failed: "mark join keys must be
+//! numeric", Prod-DS query_28, query_63, query_68). That join is exactly SQL's EXISTS, NOT EXISTS,
+//! a positive IN conjunct, INTERSECT or EXCEPT. DataFusion 52 emits the same joins for shapes
+//! with other semantics (Codex F8 r6-r8; KNOWN-GQE-LIMITS B-27):
+//!
+//! - `x NOT IN (SELECT ...)`, and `(x IN (SELECT ...)) = FALSE` or `<> TRUE`, which its simplifier
+//!   turns into NOT IN: an anti join without NULL awareness (Substrait has no null-aware anti
+//!   join), so a NULL in the subquery or in `x` does not empty the result;
+//! - an IN list with a subquery (`x NOT IN (CASE WHEN .. THEN (SELECT ..) END)`), which the
+//!   simplifier turns into an IN subquery after any check of the written IN subqueries;
+//! - an IN or EXISTS subquery correlated with the outer query over an ungrouped aggregate (one row
+//!   also over an empty input, `count(*)` = 0), a LIMIT or a window: decorrelation groups or joins
+//!   by the correlation key and loses that row or the limit.
+//!
+//! [`check_sources`] refuses a query whose written plan has one of these shapes (any IN subquery
+//! that is not a positive top-level conjunct of a WHERE or HAVING clause counts) if any semi, anti
+//! or mark join of its final plan has a key that is not an integer, a float or a boolean. Joins
+//! with numeric keys keep the base behavior (the mark join, class B), and so do queries without
+//! these shapes. The check is per query, so it also refuses such a query whose non-numeric join
+//! the base ran with the larger input on the left (fail closed, Codex F8 r7 #3).
+
+use datafusion::common::Result;
+use datafusion::common::plan_err;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{Expr, ExprSchemable, JoinType, LogicalPlan};
+
+/// The first shape of `written` (the plan before analysis and optimization) whose semi/anti join
+/// has other semantics than DataFusion's plain semi/anti join, or `None`.
+pub fn unsound_source(written: &LogicalPlan) -> Option<&'static str> {
+    let mut found = None;
+    let _ = written.apply_with_subqueries(|node| {
+        // The positive IN subqueries that are top-level conjuncts of a WHERE or HAVING clause.
+        let mut top_level: Vec<*const Expr> = vec![];
+        if let LogicalPlan::Filter(filter) = node {
+            for conjunct in split_conjunction(&filter.predicate) {
+                if matches!(conjunct, Expr::InSubquery(i) if !i.negated) {
+                    top_level.push(conjunct as *const Expr);
+                }
+            }
+        }
+        node.apply_expressions(|e| {
+            e.apply(|x| {
+                let reason = match x {
+                    Expr::InSubquery(i) if i.negated => Some("NOT IN (subquery)"),
+                    Expr::InSubquery(_) if !top_level.contains(&(x as *const Expr)) => {
+                        Some("an IN subquery inside an expression")
+                    }
+                    Expr::InList(list)
+                        if list
+                            .list
+                            .iter()
+                            .chain([list.expr.as_ref()])
+                            .any(has_subquery) =>
+                    {
+                        Some("an IN list with a subquery")
+                    }
+                    _ => None,
+                };
+                let reason = reason.or_else(|| match x {
+                    Expr::InSubquery(i) => correlated_unsound(&i.subquery),
+                    Expr::Exists(e) => correlated_unsound(&e.subquery),
+                    _ => None,
+                });
+                if let Some(reason) = reason {
+                    found = Some(reason);
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(if found.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+/// Whether `e` contains a subquery expression.
+fn has_subquery(e: &Expr) -> bool {
+    let mut found = false;
+    let _ = e.apply(|x| {
+        found = matches!(
+            x,
+            Expr::ScalarSubquery(_) | Expr::InSubquery(_) | Expr::Exists(_)
+        );
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+/// The reason why the correlated subquery `subquery` loses rows in decorrelation, if it does.
+fn correlated_unsound(subquery: &datafusion::logical_expr::Subquery) -> Option<&'static str> {
+    if subquery.outer_ref_columns.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    let _ = subquery.subquery.apply_with_subqueries(|node| {
+        found = match node {
+            LogicalPlan::Aggregate(a) if a.group_expr.is_empty() => {
+                Some("a correlated subquery over an ungrouped aggregate")
+            }
+            LogicalPlan::Limit(_) => Some("a correlated subquery with a LIMIT"),
+            LogicalPlan::Sort(s) if s.fetch.is_some() => Some("a correlated subquery with a LIMIT"),
+            LogicalPlan::Window(_) => Some("a correlated subquery with a window"),
+            _ => None,
+        };
+        Ok(if found.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+/// The first semi, anti or mark join of `plan` with a key that is not an integer, a float or a
+/// boolean, as text.
+pub fn non_numeric_semi_anti_join(plan: &LogicalPlan) -> Option<String> {
+    let mut found = None;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Join(join) = node {
+            let semi_anti = matches!(
+                join.join_type,
+                JoinType::LeftSemi
+                    | JoinType::LeftAnti
+                    | JoinType::RightSemi
+                    | JoinType::RightAnti
+                    | JoinType::LeftMark
+                    | JoinType::RightMark
+            );
+            if semi_anti {
+                let numeric = |e: &Expr, schema| {
+                    e.get_type(schema).is_ok_and(|t| {
+                        t.is_integer()
+                            || t.is_floating()
+                            || t == datafusion::arrow::datatypes::DataType::Boolean
+                    })
+                };
+                if let Some((l, r)) = join.on.iter().find(|(l, r)| {
+                    !numeric(l, join.left.schema().as_ref())
+                        || !numeric(r, join.right.schema().as_ref())
+                }) {
+                    found = Some(format!("{} join on {l} = {r}", join.join_type));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// Refuses the query of the written plan `written` (an EXPLAIN's input for an EXPLAIN) and the
+/// final plan `plan` if [`unsound_source`] finds a shape and `plan` has a
+/// [`non_numeric_semi_anti_join`].
+pub fn check_sources(written: &LogicalPlan, plan: &LogicalPlan) -> Result<()> {
+    let written = match written {
+        LogicalPlan::Explain(explain) => explain.plan.as_ref(),
+        other => other,
+    };
+    let Some(join) = non_numeric_semi_anti_join(plan) else {
+        return Ok(());
+    };
+    match unsound_source(written) {
+        Some(shape) => plan_err!(
+            "GQE does not support a semi or anti join on a non-numeric key in a query with {shape} \
+             ({join}): GQE runs it as a plain semi or anti join, which ignores NULLs (NOT IN) and \
+             the row of an aggregate over an empty input"
+        ),
+        None => Ok(()),
+    }
+}

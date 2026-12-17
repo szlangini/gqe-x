@@ -317,6 +317,7 @@ fn plan_for_gqe(
             Attempt::Base => plan,
         };
         check_plan(&plan, Pass::Optimized)?;
+        crate::semi_anti::check_sources(&written, &plan)?;
         return Ok(Some(plan));
     }
     let (state, written) = df.into_parts();
@@ -360,6 +361,7 @@ fn plan_for_gqe(
         Attempt::Base => plan,
     };
     check_plan(&plan, Pass::Optimized)?;
+    crate::semi_anti::check_sources(&query, &plan)?;
     Ok(Some(plan))
 }
 

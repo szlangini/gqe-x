@@ -353,6 +353,41 @@ template <typename InputTypes>
     std::move(join_condition), make_conjunction(filter_conjuncts), joined_width};
 }
 
+/**
+ * @brief F23a: whether the left_{semi,anti} join `node` is a pure equality join with at least one
+ * non-numeric key (VARCHAR, DATE, ...), which QEP cannot run as a mark join
+ * (`physical_qep_transformation.cpp`: "mark join keys must be numeric").
+ *
+ * Pure equality: the condition is a conjunction of cross-input column equalities (EQUAL or
+ * NULL_EQUALS, one null policy) and nothing else, so the regular semi/anti hash join evaluates it
+ * exactly and the mixed join, whose AST widens casts (Codex F8 r5), is never reached.
+ */
+[[nodiscard]] bool is_non_numeric_equality_semi_anti(
+  logical::join_relation const& node, std::vector<logical::relation*> const& children_logical)
+{
+  if (node.condition() == nullptr) { return false; }
+  auto const left_types  = children_logical[0]->data_types();
+  auto const right_types = children_logical[1]->data_types();
+  auto const analysis    = optimizer::utility::analyze_join_condition(
+    node.condition(), static_cast<cudf::size_type>(left_types.size()));
+  if (!analysis.has_value() || analysis->keys.left.empty() || analysis->residual != nullptr ||
+      analysis->keys.left.size() != analysis->keys.right.size()) {
+    return false;
+  }
+  bool non_numeric = false;
+  for (std::size_t i = 0; i < analysis->keys.left.size(); ++i) {
+    auto const left  = analysis->keys.left[i];
+    auto const right = analysis->keys.right[i];
+    if (left < 0 || static_cast<std::size_t>(left) >= left_types.size() || right < 0 ||
+        static_cast<std::size_t>(right) >= right_types.size() ||
+        left_types[left] != right_types[right] || cudf::is_nested(left_types[left])) {
+      return false;
+    }
+    non_numeric = non_numeric || !cudf::is_numeric(left_types[left]);
+  }
+  return non_numeric;
+}
+
 }  // namespace
 
 std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
@@ -384,6 +419,22 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_join(
     auto const left_num_rows  = _estimator(children_logical[0]).num_rows;
     auto const right_num_rows = _estimator(children_logical[1]).num_rows;
     if (left_num_rows < right_num_rows) policy = physical::broadcast_policy::left;
+  }
+
+  // F23a: QEP lowers a broadcast-left left_{semi,anti} join only as a mark join, which needs
+  // numeric keys. A pure equality join with a non-numeric key (Prod-DS query_28, query_63,
+  // query_68: VARCHAR keys) builds the right input instead, the regular semi/anti hash join, which
+  // the base already runs when the left input is larger. Only joins that would otherwise be such
+  // a mark join change; legacy_task_graph, disabled mark joins and residuals keep the base choice.
+  // gqe-cli refuses the query shapes that DataFusion emits as such joins with other semantics
+  // (NOT IN, IN subqueries inside expressions, correlated ungrouped aggregates; B-27).
+  if (policy == physical::broadcast_policy::left && _params != nullptr &&
+      _params->join_use_mark_join &&
+      _params->execution_backend == execution_backend_type::qep_task_graph &&
+      (node.join_type() == join_type_type::left_semi ||
+       node.join_type() == join_type_type::left_anti) &&
+      is_non_numeric_equality_semi_anti(node, children_logical)) {
+    policy = physical::broadcast_policy::right;
   }
 
   // If possible, enable unique keys join when building on broadcast side.
