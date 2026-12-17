@@ -320,7 +320,7 @@ const ADMITTED: [(&str, &str); 4] = [
 ];
 
 /// Computed DECIMAL keys that stay refused.
-const REFUSED_KEYS: [(&str, &str); 26] = [
+const REFUSED_KEYS: [(&str, &str); 28] = [
     (
         "price + returned",
         "SELECT price + returned, count(*) FROM sales GROUP BY price + returned",
@@ -451,6 +451,19 @@ const REFUSED_KEYS: [(&str, &str); 26] = [
         "query_95 key with MAX of it under LIMIT 0",
         "SELECT rev, count(*) AS n, max(rev) AS m FROM (SELECT k, SUM(price) AS rev FROM t2 GROUP \
          BY k) d GROUP BY rev ORDER BY rev DESC LIMIT 0",
+    ),
+    // Codex F16 r3: a DISTINCT SUM key whose argument has a removed AVG branch.
+    (
+        "DISTINCT SUM over UNION ALL with a removed AVG branch",
+        "SELECT count(*) FROM (SELECT DISTINCT sum(y) AS d FROM (SELECT k, price y FROM sales \
+         WHERE k = 1 UNION ALL SELECT k, returned FROM sales WHERE k = 2 UNION ALL SELECT k, \
+         avg(price) FROM sales WHERE false GROUP BY k) u GROUP BY k) z",
+    ),
+    // Codex F16 r3: one deferred key's MAX consumer under LIMIT 0 beside a surviving key.
+    (
+        "removed MAX consumer of one of two deferred keys",
+        "WITH s AS (SELECT SUM(price) AS r FROM t2 GROUP BY k) SELECT r FROM s GROUP BY r UNION \
+         ALL (SELECT max(r) FROM s GROUP BY r LIMIT 0)",
     ),
 ];
 
