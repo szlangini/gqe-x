@@ -276,10 +276,15 @@ fn gate_expr(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>, n: Writte
             {
                 return true;
             }
+            // Every operand is proven in this plan, before the optimizer removes anything (Codex
+            // F16 r2: a UNION ALL branch of AVGs under WHERE false): a stored source through all
+            // UNION branches, a zero alternative, or a SUM of such (query_3's `curr - prev`).
             let operand = |o: &Expr| {
-                matches!(strip_alias(o), Expr::Column(_))
-                    || input.is_some_and(|input| source(o, input, 0).is_some())
-                    || input.is_some_and(|input| zero_alternative(o, input, n).is_some())
+                input.is_some_and(|input| {
+                    source(o, input, 0).is_some()
+                        || zero_alternative(o, input, n).is_some()
+                        || matches!(class_of(o, input, 0), Some(Class::Sum { .. }))
+                })
             };
             *op == Operator::Minus && operand(left) && operand(right)
         }
@@ -437,6 +442,19 @@ fn source_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Source> {
     }
     match plan {
         LogicalPlan::Projection(p) => source(p.expr.get(index)?, &p.input, depth),
+        // Every branch, also one that the optimizer removes later: one manifest type.
+        LogicalPlan::Union(u) => {
+            let mut found: Option<Source> = None;
+            for input in &u.inputs {
+                let s = source_at(input, index, depth + 1)?;
+                if found.is_some_and(|f| f != s) {
+                    return None;
+                }
+                found = Some(s);
+            }
+            found
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => source_at(input, index, depth + 1),
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
@@ -758,7 +776,9 @@ fn decimal_arithmetic(predicate: &Expr, schema: &DFSchema) -> bool {
 /// plan the statement again without F16, as the base does.
 pub fn lower_decimal_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     if deferred_keys(&plan)? == 0 {
-        return Ok(plan);
+        // A rule deferred a key that the optimizer removed (LIMIT 0): the base refuses it, and so
+        // does F16, whatever consumer the removed part had (Codex F16 r2).
+        return refuse("a deferred key that the optimizer removed");
     }
     // Comparisons of DECIMAL arithmetic anywhere (also pushed into scans) are not lowered.
     let mut compared = false;
@@ -1348,6 +1368,8 @@ impl Lowering {
         let mut aggr_expr = vec![];
         // Per lowered sum: (its aggr index, count aggr index, row bound).
         let mut sums: Vec<(usize, usize, u128, u32, bool)> = vec![];
+        // For a SUM of checked SUMs: its count column -> the column counting the summed counts.
+        let mut rows: Vec<(usize, usize)> = vec![];
         let mut extra = vec![];
         for (j, e) in a.aggr_expr.iter().enumerate() {
             let function = match strip_alias(e) {
@@ -1434,9 +1456,26 @@ impl Lowering {
                     match lowered {
                         Some((k, count, bound, s, nested)) => {
                             aggr_expr.push(datafusion::functions_aggregate::expr_fn::sum(k));
+                            // The counts summed by a SUM of checked SUMs are counted too, so that
+                            // their sum is checked not to wrap (Codex F16 r2).
+                            let counted = match (&count, nested) {
+                                (Expr::AggregateFunction(f), true) => {
+                                    Some(datafusion::functions_aggregate::expr_fn::count(
+                                        f.params.args[0].clone(),
+                                    ))
+                                }
+                                (_, true) => return refuse("a SUM of SUMs without a count"),
+                                _ => None,
+                            };
                             let name = self.count_name();
                             extra.push(count.alias(name));
-                            sums.push((j, a.aggr_expr.len() + extra.len() - 1, bound, s, nested));
+                            let count_index = a.aggr_expr.len() + extra.len() - 1;
+                            sums.push((j, count_index, bound, s, nested));
+                            if let Some(counted) = counted {
+                                let name = self.count_name();
+                                extra.push(counted.alias(name));
+                                rows.push((count_index, a.aggr_expr.len() + extra.len() - 1));
+                            }
                         }
                         None => aggr_expr.push(e.clone()),
                     }
@@ -1469,14 +1508,21 @@ impl Lowering {
                 true => (column, out[i]),
                 false => match sums.iter().find(|(j, ..)| *j == i - groups) {
                     Some((_, count, bound, s, nested)) => {
-                        let checked = call(
-                            CHECKED_SUM,
-                            vec![
-                                column,
-                                column_at(&aggregate, groups + count),
-                                lit(count_limit(*bound)),
-                            ],
-                        );
+                        let limit = count_limit(*bound);
+                        let mut summed = column_at(&aggregate, groups + count);
+                        if let Some((_, counted)) = rows.iter().find(|(c, _)| c == count) {
+                            // Each summed count is at most `limit` (checked below the SUM), so
+                            // at most floor((2^63 - 1) / limit) of them cannot wrap.
+                            summed = call(
+                                CHECKED_SUM,
+                                vec![
+                                    summed,
+                                    column_at(&aggregate, groups + counted),
+                                    lit(i64::MAX / limit.max(1)),
+                                ],
+                            );
+                        }
+                        let checked = call(CHECKED_SUM, vec![column, summed, lit(limit)]);
                         let low = Low {
                             scale: *s,
                             kind: Kind::Checked {
