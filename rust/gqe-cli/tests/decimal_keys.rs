@@ -237,6 +237,58 @@ fn execute(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<St
     })
 }
 
+/// The rows of the lowered plan of `sql` in the order DataFusion returns them (not sorted).
+fn execute_ordered(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
+    runtime().block_on(async {
+        let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
+        assert!(
+            lowered(&plan),
+            "{sql}\nis not lowered:\n{}",
+            plan.display_indent()
+        );
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut rows = vec![];
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let values: Vec<String> = batch
+                    .columns()
+                    .iter()
+                    .map(|c| match c.is_null(row) {
+                        true => "NULL".to_string(),
+                        false => array_value_to_string(c, row).unwrap(),
+                    })
+                    .collect();
+                rows.push(values.join("|"));
+            }
+        }
+        Ok(rows)
+    })
+}
+
+/// The lowered plans keep the ORDER BY: query_3's shapes in DuckDB's order (ASC, NULLs last).
+/// query_95 sorts DESC; DataFusion plans it as DESC NULLS FIRST (KNOWN-GQE-LIMITS B-11), which
+/// GQE's Substrait consumer maps to NULLs last, DuckDB's order. DataFusion's own execution shows
+/// the NULL group first; the engine's mapping is a GPU check.
+#[test]
+fn lowered_plans_keep_their_order() {
+    let ctx = data_context(1);
+    let expected: [(&str, &[&str]); 3] = [
+        (
+            Q3_UNION,
+            &["1|0.2|1", "2|-0.5|1", "2|0.01|1", "2|NULL|1", "3|-0.2|1"],
+        ),
+        (Q3_SUMS, &["2|-0.49|0.6|-1.09|3", "3|-0.2|-0.49|0.29|1"]),
+        (Q95, &["NULL|1", "0.3|2"]),
+    ];
+    for (sql, rows) in expected {
+        assert_eq!(
+            execute_ordered(&ctx, sql).unwrap_or_else(|e| panic!("{sql}: {e}")),
+            rows,
+            "{sql}"
+        );
+    }
+}
+
 /// query_3's key: a difference of stored DECIMALs with a written DECIMAL zero, under UNION.
 const Q3_UNION: &str = "SELECT k, amt, count(*) AS n FROM (SELECT k, price - COALESCE(returned, \
                         0.0) AS amt FROM sales WHERE item <> 'c' UNION SELECT k, price - \
@@ -268,7 +320,7 @@ const ADMITTED: [(&str, &str); 4] = [
 ];
 
 /// Computed DECIMAL keys that stay refused.
-const REFUSED_KEYS: [(&str, &str); 15] = [
+const REFUSED_KEYS: [(&str, &str); 24] = [
     (
         "price + returned",
         "SELECT price + returned, count(*) FROM sales GROUP BY price + returned",
@@ -337,6 +389,57 @@ const REFUSED_KEYS: [(&str, &str); 15] = [
         "SUM times a literal",
         "SELECT r, count(*) FROM (SELECT k, SUM(price) * 2 AS r FROM t2 GROUP BY k) d GROUP BY r",
     ),
+    // Codex F16 r1: the written and coerced lineage decides, not the optimized key.
+    (
+        "UNION with a DECIMAL(38,0) zero",
+        "SELECT k, SUM(amt) AS total FROM (SELECT k, price - COALESCE(returned, 0::DECIMAL(38,0)) AS \
+         amt FROM sales UNION SELECT k, price - COALESCE(returned, 0::DECIMAL(38,0)) AS amt FROM \
+         sales WHERE item = 'a') u GROUP BY k",
+    ),
+    (
+        "UNION with an integer zero",
+        "SELECT k, SUM(amt) AS total FROM (SELECT k, price - COALESCE(returned, 0) AS amt FROM sales \
+         UNION SELECT k, price - COALESCE(returned, 0) AS amt FROM sales WHERE item = 'a') u \
+         GROUP BY k",
+    ),
+    (
+        "UNION with a division by one",
+        "SELECT k, SUM(amt) AS total FROM (SELECT k, price / 1 - COALESCE(returned, 0.0) AS amt FROM \
+         sales UNION SELECT k, price / 1 - COALESCE(returned, 0.0) AS amt FROM sales WHERE item = \
+         'a') u GROUP BY k",
+    ),
+    (
+        "UNION with a zero of scale 13",
+        "SELECT k, SUM(amt) AS total FROM (SELECT k, price - COALESCE(returned, 0.0000000000000) AS \
+         amt FROM sales UNION SELECT k, price - COALESCE(returned, 0.0000000000000) AS amt FROM \
+         sales WHERE item = 'a') u GROUP BY k",
+    ),
+    (
+        "UNION with a zero of 38 leading zeros",
+        "SELECT k, SUM(amt) AS total FROM (SELECT k, price - COALESCE(returned, \
+         00000000000000000000000000000000000000.0) AS amt FROM sales UNION SELECT k, price - \
+         COALESCE(returned, 00000000000000000000000000000000000000.0) AS amt FROM sales WHERE \
+         item = 'a') u GROUP BY k",
+    ),
+    (
+        "rounding cast on a DECIMAL(7,3) source advertised as DECIMAL(15,2)",
+        "SELECT CAST(p3 AS DECIMAL(15,2)) - p3 AS d, count(*) FROM sales GROUP BY 1",
+    ),
+    (
+        "query_95 key under explicit NULLS LAST and LIMIT 0",
+        "SELECT rev, count(*) AS n FROM (SELECT k, SUM(price) AS rev FROM t2 GROUP BY k) d GROUP \
+         BY rev ORDER BY rev DESC NULLS LAST LIMIT 0",
+    ),
+    (
+        "SUM of a SUM of a SUM",
+        "SELECT s3, count(*) FROM (SELECT k, SUM(s2) AS s3 FROM (SELECT k, item, SUM(s1) AS s2 \
+         FROM (SELECT k, item, returned, SUM(price) AS s1 FROM sales GROUP BY k, item, returned) \
+         a GROUP BY k, item) b GROUP BY k) c GROUP BY s3",
+    ),
+    (
+        "quoted internal function",
+        "SELECT \"gqe_decimal_scale\"(price, 2) AS k, count(*) FROM sales GROUP BY 1",
+    ),
 ];
 
 /// The reason of a refused case: the F16 refusal, or the base's earlier refusal of the shape.
@@ -344,6 +447,8 @@ fn refusal(origin: &str) -> &'static str {
     match origin {
         // CAST(Float64 AS DECIMAL) outside a comparison (validate::check_decimal_cast).
         "DOUBLE zero" => "GQE does not support a cast from Float64",
+        // The function is unknown to the base and refused as written SQL by F16.
+        "quoted internal function" => "gqe_decimal_scale",
         _ => REFUSED,
     }
 }

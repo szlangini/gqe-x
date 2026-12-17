@@ -301,23 +301,43 @@ TEST_P(EvalExpressionsTest, DecimalScaleRecoversTheScaledInteger)
   }
 }
 
-// `decimal_scale` over another type than DOUBLE, or with a scale above 15, fails loudly.
+// `decimal_scale` over another type than DOUBLE fails loudly in the evaluator.
 TEST_P(EvalExpressionsTest, DecimalScaleOfANonDoubleFailsLoudly)
 {
   auto integers = column_wrapper<int32_t>{3};
-  auto doubles  = column_wrapper<double>{0.3};
-  for (auto const& [column, scale] : {std::pair<cudf::column_view, std::int64_t>{integers, 2},
-                                      std::pair<cudf::column_view, std::int64_t>{doubles, 16}}) {
-    auto table   = cudf::table_view{{column}};
-    auto lowered = gqe::decimal_function_expression(
-      gqe::scalar_function_expression::function_kind::decimal_scale,
-      {std::make_shared<gqe::column_reference_expression>(0)},
-      scale);
-    std::vector<gqe::expression const*> const expressions{&lowered};
-    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
-                   optimization_params, gqe::expression_input(table), expressions),
-                 std::logic_error);
-  }
+  auto table    = cudf::table_view{{integers}};
+  auto lowered =
+    gqe::decimal_function_expression(gqe::scalar_function_expression::function_kind::decimal_scale,
+                                     {std::make_shared<gqe::column_reference_expression>(0)},
+                                     2);
+  std::vector<gqe::expression const*> const expressions{&lowered};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 optimization_params, gqe::expression_input(table), expressions),
+               std::logic_error);
+}
+
+// A decimal function with a scale outside [0, 15], a negative count limit, another kind or arity
+// is rejected when it is constructed (Codex F16 r1 #6: the evaluator never sees it).
+TEST(EvalExpressionsTest, DecimalFunctionConstructorRejectsInvalidParameters)
+{
+  using kind      = gqe::scalar_function_expression::function_kind;
+  auto column     = [] { return std::make_shared<gqe::column_reference_expression>(0); };
+  using arguments = std::vector<std::shared_ptr<gqe::expression>>;
+  EXPECT_THROW(gqe::decimal_function_expression(kind::decimal_scale, arguments{column()}, 16),
+               std::invalid_argument);
+  EXPECT_THROW(gqe::decimal_function_expression(kind::decimal_unscale, arguments{column()}, -1),
+               std::invalid_argument);
+  EXPECT_THROW(
+    gqe::decimal_function_expression(kind::decimal_checked_sum, arguments{column(), column()}, -1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    gqe::decimal_function_expression(kind::decimal_scale, arguments{column(), column()}, 2),
+    std::invalid_argument);
+  EXPECT_THROW(gqe::decimal_function_expression(kind::decimal_checked_sum, arguments{column()}, 2),
+               std::invalid_argument);
+  EXPECT_THROW(gqe::decimal_function_expression(kind::round, arguments{column()}, 2),
+               std::invalid_argument);
+  EXPECT_NO_THROW(gqe::decimal_function_expression(kind::decimal_scale, arguments{column()}, 15));
 }
 
 // `decimal_unscale(k, s)` is the DOUBLE RN(k / 10^s), exact up to |k| = 2^53 (NULL stays NULL,
