@@ -45,6 +45,10 @@ VALUES = [
     1_655_510_400_000_000, 1_655_510_400_123_456,  # 2022-06-18
     1_656_633_599_999_999, 1_656_633_600_000_000,  # 2022-07-01 (BST)
     1_658_102_399_999_999,
+    # F20a (YEAR, MONTH): the last microsecond of 1 BC, the first of 1 AD, 2000-02-29 and
+    # 2000-03-01 (leap day), 1900-03-01 (no leap day).
+    -62_135_596_800_000_001, -62_135_596_800_000_000,
+    951_782_400_000_000, 951_868_800_000_000, -2_203_891_200_000_000,
     None,
 ]
 
@@ -232,18 +236,34 @@ REJECTIONS = {
         "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
     "SELECT k, date_trunc('day', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
         "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
-    "SELECT k, extract(year FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'YEAR",
-    "SELECT k, extract(month FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'MONT",
     "SELECT k, extract(dow FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'DOW'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DOW'",
     "SELECT k, extract(second FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'SECO",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'SECOND'",
     "SELECT k, extract(epoch FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'EPOC",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'EPOCH'",
     "SELECT k, extract(microsecond FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\"], not 'MICR",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'MICROSECOND'",
+    "SELECT k, extract(quarter FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'QUARTER'",
+    "SELECT k, extract(week FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'WEEK'",
+    "SELECT k, extract(day FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DAY'",
+    "SELECT k, extract(doy FROM ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DOY'",
+    "SELECT k, date_part('years', ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'years'",
+    "SELECT k, date_part('y', ts) FROM t":
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'y'",
+    "SELECT k, extract(year FROM tz) FROM t":
+        "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
+    "SELECT k, extract(month FROM tz) FROM t":
+        "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
+    "SELECT k, extract(year FROM date_trunc('minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
+        "GQE supports date_part only of a column, not of date_trunc(Utf8(\"minute\"",
+    "SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL":
+        "GQE supports date_part only of a timestamp, not Date32",
     "SELECT k, extract(hour FROM tz) FROM t":
         "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
     "SELECT k, extract(minute FROM tz) FROM t":
@@ -340,6 +360,16 @@ ok("SELECT time_bucket(INTERVAL '1 hour', a.ts) AS h, count(*) FROM "
 # Extract is lowered for every value: the remainder is in range and DuckDB never fails.
 ok("SELECT k, extract(minute FROM ts), extract(hour FROM ts), date_part('minute', ts) FROM t")
 ok("SELECT extract(minute FROM ts) AS m, count(*) FROM t GROUP BY m ORDER BY m")
+# F20a: YEAR and MONTH (proleptic Gregorian, astronomical years: 1 BC is year 0) are lowered for
+# every value as well: Int64 civil-from-days arithmetic on non-negative intermediates, exact over
+# the whole Int64 range, so no bound is needed (SNB bi-1 has only an upper bound).
+ok("SELECT k, extract(year FROM ts), extract(month FROM ts), date_part('year', ts), "
+   "date_part('month', ts) FROM t")
+ok("SELECT extract(year FROM ts) AS y, extract(month FROM ts) AS m, count(*) FROM t "
+   "GROUP BY y, m ORDER BY y DESC, m")
+ok("SELECT k FROM t WHERE extract(year FROM ts) = 2016 AND extract(month FROM ts) = 1")
+ok("SELECT extract(year FROM ts) AS y, count(*) FROM t "
+   "WHERE ts < '2010-08-01 12:12:48'::timestamp GROUP BY y ORDER BY y DESC")
 ok("SELECT k FROM t WHERE ts >= TIMESTAMP '2016-01-01' AND ts < TIMESTAMP '2016-01-01 00:00:00.000001'")
 ok("SELECT k FROM t WHERE ts BETWEEN TIMESTAMP '1969-12-31 23:59:59' AND TIMESTAMP '2000-01-03'")
 ok("SELECT k FROM t WHERE ts IN (TIMESTAMP '1970-01-01', TIMESTAMP '2000-01-03 00:00:00.000001')")
@@ -446,8 +476,15 @@ for unit in ["month", "year", "week"]:
     reject(f"SELECT k, date_trunc('{unit}', ts) FROM t WHERE {IN_RANGE}")
 for unit in ["second", "minute", "hour", "day"]:
     reject(f"SELECT k, date_trunc('{unit}', tz) FROM t WHERE {TZ_IN_RANGE}")
-for part in ["year", "month", "dow", "second", "epoch", "microsecond"]:
+for part in ["dow", "second", "epoch", "microsecond", "quarter", "week", "day", "doy"]:
     reject(f"SELECT k, extract({part} FROM ts) FROM t")
+# F20a: YEAR and MONTH only of a TIMESTAMP column, with their own unit names.
+reject("SELECT k, date_part('years', ts) FROM t")
+reject("SELECT k, date_part('y', ts) FROM t")
+reject("SELECT k, extract(year FROM tz) FROM t")
+reject("SELECT k, extract(month FROM tz) FROM t")
+reject(f"SELECT k, extract(year FROM date_trunc('minute', ts)) FROM t WHERE {IN_RANGE}")
+reject("SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL")
 reject("SELECT k, extract(hour FROM tz) FROM t")
 reject("SELECT k, extract(minute FROM tz) FROM t")
 # Conversions and arithmetic, also of constants that DataFusion would fold.
