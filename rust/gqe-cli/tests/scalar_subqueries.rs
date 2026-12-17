@@ -197,15 +197,15 @@ fn aggregate_argument_subqueries_compute_duckdb_rows() {
 }
 
 /// Shapes outside the admitted grammar keep the base error, byte for byte (Codex F18 #6-#8):
-/// a cast correlation key, a type-changing key, a correlated HAVING, a nested scalar subquery and
-/// a LIMIT in a hoisted subquery.
+/// a cast correlation key, a type-changing key, a correlated HAVING, a nested scalar subquery, a
+/// LIMIT and an already joined-in scalar subquery in a hoisted subquery.
 #[test]
 fn other_shapes_keep_the_base_error() {
     let ctx = context();
     let ambiguous = "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nSchema error: \
                      Ambiguous reference to unqualified field __always_true";
     let substrait = "This feature is not implemented: Cannot convert <subquery> to Substrait";
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 6] = [
         (
             "SELECT a.k, (SELECT count(*) FROM b WHERE CAST(b.k AS DOUBLE) = CAST(a.k AS \
              DOUBLE)) AS x, (SELECT max(v) FROM b WHERE b.k = a.k) AS y FROM a",
@@ -228,6 +228,13 @@ fn other_shapes_keep_the_base_error() {
         ),
         (
             "SELECT max((SELECT max(d) FROM (SELECT d FROM dd LIMIT 1) t)) AS m FROM a",
+            substrait,
+        ),
+        // query_19's shape: the nested scalar subquery (not provably one row) is already joined
+        // in when the aggregate is seen.
+        (
+            "SELECT max((SELECT max(d) FROM dd WHERE y = (SELECT y FROM dd WHERE d = DATE \
+             '2001-01-01'))) AS m FROM a",
             substrait,
         ),
     ];
