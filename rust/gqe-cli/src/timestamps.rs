@@ -1561,10 +1561,12 @@ fn literal_micros(e: &Expr, floor: bool) -> Option<i64> {
 /// `civil_from_days` with GQE's truncating Int64 division, every literal Int64.
 ///
 /// The day is `floor(t / DAY) = q + (r + DAY) / DAY - 1` with `q = t / DAY` and
-/// `r = t - q * DAY` in (-DAY, DAY). The day number is shifted by `SHIFT_ERAS` eras of 146097
-/// days (800), more than the 106752 days of the Int64 range, so that every later dividend is
-/// non-negative and truncation is the floor; every intermediate stays below 2^28 in magnitude
-/// (after `t / DAY`). So the result is exact for every Int64 `t` and needs no bound.
+/// `r = t - q * DAY` in (-DAY, DAY); `q * DAY` and `t - q * DAY` cannot overflow, and
+/// `r + DAY` lies in (0, 2 DAY). The Int64 range spans |floor(t / DAY)| <= 106_751_992 days; the
+/// day number is shifted by `SHIFT_ERAS` (800) eras of 146097 days = 116_877_600 days, so that
+/// every later dividend is non-negative (in [0, 2^28)) and truncation is the floor. So the result
+/// is exact for every Int64 `t` and needs no bound (Codex F20a r1 checked every representable
+/// calendar day).
 fn civil_part(t: Expr, year: bool) -> Expr {
     const SHIFT_ERAS: i64 = 800;
     let n = |v: i64| lit(ScalarValue::Int64(Some(v)));

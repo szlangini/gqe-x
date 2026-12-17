@@ -28,7 +28,10 @@
 //!   listed size whose footer counts the listed rows (run.sh has verified the parts' sha256 before
 //!   the load);
 //! - the column is one top-level INT64 leaf of that name (no logical type other than a signed
-//!   64-bit integer), and every row group records its minimum and maximum.
+//!   64-bit integer), and every row group records its minimum and maximum;
+//! - (F20a r2, Codex F20a r1) the bound lies within [-[`DATA_BOUND_LIMIT_MICROS`],
+//!   [`DATA_BOUND_LIMIT_MICROS`]]: DuckDB 1.5.6 buckets a TIMESTAMP WITH TIME ZONE through ICU's
+//!   double milliseconds, exact only there (`oracle/time_bucket_precision_duckdb.py`).
 //!
 //! Otherwise there is no data bound and the base refusal stands. A data bound is used only as a
 //! bound of the values' range, never for anything else.
@@ -52,6 +55,16 @@ pub const DATA_KEY: &str = "gqex.l2_data";
 
 /// The field metadata key with the process's token ([`crate::l2`]), set with [`DATA_KEY`].
 pub const DATA_TOKEN_KEY: &str = "gqex.l2_data_token";
+
+/// The largest |microseconds| of an admitted data bound: 2^53 milliseconds less one day.
+/// DuckDB 1.5.6 computes `time_bucket` of a TIMESTAMP WITH TIME ZONE through ICU, whose calendar
+/// holds double milliseconds; beyond about 2^53 ms it rounds (Codex F20a r1: -9007199254740993000
+/// and -9007199254740992000 fall into one millisecond bucket). A dense probe
+/// (`oracle/time_bucket_precision_duckdb.py`: 172672 values around this limit, 49 sub-day widths)
+/// finds no difference from GQE's Int64 formula within it, for TIMESTAMP WITH TIME ZONE and
+/// TIMESTAMP buckets and TIMESTAMP `date_trunc`; TIMESTAMP, exact further out, is held to the
+/// same limit. The packaged targets lie in 2010-2016 (|t| < 2^51).
+pub const DATA_BOUND_LIMIT_MICROS: i64 = (1_i64 << 53) * 1000 - 86_400_000_000;
 
 /// The data that the load manifest lists for a table and the paths that its COPY statements
 /// read.
@@ -94,7 +107,8 @@ impl TableData {
         if parts.is_empty() || copy_sources.is_empty() {
             return None;
         }
-        let rows = table.get("rows").and_then(|r| r.as_u64());
+        // The loader counts the table's rows; a manifest without them proves nothing.
+        let rows = Some(table.get("rows")?.as_u64()?);
         Some(TableData { parts, copy_sources, rows })
     }
 
@@ -153,9 +167,16 @@ fn copy_source(table: &str, rest: &str) -> Option<String> {
     }
     let rest = strip_keyword(rest.trim_start(), "FROM")?;
     let quoted = rest.strip_prefix('\'')?;
-    let (path, _) = quoted.split_once('\'')?;
-    // A doubled quote would continue the string literal.
-    if quoted[path.len() + 1..].starts_with('\'') || path.is_empty() {
+    let (path, tail) = quoted.split_once('\'')?;
+    // Only the manifests' form (all 148 COPY statements of the eight suites): nothing but
+    // `(FORMAT parquet)` and an optional `;` may follow (Codex F20a r1, B). A doubled quote would
+    // continue the string literal and is refused with every other tail.
+    let tail = tail.trim();
+    let tail = tail.strip_suffix(';').unwrap_or(tail).trim_end();
+    let options = tail.strip_prefix('(')?.strip_suffix(')')?.split_whitespace().collect::<Vec<_>>();
+    let parquet = matches!(options.as_slice(), [format, kind]
+        if format.eq_ignore_ascii_case("FORMAT") && kind.eq_ignore_ascii_case("parquet"));
+    if !parquet || path.is_empty() {
         return None;
     }
     Some(path.to_string())
@@ -170,22 +191,38 @@ pub fn field_bounds(field: &Field, token: &str) -> Option<(i64, i64)> {
         return None;
     }
     let value = metadata.get(DATA_KEY)?;
+    let (column, data) = TableData::from_metadata_value(value)?;
+    // The cache key holds the identity of every file and COPY directory (device, inode, size,
+    // modification and change times; Codex F20a r1, B): a part replaced at the same path, or a
+    // file added to a COPY directory, is read again.
+    let identity = |path: &str| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| {
+            format!("{}:{}:{}:{}.{}:{}.{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+        })
+    };
+    let identities = data
+        .parts
+        .iter()
+        .map(|p| identity(&p.path))
+        .chain(data.copy_sources.iter().map(|c| identity(c)))
+        .collect::<Option<Vec<_>>>();
+    let key = identities.map(|ids| format!("{value}\n{}", ids.join("\n")));
     static CACHE: OnceLock<Mutex<HashMap<String, Option<(i64, i64)>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(bounds) = cache.lock().unwrap().get(value) {
-        return *bounds;
+    if let Some(bounds) = key.as_ref().and_then(|k| cache.lock().unwrap().get(k).copied()) {
+        return bounds;
     }
-    let bounds = match TableData::from_metadata_value(value) {
-        Some((column, data)) => match column_bounds(&data, &column) {
-            Ok(bounds) => Some(bounds),
-            Err(reason) => {
-                log::info!("no data bound for {}: {reason}", field.name());
-                None
-            }
-        },
-        None => None,
+    let bounds = match column_bounds(&data, &column) {
+        Ok(bounds) => Some(bounds),
+        Err(reason) => {
+            log::info!("no data bound for {}: {reason}", field.name());
+            None
+        }
     };
-    cache.lock().unwrap().insert(value.clone(), bounds);
+    if let Some(key) = key {
+        cache.lock().unwrap().insert(key, bounds);
+    }
     bounds
 }
 
@@ -198,19 +235,21 @@ fn column_bounds(data: &TableData, column: &str) -> Result<(i64, i64), String> {
     let mut loaded: HashSet<PathBuf> = HashSet::new();
     for source in &data.copy_sources {
         let meta = std::fs::metadata(source).map_err(|e| format!("cannot read {source}: {e}"))?;
-        if meta.is_file() {
-            loaded.insert(canonical(source)?);
-        } else if meta.is_dir() {
+        // GQE's COPY reads a directory (include/gqe/utility/helpers.hpp); a file is not admitted.
+        if meta.is_dir() {
             let entries = std::fs::read_dir(source).map_err(|e| format!("{source}: {e}"))?;
             for entry in entries {
                 let path = entry.map_err(|e| format!("{source}: {e}"))?.path();
-                if !std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
-                    return Err(format!("{} in {source} is not a file", path.display()));
+                // GQE reads the regular `.parquet` files below the directory; anything else (a
+                // subdirectory, another file) is refused rather than modelled.
+                let file = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file();
+                if !file || path.extension().and_then(|e| e.to_str()) != Some("parquet") {
+                    return Err(format!("{} in {source} is not a .parquet file", path.display()));
                 }
                 loaded.insert(canonical(&path.to_string_lossy())?);
             }
         } else {
-            return Err(format!("{source} is neither a file nor a directory"));
+            return Err(format!("{source} is not a directory"));
         }
     }
     let listed = data
@@ -221,10 +260,9 @@ fn column_bounds(data: &TableData, column: &str) -> Result<(i64, i64), String> {
     if listed != loaded || listed.len() != data.parts.len() {
         return Err(format!("the COPY statements read {loaded:?}, the manifest lists {listed:?}"));
     }
-    if let Some(rows) = data.rows {
-        if data.parts.iter().map(|p| p.rows).sum::<u64>() != rows {
-            return Err(format!("the parts' rows do not sum to the table's {rows}"));
-        }
+    match data.rows {
+        Some(rows) if data.parts.iter().map(|p| p.rows).sum::<u64>() == rows => {}
+        rows => return Err(format!("the parts' rows do not sum to the table's {rows:?}")),
     }
     let mut bounds: Option<(i64, i64)> = None;
     for part in &data.parts {
@@ -234,7 +272,14 @@ fn column_bounds(data: &TableData, column: &str) -> Result<(i64, i64), String> {
             None => (lo, hi),
         });
     }
-    bounds.ok_or_else(|| "no parts".to_string())
+    let (least, greatest) = bounds.ok_or_else(|| "no parts".to_string())?;
+    if least < -DATA_BOUND_LIMIT_MICROS || greatest > DATA_BOUND_LIMIT_MICROS {
+        return Err(format!(
+            "the data's range [{least}, {greatest}] exceeds +-{DATA_BOUND_LIMIT_MICROS}, where \
+             DuckDB's time_bucket of a TIMESTAMP WITH TIME ZONE is not exact"
+        ));
+    }
+    Ok((least, greatest))
 }
 
 /// The bound of column `column` over the row groups of `part`.
@@ -324,8 +369,32 @@ mod tests {
         let file = ok.join("part.parquet");
         let bytes = write(&file, "ts", Arc::new(Int64Array::from(vec![Some(5), None, Some(-3)])));
         assert_eq!(column_bounds(&data(&file, bytes, 3, &ok), "ts"), Ok((-3, 5)));
-        // A copy source that is the file itself.
-        assert_eq!(column_bounds(&data(&file, bytes, 3, &file), "ts"), Ok((-3, 5)));
+        // A copy source that is a file: GQE's COPY reads directories.
+        assert!(column_bounds(&data(&file, bytes, 3, &file), "ts").is_err());
+        // A table without a row count.
+        let mut no_rows = data(&file, bytes, 3, &ok);
+        no_rows.rows = None;
+        assert!(column_bounds(&no_rows, "ts").is_err());
+        // The admitted range ends at +-DATA_BOUND_LIMIT_MICROS.
+        for (i, (values, admitted)) in [
+            ([-DATA_BOUND_LIMIT_MICROS, DATA_BOUND_LIMIT_MICROS], true),
+            ([-DATA_BOUND_LIMIT_MICROS - 1, 0], false),
+            ([0, DATA_BOUND_LIMIT_MICROS + 1], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sub = dir.path().join(format!("limit{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            let file = sub.join("part.parquet");
+            let bytes = write(&file, "ts", Arc::new(Int64Array::from(values.to_vec())));
+            let result = column_bounds(&data(&file, bytes, 2, &sub), "ts");
+            assert_eq!(result.is_ok(), admitted, "{values:?}: {result:?}");
+        }
+        // A COPY directory with a file that is not a listed .parquet part.
+        std::fs::write(ok.join("_SUCCESS"), b"").unwrap();
+        assert!(column_bounds(&data(&file, bytes, 3, &ok), "ts").is_err());
+        std::fs::remove_file(ok.join("_SUCCESS")).unwrap();
         // Wrong size, rows or column name.
         assert!(column_bounds(&data(&file, bytes + 1, 3, &ok), "ts").is_err());
         assert!(column_bounds(&data(&file, bytes, 4, &ok), "ts").is_err());
@@ -367,18 +436,24 @@ mod tests {
                 .map(|d| d.copy_sources)
         };
         assert_eq!(copy("COPY t FROM '/d/t/p0' (FORMAT parquet)"), Some(vec!["/d/t/p0".into()]));
-        assert_eq!(copy("copy t from '/d/t/p0'"), Some(vec!["/d/t/p0".into()]));
+        assert_eq!(copy("copy t from '/d/t/p0' ( format PARQUET );"), Some(vec!["/d/t/p0".into()]));
+        // Only `(FORMAT parquet)` may follow the path (Codex F20a r1, B).
+        assert_eq!(copy("COPY t FROM '/d/t/p0'"), None);
+        assert_eq!(copy("COPY t FROM '/d/t/p0' (FORMAT csv)"), None);
+        assert_eq!(copy("COPY t FROM '/d/t/p0' (FORMAT parquet, FILENAME true)"), None);
+        assert_eq!(copy("COPY t FROM '/d/t/p0' (FORMAT parquet) WHERE x > 0"), None);
         assert_eq!(copy("COPY u FROM '/d/t/p0' (FORMAT parquet)"), None);
-        assert_eq!(copy("COPY t FROM '/d/t/''p0'"), None);
+        assert_eq!(copy("COPY t FROM '/d/t/''p0' (FORMAT parquet)"), None);
         assert_eq!(copy("COPY t FROM /d/t/p0"), None);
         assert_eq!(copy("COPY t TO '/d/t/p0'"), None);
         assert_eq!(copy("SELECT 1"), None, "no COPY statement");
         // Without parts there is no data.
-        let mut no_parts = table(&["COPY t FROM '/d'"]);
+        let mut no_parts = table(&["COPY t FROM '/d' (FORMAT parquet)"]);
         no_parts["parts"] = serde_json::json!([]);
         assert_eq!(TableData::from_manifest_table("t", &no_parts), None);
         // The metadata value round-trips.
-        let data = TableData::from_manifest_table("t", &table(&["COPY t FROM '/d/t/p0'"])).unwrap();
+        let data =
+            TableData::from_manifest_table("t", &table(&["COPY t FROM '/d/t/p0' (FORMAT parquet)"])).unwrap();
         assert_eq!(
             TableData::from_metadata_value(&data.metadata_value("x")),
             Some(("x".to_string(), data))
