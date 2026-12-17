@@ -144,6 +144,9 @@ pub async fn plan_statement(
 ) -> Result<datafusion::prelude::DataFrame> {
     check_statement_literals(std::slice::from_ref(statement))?;
     crate::grouping_sets::check_written_set_count(statement)?;
+    // F19 (MLFE): the manifest's two-part table names (`train."order"` -> `train_order`), on
+    // every planning path.
+    crate::l2::register_qualified_names(ctx).await?;
     let planned = ctx
         .state()
         .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(

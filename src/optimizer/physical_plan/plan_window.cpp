@@ -80,13 +80,18 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
   // F19a: RANK, ROW_NUMBER and LAG (offset 1) with an ORDER BY are computed by the QEP on their
   // input sorted by (partition keys, order keys), without a row identifier or a join back
   // (physical_qep_transformation.cpp, qep::ordered_window_task). Their frame does not change them.
-  bool const is_ordered_window = aggr_func == cudf::aggregation::RANK ||
-                                 aggr_func == cudf::aggregation::ROW_NUMBER ||
-                                 aggr_func == cudf::aggregation::LAG;
+  // Without an ORDER BY they keep the base behavior: a frame-only window such as RANK() OVER ()
+  // fails with the base refusal at the end of this function (Codex F19a r1 #5).
+  bool const is_ordered_window =
+    (aggr_func == cudf::aggregation::RANK || aggr_func == cudf::aggregation::ROW_NUMBER ||
+     aggr_func == cudf::aggregation::LAG) &&
+    !order_by.empty();
+  // ROW_NUMBER and LAG, which the parser accepts since F19a, have no base lowering.
+  if ((aggr_func == cudf::aggregation::ROW_NUMBER || aggr_func == cudf::aggregation::LAG) &&
+      order_by.empty()) {
+    throw std::runtime_error("GQE supports ROW_NUMBER and LAG windows only with an ORDER BY.");
+  }
   if (is_ordered_window) {
-    GQE_EXPECTS(!order_by.empty(),
-                "plan_window: RANK, ROW_NUMBER and LAG need an ORDER BY",
-                std::invalid_argument);
     GQE_EXPECTS(arguments.size() == (aggr_func == cudf::aggregation::LAG ? 1u : 0u),
                 "plan_window: LAG takes one argument, RANK and ROW_NUMBER none",
                 std::invalid_argument);
@@ -108,12 +113,22 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
       return std::make_unique<column_reference_expression>(
         num_input_cols + static_cast<cudf::size_type>(materialized.size()) - 1);
     };
+    // Only a bare column reference repeats another: computed keys are never merged, since
+    // expression equality does not compare every literal's validity (Codex F19a r1 #1: a typed
+    // NULL and a zero literal compare equal).
     auto const repeats = [](std::vector<expression const*> const& earlier, expression const* e) {
-      return std::ranges::any_of(earlier, [&](expression const* x) { return *x == *e; });
+      if (e->type() != expression::expression_type::column_reference) { return false; }
+      auto const index = static_cast<column_reference_expression const*>(e)->column_idx();
+      return std::ranges::any_of(earlier, [&](expression const* x) {
+        return x->type() == expression::expression_type::column_reference &&
+               static_cast<column_reference_expression const*>(x)->column_idx() == index;
+      });
     };
     // A repeated partition key, and an order key that repeats a partition key or an earlier order
-    // key, does not change the order or the peers; cuDF's merge rejects repeated key columns
-    // (Codex F19 design review #12).
+    // key, does not change the order or the peers; it is dropped from the sort (Codex F19 design
+    // review #12). Its NULL check of a DESC key is dropped with it (Codex F19a r1 #6): a repeated
+    // key is constant among the rows that its earlier occurrence leaves tied, so where its NULLs
+    // are placed never changes the order or the peers.
     std::vector<expression const*> seen;
     std::vector<std::unique_ptr<expression>> partition_columns;
     for (auto const* key : partition_by) {

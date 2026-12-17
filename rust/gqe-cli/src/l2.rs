@@ -435,57 +435,26 @@ impl L2Types {
 
     /// The planning schema of table `table`, whose server schema is `schema`: each L2 column with
     /// its source type. An L2 column that the table lacks, or that is not Int64, is an error.
-    /// F19 (MLFE): registers, for every table of [`L2Types::qualified_names`] that `ctx` has
-    /// registered under its GQE name, the two-part name `schema.table` as a view whose plan is the
-    /// scan of the GQE table. This is name resolution only: the SQL keeps `train."order"`, the
-    /// plan reads the loaded table `train_order` (and its Substrait names it so), with the same
-    /// planning schema. A schema that `ctx` does not have yet is created empty; an existing table
-    /// of that name is an error.
-    pub async fn register_qualified_names(
-        &self,
-        ctx: &datafusion::prelude::SessionContext,
-    ) -> Result<()> {
-        use datafusion::catalog::{MemorySchemaProvider, TableProvider};
-        use datafusion::common::TableReference;
-        let catalog_name = ctx
-            .state()
-            .config()
-            .options()
-            .catalog
-            .default_catalog
-            .clone();
-        let Some(catalog) = ctx.catalog(&catalog_name) else {
-            return plan_err!("GQE cannot find the default catalog {catalog_name}");
-        };
-        for (gqe, schema, table) in self.qualified_names() {
-            if !ctx.table_exist(TableReference::bare(gqe))? {
-                continue;
-            }
-            if catalog.schema(schema).is_none() {
-                catalog.register_schema(schema, Arc::new(MemorySchemaProvider::new()))?;
-            }
-            let reference = TableReference::partial(schema, table);
-            if ctx.table_exist(reference.clone())? {
-                return plan_err!(
-                    "GQE cannot register {schema}.{table} for table {gqe}: the name exists"
-                );
-            }
-            let plan = ctx
-                .table(TableReference::bare(gqe))
-                .await?
-                .into_unoptimized_plan();
-            let view: Arc<dyn TableProvider> =
-                Arc::new(datafusion::catalog::view::ViewTable::new(plan, None));
-            ctx.register_table(reference, view)?;
-        }
-        Ok(())
-    }
-
+    /// F19 (MLFE): a table with a two-part DuckDB name ([`L2Types::qualified_names`]) carries it
+    /// in the schema metadata ([`QUALIFIED_SCHEMA_KEY`], [`QUALIFIED_TABLE_KEY`]), for
+    /// [`register_qualified_names`]; these keys of the server's schema are dropped.
     pub fn planning_schema(&self, table: &str, schema: &Schema) -> Result<SchemaRef> {
+        let mut metadata = schema.metadata().clone();
+        metadata.remove(QUALIFIED_SCHEMA_KEY);
+        metadata.remove(QUALIFIED_TABLE_KEY);
+        if let Some((qualified_schema, qualified_table)) = self.qualified.get(table) {
+            metadata.insert(QUALIFIED_SCHEMA_KEY.to_string(), qualified_schema.clone());
+            metadata.insert(QUALIFIED_TABLE_KEY.to_string(), qualified_table.clone());
+        }
         let sources = self.sources.get(table);
         let empty = HashMap::new();
         let columns = match (self.tables.get(table), sources) {
-            (None, None) => return Ok(Arc::new(schema.clone())),
+            (None, None) => {
+                return Ok(Arc::new(Schema::new_with_metadata(
+                    schema.fields().clone(),
+                    metadata,
+                )));
+            }
             (columns, _) => columns.unwrap_or(&empty),
         };
         for (name, _) in columns {
@@ -520,8 +489,69 @@ impl L2Types {
                 }
             })
             .collect();
-        Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+        Ok(Arc::new(Schema::new_with_metadata(fields, metadata)))
     }
+}
+
+/// F19 (MLFE): the schema metadata key of a planning schema ([`L2Types::planning_schema`]) with
+/// the schema part of the table's two-part DuckDB name (`train` of `train."order"`).
+pub const QUALIFIED_SCHEMA_KEY: &str = "gqex.duckdb_schema";
+
+/// F19 (MLFE): the schema metadata key with the table part of the two-part DuckDB name (`order`).
+pub const QUALIFIED_TABLE_KEY: &str = "gqex.duckdb_table";
+
+/// F19 (MLFE): registers, for every table of `ctx`'s default schema whose planning schema carries
+/// a two-part DuckDB name ([`L2Types::planning_schema`]) and whose name is exactly
+/// `schema_table`, the two-part name `schema.table` as a view whose plan is the scan of that
+/// table. Name resolution only: the SQL keeps `train."order"`, the plan reads the loaded table
+/// `train_order` (and its Substrait names it so), with the same planning schema.
+///
+/// Every planning path calls it ([`crate::validate::plan_statement`]), so a client that registers
+/// the server's tables with their planning schemas (gqe-cli, gqe-batch-client) needs no call of
+/// its own. It is idempotent: a name already registered is left as it is, and a context built
+/// again after rediscovery is aliased again.
+pub async fn register_qualified_names(ctx: &datafusion::prelude::SessionContext) -> Result<()> {
+    use datafusion::catalog::{MemorySchemaProvider, TableProvider};
+    use datafusion::common::TableReference;
+    let options = ctx.state().config().options().catalog.clone();
+    let Some(catalog) = ctx.catalog(&options.default_catalog) else {
+        return Ok(());
+    };
+    let Some(default_schema) = catalog.schema(&options.default_schema) else {
+        return Ok(());
+    };
+    let mut names = default_schema.table_names();
+    names.sort();
+    for gqe in names {
+        let Some(provider) = default_schema.table(&gqe).await? else {
+            continue;
+        };
+        let table_schema = provider.schema();
+        let (Some(schema), Some(table)) = (
+            table_schema.metadata().get(QUALIFIED_SCHEMA_KEY),
+            table_schema.metadata().get(QUALIFIED_TABLE_KEY),
+        ) else {
+            continue;
+        };
+        if gqe != format!("{schema}_{table}") || schema == &options.default_schema {
+            continue;
+        }
+        if catalog.schema(schema).is_none() {
+            catalog.register_schema(schema, Arc::new(MemorySchemaProvider::new()))?;
+        }
+        let reference = TableReference::partial(schema.as_str(), table.as_str());
+        if ctx.table_exist(reference.clone())? {
+            continue;
+        }
+        let plan = ctx
+            .table(TableReference::bare(gqe.as_str()))
+            .await?
+            .into_unoptimized_plan();
+        let view: Arc<dyn TableProvider> =
+            Arc::new(datafusion::catalog::view::ViewTable::new(plan, None));
+        ctx.register_table(reference, view)?;
+    }
+    Ok(())
 }
 
 /// Rejects a JSON text in which an object has the same key twice (after unescaping). The text

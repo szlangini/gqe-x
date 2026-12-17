@@ -202,10 +202,6 @@ pub async fn execute_with_l2(
             table_info.row_count,
         )?;
     }
-    // F19 (MLFE): the manifest's two-part table names (`train."order"` -> `train_order`).
-    if let Some(types) = l2_types {
-        types.register_qualified_names(&ctx).await?;
-    }
 
     // 4. Parse SQL into individual statements and execute
     // Some TPC-H queries (e.g. Q15) contain multiple statements (CREATE VIEW, SELECT, DROP VIEW)

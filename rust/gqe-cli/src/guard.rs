@@ -867,6 +867,10 @@ struct Tracer {
     nodes: HashMap<(*const LogicalPlan, Phase), Result<(), String>>,
     /// The field indexes of each schema by field name, built once per schema.
     names: HashMap<*const DFSchema, HashMap<String, Vec<usize>>>,
+    /// Whether the plan being decided has a STDDEV aggregate ([`stddev_consumers`]).
+    has_stddev: bool,
+    /// Whether a plan column is or reads a STDDEV output ([`reads_stddev_column`]).
+    stddev_reads: HashMap<ColumnKey, bool>,
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -1545,6 +1549,8 @@ pub fn decide(
         return decisions;
     }
     for (plan, phase) in [(written, Phase::Written), (coerced, Phase::Coerced)] {
+        tracer.has_stddev = has_stddev(plan);
+        tracer.stddev_reads.clear();
         if let Err(why) = discover(plan, phase, &mut decisions, &mut tracer, 0) {
             decisions.turn_all_off(&why!("GQE cannot verify the new shapes of {why}"));
             break;
@@ -1759,6 +1765,135 @@ const LN_SHAPE: &str = "GQE supports ln only of a DOUBLE column, the midpoint c1
 const STDDEV_SHAPE: &str = "GQE supports STDDEV only as STDDEV_SAMP of ln(a) - ln(b) or ln(a) of \
                             the forms that ln admits, grouped by keys";
 
+/// Codex F19a r1 #3: an admitted STDDEV is only output. GQE's two-pass STDDEV differs from
+/// DuckDB's Welford update by rounding, so a filter (HAVING), sort key, join condition, grouping
+/// key, aggregate or window operand that reads it could select, order or group other rows. Fails
+/// if one of these operands of `node` reads a STDDEV output (or cannot be traced).
+fn stddev_consumers(node: &LogicalPlan, tracer: &mut Tracer, depth: usize) -> Result<(), String> {
+    let mut operands: Vec<(&Expr, &LogicalPlan)> = vec![];
+    match node {
+        LogicalPlan::Filter(filter) => operands.push((&filter.predicate, &filter.input)),
+        LogicalPlan::Sort(sort) => {
+            operands.extend(sort.expr.iter().map(|k| (&k.expr, &*sort.input)))
+        }
+        LogicalPlan::Join(join) => {
+            for (left, right) in &join.on {
+                operands.push((left, &join.left));
+                operands.push((right, &join.right));
+            }
+            if let Some(filter) = &join.filter {
+                operands.push((filter, node));
+            }
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            operands.extend(aggregate.group_expr.iter().map(|e| (e, &*aggregate.input)));
+            operands.extend(aggregate.aggr_expr.iter().map(|e| (e, &*aggregate.input)));
+        }
+        LogicalPlan::Window(window) => {
+            operands.extend(window.window_expr.iter().map(|e| (e, &*window.input)));
+        }
+        _ => return Ok(()),
+    }
+    for (operand, input) in operands {
+        if reads_stddev(operand, input, tracer, depth + 1)? {
+            return Err(why!(
+                "{} reads a STDDEV result, which is supported only as an output",
+                render(operand)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `e` over `plan` reads a STDDEV aggregate output, through column definitions (not
+/// below other aggregates, whose outputs are new values).
+fn reads_stddev(
+    e: &Expr,
+    plan: &LogicalPlan,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<bool, String> {
+    tracer.visit(depth)?;
+    for column in e.column_refs() {
+        let index = tracer
+            .index_of_column(plan.schema(), column)?
+            .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
+        if reads_stddev_column(plan, index, tracer, depth + 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `plan` (with its subqueries) has a STDDEV aggregate.
+fn has_stddev(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(aggregate) = node {
+            found = aggregate.aggr_expr.iter().any(|e| {
+                matches!(strip_alias(e), Expr::AggregateFunction(f) if is_stddev(f.func.name()))
+            });
+        }
+        Ok(match found {
+            true => TreeNodeRecursion::Stop,
+            false => TreeNodeRecursion::Continue,
+        })
+    });
+    found
+}
+
+/// Whether column `index` of `plan` is or reads a STDDEV aggregate output, memoized.
+fn reads_stddev_column(
+    plan: &LogicalPlan,
+    index: usize,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<bool, String> {
+    let key = (plan as *const LogicalPlan, index);
+    if let Some(reads) = tracer.stddev_reads.get(&key) {
+        return Ok(*reads);
+    }
+    let reads = stddev_column_definition(plan, index, tracer, depth)?;
+    tracer.stddev_reads.insert(key, reads);
+    Ok(reads)
+}
+
+/// [`reads_stddev_column`] without the memo.
+fn stddev_column_definition(
+    plan: &LogicalPlan,
+    index: usize,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<bool, String> {
+    let (mut plan, mut index) = (plan, index);
+    loop {
+        tracer.visit(depth)?;
+        match Tracer::definition(plan, index)? {
+            Definition::Column(input, i) => (plan, index) = (input, i),
+            Definition::Distinct(_, input, i) => (plan, index) = (input, i),
+            Definition::Expr(definition, input) => {
+                return reads_stddev(definition, input, tracer, depth + 1);
+            }
+            Definition::Aggregate(e, ..) => {
+                return Ok(matches!(
+                    strip_alias(e),
+                    Expr::AggregateFunction(f) if is_stddev(f.func.name())
+                ));
+            }
+            Definition::Union(inputs, i) => {
+                for input in inputs {
+                    if reads_stddev_column(input, i, tracer, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            Definition::Source(_) => return Ok(false),
+        }
+    }
+}
+
 /// F19a: a window that GQE computes in the ordered-window task: RANK, ROW_NUMBER or LAG with an
 /// ORDER BY. Every other ordered window keeps the base behavior (the engine refuses it).
 fn is_ordered_window(function: &WindowFunction) -> bool {
@@ -1786,7 +1921,10 @@ fn without_coercions(e: &Expr, phase: Phase) -> &Expr {
 }
 
 /// `e` is a bare column whose source is a manifest DOUBLE column (not a stored DECIMAL), through
-/// projections of columns only.
+/// aliases, column projections, filters, sorts, limits, subquery aliases, join sides and window
+/// inputs only (Codex F19a r1 #4): every definition on the way is a bare column (in the coerced
+/// plan also with the analyzer's casts to DOUBLE or DECIMAL, which the written plan does not
+/// have), never a computation such as `price / amount` or a written cast.
 fn double_column(
     e: &Expr,
     plan: &LogicalPlan,
@@ -1794,13 +1932,33 @@ fn double_column(
     tracer: &mut Tracer,
     depth: usize,
 ) -> Result<(), String> {
-    let column = without_coercions(e, phase);
-    if !matches!(column, Expr::Column(_)) {
-        return Err(why!("{}, not a column", render(e)));
-    }
-    match tracer.value(column, plan, phase, depth + 1)? {
-        v if v.class == Class::Double && !v.stored && !v.float_aggregate => Ok(()),
-        _ => Err(why!("{}, not a DOUBLE column", render(e))),
+    let mut e = without_coercions(e, phase);
+    let mut plan = plan;
+    loop {
+        tracer.visit(depth)?;
+        let Expr::Column(column) = e else {
+            return Err(why!("{}, not a manifest DOUBLE column", render(e)));
+        };
+        let mut index = tracer
+            .index_of_column(plan.schema(), column)?
+            .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
+        loop {
+            tracer.visit(depth)?;
+            match Tracer::definition(plan, index)? {
+                Definition::Column(input, i) => (plan, index) = (input, i),
+                Definition::Expr(definition, input) => {
+                    (e, plan) = (without_coercions(definition, phase), input);
+                    break;
+                }
+                Definition::Source(field) => {
+                    return match source_value(field)? {
+                        v if v.class == Class::Double && !v.stored && !v.float_aggregate => Ok(()),
+                        _ => Err(why!("{}, not a manifest DOUBLE column", show(column))),
+                    };
+                }
+                _ => return Err(why!("{}, not a manifest DOUBLE column", show(column))),
+            }
+        }
     }
 }
 
@@ -2268,6 +2426,11 @@ fn decide_node(
             decide_partition_windows(window, phase, &mut off, tracer, depth, decisions);
         }
         _ => {}
+    }
+    if tracer.has_stddev && decisions.is_on(Policy::Stddev) {
+        if let Err(why) = stddev_consumers(node, tracer, depth) {
+            off.push((Policy::Stddev, why!("{STDDEV_SHAPE}: {why}")));
+        }
     }
     for (policy, why) in off {
         decisions.turn_off(policy, why);

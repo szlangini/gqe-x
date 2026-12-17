@@ -31,9 +31,12 @@ namespace optimizer {
  *
  * 1. `P0 = project(I)`: the keys (a constant INT32 key without GROUP BY), then every measure's
  *    argument.
- * 2. `A1 = aggregate(P0)` by the keys: `SUM(x)` and `COUNT_VALID(x)` of each `STD` argument.
+ * 2. `A1 = aggregate(P0)` by the keys: `SUM(x)`, `COUNT_VALID(x)`, `MIN(x)` and `MAX(x)` of each
+ *    `STD` argument.
  * 3. `J = P0 ⋈ A1` on the keys, null-safely: each input row with its group's sum and count.
- * 4. `P1 = project(J)`: the keys, `(x - sum / count)^2` for each `STD`, the other arguments.
+ * 4. `P1 = project(J)`: the keys, `(x - sum / count)^2` for each `STD` (`x - x` in a group whose
+ *    minimum equals its maximum, so a constant group has exactly 0, as DuckDB), the other
+ *    arguments.
  * 5. `A2 = aggregate(P1)` by the keys (none without GROUP BY): `SUM` and `COUNT_VALID` of each
  *    squared deviation, the other measures as before.
  * 6. `P2 = project(A2)`: `stddev_sqrt(CASE WHEN n < 2 THEN NULL ELSE M2 / (n - 1) END)`.

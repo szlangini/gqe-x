@@ -125,7 +125,7 @@ std::shared_ptr<gqe::logical::relation> stddev_decomposition::decompose(
   auto const p0_width = num_join_keys + num_values;
   auto const argument = [&](cudf::size_type j) { return num_join_keys + j; };
 
-  // 2. A1 = [join keys..., (sum, count) per STD measure] grouped by the join keys.
+  // 2. A1 = [join keys..., (sum, count, min, max) per STD measure] grouped by the join keys.
   std::vector<std::unique_ptr<gqe::expression>> a1_keys;
   for (cudf::size_type k = 0; k < num_join_keys; ++k) {
     a1_keys.push_back(std::make_unique<gqe::column_reference_expression>(k));
@@ -139,6 +139,10 @@ std::shared_ptr<gqe::logical::relation> stddev_decomposition::decompose(
                              std::make_unique<gqe::column_reference_expression>(argument(j)));
     a1_measures.emplace_back(cudf::aggregation::COUNT_VALID,
                              std::make_unique<gqe::column_reference_expression>(argument(j)));
+    a1_measures.emplace_back(cudf::aggregation::MIN,
+                             std::make_unique<gqe::column_reference_expression>(argument(j)));
+    a1_measures.emplace_back(cudf::aggregation::MAX,
+                             std::make_unique<gqe::column_reference_expression>(argument(j)));
   }
   auto const num_a1_measures = static_cast<cudf::size_type>(a1_measures.size());
   auto const a1              = std::make_shared<gqe::logical::aggregate_relation>(
@@ -147,7 +151,8 @@ std::shared_ptr<gqe::logical::relation> stddev_decomposition::decompose(
     std::move(a1_keys),
     std::move(a1_measures));
 
-  // 3. J = P0 ⋈ A1 on the join keys, null-safely: [P0..., (sum, count) per STD measure].
+  // 3. J = P0 ⋈ A1 on the join keys, null-safely: [P0..., (sum, count, min, max) per STD
+  // measure].
   std::unique_ptr<gqe::expression> condition =
     std::make_unique<gqe::nulls_equal_expression>(column(0), column(p0_width));
   for (cudf::size_type k = 1; k < num_join_keys; ++k) {
@@ -170,7 +175,10 @@ std::shared_ptr<gqe::logical::relation> stddev_decomposition::decompose(
     gqe::join_type_type::inner,
     std::move(projection));
 
-  // 4. P1 = [keys..., (x - sum / count)^2 per STD measure or the argument].
+  // 4. P1 = [keys..., the squared deviation per STD measure or the argument]. The squared
+  // deviation is (x - sum / count)^2, and x - x (0, NULL for NULL, NaN for NaN or an infinity) in
+  // a group whose minimum equals its maximum: sum / count need not be the constant exactly, and
+  // DuckDB's STDDEV_SAMP of a constant group is exactly 0 (Codex F19a r1 #3).
   std::vector<std::unique_ptr<gqe::expression>> p1_exprs;
   for (cudf::size_type k = 0; k < num_keys; ++k) {
     p1_exprs.push_back(std::make_unique<gqe::column_reference_expression>(k));
@@ -180,12 +188,17 @@ std::shared_ptr<gqe::logical::relation> stddev_decomposition::decompose(
       p1_exprs.push_back(std::make_unique<gqe::column_reference_expression>(argument(j)));
       continue;
     }
-    auto const sum   = p0_width + stddev_slot[j];
-    auto const count = sum + 1;
-    auto const mean  = std::make_shared<gqe::divide_expression>(
+    auto const sum     = p0_width + stddev_slot[j];
+    auto const count   = sum + 1;
+    auto const minimum = sum + 2;
+    auto const maximum = sum + 3;
+    auto const mean    = std::make_shared<gqe::divide_expression>(
       column(sum), std::make_shared<gqe::cast_expression>(column(count), float64));
     auto const deviation = std::make_shared<gqe::subtract_expression>(column(argument(j)), mean);
-    p1_exprs.push_back(std::make_unique<gqe::multiply_expression>(deviation, deviation));
+    p1_exprs.push_back(std::make_unique<gqe::if_then_else_expression>(
+      std::make_shared<gqe::equal_expression>(column(minimum), column(maximum)),
+      std::make_shared<gqe::subtract_expression>(column(argument(j)), column(argument(j))),
+      std::make_shared<gqe::multiply_expression>(deviation, deviation)));
   }
   auto const p1 = std::make_shared<gqe::logical::project_relation>(
     joined, std::vector<std::shared_ptr<gqe::logical::relation>>{}, std::move(p1_exprs));
