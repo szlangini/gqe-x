@@ -17,6 +17,7 @@
 
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/literal.hpp>
 #include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/physical/aggregate.hpp>
@@ -48,6 +49,32 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
   auto order_dirs         = node.order_dirs();
   auto window_lower_bound = node.window_lower_bound();
   auto window_upper_bound = node.window_upper_bound();
+
+  // F17: `MIN`/`MAX(s) OVER ()` of one bare STRING column over the whole input (Prod-DS
+  // query_30) is a partition-only window with one partition: a constant INT32 key, materialized
+  // after the input columns by the partition branch below, groups every row, and the join on it
+  // gives each row the group's value. An empty input has no group and gives no row, as SQL does;
+  // MIN and MAX ignore NULLs and give NULL for an all-NULL argument, as the aggregate does. cuDF
+  // compares strings bytewise (unsigned), as DuckDB 1.5.6 without a collation does. Every other
+  // frame-only window keeps the refusal at the end of this function: RANK has no argument, SUM of
+  // an integer would need DuckDB's HUGEINT, and integer, DOUBLE or computed arguments are not
+  // verified (gqe-cli's WindowArgument policy admits only this shape for VARCHAR).
+  std::unique_ptr<expression> const whole_input_key = [&]() -> std::unique_ptr<expression> {
+    bool const unbounded =
+      std::holds_alternative<gqe::window_frame_bound::unbounded>(window_lower_bound) &&
+      std::holds_alternative<gqe::window_frame_bound::unbounded>(window_upper_bound);
+    bool const is_min_max =
+      aggr_func == cudf::aggregation::MIN || aggr_func == cudf::aggregation::MAX;
+    if (!partition_by.empty() || !order_by.empty() || !unbounded || !is_min_max ||
+        arguments.size() != 1 ||
+        arguments[0]->type() != expression::expression_type::column_reference) {
+      return nullptr;
+    }
+    auto const input_types = children_logical[0]->data_types();
+    if (arguments[0]->data_type(input_types).id() != cudf::type_id::STRING) { return nullptr; }
+    return std::make_unique<literal_expression<int32_t>>(0);
+  }();
+  if (whole_input_key != nullptr) { partition_by.push_back(whole_input_key.get()); }
 
   if ((std::holds_alternative<gqe::window_frame_bound::bounded>(window_lower_bound) ||
        std::holds_alternative<gqe::window_frame_bound::bounded>(window_upper_bound)) &&

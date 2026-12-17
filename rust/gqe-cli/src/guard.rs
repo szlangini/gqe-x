@@ -83,23 +83,28 @@ pub enum Policy {
     WindowArgument,
     /// F4'a: partition keys of partition-only AVG/MIN/MAX windows (grammar keys).
     WindowKey,
+    /// F17: `MIN`/`MAX` of one bare VARCHAR column over the whole input, `OVER ()` (Prod-DS
+    /// query_30), decided with WindowArgument: it only widens what WindowArgument admits.
+    StringWindow,
 }
 
 impl Policy {
     /// Every policy.
-    pub const ALL: [Policy; 5] = [
+    pub const ALL: [Policy; 6] = [
         Policy::SortKey,
         Policy::FullJoin,
         Policy::Round,
         Policy::WindowArgument,
         Policy::WindowKey,
+        Policy::StringWindow,
     ];
 }
 
 /// The policies that the planner enforces. The policy framework activates none; each fix that
 /// adds a shape activates its policy with the shape: F13 (`round` on the GPU) activates Round,
 /// F4'a (partition-only AVG/MIN/MAX windows) WindowArgument and WindowKey, F9 (computed sort keys,
-/// FULL OUTER joins) SortKey and FullJoin.
+/// FULL OUTER joins) SortKey and FullJoin, F17 (`MIN`/`MAX(<VARCHAR column>) OVER ()`)
+/// StringWindow.
 const ACTIVE: &[Policy] = &Policy::ALL;
 
 #[cfg(test)]
@@ -740,6 +745,18 @@ fn date_days(value: &Expr, phase: Phase, intervals: WrittenIntervals) -> bool {
 /// COUNT and ordered windows keep the base behavior (Codex F4'a r5).
 fn is_new_window(function: &WindowFunction) -> bool {
     matches!(function.fun.name(), "avg" | "min" | "max") && function.params.order_by.is_empty()
+}
+
+/// F17: `MIN`/`MAX` of one bare column without PARTITION BY and ORDER BY, over the whole input:
+/// the only window shape that GQE's plan_window lowers on a constant key (Codex F17 design review
+/// #5: RANK, SUM, computed arguments and partitioned VARCHAR windows keep the base behavior).
+fn whole_input_min_max(function: &WindowFunction) -> bool {
+    let params = &function.params;
+    matches!(function.fun.name(), "min" | "max")
+        && params.partition_by.is_empty()
+        && params.order_by.is_empty()
+        && whole_partition(function)
+        && matches!(params.args.as_slice(), [Expr::Column(_)])
 }
 
 /// The frame of a window over its whole partition (`UNBOUNDED PRECEDING` to `UNBOUNDED
@@ -1640,11 +1657,18 @@ fn decide_node(
     depth: usize,
 ) {
     let mut off: Vec<(Policy, String)> = vec![];
-    let [sort_key, full_join, window_argument, window_key] = [
+    let [
+        sort_key,
+        full_join,
+        window_argument,
+        window_key,
+        string_window,
+    ] = [
         Policy::SortKey,
         Policy::FullJoin,
         Policy::WindowArgument,
         Policy::WindowKey,
+        Policy::StringWindow,
     ]
     .map(|p| decisions.is_on(p));
     let depth = depth + 1;
@@ -1770,6 +1794,15 @@ fn decide_node(
                         Ok(v)
                             if name != "avg"
                                 && matches!(v.class, Class::Integer | Class::Decimal) =>
+                        {
+                            None
+                        }
+                        // F17: a bare VARCHAR column over the whole input; DuckDB compares
+                        // VARCHAR bytewise without a collation, as cuDF does.
+                        Ok(v)
+                            if v.class == Class::Varchar
+                                && string_window
+                                && whole_input_min_max(function) =>
                         {
                             None
                         }
