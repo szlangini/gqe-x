@@ -1659,16 +1659,22 @@ const CASES: &[(&str, &str, Expect)] = &[
         Plans,
     ),
     // bi-17: TIMESTAMP + INTERVAL in a non-equi join condition, bounded by the filters below.
+    // The shift's overflow proof comes only from the loaded data's footer bounds, which these
+    // synthetic tables lack; filters below it prove nothing (Codex F26 r1 A1). The positive cases
+    // are in timestamps.rs (table b).
     (
-        "F26 bi-17 shape (no new sort key; planned also without the manifest)",
+        "F26 bi-17 shape without footer bounds",
         "SELECT a.id, count(DISTINCT b.id) AS n FROM (SELECT id, ts FROM ev WHERE ts >= TIMESTAMP \
          '2010-01-01' AND ts < TIMESTAMP '2013-01-01') a JOIN ev b ON (a.ts + '15 hour'::interval) \
          < b.ts GROUP BY a.id ORDER BY n DESC, a.id LIMIT 10",
-        Plans,
+        Fails("GQE cannot prove that a.ts ± INTERVAL stays in range"),
     ),
+    // Codex F26 r1 A3: a projected layout, so that the planned aggregate columns do not depend on
+    // the order in which DataFusion collects hidden sort expressions.
     (
         "F26 COUNT(DISTINCT) beside COUNT(*)",
-        "SELECT id FROM ev GROUP BY id ORDER BY count(DISTINCT d) + count(*) DESC, id",
+        "SELECT id, count(DISTINCT d) AS a, count(*) AS c FROM ev GROUP BY id ORDER BY a + c DESC, \
+         id",
         Plans,
     ),
     // COUNT(DISTINCT) only as an exact INT64: no cast on top, a key argument, no FILTER, and no
@@ -1683,6 +1689,19 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F26 cast of COUNT(DISTINCT) in a sort key",
         "SELECT id FROM ev GROUP BY id ORDER BY CAST(count(DISTINCT d) AS DOUBLE) + 1.0, id",
         Fails(SORT),
+    ),
+    // Codex F26 r1 A4: the COUNT(DISTINCT) lineage survives COUNT and COUNT OVER ().
+    (
+        "Codex F26 r1 A4 (COUNT)",
+        "SELECT round(CAST(count(cm) AS DOUBLE), 2) AS r FROM (SELECT id, count(DISTINCT d) AS cm \
+         FROM ev GROUP BY id) p",
+        Fails("of a COUNT(DISTINCT)"),
+    ),
+    (
+        "Codex F26 r1 A4 (COUNT OVER ())",
+        "SELECT round(CAST(count(cm) OVER () AS DOUBLE), 2) AS r FROM (SELECT id, count(DISTINCT \
+         d) AS cm FROM ev GROUP BY id) p",
+        Fails("of a COUNT(DISTINCT)"),
     ),
     (
         "F26 COUNT(DISTINCT) of a DOUBLE",

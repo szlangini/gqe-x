@@ -112,6 +112,16 @@ impl TableData {
         Some(TableData { parts, copy_sources, rows })
     }
 
+    /// A table of one part `path` (`bytes`, `rows`) loaded from the COPY directory `copy` (tests).
+    #[cfg(test)]
+    pub(crate) fn single_part(path: &str, bytes: u64, rows: u64, copy: &str) -> Self {
+        TableData {
+            parts: vec![Part { path: path.to_string(), bytes, rows }],
+            copy_sources: vec![copy.to_string()],
+            rows: Some(rows),
+        }
+    }
+
     /// The metadata value ([`DATA_KEY`]) of column `column` of this table.
     pub fn metadata_value(&self, column: &str) -> String {
         serde_json::json!({

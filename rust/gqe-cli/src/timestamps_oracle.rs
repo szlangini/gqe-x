@@ -1155,176 +1155,210 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '18', '2', '28', '29', '3', '30', '31', '32', '4', '5', '7', '8', '9']
     ("SELECT k FROM t WHERE CAST(ts AS DATE) < '2016-01-01 12:00:00'::date", Err("GQE does not convert a timestamp to Date32 (CAST(t.ts AS Date32))")),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '15 hour' < TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '15 hour' < TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
-        rows: &["1", "32", "7", "8"],
+        rows: &["1", "28", "29", "32", "7", "8"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '15 hour' >= TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + '15 hour'::INTERVAL < TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["1", "32", "7", "8"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + '15 hour'::INTERVAL >= TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '15 hour' >= TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 day' < TIMESTAMP '1970-01-02'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + '15 hour'::INTERVAL < TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
-        rows: &["1", "32", "7", "8"],
+        rows: &["1", "28", "29", "32", "7", "8"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 day' >= TIMESTAMP '1970-01-02'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL 90 MINUTE < TIMESTAMP '1970-01-01 01:30:00'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["1", "32", "7", "8"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL 90 MINUTE >= TIMESTAMP '1970-01-01 01:30:00'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + '15 hour'::INTERVAL >= TIMESTAMP '1970-01-01 15:00:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 microsecond' < TIMESTAMP '1970-01-01 00:00:00.000001'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 day' < TIMESTAMP '1970-01-02'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
-        rows: &["1", "32", "7", "8"],
+        rows: &["1", "28", "29", "32", "7", "8"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 microsecond' >= TIMESTAMP '1970-01-01 00:00:00.000001'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1000 milliseconds' < TIMESTAMP '1970-01-01 00:00:01'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["1", "32", "7", "8"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1000 milliseconds' >= TIMESTAMP '1970-01-01 00:00:01'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 day' >= TIMESTAMP '1970-01-02'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '2 seconds' < TIMESTAMP '1970-01-01 00:00:02'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL 90 MINUTE < TIMESTAMP '1970-01-01 01:30:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
-        rows: &["1", "32", "7", "8"],
+        rows: &["1", "28", "29", "32", "7", "8"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '2 seconds' >= TIMESTAMP '1970-01-01 00:00:02'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
-        divergence: None,
-    })),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts - INTERVAL '1 day' >= TIMESTAMP '1969-12-31'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL 90 MINUTE >= TIMESTAMP '1970-01-01 01:30:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts - INTERVAL '1 microsecond' <= TIMESTAMP '1969-12-31 23:59:59.999999'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 microsecond' < TIMESTAMP '1970-01-01 00:00:00.000001'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
-        rows: &["0", "1", "32", "7", "8"],
+        rows: &["1", "28", "29", "32", "7", "8"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND INTERVAL '1 day' + ts > DATE '1970-01-02'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 microsecond' >= TIMESTAMP '1970-01-01 00:00:00.000001'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE ts + INTERVAL '1000 milliseconds' < TIMESTAMP '1970-01-01 00:00:01'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["1", "28", "29", "32", "7", "8"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE ts + INTERVAL '1000 milliseconds' >= TIMESTAMP '1970-01-01 00:00:01'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE ts + INTERVAL '2 seconds' < TIMESTAMP '1970-01-01 00:00:02'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["1", "28", "29", "32", "7", "8"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE ts + INTERVAL '2 seconds' >= TIMESTAMP '1970-01-01 00:00:02'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE ts - INTERVAL '1 day' >= TIMESTAMP '1969-12-31'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE ts - INTERVAL '1 microsecond' <= TIMESTAMP '1969-12-31 23:59:59.999999'", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "1", "28", "29", "32", "7", "8"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM b WHERE INTERVAL '1 day' + ts > DATE '1970-01-02'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "9"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 hour' BETWEEN TIMESTAMP '1970-01-01 01:00:00' AND TIMESTAMP '1970-01-02 01:00:00'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 hour' BETWEEN TIMESTAMP '1970-01-01 01:00:00' AND TIMESTAMP '1970-01-02 01:00:00'", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["0", "14", "15", "16", "17", "2"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 hour' = TIMESTAMP '1970-01-01 01:00:00'", Ok(Expected {
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 hour' = TIMESTAMP '1970-01-01 01:00:00' AND k < 30", Ok(Expected {
         types: &["Int64"],
         ordered: false,
         rows: &["0"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT', 'BIGINT']
-    ("SELECT a.k, b.k FROM (SELECT k, ts FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31') AS a JOIN t AS b ON a.ts + INTERVAL '15 hour' < b.ts AND a.k < 3 AND b.k < 20", Ok(Expected {
+    ("SELECT x.k, y.k FROM (SELECT k, ts FROM b WHERE k < 3) AS x JOIN b AS y ON x.ts + INTERVAL '15 hour' < y.ts AND y.k < 20", Ok(Expected {
         types: &["Int64", "Int64"],
         ordered: false,
-        rows: &["0|10", "0|11", "0|12", "0|13", "0|16", "0|17", "0|18", "0|19", "0|6", "0|9", "1|10", "1|11", "1|12", "1|13", "1|16", "1|17", "1|18", "1|19", "1|6", "1|9", "2|10", "2|11", "2|12", "2|13", "2|16", "2|17", "2|18", "2|19", "2|6", "2|9"],
+        rows: &["0|10", "0|11", "0|12", "0|13", "0|16", "0|17", "0|18", "0|19", "0|9", "1|10", "1|11", "1|12", "1|13", "1|16", "1|17", "1|18", "1|19", "1|9", "2|10", "2|11", "2|12", "2|13", "2|16", "2|17", "2|18", "2|19", "2|9"],
         divergence: None,
     })),
     // DuckDB types ['BIGINT', 'BIGINT']
-    ("SELECT a.k, count(DISTINCT b.k) AS n FROM (SELECT k, ts FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31') AS a JOIN t AS b ON (a.ts + '15 hour'::interval) < b.ts GROUP BY a.k ORDER BY n DESC, a.k", Ok(Expected {
+    ("SELECT x.k, count(DISTINCT y.k) AS n FROM b AS x JOIN b AS y ON (x.ts + '15 hour'::interval) < y.ts GROUP BY x.k ORDER BY n DESC, x.k", Ok(Expected {
         types: &["Int64", "Int64"],
         ordered: true,
-        rows: &["32|27", "8|26", "0|20", "1|20", "2|20", "7|20", "14|20", "15|20", "16|18", "17|18", "9|13", "10|13", "11|13", "12|13", "13|13", "30|12", "31|11", "18|8", "19|8", "20|8", "21|6", "22|6", "23|4", "24|4", "25|2", "26|2", "27|1"],
+        rows: &["28|27", "29|27", "32|26", "8|25", "0|19", "1|19", "2|19", "7|19", "14|19", "15|19", "16|17", "17|17", "9|12", "10|12", "11|12", "12|12", "13|12", "30|11", "31|10", "18|7", "19|7", "20|7", "21|5", "22|5", "23|3", "24|3", "25|1", "26|1"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT x.k FROM b AS x WHERE EXISTS (SELECT 1 FROM b AS y WHERE y.k = x.k + 1 AND y.ts + INTERVAL '1 hour' > x.ts)", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["0", "1", "10", "12", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "28", "29", "30", "8", "9"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT x.k FROM b AS x WHERE NOT EXISTS (SELECT 1 FROM b AS y WHERE y.k = x.k + 1 AND x.ts + INTERVAL '1 hour' > y.ts)", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["12", "15", "17", "2", "20", "21", "22", "24", "26", "29", "30", "32", "33", "8"],
         divergence: None,
     })),
     // DuckDB error: Conversion Error: Date out of range in timestamp conversion
     ("SELECT k FROM t WHERE ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE cannot prove that t.ts ± INTERVAL stays in range")),
-    // DuckDB error: Conversion Error: Date and time not in timestamp range
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE cannot prove that t.ts ± INTERVAL stays in range")),
-    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '2', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '3', '30', '31', '32', '33', '4', '5', '6', '7', '8', '9']
-    ("SELECT k FROM t WHERE k > 0 OR ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE cannot prove that t.ts ± INTERVAL stays in range")),
-    // DuckDB ['BIGINT', 'TIMESTAMP']: ['0|3600000000', '10|946861199999999', '11|946861200000001', '12|946846800000000', '13|946859939999995', '14|7199999999', '15|7200000000', '16|89999999999', '17|90000000000', '18|1451609999999999', '19|1451610000000000', '1|3599999999', '20|1451610000000001', '21|1451737360646325', '22|1451780560646325', '23|1655514000000000', '24|1655514000123456', '25|1656637199999999', '26|1656637200000000', '27|1658105999999999', '2|3600000001', '30|951786000000000', '31|951872400000000', '32|-2203887600000000', '7|3539999999', '8|-949996276543211', '9|946861200000000']
-    ("SELECT k, ts + INTERVAL '1 hour' FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Err("GQE supports TIMESTAMP ± INTERVAL (")),
-    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '30', '31', '32', '7', '8', '9']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 hour' + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE does not support temporal arithmetic (")),
+    // DuckDB ['BIGINT']: ['1', '32', '7', '8']
+    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '15 hour' < TIMESTAMP '1970-01-01 15:00:00'", Err("GQE cannot prove that t.ts ± INTERVAL stays in range")),
+    // DuckDB error: Conversion Error: Date out of range in timestamp conversion
+    ("SELECT k FROM t WHERE ts + '15 hour'::interval < TIMESTAMP '2012-10-08' AND ts::date BETWEEN DATE '2010-01-01' AND DATE '2013-01-01'", Err("GQE cannot prove that t.ts ± INTERVAL stays in range")),
+    // DuckDB ['BIGINT']: ['0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '1', '10', '10', '10', '10', '10', '10', '10', '10', '10', '10', '10', '10', '11', '11', '11', '11', '11', '11', '11', '11', '11', '11', '11', '11', '12', '12', '12', '12', '12', '12', '12', '12', '12', '12', '12', '12', '13', '13', '13', '13', '13', '13', '13', '13', '13', '13', '13', '13', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '14', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '15', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '16', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '17', '18', '18', '18', '18', '18', '18', '18', '19', '19', '19', '19', '19', '19', '19', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '2', '20', '20', '20', '20', '20', '20', '20', '21', '21', '21', '21', '21', '22', '22', '22', '22', '22', '23', '23', '23', '24', '24', '24', '25', '26', '30', '30', '30', '30', '30', '30', '30', '30', '30', '30', '30', '31', '31', '31', '31', '31', '31', '31', '31', '31', '31', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '32', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '7', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '8', '9', '9', '9', '9', '9', '9', '9', '9', '9', '9', '9', '9']
+    ("SELECT x.k FROM (SELECT k, ts FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31') AS x JOIN b AS y ON x.ts + INTERVAL '15 hour' < y.ts", Err("GQE cannot prove that x.ts ± INTERVAL stays in range")),
+    // DuckDB ['BIGINT']: ['28']
+    ("SELECT x.k FROM t AS x JOIN (SELECT min(ts) AS lo, max(ts) AS hi FROM b) AS q ON x.ts = q.lo AND x.ts + INTERVAL '15 hour' < q.hi", Err("GQE cannot prove that x.ts ± INTERVAL stays in range")),
+    // DuckDB ['BIGINT', 'BOOLEAN']: ['0|True', '10|True', '11|True', '12|True', '13|True', '14|True', '15|True', '16|True', '17|True', '18|False', '19|False', '1|True', '20|False', '21|False', '22|False', '23|False', '24|False', '25|False', '26|False', '27|False', '28|True', '29|True', '2|True', '30|True', '31|True', '32|True', '33|NULL', '7|True', '8|True', '9|True']
+    ("SELECT k, ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' FROM b", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['HUGEINT']: ['19']
+    ("SELECT sum(CASE WHEN ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' THEN 1 ELSE 0 END) FROM b", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '28', '29', '30', '31', '32', '7', '8', '9']
+    ("SELECT k FROM b WHERE CASE WHEN ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' THEN true ELSE false END", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '28', '29', '30', '31', '32', '7', '8', '9']
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' OR k = 1", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['BIGINT']: ['18', '19', '20', '21', '22', '23', '24', '25', '26', '27']
+    ("SELECT k FROM b WHERE NOT (ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01')", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['BIGINT']: ['1', '10', '19']
+    ("SELECT count(*) FROM b GROUP BY ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['BIGINT', 'TIMESTAMP']: ['0|3600000000', '10|946861199999999', '11|946861200000001', '12|946846800000000', '13|946859939999995', '14|7199999999', '15|7200000000', '16|89999999999', '17|90000000000', '18|1451609999999999', '19|1451610000000000', '1|3599999999', '20|1451610000000001', '21|1451737360646325', '22|1451780560646325', '23|1655514000000000', '24|1655514000123456', '25|1656637199999999', '26|1656637200000000', '27|1658105999999999', '28|-62135593200000001', '29|-62135593200000000', '2|3600000001', '30|951786000000000', '31|951872400000000', '32|-2203887600000000', '33|NULL', '7|3539999999', '8|-949996276543211', '9|946861200000000']
+    ("SELECT k, ts + INTERVAL '1 hour' FROM b", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '28', '29', '30', '31', '32', '7', '8', '9']
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 hour' + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE does not support temporal arithmetic (")),
     // DuckDB ['TIMESTAMP']: ['1658105999999999']
-    ("SELECT max(ts + INTERVAL '1 hour') FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Err("GQE supports TIMESTAMP ± INTERVAL (")),
+    ("SELECT max(ts + INTERVAL '1 hour') FROM b", Err("GQE supports TIMESTAMP ± INTERVAL (")),
     // DuckDB ['BIGINT']: ['18', '19', '20']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND CAST(ts + INTERVAL '1 hour' AS DATE) = DATE '2016-01-01'", Err("GQE does not convert a timestamp to Date32")),
-    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '30', '31', '32', '7', '8', '9']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND coalesce(ts, ts) + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE does not support temporal arithmetic (")),
+    ("SELECT k FROM b WHERE CAST(ts + INTERVAL '1 hour' AS DATE) = DATE '2016-01-01'", Err("GQE does not convert a timestamp to Date32")),
+    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '28', '29', '30', '31', '32', '7', '8', '9']
+    ("SELECT k FROM b WHERE coalesce(ts, ts) + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", Err("GQE does not support temporal arithmetic (")),
     // DuckDB ['BIGINT']: []
     ("SELECT k FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00' AND tz + INTERVAL '1 hour' < tz", Err("GQE does not support temporal arithmetic (")),
     // DuckDB ['BIGINT']: []
     ("SELECT k FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00' AND tz + INTERVAL '1 day' < tz", Err("GQE does not support temporal arithmetic (")),
     // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '2', '20', '21', '22', '23', '24', '25', '26', '27', '30', '31', '32', '7', '8', '9']
     ("SELECT k FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00' AND tz - INTERVAL '1 microsecond' < tz", Err("GQE does not support temporal arithmetic (")),
-    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '30', '31', '32', '7', '8', '9']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 month' < TIMESTAMP '2016-01-01'", Err("GQE does not support the interval INTERVAL '1 month'")),
+    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '2', '28', '29', '30', '31', '32', '7', '8', '9']
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 month' < TIMESTAMP '2016-01-01'", Err("GQE does not support the interval INTERVAL '1 month'")),
     // DuckDB ['BIGINT']: ['21', '22', '23', '24', '25', '26', '27']
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND DATE '2016-01-01' + INTERVAL '1 hour' < ts", Err("GQE does not support temporal arithmetic (")),
+    ("SELECT k FROM b WHERE DATE '2016-01-01' + INTERVAL '1 hour' < ts", Err("GQE does not support temporal arithmetic (")),
+    // DuckDB ['BIGINT']: ['19', '20']
+    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND time_bucket(INTERVAL '1 hour', ts) = TIMESTAMP '2016-01-01'", Err("GQE cannot prove that time_bucket of t.ts stays in range")),
+    // DuckDB ['BIGINT']: ['0', '11', '12', '14', '15', '17', '19', '2', '20', '23', '24', '26', '30', '31', '32', '9'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date out of range in timestamp conversion)
+    ("SELECT x.k FROM (SELECT k, ts FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31') AS x JOIN t AS y ON date_trunc('hour', x.ts) = y.ts", Err("GQE cannot prove that date_trunc of x.ts stays in range")),
 ];

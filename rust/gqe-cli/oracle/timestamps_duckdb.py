@@ -585,9 +585,12 @@ for sql in [
 REJECTIONS["SELECT k FROM t WHERE CAST(ts AS DATE) < '2016-01-01 12:00:00'::date"] = F26_DATE_REJECT
 reject("SELECT k FROM t WHERE CAST(ts AS DATE) < '2016-01-01 12:00:00'::date")
 
-# C: TIMESTAMP ± INTERVAL of days to microseconds, of a column with proven bounds, as an operand of
-# a comparison (DuckDB adds a day as 24 hours to a TIMESTAMP). Boundaries -1/0/+1 us around the
-# shifted constants.
+# C: TIMESTAMP ± INTERVAL of days to microseconds, as an operand of a comparison that is a
+# top-level conjunct of a WHERE or a join condition (DuckDB adds a day as 24 hours to a TIMESTAMP).
+# The overflow proof comes only from the loaded data's Parquet footer bounds of the column (F20a,
+# Codex F26 r1 A1/A2): table b holds the rows of t without the extremes, and the tests give its
+# ts column footer bounds; t's footers include the Int64 extremes, beyond any bound. Boundaries
+# -1/0/+1 us around the shifted constants.
 for interval, shifted in [
     ("INTERVAL '15 hour'", "1970-01-01 15:00:00"),
     ("'15 hour'::INTERVAL", "1970-01-01 15:00:00"),
@@ -597,35 +600,55 @@ for interval, shifted in [
     ("INTERVAL '1000 milliseconds'", "1970-01-01 00:00:01"),
     ("INTERVAL '2 seconds'", "1970-01-01 00:00:02"),
 ]:
-    ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + {interval} < TIMESTAMP '{shifted}'")
-    ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + {interval} >= TIMESTAMP '{shifted}'")
-ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts - INTERVAL '1 day' >= TIMESTAMP '1969-12-31'")
-ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts - INTERVAL '1 microsecond' <= TIMESTAMP '1969-12-31 23:59:59.999999'")
-ok(f"SELECT k FROM t WHERE {IN_RANGE} AND INTERVAL '1 day' + ts > DATE '1970-01-02'")
-ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 hour' BETWEEN TIMESTAMP '1970-01-01 01:00:00' AND TIMESTAMP '1970-01-02 01:00:00'")
-ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 hour' = TIMESTAMP '1970-01-01 01:00:00'")
-# bi-17's shape: a non-equi join condition, bounds from filters below the join.
-ok(f"SELECT a.k, b.k FROM (SELECT k, ts FROM t WHERE {IN_RANGE}) AS a JOIN t AS b "
-   "ON a.ts + INTERVAL '15 hour' < b.ts AND a.k < 3 AND b.k < 20")
-ok(f"SELECT a.k, count(DISTINCT b.k) AS n FROM (SELECT k, ts FROM t WHERE {IN_RANGE}) AS a "
-   "JOIN t AS b ON (a.ts + '15 hour'::interval) < b.ts GROUP BY a.k ORDER BY n DESC, a.k")
+    ok(f"SELECT k FROM b WHERE ts + {interval} < TIMESTAMP '{shifted}'")
+    ok(f"SELECT k FROM b WHERE ts + {interval} >= TIMESTAMP '{shifted}'")
+ok("SELECT k FROM b WHERE ts - INTERVAL '1 day' >= TIMESTAMP '1969-12-31'")
+ok("SELECT k FROM b WHERE ts - INTERVAL '1 microsecond' <= TIMESTAMP '1969-12-31 23:59:59.999999'")
+ok("SELECT k FROM b WHERE INTERVAL '1 day' + ts > DATE '1970-01-02'")
+ok("SELECT k FROM b WHERE ts + INTERVAL '1 hour' BETWEEN TIMESTAMP '1970-01-01 01:00:00' AND TIMESTAMP '1970-01-02 01:00:00'")
+ok("SELECT k FROM b WHERE ts + INTERVAL '1 hour' = TIMESTAMP '1970-01-01 01:00:00' AND k < 30")
+# bi-17's shape: a non-equi join condition over b (data bounds through a subquery).
+ok("SELECT x.k, y.k FROM (SELECT k, ts FROM b WHERE k < 3) AS x JOIN b AS y "
+   "ON x.ts + INTERVAL '15 hour' < y.ts AND y.k < 20")
+ok("SELECT x.k, count(DISTINCT y.k) AS n FROM b AS x JOIN b AS y "
+   "ON (x.ts + '15 hour'::interval) < y.ts GROUP BY x.k ORDER BY n DESC, x.k")
+# Codex F26 r1 A6: both sides of a semi join (EXISTS) resolve their own input.
+ok("SELECT x.k FROM b AS x WHERE EXISTS (SELECT 1 FROM b AS y WHERE y.k = x.k + 1 "
+   "AND y.ts + INTERVAL '1 hour' > x.ts)")
+ok("SELECT x.k FROM b AS x WHERE NOT EXISTS (SELECT 1 FROM b AS y WHERE y.k = x.k + 1 "
+   "AND x.ts + INTERVAL '1 hour' > y.ts)")
 F26_POSITION = "GQE supports TIMESTAMP ± INTERVAL ("
 F26_ARITHMETIC = "GQE does not support temporal arithmetic ("
 F26_BOUNDS = "GQE cannot prove that t.ts ± INTERVAL stays in range"
 for sql, message in [
     ("SELECT k FROM t WHERE ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_BOUNDS),
-    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_BOUNDS),
-    ("SELECT k FROM t WHERE k > 0 OR ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_BOUNDS),
-    (f"SELECT k, ts + INTERVAL '1 hour' FROM t WHERE {IN_RANGE}", F26_POSITION),
-    (f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 hour' + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_ARITHMETIC),
-    (f"SELECT max(ts + INTERVAL '1 hour') FROM t WHERE {IN_RANGE}", F26_POSITION),
-    (f"SELECT k FROM t WHERE {IN_RANGE} AND CAST(ts + INTERVAL '1 hour' AS DATE) = DATE '2016-01-01'", "GQE does not convert a timestamp to Date32"),
-    (f"SELECT k FROM t WHERE {IN_RANGE} AND coalesce(ts, ts) + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_ARITHMETIC),
+    # Codex F26 r1 A1: predicates are no bounds (DuckDB fails on the extremes).
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '15 hour' < TIMESTAMP '1970-01-01 15:00:00'", F26_BOUNDS),
+    ("SELECT k FROM t WHERE ts + '15 hour'::interval < TIMESTAMP '2012-10-08' AND ts::date BETWEEN DATE '2010-01-01' AND DATE '2013-01-01'", F26_BOUNDS),
+    (f"SELECT x.k FROM (SELECT k, ts FROM t WHERE {IN_RANGE}) AS x JOIN b AS y ON x.ts + INTERVAL '15 hour' < y.ts", "GQE cannot prove that x.ts ± INTERVAL stays in range"),
+    # Codex F26 r1 A2: a join's equality partner is no bound.
+    ("SELECT x.k FROM t AS x JOIN (SELECT min(ts) AS lo, max(ts) AS hi FROM b) AS q ON x.ts = q.lo AND x.ts + INTERVAL '15 hour' < q.hi", "GQE cannot prove that x.ts ± INTERVAL stays in range"),
+    # Codex F26 r1 A5: only top-level conjuncts of a WHERE or join condition.
+    ("SELECT k, ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' FROM b", F26_POSITION),
+    ("SELECT sum(CASE WHEN ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' THEN 1 ELSE 0 END) FROM b", F26_POSITION),
+    ("SELECT k FROM b WHERE CASE WHEN ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' THEN true ELSE false END", F26_POSITION),
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01' OR k = 1", F26_POSITION),
+    ("SELECT k FROM b WHERE NOT (ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01')", F26_POSITION),
+    ("SELECT count(*) FROM b GROUP BY ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_POSITION),
+    ("SELECT k, ts + INTERVAL '1 hour' FROM b", F26_POSITION),
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 hour' + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_ARITHMETIC),
+    ("SELECT max(ts + INTERVAL '1 hour') FROM b", F26_POSITION),
+    ("SELECT k FROM b WHERE CAST(ts + INTERVAL '1 hour' AS DATE) = DATE '2016-01-01'", "GQE does not convert a timestamp to Date32"),
+    ("SELECT k FROM b WHERE coalesce(ts, ts) + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_ARITHMETIC),
     (f"SELECT k FROM t WHERE {TZ_IN_RANGE} AND tz + INTERVAL '1 hour' < tz", F26_ARITHMETIC),
     (f"SELECT k FROM t WHERE {TZ_IN_RANGE} AND tz + INTERVAL '1 day' < tz", F26_ARITHMETIC),
     (f"SELECT k FROM t WHERE {TZ_IN_RANGE} AND tz - INTERVAL '1 microsecond' < tz", F26_ARITHMETIC),
-    (f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 month' < TIMESTAMP '2016-01-01'", "GQE does not support the interval INTERVAL '1 month'"),
-    (f"SELECT k FROM t WHERE {IN_RANGE} AND DATE '2016-01-01' + INTERVAL '1 hour' < ts", F26_ARITHMETIC),
+    ("SELECT k FROM b WHERE ts + INTERVAL '1 month' < TIMESTAMP '2016-01-01'", "GQE does not support the interval INTERVAL '1 month'"),
+    ("SELECT k FROM b WHERE DATE '2016-01-01' + INTERVAL '1 hour' < ts", F26_ARITHMETIC),
+    # time_bucket and date_trunc keep F20a's bounds: none for a pushed-down scan filter or a join
+    # condition (Codex F26 r1 A1/A2, the r1 extension removed).
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND time_bucket(INTERVAL '1 hour', ts) = TIMESTAMP '2016-01-01'", "GQE cannot prove that time_bucket of t.ts stays in range"),
+    (f"SELECT x.k FROM (SELECT k, ts FROM t WHERE {IN_RANGE}) AS x JOIN t AS y ON date_trunc('hour', x.ts) = y.ts", "GQE cannot prove that date_trunc of x.ts stays in range"),
 ]:
     REJECTIONS[sql] = message
     reject(sql)
@@ -667,6 +690,8 @@ def main():
         f"CREATE TABLE t_in_range AS SELECT * FROM t_full WHERE k NOT IN ({', '.join(map(str, EXTREME_ROWS))})"
     )
     con.execute("CREATE VIEW t AS SELECT * FROM t_full")
+    # F26: the rows of t without the extremes, whose ts column the tests give footer bounds.
+    con.execute("CREATE VIEW b AS SELECT * FROM t_in_range")
     check = con.execute(
         "SELECT count(*) FROM t JOIN v USING (k) "
         "WHERE epoch_us(ts) IS DISTINCT FROM us OR epoch_us(tz) IS DISTINCT FROM us"

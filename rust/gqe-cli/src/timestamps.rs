@@ -1994,7 +1994,66 @@ mod tests {
             Field::new("tz", DataType::Timestamp(TimeUnit::Microsecond, Some(UTC_TZ.into())), true),
         ]);
         crate::client::register_planning_table(&ctx, "t".into(), &schema, None).unwrap();
+        // F26: b holds t's rows without the extremes; its ts column has the loaded data's footer
+        // bounds (F20a), the only overflow proof of TIMESTAMP ± INTERVAL.
+        let b = Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)
+                .with_metadata(b_footer_metadata().clone()),
+        ]);
+        crate::client::register_planning_table(&ctx, "b".into(), &b, None).unwrap();
         ctx
+    }
+
+    /// The rows (k, microseconds) of table b: VALUES without the extremes (the oracle's
+    /// `t_in_range`).
+    fn b_rows(values: &[Option<i64>]) -> Vec<(i64, Option<i64>)> {
+        values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_none_or(|v| -(1_i64 << 62) < v && v < (1_i64 << 62)))
+            .map(|(k, v)| (k as i64, *v))
+            .collect()
+    }
+
+    /// The field metadata of b.ts: one Parquet part with b's ts values, as the loader lists it.
+    fn b_footer_metadata() -> &'static std::collections::HashMap<String, String> {
+        static METADATA: std::sync::OnceLock<(
+            tempfile::TempDir,
+            std::collections::HashMap<String, String>,
+        )> = std::sync::OnceLock::new();
+        &METADATA
+            .get_or_init(|| {
+                use datafusion::parquet::arrow::ArrowWriter;
+                let dir = tempfile::tempdir().unwrap();
+                let copy = dir.path().join("b");
+                std::fs::create_dir(&copy).unwrap();
+                let path = copy.join("part.parquet");
+                let ts: Int64Array = b_rows(VALUES).iter().map(|(_, v)| *v).collect();
+                let rows = ts.len() as u64;
+                let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, true)]));
+                let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(ts)]).unwrap();
+                let mut writer =
+                    ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None)
+                        .unwrap();
+                writer.write(&batch).unwrap();
+                writer.close().unwrap();
+                let bytes = std::fs::metadata(&path).unwrap().len();
+                let data = crate::data_bounds::TableData::single_part(
+                    &path.to_string_lossy(),
+                    bytes,
+                    rows,
+                    &copy.to_string_lossy(),
+                );
+                let metadata = [
+                    (crate::data_bounds::DATA_KEY.to_string(), data.metadata_value("ts")),
+                    (crate::data_bounds::DATA_TOKEN_KEY.to_string(), crate::l2::data_token()),
+                ]
+                .into_iter()
+                .collect();
+                (dir, metadata)
+            })
+            .1
     }
 
     const UTC_TZ: &str = crate::l2::UTC;
@@ -2015,6 +2074,16 @@ mod tests {
         )
         .unwrap();
         ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()))
+            .unwrap();
+        let b_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("ts", DataType::Int64, true),
+        ]));
+        let rows = b_rows(values);
+        let k: Int64Array = rows.iter().map(|(k, _)| Some(*k)).collect();
+        let ts: Int64Array = rows.iter().map(|(_, v)| *v).collect();
+        let batch = RecordBatch::try_new(b_schema.clone(), vec![Arc::new(k), Arc::new(ts)]).unwrap();
+        ctx.register_table("b", Arc::new(MemTable::try_new(b_schema, vec![vec![batch]]).unwrap()))
             .unwrap();
         ctx
     }
