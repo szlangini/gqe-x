@@ -19,6 +19,7 @@
 
 #include "masked_ast.hpp"
 
+#include <gqe/executor/decimal_avg.hpp>
 #include <gqe/executor/like.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
@@ -635,6 +636,13 @@ constexpr std::array<char const*, 4> decimal_scale_dispatches{
 constexpr std::array<char const*, 3> decimal_unscale_dispatches{
   "minmax", "cast", "binary_operation"};
 constexpr std::array<char const*, 2> decimal_checked_sum_dispatches{"minmax", "cast_copy"};
+/**
+ * @brief F22a: `decimal_avg` is one launch of `decimal_avg_kernel` (it also checks the range and
+ * writes the null mask) and the copy of its error flag; `decimal_range` a `minmax` check and the
+ * copy of its input.
+ */
+constexpr std::array<char const*, 1> decimal_avg_dispatches{"decimal_avg"};
+constexpr std::array<char const*, 2> decimal_range_dispatches{"minmax", "cast_copy"};
 
 /** @brief The non-NULL minimum and maximum of an INT64 or FLOAT64 column, or nullopt if none. */
 template <typename T>
@@ -765,6 +773,42 @@ std::unique_ptr<cudf::column> decimal_checked_sum(cudf::column_view const& sum,
   // A same-type cast copies the column.
   utility::evidence_expr_dispatch(decimal_checked_sum_dispatches[1]);
   return cudf::cast(sum, int64, stream, mr);
+}
+
+/**
+ * @brief F22a `decimal_range(k, limit)`: `k` (INT64) if every non-NULL |k| is below `limit`.
+ * gqe-cli sets limit = 10^(p - t + s) for DuckDB's CAST of a DECIMAL of scale s (the scaled
+ * integer k) to DECIMAL(p, t), which fails at |value| >= 10^(p - t) ("value is out of range").
+ *
+ * @throws std::logic_error If `input` is not INT64 or `limit` is not positive.
+ * @throws std::overflow_error If |k| >= limit for a non-NULL k.
+ */
+std::unique_ptr<cudf::column> decimal_range(cudf::column_view const& input,
+                                            std::int64_t limit,
+                                            cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref mr)
+{
+  auto const int64 = cudf::data_type{cudf::type_id::INT64};
+  GQE_EXPECTS(input.type() == int64,
+              "decimal_range() is supported for BIGINT only, not for " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::logic_error);
+  GQE_EXPECTS(limit >= 1,
+              "decimal_range() needs a positive limit, not " + std::to_string(limit),
+              std::logic_error);
+  utility::evidence_expr_dispatch(decimal_range_dispatches[0]);
+  // -limit < k < limit; INT64_MIN is below -limit for every positive limit.
+  if (auto const range = column_range<std::int64_t>(input, stream, mr);
+      range.has_value() && (range->first <= -limit || range->second >= limit)) {
+    throw std::overflow_error(
+      "decimal_range(): a DECIMAL value of " +
+      std::to_string(range->second >= limit ? range->second : range->first) +
+      " scaled units, outside the precision of a DECIMAL cast (limit " + std::to_string(limit) +
+      ")");
+  }
+  // A same-type cast copies the column.
+  utility::evidence_expr_dispatch(decimal_range_dispatches[1]);
+  return cudf::cast(input, int64, stream, mr);
 }
 
 /** @brief The nanoseconds of one tick of a timestamp type, or nullopt for another type. */
@@ -1602,15 +1646,19 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               break;
             }
             case gqe::scalar_function_expression::function_kind::decimal_scale:
-            case gqe::scalar_function_expression::function_kind::decimal_unscale: {
+            case gqe::scalar_function_expression::function_kind::decimal_unscale:
+            case gqe::scalar_function_expression::function_kind::decimal_range: {
+              using kind = gqe::scalar_function_expression::function_kind;
               auto const decimal_expr =
                 dynamic_cast<gqe::decimal_function_expression*>(scalar_func);
               auto const& input = table.column(col_ref->column_idx());
+              auto const kind_  = scalar_func->fn_kind();
               append_result(
-                scalar_func->fn_kind() ==
-                    gqe::scalar_function_expression::function_kind::decimal_scale
+                kind_ == kind::decimal_scale
                   ? decimal_scale(input, decimal_expr->parameter(), _stream, output_mr)
-                  : decimal_unscale(input, decimal_expr->parameter(), _stream, output_mr));
+                : kind_ == kind::decimal_unscale
+                  ? decimal_unscale(input, decimal_expr->parameter(), _stream, output_mr)
+                  : decimal_range(input, decimal_expr->parameter(), _stream, output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
@@ -1627,6 +1675,23 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                                                 decimal_expr->parameter(),
                                                 _stream,
                                                 output_mr));
+              break;
+            }
+            case gqe::scalar_function_expression::function_kind::decimal_avg: {
+              auto const decimal_expr =
+                dynamic_cast<gqe::decimal_function_expression*>(scalar_func);
+              auto const* count_ref =
+                dynamic_cast<gqe::column_reference_expression const*>(children[1]);
+              GQE_EXPECTS(count_ref != nullptr,
+                          "The count of `decimal_avg` must be a column reference but is " +
+                            children[1]->to_string(),
+                          std::logic_error);
+              utility::evidence_expr_dispatch(decimal_avg_dispatches[0]);
+              append_result(gqe::decimal_avg(table.column(col_ref->column_idx()),
+                                             table.column(count_ref->column_idx()),
+                                             decimal_expr->parameter(),
+                                             _stream,
+                                             output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::str_concat: {
@@ -1826,6 +1891,13 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               plan.insert(plan.end(),
                           decimal_checked_sum_dispatches.begin(),
                           decimal_checked_sum_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::decimal_avg:
+              plan.insert(plan.end(), decimal_avg_dispatches.begin(), decimal_avg_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::decimal_range:
+              plan.insert(
+                plan.end(), decimal_range_dispatches.begin(), decimal_range_dispatches.end());
               break;
             // The INT32 count is always cast to INT64 (BIGINT): a mandatory `cast`.
             case gqe::scalar_function_expression::function_kind::octet_length:

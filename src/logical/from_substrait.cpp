@@ -870,7 +870,10 @@ name_to_fkind_map() noexcept
      gqe::scalar_function_expression::function_kind::decimal_checked_sum},
     // F21a: regexp_replace of the closed grammar (gqe-cli `regexp.rs`). DuckDB's own
     // `regexp_replace` stays unsupported.
-    {"gqe_regexp_replace", gqe::scalar_function_expression::function_kind::regexp_replace}};
+    {"gqe_regexp_replace", gqe::scalar_function_expression::function_kind::regexp_replace},
+    // F22a: exact DOUBLE ranking keys (gqe-cli `rank.rs`).
+    {"gqe_decimal_avg", gqe::scalar_function_expression::function_kind::decimal_avg},
+    {"gqe_decimal_range", gqe::scalar_function_expression::function_kind::decimal_range}};
   return map;
 }
 
@@ -979,10 +982,15 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
       }
       case gqe::scalar_function_expression::function_kind::decimal_scale:
       case gqe::scalar_function_expression::function_kind::decimal_unscale:
-      case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
+      case gqe::scalar_function_expression::function_kind::decimal_checked_sum:
+      case gqe::scalar_function_expression::function_kind::decimal_avg:
+      case gqe::scalar_function_expression::function_kind::decimal_range: {
         // The integer parameter is the last argument, a literal; the others are the inputs.
         int const inputs =
-          fn_kind == gqe::scalar_function_expression::function_kind::decimal_checked_sum ? 2 : 1;
+          fn_kind == gqe::scalar_function_expression::function_kind::decimal_checked_sum ||
+              fn_kind == gqe::scalar_function_expression::function_kind::decimal_avg
+            ? 2
+            : 1;
         GQE_EXPECTS(nargs == inputs + 1,
                     function_name + "() expects " + std::to_string(inputs + 1) +
                       " arguments. Got " + std::to_string(nargs) + " arguments",

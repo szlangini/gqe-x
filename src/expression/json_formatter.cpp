@@ -236,15 +236,18 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
     } break;
     case gqe::scalar_function_expression::function_kind::decimal_scale:
     case gqe::scalar_function_expression::function_kind::decimal_unscale:
-    case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
+    case gqe::scalar_function_expression::function_kind::decimal_checked_sum:
+    case gqe::scalar_function_expression::function_kind::decimal_avg:
+    case gqe::scalar_function_expression::function_kind::decimal_range: {
+      using kind = gqe::scalar_function_expression::function_kind;
       const auto decimal_expression =
         dynamic_cast<const gqe::decimal_function_expression*>(expression);
       add_expression_type_key_value_pair(
-        expression->fn_kind() == gqe::scalar_function_expression::function_kind::decimal_scale
-          ? "decimal_scale_expression"
-        : expression->fn_kind() == gqe::scalar_function_expression::function_kind::decimal_unscale
-          ? "decimal_unscale_expression"
-          : "decimal_checked_sum_expression");
+        expression->fn_kind() == kind::decimal_scale     ? "decimal_scale_expression"
+        : expression->fn_kind() == kind::decimal_unscale ? "decimal_unscale_expression"
+        : expression->fn_kind() == kind::decimal_avg     ? "decimal_avg_expression"
+        : expression->fn_kind() == kind::decimal_range   ? "decimal_range_expression"
+                                                         : "decimal_checked_sum_expression");
       add_key_value_pair("parameter", std::to_string(decimal_expression->parameter()));
     } break;
     default: expression_visitor::visit(expression);

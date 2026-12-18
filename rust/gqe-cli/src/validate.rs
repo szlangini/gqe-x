@@ -242,14 +242,32 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     // is planned again exactly as the base plans it, so a refused query keeps the base's reason.
     let attempt = {
         let deferral = crate::decimal::Deferral::enable();
-        plan_for_gqe(with_alias_copy(df.clone()), Some(&deferral))
+        plan_for_gqe(with_alias_copy(df.clone()), Attempt::Decimal(&deferral))
     };
-    match attempt {
-        Ok(Some(plan)) => Ok(plan),
-        Ok(None) | Err(_) => {
-            plan_for_gqe(df, None).map(|plan| plan.expect("planned without F16"))
-        }
+    if let Ok(Some(plan)) = attempt {
+        return Ok(plan);
     }
+    // F22a (crate::rank): plan with the exact DOUBLE ranking keys admitted. If none was admitted
+    // or deferred, or the lowering or any later check fails, the base planning follows.
+    let attempt = {
+        let mode = crate::rank::Mode::enable();
+        plan_for_gqe(with_alias_copy(df.clone()), Attempt::Rank(&mode))
+    };
+    if let Ok(Some(plan)) = attempt {
+        return Ok(plan);
+    }
+    plan_for_gqe(df, Attempt::Base).map(|plan| plan.expect("planned without F16 and F22a"))
+}
+
+/// One planning of [`gqe_plan`].
+#[derive(Clone, Copy)]
+enum Attempt<'a> {
+    /// F16: with the deferral of computed DECIMAL grouping keys.
+    Decimal(&'a crate::decimal::Deferral),
+    /// F22a: with the exact DOUBLE ranking keys.
+    Rank(&'a crate::rank::Mode),
+    /// As before F16 and F22a.
+    Base,
 }
 
 /// `df` with its own copy of the session's alias generator (`__common_expr_<n>`, ...) at the same
@@ -272,11 +290,10 @@ fn with_alias_copy(df: datafusion::prelude::DataFrame) -> datafusion::prelude::D
     datafusion::prelude::DataFrame::new(state, plan)
 }
 
-/// [`gqe_plan`] once: with `deferral`, the F16 attempt (None if F16 declines), without it the base
-/// planning.
+/// [`gqe_plan`] once: the F16 or F22a attempt (None if it declines), or the base planning.
 fn plan_for_gqe(
     df: datafusion::prelude::DataFrame,
-    deferral: Option<&crate::decimal::Deferral>,
+    attempt: Attempt,
 ) -> Result<Option<LogicalPlan>> {
     if !crate::guard::any_active() {
         let written = df.logical_plan().clone();
@@ -286,12 +303,18 @@ fn plan_for_gqe(
         let plan = crate::timestamps::lower_timestamps(optimized)?;
         // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
         let plan = crate::regexp::lower_regexp_replace(plan)?;
-        let plan = match deferral {
-            Some(deferral) => match lower_decimal_keys(plan, &state, &written, None, deferral)? {
+        let plan = match attempt {
+            Attempt::Decimal(deferral) => {
+                match lower_decimal_keys(plan, &state, &written, None, deferral)? {
+                    Some(plan) => plan,
+                    None => return Ok(None),
+                }
+            }
+            Attempt::Rank(mode) => match lower_ranks(plan, mode)? {
                 Some(plan) => plan,
                 None => return Ok(None),
             },
-            None => plan,
+            Attempt::Base => plan,
         };
         check_plan(&plan, Pass::Optimized)?;
         return Ok(Some(plan));
@@ -323,17 +346,31 @@ fn plan_for_gqe(
     // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
     let plan = crate::regexp::lower_regexp_replace(plan)?;
     crate::guard::check_shapes(&plan, &decisions)?;
-    let plan = match deferral {
-        Some(deferral) => {
+    let plan = match attempt {
+        Attempt::Decimal(deferral) => {
             match lower_decimal_keys(plan, &state, &query, Some(coerced), deferral)? {
                 Some(plan) => plan,
                 None => return Ok(None),
             }
         }
-        None => plan,
+        Attempt::Rank(mode) => match lower_ranks(plan, mode)? {
+            Some(plan) => plan,
+            None => return Ok(None),
+        },
+        Attempt::Base => plan,
     };
     check_plan(&plan, Pass::Optimized)?;
     Ok(Some(plan))
+}
+
+/// F22a ([`crate::rank`]): if the guard admitted or a planning rule deferred a key, the optimized
+/// `plan` is lowered (None if the lowering fails: the base planning follows). Otherwise F22a
+/// declines.
+fn lower_ranks(plan: LogicalPlan, mode: &crate::rank::Mode) -> Result<Option<LogicalPlan>> {
+    if !mode.happened() {
+        return Ok(None);
+    }
+    Ok(crate::rank::lower_ranks(plan).ok())
 }
 
 /// F16 ([`crate::decimal`]): if a planning rule deferred a key, the statement must pass
@@ -746,10 +783,13 @@ pub fn check_plan(plan: &LogicalPlan, pass: Pass) -> Result<()> {
 fn check_plan_in_rule(plan: &LogicalPlan, pass: Pass) -> Result<()> {
     match check_plan_deferring(plan, pass, false) {
         Ok(()) => Ok(()),
-        Err(error) if crate::decimal::deferral_enabled() => {
+        Err(error) if crate::decimal::deferral_enabled() || crate::rank::enabled() => {
             match check_plan_deferring(plan, pass, true) {
                 Ok(()) => {
-                    crate::decimal::note_deferral();
+                    match crate::decimal::deferral_enabled() {
+                        true => crate::decimal::note_deferral(),
+                        false => crate::rank::note(),
+                    }
                     Ok(())
                 }
                 Err(_) => Err(error),
@@ -797,7 +837,10 @@ fn check_plan_deferring(plan: &LogicalPlan, pass: Pass, defer: bool) -> Result<(
                     let checked = check_physical_domain(key, &aggregate.input, "a grouping key");
                     if checked.is_err()
                         && defer
-                        && crate::decimal::deferrable_key(key, &aggregate.input)
+                        && ((crate::decimal::deferral_enabled()
+                            && crate::decimal::deferrable_key(key, &aggregate.input))
+                            || (crate::rank::enabled()
+                                && crate::rank::deferrable_key(key, &aggregate.input)))
                     {
                         continue;
                     }

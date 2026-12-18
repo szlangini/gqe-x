@@ -74,7 +74,15 @@ class scalar_function_expression : public expression {
     decimal_checked_sum,
     // F21a (gqe-cli `regexp.rs`): regexp_replace(input, pattern, replacement, max_count) of the
     // closed grammar, `pattern` in cuDF's syntax; every match (-1) or the first (1)
-    regexp_replace
+    regexp_replace,
+    // F22a: decimal_avg(sum, count, s): DuckDB's AVG of a DECIMAL of scale s, the FLOAT64
+    // (double)((long double)sum / (long double)(count * 10^s)) of the x87 80-bit format (64-bit
+    // significand, then rounded to 53 bits); fails if |sum| > 2^62 or count * 10^s is not in
+    // [1, 2^53) for a non-NULL sum
+    decimal_avg,
+    // F22a: decimal_range(k, limit): the INT64 k; fails if |k| >= limit (the precision of a
+    // DuckDB CAST to DECIMAL(p, t) of a value of scale s: limit = 10^(p - t + s))
+    decimal_range
   };
 
   /**
@@ -476,22 +484,28 @@ class string_length_expression : public scalar_function_expression {
 
 /**
  * @brief An F16 exact DECIMAL function (`decimal_scale`, `decimal_unscale` or
- * `decimal_checked_sum`) with its integer parameter (the scale, or the count limit).
+ * `decimal_checked_sum`) or an F22a one (`decimal_avg`, `decimal_range`) with its integer
+ * parameter (the scale, the count limit or the range limit).
  *
  * gqe-cli lowers the computed DECIMAL grouping keys of Prod-DS query_3 and query_95 to scaled
  * INT64 integers (experiment/design/F16-DECIMAL-EXACT.md): a stored DECIMAL(p, s), p <= 15, is
  * the FLOAT64 x = RN(A / 10^s), and `decimal_scale(x, s)` recovers A exactly. Sums of such
  * integers are checked by `decimal_checked_sum` and the output is `decimal_unscale(K, s)`.
+ * F22a (experiment/design/F22-DECIMAL-RANK.md) computes the exact DOUBLE ranking keys of
+ * query_4 (`decimal_avg`, DuckDB's AVG of a DECIMAL) and query_48 (`decimal_range`, the precision
+ * check of DuckDB's CAST to DECIMAL(15, 4)) from such sums.
  */
 class decimal_function_expression : public scalar_function_expression {
  public:
   /**
    * @brief Construct a new decimal function expression
    *
-   * @param fn_kind `decimal_scale`, `decimal_unscale` (one argument) or `decimal_checked_sum`
-   * (the sum and the count)
+   * @param fn_kind `decimal_scale`, `decimal_unscale`, `decimal_range` (one argument),
+   * `decimal_checked_sum` or `decimal_avg` (the sum and the count)
    * @param arguments The arguments, not null
-   * @param parameter The scale (0 to 15), or the largest accepted count (non-negative)
+   * @param parameter The scale (0 to 15: `decimal_scale`, `decimal_unscale`, `decimal_avg`), the
+   * largest accepted count (non-negative: `decimal_checked_sum`) or the range limit (positive:
+   * `decimal_range`)
    *
    * @throw std::invalid_argument for another kind, arity or parameter
    */
@@ -501,16 +515,19 @@ class decimal_function_expression : public scalar_function_expression {
     : scalar_function_expression(fn_kind, checked_arguments(fn_kind, std::move(arguments))),
       _parameter(parameter)
   {
-    bool const scaled = fn_kind != function_kind::decimal_checked_sum;
-    if ((scaled && (parameter < 0 || parameter > 15)) || parameter < 0) {
+    bool const scaled = fn_kind == function_kind::decimal_scale ||
+                        fn_kind == function_kind::decimal_unscale ||
+                        fn_kind == function_kind::decimal_avg;
+    if ((scaled && parameter > 15) || parameter < 0 ||
+        (fn_kind == function_kind::decimal_range && parameter < 1)) {
       throw std::invalid_argument("decimal_function_expression: parameter " +
                                   std::to_string(parameter) + " out of range");
     }
   }
 
   /**
-   * @brief The scale of `decimal_scale` and `decimal_unscale`, the count limit of
-   * `decimal_checked_sum`
+   * @brief The scale of `decimal_scale`, `decimal_unscale` and `decimal_avg`, the count limit of
+   * `decimal_checked_sum`, the range limit of `decimal_range`
    */
   [[nodiscard]] std::int64_t parameter() const noexcept { return _parameter; }
 
@@ -520,8 +537,9 @@ class decimal_function_expression : public scalar_function_expression {
   [[nodiscard]] cudf::data_type data_type(
     std::vector<cudf::data_type> const& column_types) const final
   {
-    return cudf::data_type(fn_kind() == function_kind::decimal_unscale ? cudf::type_id::FLOAT64
-                                                                       : cudf::type_id::INT64);
+    bool const real =
+      fn_kind() == function_kind::decimal_unscale || fn_kind() == function_kind::decimal_avg;
+    return cudf::data_type(real ? cudf::type_id::FLOAT64 : cudf::type_id::INT64);
   }
 
   /**
@@ -531,6 +549,8 @@ class decimal_function_expression : public scalar_function_expression {
   {
     std::string text = fn_kind() == function_kind::decimal_scale     ? "decimal_scale("
                        : fn_kind() == function_kind::decimal_unscale ? "decimal_unscale("
+                       : fn_kind() == function_kind::decimal_avg     ? "decimal_avg("
+                       : fn_kind() == function_kind::decimal_range   ? "decimal_range("
                                                                      : "decimal_checked_sum(";
     for (auto const* child : children()) {
       text += child->to_string() + ", ";
@@ -552,9 +572,12 @@ class decimal_function_expression : public scalar_function_expression {
   static std::vector<std::shared_ptr<expression>> checked_arguments(
     function_kind fn_kind, std::vector<std::shared_ptr<expression>> arguments)
   {
-    std::size_t const arity = fn_kind == function_kind::decimal_checked_sum ? 2 : 1;
+    std::size_t const arity =
+      fn_kind == function_kind::decimal_checked_sum || fn_kind == function_kind::decimal_avg ? 2
+                                                                                             : 1;
     if (fn_kind != function_kind::decimal_scale && fn_kind != function_kind::decimal_unscale &&
-        fn_kind != function_kind::decimal_checked_sum) {
+        fn_kind != function_kind::decimal_checked_sum && fn_kind != function_kind::decimal_avg &&
+        fn_kind != function_kind::decimal_range) {
       throw std::invalid_argument("decimal_function_expression: not a decimal function kind");
     }
     if (arguments.size() != arity) {

@@ -401,6 +401,8 @@ void gqe::zone_map_expression_transformer::visit(const scalar_function_expressio
     case gqe::scalar_function_expression::function_kind::decimal_unscale:
     case gqe::scalar_function_expression::function_kind::decimal_checked_sum:
     case gqe::scalar_function_expression::function_kind::regexp_replace:
+    case gqe::scalar_function_expression::function_kind::decimal_avg:
+    case gqe::scalar_function_expression::function_kind::decimal_range:
       // Not used for pruning.
       _transformation_map.emplace(expression, std::nullopt);
       break;

@@ -1940,7 +1940,18 @@ fn verified_ordered_window(
                 tracer.key(key, input, phase, depth + 1)?;
             }
             for sort in &params.order_by {
-                tracer.key(&sort.expr, input, phase, depth + 1)?;
+                if let Err(why) = tracer.key(&sort.expr, input, phase, depth + 1) {
+                    // F22a (crate::rank): in its attempt, a RANK order key that is an exact
+                    // DOUBLE value of stored DECIMALs, which the lowering computes as DuckDB.
+                    let rank = function.fun.name() == "rank";
+                    if !(rank
+                        && crate::rank::enabled()
+                        && crate::rank::exact_key(&sort.expr, input))
+                    {
+                        return Err(why);
+                    }
+                    crate::rank::note();
+                }
             }
             Ok(())
         }

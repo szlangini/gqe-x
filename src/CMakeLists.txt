@@ -78,6 +78,7 @@ add_library(
   executor/eval.cpp
   executor/masked_ast.cu
   executor/like.cu
+  executor/decimal_avg.cu
   executor/filter.cpp
   executor/fetch.cpp
   executor/gen_ident_col.cu

@@ -209,7 +209,9 @@ class serialize_expression_visitor : public expression_visitor {
       }
       case scalar_function_expression::function_kind::decimal_scale:
       case scalar_function_expression::function_kind::decimal_unscale:
-      case scalar_function_expression::function_kind::decimal_checked_sum: {
+      case scalar_function_expression::function_kind::decimal_checked_sum:
+      case scalar_function_expression::function_kind::decimal_avg:
+      case scalar_function_expression::function_kind::decimal_range: {
         auto const* df = static_cast<decimal_function_expression const*>(expr);
         msg->set_int64_parameter(df->parameter());
         break;

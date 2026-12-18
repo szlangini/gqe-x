@@ -64,8 +64,9 @@ pub const UNSCALE: &str = "gqe_decimal_unscale";
 /// `gqe_decimal_checked_sum(sum, count, limit)`: `sum`; fails if `count > limit`.
 pub const CHECKED_SUM: &str = "gqe_decimal_checked_sum";
 
-/// Rejects a statement that calls one of the F16 functions: only the lowering may (a written
-/// `gqe_decimal_checked_sum(s, 0, 0)` would skip its check).
+/// Rejects a statement that calls one of the F16 or F22a functions: only the lowerings may (a
+/// written `gqe_decimal_checked_sum(s, 0, 0)` or `gqe_decimal_range(k, i64::MAX)` would skip its
+/// check).
 pub fn check_statement_functions(
     statement: &datafusion::sql::sqlparser::ast::Statement,
 ) -> Result<()> {
@@ -81,9 +82,15 @@ pub fn check_statement_functions(
                 Some(part) => part.to_string().to_ascii_lowercase(),
                 None => String::new(),
             };
-            match [SCALE, UNSCALE, CHECKED_SUM]
-                .iter()
-                .find(|n| name == **n || name.ends_with(*n))
+            match [
+                SCALE,
+                UNSCALE,
+                CHECKED_SUM,
+                crate::rank::AVG,
+                crate::rank::RANGE,
+            ]
+            .iter()
+            .find(|n| name == **n || name.ends_with(*n))
             {
                 Some(n) => ControlFlow::Break(*n),
                 None => ControlFlow::Continue(()),
@@ -381,14 +388,14 @@ fn is_decimal(t: &DataType) -> bool {
 
 /// A stored DECIMAL source: its manifest precision and scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Source {
-    precision: u32,
-    scale: u32,
+pub(crate) struct Source {
+    pub(crate) precision: u32,
+    pub(crate) scale: u32,
 }
 
 impl Source {
     /// The largest |K| of the source.
-    fn bound(self) -> u128 {
+    pub(crate) fn bound(self) -> u128 {
         10u128.pow(self.precision) - 1
     }
 }
@@ -407,10 +414,10 @@ enum Class {
 }
 
 /// The deepest plan that recognition follows.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// Strips aliases.
-fn strip_alias(e: &Expr) -> &Expr {
+pub(crate) fn strip_alias(e: &Expr) -> &Expr {
     match e {
         Expr::Alias(a) => strip_alias(&a.expr),
         e => e,
@@ -431,7 +438,7 @@ fn keeps_values(source: Source, to: &DataType) -> bool {
 }
 
 /// The column under the casts of `e` (the casts are checked by [`source`]).
-fn source_column(e: &Expr) -> Option<&Column> {
+pub(crate) fn source_column(e: &Expr) -> Option<&Column> {
     match strip_alias(e) {
         Expr::Column(c) => Some(c),
         Expr::Cast(cast) => source_column(&cast.expr),
@@ -441,7 +448,7 @@ fn source_column(e: &Expr) -> Option<&Column> {
 
 /// The source of `e` evaluated over `input`: a stored column under casts that keep every value of
 /// its manifest type, or `None`.
-fn source(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Source> {
+pub(crate) fn source(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Source> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -671,7 +678,7 @@ fn class_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Class> {
 }
 
 /// `SUM` without DISTINCT, FILTER, ORDER BY or null treatment, of one argument.
-fn is_plain_sum(f: &AggregateFunction) -> bool {
+pub(crate) fn is_plain_sum(f: &AggregateFunction) -> bool {
     f.func.name() == "sum"
         && f.params.args.len() == 1
         && !f.params.distinct
@@ -855,23 +862,28 @@ pub fn lower_decimal_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
 }
 
 fn udf(name: &'static str) -> Arc<ScalarUDF> {
-    Arc::new(ScalarUDF::new_from_impl(DecimalFunction::new(name)))
+    match name {
+        crate::rank::AVG | crate::rank::RANGE => Arc::new(ScalarUDF::new_from_impl(
+            crate::rank::RankFunction::new(name),
+        )),
+        _ => Arc::new(ScalarUDF::new_from_impl(DecimalFunction::new(name))),
+    }
 }
 
-fn call(name: &'static str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &'static str, args: Vec<Expr>) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(udf(name), args))
 }
 
-fn scale(column: Expr, scale: u32) -> Expr {
+pub(crate) fn scale(column: Expr, scale: u32) -> Expr {
     call(SCALE, vec![column, lit(i64::from(scale))])
 }
 
-fn unscale(k: Expr, scale: u32) -> Expr {
+pub(crate) fn unscale(k: Expr, scale: u32) -> Expr {
     call(UNSCALE, vec![k, lit(i64::from(scale))])
 }
 
 /// The largest count of values of |K| <= `bound` whose sum has |K| <= 2^62 - 1.
-fn count_limit(bound: u128) -> i64 {
+pub(crate) fn count_limit(bound: u128) -> i64 {
     match bound {
         0 => i64::MAX,
         b => i64::try_from(SUM_LIMIT / b).unwrap_or(i64::MAX),
@@ -886,7 +898,7 @@ struct Lowering {
     required: std::collections::HashSet<(usize, usize)>,
 }
 
-fn address(plan: &LogicalPlan) -> usize {
+pub(crate) fn address(plan: &LogicalPlan) -> usize {
     plan as *const LogicalPlan as usize
 }
 
@@ -967,12 +979,12 @@ fn required_columns(plan: &LogicalPlan) -> Result<std::collections::HashSet<(usi
 }
 
 /// The output column of `plan` at `index`.
-fn column_at(plan: &LogicalPlan, index: usize) -> Expr {
+pub(crate) fn column_at(plan: &LogicalPlan, index: usize) -> Expr {
     Expr::Column(Column::from(plan.schema().qualified_field(index)))
 }
 
 /// The input column index that `e` (a bare column, possibly aliased) refers to.
-fn bare_column(e: &Expr, input: &LogicalPlan) -> Option<usize> {
+pub(crate) fn bare_column(e: &Expr, input: &LogicalPlan) -> Option<usize> {
     match strip_alias(e) {
         Expr::Column(c) => input.schema().index_of_column(c).ok(),
         _ => None,
@@ -1727,12 +1739,19 @@ impl ScalarUDFImpl for DecimalFunction {
     }
 }
 
-/// The three functions, for `functions::register_gqe_functions`.
+/// The F16 functions and the F22a ones ([`crate::rank`]), for
+/// `functions::register_gqe_functions`.
 pub fn decimal_udfs() -> Vec<ScalarUDF> {
-    [SCALE, UNSCALE, CHECKED_SUM]
-        .into_iter()
-        .map(|n| ScalarUDF::new_from_impl(DecimalFunction::new(n)))
-        .collect()
+    [
+        SCALE,
+        UNSCALE,
+        CHECKED_SUM,
+        crate::rank::AVG,
+        crate::rank::RANGE,
+    ]
+    .into_iter()
+    .map(|n| udf(n).as_ref().clone())
+    .collect()
 }
 
 #[cfg(test)]

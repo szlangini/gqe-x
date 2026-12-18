@@ -25,6 +25,7 @@ pub mod grouping_sets;
 pub mod guard;
 pub mod l2;
 pub mod regexp;
+pub mod rank;
 pub mod server;
 pub mod sql_dialect;
 pub mod subqueries;

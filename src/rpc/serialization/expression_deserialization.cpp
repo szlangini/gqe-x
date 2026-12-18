@@ -262,7 +262,9 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
             deserialize_unary_argument(), msg.pattern(), msg.replacement(), msg.int64_parameter());
         case scalar_function_expression::function_kind::decimal_scale:
         case scalar_function_expression::function_kind::decimal_unscale:
-        case scalar_function_expression::function_kind::decimal_checked_sum: {
+        case scalar_function_expression::function_kind::decimal_checked_sum:
+        case scalar_function_expression::function_kind::decimal_avg:
+        case scalar_function_expression::function_kind::decimal_range: {
           // The constructor checks the arity and the parameter.
           std::vector<std::shared_ptr<expression>> arguments;
           for (auto const& argument : msg.arguments()) {
