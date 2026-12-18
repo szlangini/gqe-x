@@ -1723,6 +1723,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F26 SUM(DISTINCT)",
         "SELECT id FROM ev GROUP BY id ORDER BY sum(DISTINCT id) + count(*), id",
         Fails(SORT),
+    ),
     // ---------------------------------------------------------------- F28 (RANK over ROLLUP)
     // Prod-DS query_11 and query_21 with an integer key: RANK over the outputs of a ROLLUP
     // (F12 expands it into a UNION ALL, F13 projects GROUPING() as a BIGINT per branch), partitioned
