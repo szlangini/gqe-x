@@ -15,9 +15,11 @@
 //! F25a (design `F25-LEFT-MARK.md`): DataFusion plans an EXISTS or IN subquery inside an
 //! expression of a filter (Prod-DS query_26, query_47: `EXISTS (...) OR EXISTS (...)`) as a
 //! LeftMark join, Substrait join type 11, which GQE cannot read. GQE receives it lowered to a left
-//! join with the distinct right keys and a marker column instead. An IN subquery whose sides may
-//! be NULL (SQL makes it NULL, DataFusion's mark is false), a mark join with a further condition
-//! or without equality keys, and keys that match NULL are refused.
+//! join with the distinct right keys and a marker column instead. Only EXISTS and NOT EXISTS
+//! marks are lowered (r2): a mark of an IN subquery or of an IN list with a subquery (SQL makes
+//! it NULL, DataFusion's mark is false), a mark join with a further condition, without equality
+//! keys or with a computed left key, keys that match NULL, and a mark in a query with a correlated
+//! subquery over an ungrouped aggregate or with a LIMIT are refused.
 //!
 //! The expected rows come from DuckDB 1.5.5 over the same tables.
 
@@ -201,7 +203,8 @@ fn execute(ctx: &SessionContext, plan: LogicalPlan) -> Vec<String> {
 
 /// Every LeftMark becomes a left join, the Substrait plan is produced, and the lowered plan
 /// returns DuckDB's rows: duplicate right keys, NULL keys on both sides, NOT and CASE above the
-/// mark, a VARCHAR key, two keys, and query_26's shape (a semi join and two marks under OR).
+/// mark, a VARCHAR key, two keys, query_26's shape (a semi join and two marks under OR), user
+/// columns with the generated names, and a correlated EXISTS over a grouped aggregate.
 #[test]
 fn marks_lower_to_left_joins_with_exists_semantics() {
     let ctx = context();
@@ -255,15 +258,19 @@ fn marks_lower_to_left_joins_with_exists_semantics() {
             &["10", "20", "40", "50"],
         ),
         (
-            // IN with NOT NULL sides is EXISTS.
-            "in_not_null",
-            "SELECT k FROM ln WHERE k < 0 OR k IN (SELECT k FROM rn) ORDER BY k",
-            &["-4", "2", "3"],
+            // Generated names that a user column already has (Codex F25a r1 B).
+            "name_collision",
+            "SELECT v, __gqe_mark_0, __gqe_mark_0_k0 FROM (SELECT v, k, s AS __gqe_mark_0, k AS \
+             __gqe_mark_0_k0 FROM l) AS x WHERE v < 0 OR EXISTS (SELECT 1 FROM r WHERE r.k = x.k) \
+             ORDER BY v",
+            &["-1", "10", "20", "40", "50"],
         ),
         (
-            "not_in_not_null",
-            "SELECT k FROM ln WHERE k < 0 OR k NOT IN (SELECT k FROM rn) ORDER BY k",
-            &["-4", "1"],
+            // A correlated EXISTS over a grouped aggregate keeps its rows.
+            "grouped_aggregate",
+            "SELECT v FROM l WHERE v < 0 OR EXISTS (SELECT r.k, count(*) FROM r WHERE r.k = l.k \
+             GROUP BY r.k) ORDER BY v",
+            &["-1", "10", "20", "40", "50"],
         ),
     ];
     for (name, sql, expected) in cases {
@@ -300,9 +307,10 @@ fn the_mark_comes_from_a_constant_marker() {
     assert!(text.contains("aggr=[[]]"), "{text}");
 }
 
-/// Refused: an IN subquery inside an expression whose sides may be NULL (DuckDB: NULL, DataFusion's
-/// mark: false), a mark join with a further condition, one without equality keys, and keys that
-/// match NULL (IS NOT DISTINCT FROM).
+/// Refused: the mark of an IN subquery or of an IN list with a subquery, whatever the nullability
+/// of its sides (DuckDB: NULL, DataFusion's mark: false), a mark join with a further condition,
+/// without equality keys or with a computed left key, keys that match NULL (IS NOT DISTINCT FROM),
+/// and a mark in a query whose correlated subquery is over an ungrouped aggregate or has a LIMIT.
 #[test]
 fn marks_outside_exists_semantics_are_refused() {
     let ctx = context();
@@ -310,17 +318,44 @@ fn marks_outside_exists_semantics_are_refused() {
         (
             "not_in_nullable",
             "SELECT v FROM l WHERE v < 0 OR k NOT IN (SELECT k FROM r) ORDER BY v",
-            "an IN subquery inside an expression",
+            "only for EXISTS and NOT EXISTS",
         ),
         (
             "in_nullable",
             "SELECT v FROM l WHERE v < 0 OR k IN (SELECT k FROM r) ORDER BY v",
-            "an IN subquery inside an expression",
+            "only for EXISTS and NOT EXISTS",
         ),
         (
             "in_nullable_right",
             "SELECT k FROM ln WHERE k < 0 OR k IN (SELECT k FROM r) ORDER BY k",
-            "an IN subquery inside an expression",
+            "only for EXISTS and NOT EXISTS",
+        ),
+        (
+            // r1 planned IN with NOT NULL sides; r2 admits only EXISTS origins.
+            "in_not_null",
+            "SELECT k FROM ln WHERE k < 0 OR k IN (SELECT k FROM rn) ORDER BY k",
+            "only for EXISTS and NOT EXISTS",
+        ),
+        (
+            "not_in_not_null",
+            "SELECT k FROM ln WHERE k < 0 OR k NOT IN (SELECT k FROM rn) ORDER BY k",
+            "only for EXISTS and NOT EXISTS",
+        ),
+        (
+            // Codex F25a r1 A1: a scalar subquery that DataFusion types NOT NULL is NULL over no
+            // row (DuckDB: only -4).
+            "scalar_subquery_operand",
+            "SELECT k FROM (SELECT k, (SELECT coalesce(k, 0) FROM rn WHERE k > 100) AS m FROM ln) \
+             AS x WHERE k < 0 OR m NOT IN (SELECT k FROM rn) ORDER BY k",
+            "only for EXISTS and NOT EXISTS",
+        ),
+        (
+            // Codex F25a r1 A2: a one-element IN list with a folded scalar subquery, which the
+            // simplifier turns into an IN subquery (DuckDB: only -4).
+            "folded_in_list",
+            "SELECT k FROM ln WHERE k < 0 OR k NOT IN (CASE WHEN 1 < 2 THEN (SELECT k FROM r \
+             WHERE w = 3) ELSE 0 END) ORDER BY k",
+            "only for EXISTS and NOT EXISTS",
         ),
         (
             "residual",
@@ -339,13 +374,42 @@ fn marks_outside_exists_semantics_are_refused() {
              l.k) ORDER BY v",
             "never match NULL",
         ),
+        (
+            // Codex F25a r1 A3: GQE's left join has no computed keys.
+            "computed_left_key",
+            "SELECT v FROM l WHERE v < 0 OR EXISTS (SELECT 1 FROM r WHERE r.k = l.k + 1) ORDER BY v",
+            "only on plain column keys",
+        ),
+        (
+            "coalesce_left_key",
+            "SELECT v FROM l WHERE v < 0 OR EXISTS (SELECT 1 FROM r WHERE r.k = coalesce(l.k, 0)) \
+             ORDER BY v",
+            "only on plain column keys",
+        ),
+        (
+            // Codex F25a r1 B2: DuckDB keeps every row (count(*) has a row over no input),
+            // decorrelation groups by the key and loses it. With OFFSET 5 DuckDB keeps only -1.
+            "correlated_count",
+            "SELECT v FROM l WHERE v < 0 OR EXISTS (SELECT count(*) FROM r WHERE r.k = l.k) \
+             ORDER BY v",
+            "a correlated subquery over an ungrouped aggregate",
+        ),
+        (
+            "correlated_offset",
+            "SELECT v FROM l WHERE v < 0 OR EXISTS (SELECT 1 FROM r WHERE r.k = l.k LIMIT 1 \
+             OFFSET 5) ORDER BY v",
+            "a correlated subquery with a LIMIT",
+        ),
     ];
+    let mut wrong = vec![];
     for (name, sql, reason) in cases {
         match plan(&ctx, sql) {
-            Ok(p) => panic!("{name}: planned:\n{}", p.display_indent()),
-            Err(e) => assert!(e.to_string().contains(reason), "{name}: {e}"),
+            Ok(_) => wrong.push(format!("{name}: planned")),
+            Err(e) if !e.to_string().contains(reason) => wrong.push(format!("{name}: {e}")),
+            Err(_) => {}
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A top-level EXISTS or IN is DataFusion's semi or anti join, as before.
