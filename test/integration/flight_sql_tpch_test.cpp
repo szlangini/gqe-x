@@ -1419,11 +1419,12 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExactDecimalRanks)
 }
 
 /**
- * F22a: outside the lineage or the exact range the ranks fail loudly: a RANK over a DECIMAL SUM
- * (F22b) is refused by gqe-cli; a SUM beyond the precision of its DECIMAL cast fails on the GPU
- * as DuckDB's CAST fails, and a group beyond the static count limit of the exact sum fails before
- * that check (fail closed); a NaN (0 / 0) or -0.0 (0 / negative) quotient fails the ordered
- * window's check (DuckDB orders NaN last and -0.0 as 0.0).
+ * F22a: outside the lineage or the exact range the ranks fail loudly: a ROW_NUMBER over a DECIMAL
+ * SUM is refused by gqe-cli (a RANK over it is F28a, ExecutesRanksOverRollups); a SUM beyond the
+ * precision of its DECIMAL cast fails on the GPU as DuckDB's CAST fails, and a group beyond the
+ * static count limit of the exact sum fails before that check (fail closed); a NaN (0 / 0) or -0.0
+ * (0 / negative) quotient fails the ordered window's check (DuckDB orders NaN last and -0.0 as
+ * 0.0).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsDecimalRanksOutsideTheLineage)
 {
@@ -1434,8 +1435,8 @@ TEST_F(QepFlightSqlTpchTest, RejectsDecimalRanksOutsideTheLineage)
     std::string_view error;
   };
   constexpr std::array<rejected_case, 5> cases{{
-    {"SELECT k, rank() OVER (ORDER BY s DESC) AS r FROM (SELECT c_nationkey AS k, sum(c_acctbal) "
-     "AS s FROM customer GROUP BY c_nationkey) AS t",
+    {"SELECT k, row_number() OVER (ORDER BY s DESC) AS r FROM (SELECT c_nationkey AS k, "
+     "sum(c_acctbal) AS s FROM customer GROUP BY c_nationkey) AS t",
      "GQE supports ordered windows only"},
     // the range check of the cast (DuckDB: "Casting value 32617461.45 to type DECIMAL(15,9)
     // failed"); at most 244 values per group
@@ -1465,6 +1466,204 @@ TEST_F(QepFlightSqlTpchTest, RejectsDecimalRanksOutsideTheLineage)
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
   }
+}
+
+/**
+ * F28a (experiment/design/F28-RANK-GROUPING.md): RANK over the outputs of a ROLLUP (Prod-DS
+ * query_11 and query_21), the fixture's F22 manifest. gqe-cli expands the ROLLUP into a UNION ALL
+ * of plain aggregates (F12), projects GROUPING() as a BIGINT per branch (F13), and lowers each
+ * branch's DECIMAL SUM to the checked SUM of its integers K: the RANK orders by K (a bare SUM) or
+ * by the quotient of the exact unscaled sums, and a SUM output is K / 100 rounded once. The cases
+ * hold a data NULL key next to the padding NULLs (the LEFT JOIN), tied sums (the UNION ALL) and a
+ * bare SUM ranked outside grouping sets. The expected tables come from
+ * test/resource/gqex_tpch_sf0.01/f28_rollup_rank_duckdb.py (DuckDB 1.5.6 over the DECIMAL(15,2)
+ * columns).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRanksOverRollups)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 4> cases{{
+    // f28_query11_shape
+    {"SELECT sum(c_acctbal) AS total_sum, n_regionkey, c_mktsegment, grouping(n_regionkey) + "
+     "grouping(c_mktsegment) AS lochierarchy, rank() OVER (PARTITION BY grouping(n_regionkey) + "
+     "grouping(c_mktsegment), CASE WHEN grouping(c_mktsegment) = 0 THEN n_regionkey END ORDER BY "
+     "sum(c_acctbal) DESC) AS rank_within_parent FROM customer LEFT JOIN nation ON c_nationkey = "
+     "n_nationkey AND n_regionkey < 3 GROUP BY ROLLUP (n_regionkey, c_mktsegment) ORDER BY "
+     "grouping(n_regionkey) + grouping(c_mktsegment) DESC, CASE WHEN grouping(n_regionkey) + "
+     "grouping(c_mktsegment) = 0 THEN n_regionkey END, rank_within_parent, n_regionkey, "
+     "c_mktsegment",
+     "Results (25 rows):\n"
+     "+------------+-------------+--------------+--------------+--------------------+\n"
+     "| total_sum  | n_regionkey | c_mktsegment | lochierarchy | rank_within_parent |\n"
+     "+------------+-------------+--------------+--------------+--------------------+\n"
+     "| 6681865.59 |             |              | 2            | 1                  |\n"
+     "| 2543395.24 |             |              | 1            | 1                  |\n"
+     "| 1499764.89 | 2           |              | 1            | 2                  |\n"
+     "| 1374136.54 | 0           |              | 1            | 3                  |\n"
+     "| 1264568.92 | 1           |              | 1            | 4                  |\n"
+     "| 384993.06  | 0           | BUILDING     | 0            | 1                  |\n"
+     "| 273872.46  | 0           | FURNITURE    | 0            | 2                  |\n"
+     "| 252625.25  | 0           | HOUSEHOLD    | 0            | 3                  |\n"
+     "| 235689.1   | 0           | MACHINERY    | 0            | 4                  |\n"
+     "| 226956.67  | 0           | AUTOMOBILE   | 0            | 5                  |\n"
+     "| 311445.42  | 1           | BUILDING     | 0            | 1                  |\n"
+     "| 275469.74  | 1           | MACHINERY    | 0            | 2                  |\n"
+     "| 262374.28  | 1           | AUTOMOBILE   | 0            | 3                  |\n"
+     "| 242787.64  | 1           | HOUSEHOLD    | 0            | 4                  |\n"
+     "| 172491.84  | 1           | FURNITURE    | 0            | 5                  |\n"
+     "| 366925.06  | 2           | AUTOMOBILE   | 0            | 1                  |\n"
+     "| 320482.29  | 2           | MACHINERY    | 0            | 2                  |\n"
+     "| 300184.88  | 2           | HOUSEHOLD    | 0            | 3                  |\n"
+     "| 292201.5   | 2           | FURNITURE    | 0            | 4                  |\n"
+     "| 219971.16  | 2           | BUILDING     | 0            | 5                  |\n"
+     "| 539439.71  |             | AUTOMOBILE   | 0            | 1                  |\n"
+     "| 528178.16  |             | BUILDING     | 0            | 2                  |\n"
+     "| 526717.0   |             | FURNITURE    | 0            | 3                  |\n"
+     "| 483742.89  |             | HOUSEHOLD    | 0            | 4                  |\n"
+     "| 465317.48  |             | MACHINERY    | 0            | 5                  |\n"
+     "+------------+-------------+--------------+--------------+--------------------+\n"},
+    // f28_query21_shape
+    {"SELECT CAST(SUM(s_acctbal) AS DOUBLE) / CAST(SUM(p_retailprice) AS DOUBLE) AS margin, "
+     "p_mfgr, p_brand, grouping(p_mfgr) + grouping(p_brand) AS lochierarchy, rank() OVER "
+     "(PARTITION BY grouping(p_mfgr) + grouping(p_brand), CASE WHEN grouping(p_brand) = 0 THEN "
+     "p_mfgr END ORDER BY CAST(SUM(s_acctbal) AS DOUBLE) / CAST(SUM(p_retailprice) AS DOUBLE) ASC) "
+     "AS rank_within_parent FROM part, supplier WHERE p_size = s_suppkey GROUP BY ROLLUP (p_mfgr, "
+     "p_brand) ORDER BY grouping(p_mfgr) + grouping(p_brand) DESC, CASE WHEN grouping(p_mfgr) + "
+     "grouping(p_brand) = 0 THEN p_mfgr END, rank_within_parent, p_mfgr, p_brand",
+     "Results (31 rows):\n"
+     "+--------------------+----------------+----------+--------------+--------------------+\n"
+     "| margin             | p_mfgr         | p_brand  | lochierarchy | rank_within_parent |\n"
+     "+--------------------+----------------+----------+--------------+--------------------+\n"
+     "| 3.2564539348916384 |                |          | 2            | 1                  |\n"
+     "| 3.1492694900173723 | Manufacturer#2 |          | 1            | 1                  |\n"
+     "| 3.2020152124816033 | Manufacturer#1 |          | 1            | 2                  |\n"
+     "| 3.2254462500088144 | Manufacturer#4 |          | 1            | 3                  |\n"
+     "| 3.3456781195047087 | Manufacturer#5 |          | 1            | 4                  |\n"
+     "| 3.350382576194916  | Manufacturer#3 |          | 1            | 5                  |\n"
+     "| 2.7801792872677265 | Manufacturer#1 | Brand#13 | 0            | 1                  |\n"
+     "| 3.0532271218395333 | Manufacturer#1 | Brand#15 | 0            | 2                  |\n"
+     "| 3.0903873170709057 | Manufacturer#1 | Brand#11 | 0            | 3                  |\n"
+     "| 3.2936141261008034 | Manufacturer#1 | Brand#12 | 0            | 4                  |\n"
+     "| 3.8686474988845054 | Manufacturer#1 | Brand#14 | 0            | 5                  |\n"
+     "| 2.8719865240669957 | Manufacturer#2 | Brand#24 | 0            | 1                  |\n"
+     "| 2.890278758561407  | Manufacturer#2 | Brand#22 | 0            | 2                  |\n"
+     "| 2.934210743587646  | Manufacturer#2 | Brand#23 | 0            | 3                  |\n"
+     "| 3.4978887026872707 | Manufacturer#2 | Brand#21 | 0            | 4                  |\n"
+     "| 3.5074760285508315 | Manufacturer#2 | Brand#25 | 0            | 5                  |\n"
+     "| 2.9927265431856465 | Manufacturer#3 | Brand#34 | 0            | 1                  |\n"
+     "| 3.126057240221889  | Manufacturer#3 | Brand#32 | 0            | 2                  |\n"
+     "| 3.4427605987475784 | Manufacturer#3 | Brand#31 | 0            | 3                  |\n"
+     "| 3.5640544075098104 | Manufacturer#3 | Brand#33 | 0            | 4                  |\n"
+     "| 3.619563311054402  | Manufacturer#3 | Brand#35 | 0            | 5                  |\n"
+     "| 3.0142311695770396 | Manufacturer#4 | Brand#41 | 0            | 1                  |\n"
+     "| 3.084852315467842  | Manufacturer#4 | Brand#44 | 0            | 2                  |\n"
+     "| 3.1689932974207022 | Manufacturer#4 | Brand#45 | 0            | 3                  |\n"
+     "| 3.178529526770607  | Manufacturer#4 | Brand#42 | 0            | 4                  |\n"
+     "| 3.6373427854473306 | Manufacturer#4 | Brand#43 | 0            | 5                  |\n"
+     "| 3.0757144419027114 | Manufacturer#5 | Brand#55 | 0            | 1                  |\n"
+     "| 3.208819074245396  | Manufacturer#5 | Brand#53 | 0            | 2                  |\n"
+     "| 3.3741865231486234 | Manufacturer#5 | Brand#51 | 0            | 3                  |\n"
+     "| 3.468226356908922  | Manufacturer#5 | Brand#54 | 0            | 4                  |\n"
+     "| 3.558060945461656  | Manufacturer#5 | Brand#52 | 0            | 5                  |\n"
+     "+--------------------+----------------+----------+--------------+--------------------+\n"},
+    // f28_tied_sums
+    {"SELECT sum(s_acctbal) AS s, r_name, s_nationkey, rank() OVER (PARTITION BY grouping(r_name) "
+     "+ grouping(s_nationkey) ORDER BY sum(s_acctbal) DESC) AS r FROM supplier, region WHERE "
+     "r_regionkey < 2 GROUP BY ROLLUP (r_name, s_nationkey) ORDER BY grouping(r_name) + "
+     "grouping(s_nationkey), r, r_name, s_nationkey",
+     "Results (53 rows):\n"
+     "+----------+---------+-------------+----+\n"
+     "| s        | r_name  | s_nationkey | r  |\n"
+     "+----------+---------+-------------+----+\n"
+     "| 41537.32 | AFRICA  | 24          | 1  |\n"
+     "| 41537.32 | AMERICA | 24          | 1  |\n"
+     "| 35862.54 | AFRICA  | 7           | 3  |\n"
+     "| 35862.54 | AMERICA | 7           | 3  |\n"
+     "| 24660.04 | AFRICA  | 16          | 5  |\n"
+     "| 24660.04 | AMERICA | 16          | 5  |\n"
+     "| 22998.28 | AFRICA  | 4           | 7  |\n"
+     "| 22998.28 | AMERICA | 4           | 7  |\n"
+     "| 22265.93 | AFRICA  | 9           | 9  |\n"
+     "| 22265.93 | AMERICA | 9           | 9  |\n"
+     "| 21960.06 | AFRICA  | 18          | 11 |\n"
+     "| 21960.06 | AMERICA | 18          | 11 |\n"
+     "| 18546.29 | AFRICA  | 21          | 13 |\n"
+     "| 18546.29 | AMERICA | 21          | 13 |\n"
+     "| 18469.28 | AFRICA  | 8           | 15 |\n"
+     "| 18469.28 | AMERICA | 8           | 15 |\n"
+     "| 17481.83 | AFRICA  | 22          | 17 |\n"
+     "| 17481.83 | AMERICA | 22          | 17 |\n"
+     "| 15893.91 | AFRICA  | 3           | 19 |\n"
+     "| 15893.91 | AMERICA | 3           | 19 |\n"
+     "| 15710.14 | AFRICA  | 6           | 21 |\n"
+     "| 15710.14 | AMERICA | 6           | 21 |\n"
+     "| 15649.74 | AFRICA  | 19          | 23 |\n"
+     "| 15649.74 | AMERICA | 19          | 23 |\n"
+     "| 15585.31 | AFRICA  | 14          | 25 |\n"
+     "| 15585.31 | AMERICA | 14          | 25 |\n"
+     "| 14110.66 | AFRICA  | 12          | 27 |\n"
+     "| 14110.66 | AMERICA | 12          | 27 |\n"
+     "| 13830.9  | AFRICA  | 15          | 29 |\n"
+     "| 13830.9  | AMERICA | 15          | 29 |\n"
+     "| 13138.88 | AFRICA  | 17          | 31 |\n"
+     "| 13138.88 | AMERICA | 17          | 31 |\n"
+     "| 12832.8  | AFRICA  | 23          | 33 |\n"
+     "| 12832.8  | AMERICA | 23          | 33 |\n"
+     "| 11836.64 | AFRICA  | 2           | 35 |\n"
+     "| 11836.64 | AMERICA | 2           | 35 |\n"
+     "| 11560.46 | AFRICA  | 1           | 37 |\n"
+     "| 11560.46 | AMERICA | 1           | 37 |\n"
+     "| 11296.19 | AFRICA  | 0           | 39 |\n"
+     "| 11296.19 | AMERICA | 0           | 39 |\n"
+     "| 10818.81 | AFRICA  | 5           | 41 |\n"
+     "| 10818.81 | AMERICA | 5           | 41 |\n"
+     "| 5539.68  | AFRICA  | 10          | 43 |\n"
+     "| 5539.68  | AMERICA | 10          | 43 |\n"
+     "| 4170.51  | AFRICA  | 20          | 45 |\n"
+     "| 4170.51  | AMERICA | 20          | 45 |\n"
+     "| 2802.29  | AFRICA  | 11          | 47 |\n"
+     "| 2802.29  | AMERICA | 11          | 47 |\n"
+     "| 2371.51  | AFRICA  | 13          | 49 |\n"
+     "| 2371.51  | AMERICA | 13          | 49 |\n"
+     "| 400930.0 | AFRICA  |             | 1  |\n"
+     "| 400930.0 | AMERICA |             | 1  |\n"
+     "| 801860.0 |         |             | 1  |\n"
+     "+----------+---------+-------------+----+\n"},
+    // f28_plain_sum
+    {"SELECT k, rank() OVER (ORDER BY s DESC) AS r FROM (SELECT c_nationkey AS k, sum(c_acctbal) "
+     "AS s FROM customer GROUP BY c_nationkey) AS t ORDER BY r, k",
+     "Results (25 rows):\n"
+     "+----+----+\n"
+     "| k  | r  |\n"
+     "+----+----+\n"
+     "| 15 | 1  |\n"
+     "| 20 | 2  |\n"
+     "| 12 | 3  |\n"
+     "| 9  | 4  |\n"
+     "| 10 | 5  |\n"
+     "| 18 | 6  |\n"
+     "| 1  | 7  |\n"
+     "| 16 | 8  |\n"
+     "| 3  | 9  |\n"
+     "| 8  | 10 |\n"
+     "| 21 | 11 |\n"
+     "| 4  | 12 |\n"
+     "| 11 | 13 |\n"
+     "| 22 | 14 |\n"
+     "| 19 | 15 |\n"
+     "| 0  | 16 |\n"
+     "| 2  | 17 |\n"
+     "| 14 | 18 |\n"
+     "| 7  | 19 |\n"
+     "| 17 | 20 |\n"
+     "| 13 | 21 |\n"
+     "| 23 | 22 |\n"
+     "| 24 | 23 |\n"
+     "| 5  | 24 |\n"
+     "| 6  | 25 |\n"
+     "+----+----+\n"},
+  }};
+  expect_exact_results(cases);
 }
 
 namespace {

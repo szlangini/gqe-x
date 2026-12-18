@@ -966,7 +966,8 @@ fn cast_sum(argument: &str) -> String {
 }
 
 /// DOUBLE ranking keys outside F22a's lineage (server types, manifest), each with the refusal of
-/// the base (fd94d19), which F22a keeps byte for byte.
+/// the base (fd94d19), which F22a keeps byte for byte. (A bare DECIMAL SUM and query_21's quotient
+/// of DOUBLE casts of SUMs, F22b here, are F28a's: tests/grouping_rank.rs.)
 fn refused_keys() -> Vec<(&'static str, String)> {
     vec![
         (
@@ -978,14 +979,6 @@ fn refused_keys() -> Vec<(&'static str, String)> {
         (
             "AVG of a DOUBLE cast",
             ranked_by("avg(CAST(ss_net_profit AS DOUBLE))"),
-        ),
-        (
-            "SUM of a stored DECIMAL (F22b)",
-            ranked_by("sum(ss_net_profit)"),
-        ),
-        (
-            "quotient of DOUBLE casts of SUMs (query_21's form, F22b)",
-            ranked_by("CAST(SUM(ss_net_profit) AS DOUBLE) / CAST(SUM(ss_net_paid) AS DOUBLE)"),
         ),
         ("AVG of an INTEGER", ranked_by("avg(ss_quantity)")),
         (
@@ -1100,7 +1093,7 @@ fn refused_keys() -> Vec<(&'static str, String)> {
 
 /// The refusal of each [`refused_keys`] case, and of query_4 and query_48 with the physical types
 /// or without the manifest, on the base (fd94d19): F22a must keep them byte for byte.
-const BASE_REFUSALS: [(&str, &str); 32] = [
+const BASE_REFUSALS: [(&str, &str); 30] = [
     (
         "row-level DOUBLE quotient",
         "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key (CAST(web_sales.ws_net_paid AS Float64) / CAST(web_sales.ws_quantity AS Float64)), not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
@@ -1108,14 +1101,6 @@ const BASE_REFUSALS: [(&str, &str); 32] = [
     (
         "AVG of a DOUBLE cast",
         "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: avg(CAST(store_sales.ss_net_profit AS Float64)), an average of a value that is not a stored DECIMAL in rank() OVER (PARTITION BY )",
-    ),
-    (
-        "SUM of a stored DECIMAL (F22b)",
-        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key v.a, not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
-    ),
-    (
-        "quotient of DOUBLE casts of SUMs (query_21's form, F22b)",
-        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key v.a, not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
     ),
     (
         "AVG of an INTEGER",

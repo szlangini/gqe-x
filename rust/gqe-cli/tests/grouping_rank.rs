@@ -1,0 +1,523 @@
+// Copyright 2026 NVIDIA Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! F28a: RANK over the outputs of a ROLLUP (experiment/design/F28-RANK-GROUPING.md), the shapes of
+//! Prod-DS query_11 and query_21.
+//!
+//! - query_11 ranks `sum(ws_net_paid)` DESC, a DECIMAL(7,2) SUM, within
+//!   `PARTITION BY grouping(a) + grouping(b), CASE WHEN grouping(b) = 0 THEN a END`, and orders by
+//!   that GROUPING() sum, the CASE and the rank.
+//! - query_21 ranks `CAST(SUM(x) AS DOUBLE) / CAST(SUM(y) AS DOUBLE)` ASC (DuckDB's DOUBLE of the
+//!   DECIMAL(38,2) sums, each RN(K / 100) below 2^53 cents).
+//!
+//! The rows hold a data NULL in both ROLLUP keys (a level-0 group whose key is NULL next to the
+//! padding NULL of the rolled-up levels), ties in the SUM and in the quotient, negative sums, and
+//! (`big`) two sums of 80000000000000.01 and .02 whose DOUBLE values are equal (ulp 2^-6): DuckDB
+//! ranks the DECIMALs, so the rank must use the exact integers K, not RN(K / 100). The tables have
+//! Prod-DS's names and manifest types, planned as the campaign's batch client plans them (server
+//! types); DataFusion executes the plans that GQE would receive, and the rows must be DuckDB
+//! 1.5.6's (`$SP/f28r/oracle.py`).
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::TableReference;
+use datafusion::datasource::MemTable;
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+use gqe_cli::validate::{gqe_plan, plan_sql};
+
+/// A column's source type in the load manifest.
+#[derive(Clone, Copy)]
+enum Col {
+    Varchar,
+    Integer,
+    /// A rule-L1 DECIMAL(p, 2), stored as DOUBLE.
+    Money(u8),
+}
+
+use Col::{Integer, Money, Varchar};
+
+const TABLES: [(&str, &[(&str, Col)]); 3] = [
+    (
+        "web_sales",
+        &[
+            ("ws_item_sk", Varchar),
+            ("ws_net_paid", Money(7)),
+            ("ws_ext_sales_price", Money(7)),
+        ],
+    ),
+    (
+        "item",
+        &[
+            ("i_item_sk", Varchar),
+            ("i_category", Varchar),
+            ("i_class", Varchar),
+        ],
+    ),
+    ("big", &[("g", Varchar), ("k", Integer), ("v", Money(15))]),
+];
+
+/// The load manifest of [`TABLES`].
+fn manifest() -> String {
+    let tables: Vec<String> = TABLES
+        .iter()
+        .map(|(table, columns)| {
+            let columns: Vec<String> = columns
+                .iter()
+                .map(|(name, col)| {
+                    let (duckdb, gqe, export, rule) = match col {
+                        Varchar => (
+                            "VARCHAR".to_string(),
+                            "VARCHAR",
+                            format!("\\\"{name}\\\""),
+                            "null",
+                        ),
+                        Integer => (
+                            "INTEGER".to_string(),
+                            "INTEGER",
+                            format!("\\\"{name}\\\""),
+                            "null",
+                        ),
+                        Money(p) => (
+                            format!("DECIMAL({p},2)"),
+                            "DOUBLE",
+                            format!("CAST(\\\"{name}\\\" AS DOUBLE)"),
+                            "\"L1\"",
+                        ),
+                    };
+                    format!(
+                        "{{\"name\": \"{name}\", \"duckdb_type\": \"{duckdb}\", \"gqe_type\": \
+                         \"{gqe}\", \"export_expr\": \"{export}\", \"rule\": {rule}}}"
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"gqe_name\": \"{table}\", \"columns\": [{}]}}",
+                columns.join(", ")
+            )
+        })
+        .collect();
+    format!(
+        "{{\"format\": \"gqe-x/load_manifest/3\", \"tables\": [{}]}}",
+        tables.join(", ")
+    )
+}
+
+/// How the planner sees the stored FLOAT64 columns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Types {
+    /// As GQE stores them.
+    Physical,
+    /// As the server advertises them (the campaign).
+    Server,
+}
+
+/// The planning schema of `table`, as the batch client registers it.
+fn planning_schema(table: &str, types: Types) -> SchemaRef {
+    let (_, columns) = TABLES.iter().find(|(name, _)| *name == table).unwrap();
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|(name, col)| {
+            let t = match (col, types) {
+                (Varchar, _) => DataType::Utf8,
+                (Integer, _) => DataType::Int32,
+                (Money(_), Types::Physical) => DataType::Float64,
+                (Money(_), Types::Server) => DataType::Decimal128(15, 2),
+            };
+            Field::new(*name, t, true)
+        })
+        .collect();
+    let server = Schema::new(fields);
+    let schema = gqe_cli::l2::L2Types::from_manifest(&manifest())
+        .unwrap()
+        .server_table(table, &server)
+        .unwrap()
+        .unwrap();
+    Arc::new(gqe_cli::client::all_nullable(&schema))
+}
+
+/// The batch client's planning context (schema-only tables).
+fn context(types: Types) -> SessionContext {
+    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    gqe_cli::functions::register_gqe_functions(&ctx);
+    for (table, _) in TABLES {
+        gqe_cli::client::register_planning_table(
+            &ctx,
+            TableReference::bare(table),
+            &planning_schema(table, types),
+            None,
+        )
+        .unwrap();
+    }
+    ctx
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Runtime::new().unwrap()
+}
+
+/// The plan GQE would receive (also serialized to Substrait).
+fn plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<LogicalPlan> {
+    runtime().block_on(async {
+        let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
+        to_substrait_plan(&plan, &ctx.state())?;
+        Ok(plan)
+    })
+}
+
+// ------------------------------------------------------------------------------------------------
+// The rows.
+
+/// (i_item_sk, i_category, i_class): i3's class and i7's category are data NULLs.
+const ITEMS: [(&str, Option<&str>, Option<&str>); 7] = [
+    ("i1", Some("Books"), Some("fiction")),
+    ("i2", Some("Books"), Some("history")),
+    ("i3", Some("Books"), None),
+    ("i4", Some("Music"), Some("rock")),
+    ("i5", Some("Music"), Some("pop")),
+    ("i6", Some("Music"), Some("jazz")),
+    ("i7", None, Some("misc")),
+];
+
+/// (ws_item_sk, ws_net_paid, ws_ext_sales_price) in cents. Books and Music both sum to 37.00
+/// (tied), i1 and i2 to 15.00 (tied, and both at the margin 0.5), i4 and i5 to 20.00.
+const WEB_SALES: [(&str, Option<i128>, Option<i128>); 10] = [
+    ("i1", Some(1000), Some(2000)),
+    ("i1", Some(500), Some(1000)),
+    ("i2", Some(1500), Some(3000)),
+    ("i3", Some(700), Some(1400)),
+    ("i3", None, Some(100)),
+    ("i4", Some(2000), Some(3000)),
+    ("i5", Some(2000), Some(7000)),
+    ("i6", Some(-300), Some(900)),
+    ("i7", Some(50), Some(100)),
+    ("i8", Some(999), Some(999)),
+];
+
+/// (g, k, v in cents): the groups (a, 1) and (a, 2) sum to 80000000000000.01 and .02, (a, 3) to
+/// -80000000000000.00, so every level stays below 2^53 cents.
+const BIG: [(&str, i32, i128); 27] = [
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 900_000_000_000_000),
+    ("a", 1, 800_000_000_000_001),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 900_000_000_000_000),
+    ("a", 2, 800_000_000_000_002),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -900_000_000_000_000),
+    ("a", 3, -800_000_000_000_000),
+];
+
+enum Value {
+    Str(Option<String>),
+    Int(Option<i32>),
+    Cents(Option<i128>),
+}
+
+fn s(v: Option<&str>) -> Value {
+    Value::Str(v.map(str::to_string))
+}
+
+/// The rows of `table`.
+fn rows(table: &str) -> Vec<Vec<Value>> {
+    match table {
+        "web_sales" => WEB_SALES
+            .iter()
+            .map(|(item, paid, price)| {
+                vec![s(Some(item)), Value::Cents(*paid), Value::Cents(*price)]
+            })
+            .collect(),
+        "item" => ITEMS
+            .iter()
+            .map(|(item, category, class)| vec![s(Some(item)), s(*category), s(*class)])
+            .collect(),
+        "big" => BIG
+            .iter()
+            .map(|(g, k, v)| vec![s(Some(g)), Value::Int(Some(*k)), Value::Cents(Some(*v))])
+            .collect(),
+        _ => unreachable!(),
+    }
+}
+
+/// The tables with their rows, as the server advertises them.
+fn data_context() -> SessionContext {
+    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    gqe_cli::functions::register_gqe_functions(&ctx);
+    for (table, _) in TABLES {
+        let schema = planning_schema(table, Types::Server);
+        let rows = rows(table);
+        let columns: Vec<ArrayRef> = (0..schema.fields().len())
+            .map(|c| -> ArrayRef {
+                match schema.field(c).data_type() {
+                    DataType::Int32 => Arc::new(Int32Array::from(
+                        rows.iter()
+                            .map(|r| match &r[c] {
+                                Value::Int(v) => *v,
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Decimal128(..) => Arc::new(
+                        Decimal128Array::from(
+                            rows.iter()
+                                .map(|r| match &r[c] {
+                                    Value::Cents(v) => *v,
+                                    _ => unreachable!(),
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .with_precision_and_scale(15, 2)
+                        .unwrap(),
+                    ),
+                    _ => Arc::new(StringArray::from(
+                        rows.iter()
+                            .map(|r| match &r[c] {
+                                Value::Str(v) => v.clone(),
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        ctx.register_table(
+            table,
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+    }
+    ctx
+}
+
+/// The rows of the plan GQE would receive for `sql`, executed by DataFusion: `|`-joined, NULL for
+/// SQL NULL, in the returned order. The plan must call `function` (the lowering).
+fn execute(
+    ctx: &SessionContext,
+    sql: &str,
+    function: &str,
+) -> datafusion::common::Result<Vec<String>> {
+    runtime().block_on(async {
+        let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
+        to_substrait_plan(&plan, &ctx.state())?;
+        let text = plan.display_indent().to_string();
+        assert!(
+            text.contains(function),
+            "{sql}\ndoes not call {function}:\n{text}"
+        );
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut rows = vec![];
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let values: Vec<String> = batch
+                    .columns()
+                    .iter()
+                    .map(|c| match c.is_null(row) {
+                        true => "NULL".to_string(),
+                        false => array_value_to_string(c, row).unwrap(),
+                    })
+                    .collect();
+                rows.push(values.join("|"));
+            }
+        }
+        Ok(rows)
+    })
+}
+
+// ------------------------------------------------------------------------------------------------
+// The queries (the benchmark texts without the date join, a total order appended).
+
+const QUERY_11: &str = "SELECT sum(ws_net_paid) AS total_sum, i_category, i_class, \
+     grouping(i_category)+grouping(i_class) AS lochierarchy, rank() OVER (PARTITION BY \
+     grouping(i_category)+grouping(i_class), CASE WHEN grouping(i_class) = 0 THEN i_category END \
+     ORDER BY sum(ws_net_paid) DESC) AS rank_within_parent FROM web_sales, item WHERE i_item_sk = \
+     ws_item_sk GROUP BY ROLLUP (i_category, i_class) ORDER BY \
+     grouping(i_category)+grouping(i_class) DESC, CASE WHEN grouping(i_category)+grouping(i_class) \
+     = 0 THEN i_category END, rank_within_parent, i_category, i_class LIMIT 10000";
+
+const QUERY_21: &str = "SELECT CAST(SUM(ws_net_paid) AS DOUBLE) / CAST(SUM(ws_ext_sales_price) AS \
+     DOUBLE) AS gross_margin, i_category, i_class, grouping(i_category)+grouping(i_class) AS \
+     lochierarchy, rank() OVER (PARTITION BY grouping(i_category)+grouping(i_class), CASE WHEN \
+     grouping(i_class) = 0 THEN i_category END ORDER BY CAST(SUM(ws_net_paid) AS DOUBLE) / \
+     CAST(SUM(ws_ext_sales_price) AS DOUBLE) ASC) AS rank_within_parent FROM web_sales, item \
+     WHERE i_item_sk = ws_item_sk GROUP BY ROLLUP (i_category, i_class) ORDER BY \
+     grouping(i_category)+grouping(i_class) DESC, CASE WHEN grouping(i_category)+grouping(i_class) \
+     = 0 THEN i_category END, rank_within_parent, i_category, i_class";
+
+const BIG_SUMS: &str = "SELECT sum(v) AS s, g, k, grouping(g)+grouping(k) AS l, rank() OVER \
+     (PARTITION BY grouping(g)+grouping(k) ORDER BY sum(v) DESC) AS r FROM big GROUP BY ROLLUP \
+     (g, k) ORDER BY l, r, k";
+
+/// The two keys outside grouping sets (F22a refused them as F22b).
+const PLAIN_SUM: &str = "SELECT item, rank() OVER (ORDER BY a DESC) AS r FROM (SELECT ws_item_sk \
+     AS item, sum(ws_net_paid) AS a FROM web_sales GROUP BY ws_item_sk) v ORDER BY r, item";
+
+const PLAIN_QUOTIENT: &str = "SELECT item, a, rank() OVER (ORDER BY a) AS r FROM (SELECT \
+     ws_item_sk AS item, CAST(SUM(ws_net_paid) AS DOUBLE) / CAST(SUM(ws_ext_sales_price) AS \
+     DOUBLE) AS a FROM web_sales GROUP BY ws_item_sk) v ORDER BY r, item";
+
+/// DuckDB 1.5.6's rows (`$SP/f28r/oracle.py`), its DECIMAL sums as DOUBLE.
+const QUERY_11_ROWS: [&str; 11] = [
+    "74.5|NULL|NULL|2|1",
+    "37.0|Books|NULL|1|1",
+    "37.0|Music|NULL|1|1",
+    "0.5|NULL|NULL|1|3",
+    "15.0|Books|fiction|0|1",
+    "15.0|Books|history|0|1",
+    "7.0|Books|NULL|0|3",
+    "20.0|Music|pop|0|1",
+    "20.0|Music|rock|0|1",
+    "-3.0|Music|jazz|0|3",
+    "0.5|NULL|misc|0|1",
+];
+
+const QUERY_21_ROWS: [&str; 11] = [
+    "0.4027027027027027|NULL|NULL|2|1",
+    "0.3394495412844037|Music|NULL|1|1",
+    "0.49333333333333335|Books|NULL|1|2",
+    "0.5|NULL|NULL|1|3",
+    "0.4666666666666667|Books|NULL|0|1",
+    "0.5|Books|fiction|0|2",
+    "0.5|Books|history|0|2",
+    "-0.3333333333333333|Music|jazz|0|1",
+    "0.2857142857142857|Music|pop|0|2",
+    "0.6666666666666666|Music|rock|0|3",
+    "0.5|NULL|misc|0|1",
+];
+
+const PLAIN_SUM_ROWS: [&str; 8] = [
+    "i4|1", "i5|1", "i1|3", "i2|3", "i8|5", "i3|6", "i7|7", "i6|8",
+];
+
+const PLAIN_QUOTIENT_ROWS: [&str; 8] = [
+    "i6|-0.3333333333333333|1",
+    "i5|0.2857142857142857|2",
+    "i3|0.4666666666666667|3",
+    "i1|0.5|4",
+    "i2|0.5|4",
+    "i7|0.5|4",
+    "i4|0.6666666666666666|7",
+    "i8|1.0|8",
+];
+
+const BIG_ROWS: [&str; 5] = [
+    "80000000000000.02|a|2|0|1",
+    "80000000000000.02|a|1|0|2",
+    "-80000000000000.0|a|3|0|3",
+    "80000000000000.03|a|NULL|1|1",
+    "80000000000000.03|NULL|NULL|2|1",
+];
+
+#[test]
+fn rollup_ranks_as_duckdb() {
+    let ctx = data_context();
+    for (name, sql, function, expected) in [
+        (
+            "query_11",
+            QUERY_11,
+            "gqe_decimal_checked_sum",
+            &QUERY_11_ROWS[..],
+        ),
+        (
+            "query_21",
+            QUERY_21,
+            "gqe_decimal_range",
+            &QUERY_21_ROWS[..],
+        ),
+        ("big", BIG_SUMS, "gqe_decimal_checked_sum", &BIG_ROWS[..]),
+        (
+            "plain SUM",
+            PLAIN_SUM,
+            "gqe_decimal_checked_sum",
+            &PLAIN_SUM_ROWS[..],
+        ),
+        (
+            "plain quotient",
+            PLAIN_QUOTIENT,
+            "gqe_decimal_range",
+            &PLAIN_QUOTIENT_ROWS[..],
+        ),
+    ] {
+        let rows = execute(&ctx, sql, function).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(rows, expected, "{name}");
+    }
+}
+
+/// Planned with the stored FLOAT64 types (no DECIMAL to sum exactly), the shapes keep the base
+/// refusal; so do a ROW_NUMBER over the SUM and a RANK over a computed SUM.
+#[test]
+fn other_rollup_ranks_are_refused() {
+    let mut cases: Vec<(&str, SessionContext, String)> = vec![
+        (
+            "query_11, physical",
+            context(Types::Physical),
+            QUERY_11.into(),
+        ),
+        (
+            "query_21, physical",
+            context(Types::Physical),
+            QUERY_21.into(),
+        ),
+    ];
+    for (name, key) in [
+        (
+            "ROW_NUMBER",
+            "row_number() OVER (PARTITION BY grouping(i_class) ORDER BY sum(ws_net_paid))",
+        ),
+        (
+            "SUM + 1",
+            "rank() OVER (PARTITION BY grouping(i_class) ORDER BY sum(ws_net_paid) + 1)",
+        ),
+        (
+            "CAST(SUM) * CAST(SUM)",
+            "rank() OVER (ORDER BY CAST(sum(ws_net_paid) AS DOUBLE) * CAST(sum(ws_net_paid) AS \
+             DOUBLE))",
+        ),
+    ] {
+        cases.push((
+            name,
+            context(Types::Server),
+            format!(
+                "SELECT i_category, i_class, {key} AS r FROM web_sales, item WHERE i_item_sk = \
+                 ws_item_sk GROUP BY ROLLUP (i_category, i_class)"
+            ),
+        ));
+    }
+    for (name, ctx, sql) in &cases {
+        let outcome = plan(ctx, sql);
+        assert!(outcome.is_err(), "{name}: planned\n{sql}");
+    }
+}

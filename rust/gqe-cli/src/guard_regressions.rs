@@ -1723,6 +1723,45 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F26 SUM(DISTINCT)",
         "SELECT id FROM ev GROUP BY id ORDER BY sum(DISTINCT id) + count(*), id",
         Fails(SORT),
+    // ---------------------------------------------------------------- F28 (RANK over ROLLUP)
+    // Prod-DS query_11 and query_21 with an integer key: RANK over the outputs of a ROLLUP
+    // (F12 expands it into a UNION ALL, F13 projects GROUPING() as a BIGINT per branch), partitioned
+    // by GROUPING() sums and `CASE WHEN GROUPING(k) = 0 THEN k END`, the final ORDER BY over the
+    // GROUPING() sum, that CASE and the rank.
+    (
+        "F28 query_11 shape",
+        "SELECT count(*) AS c, n_regionkey, n_name, grouping(n_regionkey) + grouping(n_name) AS l, \
+         rank() OVER (PARTITION BY grouping(n_regionkey) + grouping(n_name), CASE WHEN \
+         grouping(n_name) = 0 THEN n_regionkey END ORDER BY count(*) DESC) AS r FROM nation \
+         GROUP BY ROLLUP (n_regionkey, n_name) ORDER BY grouping(n_regionkey) + grouping(n_name) \
+         DESC, CASE WHEN grouping(n_regionkey) + grouping(n_name) = 0 THEN n_regionkey END, r, \
+         n_name",
+        Plans,
+    ),
+    (
+        "F28 RANK over GROUPING SETS keys",
+        "SELECT n_regionkey, n_name, rank() OVER (PARTITION BY n_regionkey ORDER BY \
+         sum(n_nationkey) DESC) AS r FROM nation GROUP BY GROUPING SETS ((n_regionkey), \
+         (n_regionkey, n_name)) ORDER BY r, n_regionkey, n_name",
+        Plans,
+    ),
+    // Refused: a DOUBLE rank key, a CASE comparing a DECIMAL with an integer literal, and a CASE
+    // comparing GROUPING() with a DOUBLE literal.
+    (
+        "F28 DOUBLE rank key",
+        "SELECT id, rank() OVER (ORDER BY sum(x)) AS r FROM t GROUP BY ROLLUP (id, rk)",
+        Fails(ORDERED),
+    ),
+    (
+        "F28 integer literal against a DECIMAL",
+        "SELECT c_custkey FROM customer ORDER BY CASE WHEN c_acctbal = 0 THEN c_name END",
+        Fails(SORT),
+    ),
+    (
+        "F28 GROUPING() against a DOUBLE literal",
+        "SELECT n_regionkey, rank() OVER (PARTITION BY CASE WHEN grouping(n_name) = 0.5 THEN \
+         n_regionkey END ORDER BY count(*)) AS r FROM nation GROUP BY ROLLUP (n_regionkey, n_name)",
+        Fails(ORDERED),
     ),
 ];
 
