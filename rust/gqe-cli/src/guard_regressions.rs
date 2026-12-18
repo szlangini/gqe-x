@@ -1633,6 +1633,20 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT round(avg(p_size), 2) AS r FROM part",
         Fails(ROUND),
     ),
+    // Codex F24 r1 #2: the traced engine width counts too. A narrow column holding the engine's
+    // INT64 sum of a subquery (DataFusion plans p_size + p_size as INTEGER) is no widening.
+    (
+        "Codex F24 r1 #2",
+        "SELECT round(CAST(sum(q) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM (SELECT \
+         p_size + p_size AS q FROM part) s",
+        Fails(ROUND),
+    ),
+    (
+        "Codex F24 r1 #2 (control: a bare alias)",
+        "SELECT round(CAST(sum(q) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM (SELECT \
+         p_size AS q FROM part) s",
+        Plans,
+    ),
 ];
 
 #[test]

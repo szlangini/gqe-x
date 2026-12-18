@@ -16,12 +16,13 @@ import sys
 import duckdb
 
 # Prod-DS query_10's shape: round of a quotient of INTEGER sums (the analyzer widens each SUM
-# argument to BIGINT), with LEFT JOIN NULLs, a zero denominator (inf, -inf, NaN as in DuckDB).
+# argument to BIGINT), with LEFT JOIN NULLs (brands without a match on either side, Codex F24 r1
+# #4), a zero denominator (inf, -inf, NaN as in DuckDB).
 ROUND = [
     ("round_query10_shape",
      "WITH a AS (SELECT p_brand AS b, sum(p_size) AS q FROM part GROUP BY p_brand), w AS (SELECT "
-     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size < 8 GROUP BY p_brand), c AS (SELECT "
-     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size > 45 GROUP BY p_brand) SELECT a.b, "
+     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size < 2 GROUP BY p_brand), c AS (SELECT "
+     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size > 49 GROUP BY p_brand) SELECT a.b, "
      "a.q, coalesce(w.q, 0) + coalesce(c.q, 0) AS other, round(CAST(a.q AS DOUBLE) / "
      "CAST(coalesce(w.q, 0) + coalesce(c.q, 0) AS DOUBLE), 2) AS ratio FROM a LEFT JOIN w ON w.b "
      "= a.b LEFT JOIN c ON c.b = a.b ORDER BY a.b"),
@@ -51,6 +52,11 @@ ROUND_REFUSED = [
      "p_partkey < 3"),
     ("round_avg_of_integer",
      "SELECT round(avg(p_size), 2) AS r FROM part"),
+    # Codex F24 r1 #2: the engine's INT64 sum of a subquery in a column that DataFusion types
+    # INTEGER.
+    ("round_sum_of_projected_integer",
+     "SELECT round(CAST(sum(q) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM (SELECT p_size "
+     "+ p_size AS q FROM part) s"),
 ]
 
 # Prod-DS query_92 / query_69 shapes: DISTINCT aggregates over an input with a DOUBLE sum that
@@ -105,6 +111,24 @@ DISTINCT_REFUSED = [
      "OVER (ORDER BY s) AS r FROM (SELECT c_mktsegment AS seg, c_nationkey AS nk, "
      "sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, c_nationkey) q) w "
      "WHERE r < 20"),
+    # Codex F24 r1 #1: a COUNT whose argument's NULLs depend on the DOUBLE sum, as a grouping key
+    # (grouped and windowed).
+    ("distinct_float_count_key",
+     "SELECT n, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT seg, nk, "
+     "count(CASE WHEN s > 50000 THEN 1 END) AS n FROM (SELECT c_mktsegment AS seg, c_nationkey AS "
+     "nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, c_nationkey) q "
+     "GROUP BY seg, nk) w GROUP BY n"),
+    ("distinct_float_window_count_key",
+     "SELECT n, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT seg, nk, "
+     "count(CASE WHEN s > 50000 THEN 1 END) OVER (PARTITION BY nk) AS n FROM (SELECT c_mktsegment "
+     "AS seg, c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY "
+     "c_mktsegment, c_nationkey) q) w GROUP BY n"),
+    # Codex F24 r1 #3: a subquery in a plain aggregate's argument.
+    ("distinct_float_subquery_in_plain_aggregate",
+     "SELECT sum(CASE WHEN EXISTS (SELECT 1 FROM customer u WHERE CAST(u.c_acctbal AS DOUBLE) = "
+     "q.s) THEN 1 ELSE 0 END) AS e, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM "
+     "(SELECT c_mktsegment AS seg, c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM "
+     "customer GROUP BY c_mktsegment, c_nationkey) q"),
 ]
 
 

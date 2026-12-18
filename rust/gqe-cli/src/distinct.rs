@@ -1572,7 +1572,7 @@ mod tests {
     /// DOUBLE sums add integers, so every order gives DuckDB 1.5.6's value over the same rows.
     #[test]
     fn distinct_next_to_float_aggregates_matches_duckdb() {
-        let cases: [(&str, &[&str]); 3] = [
+        let cases: [(&str, &[&str]); 4] = [
             // query_92: the float sum reaches only sum(s).
             (
                 "SELECT k2, sum(s), count(DISTINCT x), count(DISTINCT y) FROM (SELECT k2, x, y, \
@@ -1594,6 +1594,14 @@ mod tests {
                 "SELECT count(DISTINCT x), count(DISTINCT y), sum(s) FROM (SELECT x, y, sum(d) AS \
                  s FROM t GROUP BY x, y)",
                 &["4|4|15.30"],
+            ),
+            // Codex F24 r1 #1 control: COUNT(*) next to the float sum is untainted and may form
+            // the rewrite's keys.
+            (
+                "SELECT n, sum(s), count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, \
+                 count(*) AS n, sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY x, y) GROUP BY n \
+                 ORDER BY n",
+                &["1|21.0|3|3", "2|34.0|1|1"],
             ),
         ];
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1689,6 +1697,28 @@ mod tests {
                 "SELECT count(DISTINCT t.x), count(DISTINCT t.y) FROM t JOIN (SELECT k1, \
                  unnest([s]) AS u FROM (SELECT k1, sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY \
                  k1)) q ON q.k1 = t.k1",
+                FLOAT,
+            ),
+            // Codex F24 r1 #1: a COUNT whose argument's NULLs depend on the float sum is tainted,
+            // grouped and windowed, so it must not form keys.
+            (
+                "SELECT n, count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, count(CASE \
+                 WHEN s > 3 THEN 1 END) AS n FROM (SELECT x, y, sum(CAST(v AS DOUBLE)) AS s FROM \
+                 t GROUP BY x, y) GROUP BY x, y) GROUP BY n",
+                FLOAT,
+            ),
+            (
+                "SELECT n, count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, count(CASE \
+                 WHEN s > 3 THEN 1 END) OVER (PARTITION BY x) AS n FROM (SELECT x, y, \
+                 sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY x, y)) GROUP BY n",
+                FLOAT,
+            ),
+            // Codex F24 r1 #3: a subquery inside a plain aggregate's argument is refused by the
+            // guard itself, not later by the Substrait producer.
+            (
+                "SELECT sum(CASE WHEN EXISTS (SELECT 1 FROM t u WHERE CAST(u.v AS DOUBLE) = q.s) \
+                 THEN 1 ELSE 0 END), count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, \
+                 sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY x, y) q",
                 FLOAT,
             ),
             // The same node on the DISTINCT argument's path: the domain check refuses it first.

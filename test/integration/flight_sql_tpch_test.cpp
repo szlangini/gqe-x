@@ -587,15 +587,16 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDistinctNextToFloatAggregates)
 
 /**
  * F24: a DOUBLE aggregate that selects rows or forms keys below a rewritten DISTINCT aggregate
- * (WHERE, HAVING, a join key, a grouping key, a window order) keeps the refusal: two reads of the
- * input could round it differently and select different rows (the DuckDB row counts are in
+ * (WHERE, HAVING, a join key, a grouping key, a window order, a COUNT whose argument's NULLs
+ * depend on it, a subquery in a plain aggregate) keeps the refusal: two reads of the input could
+ * round it differently and select different rows (the DuckDB row counts are in
  * f24_guard_batch_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsDistinctOverFloatSelections)
 {
   constexpr std::string_view message =
     "GQE does not support DISTINCT aggregates over an input with a floating-point aggregate";
-  constexpr std::array<std::string_view, 5> cases{{
+  constexpr std::array<std::string_view, 8> cases{{
     // distinct_float_in_where (DuckDB 1.5.6: 1 rows)
     "SELECT count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT c_mktsegment AS seg, "
     "c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, "
@@ -616,6 +617,21 @@ TEST_F(QepFlightSqlTpchTest, RejectsDistinctOverFloatSelections)
     "SELECT count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT seg, nk, rank() OVER "
     "(ORDER BY s) AS r FROM (SELECT c_mktsegment AS seg, c_nationkey AS nk, sum(CAST(c_acctbal AS "
     "DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, c_nationkey) q) w WHERE r < 20",
+    // distinct_float_count_key (DuckDB 1.5.6: 2 rows)
+    "SELECT n, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT seg, nk, "
+    "count(CASE WHEN s > 50000 THEN 1 END) AS n FROM (SELECT c_mktsegment AS seg, c_nationkey AS "
+    "nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, c_nationkey) q "
+    "GROUP BY seg, nk) w GROUP BY n",
+    // distinct_float_window_count_key (DuckDB 1.5.6: 6 rows)
+    "SELECT n, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT seg, nk, "
+    "count(CASE WHEN s > 50000 THEN 1 END) OVER (PARTITION BY nk) AS n FROM (SELECT c_mktsegment "
+    "AS seg, c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY "
+    "c_mktsegment, c_nationkey) q) w GROUP BY n",
+    // distinct_float_subquery_in_plain_aggregate (DuckDB 1.5.6: 1 rows)
+    "SELECT sum(CASE WHEN EXISTS (SELECT 1 FROM customer u WHERE CAST(u.c_acctbal AS DOUBLE) = "
+    "q.s) THEN 1 ELSE 0 END) AS e, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM "
+    "(SELECT c_mktsegment AS seg, c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM "
+    "customer GROUP BY c_mktsegment, c_nationkey) q",
   }};
   for (auto const& sql : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
@@ -2505,41 +2521,41 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRoundOfIntegerSumRatios)
   constexpr std::array<exact_case, 3> cases{{
     // round_query10_shape
     {"WITH a AS (SELECT p_brand AS b, sum(p_size) AS q FROM part GROUP BY p_brand), w AS (SELECT "
-     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size < 8 GROUP BY p_brand), c AS (SELECT "
-     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size > 45 GROUP BY p_brand) SELECT a.b, "
+     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size < 2 GROUP BY p_brand), c AS (SELECT "
+     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size > 49 GROUP BY p_brand) SELECT a.b, "
      "a.q, coalesce(w.q, 0) + coalesce(c.q, 0) AS other, round(CAST(a.q AS DOUBLE) / "
      "CAST(coalesce(w.q, 0) + coalesce(c.q, 0) AS DOUBLE), 2) AS ratio FROM a LEFT JOIN w ON w.b = "
      "a.b LEFT JOIN c ON c.b = a.b ORDER BY a.b",
      "Results (25 rows):\n"
-     "+----------+------+-------+-------+\n"
-     "| b        | q    | other | ratio |\n"
-     "+----------+------+-------+-------+\n"
-     "| Brand#11 | 2251 | 217   | 10.37 |\n"
-     "| Brand#12 | 2142 | 540   | 3.97  |\n"
-     "| Brand#13 | 1947 | 435   | 4.48  |\n"
-     "| Brand#14 | 1931 | 224   | 8.62  |\n"
-     "| Brand#15 | 1837 | 333   | 5.52  |\n"
-     "| Brand#21 | 2124 | 271   | 7.84  |\n"
-     "| Brand#22 | 1756 | 207   | 8.48  |\n"
-     "| Brand#23 | 1896 | 343   | 5.53  |\n"
-     "| Brand#24 | 2078 | 719   | 2.89  |\n"
-     "| Brand#25 | 2061 | 392   | 5.26  |\n"
-     "| Brand#31 | 1816 | 184   | 9.87  |\n"
-     "| Brand#32 | 2195 | 275   | 7.98  |\n"
-     "| Brand#33 | 2131 | 750   | 2.84  |\n"
-     "| Brand#34 | 2156 | 572   | 3.77  |\n"
-     "| Brand#35 | 2307 | 363   | 6.36  |\n"
-     "| Brand#41 | 1863 | 383   | 4.86  |\n"
-     "| Brand#42 | 1782 | 391   | 4.56  |\n"
-     "| Brand#43 | 2190 | 416   | 5.26  |\n"
-     "| Brand#44 | 1937 | 156   | 12.42 |\n"
-     "| Brand#45 | 2174 | 461   | 4.72  |\n"
-     "| Brand#51 | 2104 | 701   | 3.0   |\n"
-     "| Brand#52 | 2186 | 407   | 5.37  |\n"
-     "| Brand#53 | 2065 | 524   | 3.94  |\n"
-     "| Brand#54 | 1925 | 434   | 4.44  |\n"
-     "| Brand#55 | 1657 | 270   | 6.14  |\n"
-     "+----------+------+-------+-------+\n"},
+     "+----------+------+-------+--------+\n"
+     "| b        | q    | other | ratio  |\n"
+     "+----------+------+-------+--------+\n"
+     "| Brand#11 | 2251 | 2     | 1125.5 |\n"
+     "| Brand#12 | 2142 | 51    | 42.0   |\n"
+     "| Brand#13 | 1947 | 54    | 36.06  |\n"
+     "| Brand#14 | 1931 | 51    | 37.86  |\n"
+     "| Brand#15 | 1837 | 101   | 18.19  |\n"
+     "| Brand#21 | 2124 | 4     | 531.0  |\n"
+     "| Brand#22 | 1756 | 53    | 33.13  |\n"
+     "| Brand#23 | 1896 | 52    | 36.46  |\n"
+     "| Brand#24 | 2078 | 301   | 6.9    |\n"
+     "| Brand#25 | 2061 | 203   | 10.15  |\n"
+     "| Brand#31 | 1816 | 2     | 908.0  |\n"
+     "| Brand#32 | 2195 | 2     | 1097.5 |\n"
+     "| Brand#33 | 2131 | 51    | 41.78  |\n"
+     "| Brand#34 | 2156 | 50    | 43.12  |\n"
+     "| Brand#35 | 2307 | 2     | 1153.5 |\n"
+     "| Brand#41 | 1863 | 100   | 18.63  |\n"
+     "| Brand#42 | 1782 | 3     | 594.0  |\n"
+     "| Brand#43 | 2190 | 1     | 2190.0 |\n"
+     "| Brand#44 | 1937 | 53    | 36.55  |\n"
+     "| Brand#45 | 2174 | 51    | 42.63  |\n"
+     "| Brand#51 | 2104 | 103   | 20.43  |\n"
+     "| Brand#52 | 2186 | 102   | 21.43  |\n"
+     "| Brand#53 | 2065 | 103   | 20.05  |\n"
+     "| Brand#54 | 1925 | 51    | 37.75  |\n"
+     "| Brand#55 | 1657 | 53    | 31.26  |\n"
+     "+----------+------+-------+--------+\n"},
     // round_division_by_zero
     {"WITH a AS (SELECT o_custkey AS k, sum(o_shippriority) AS z, count(*) AS n FROM orders GROUP "
      "BY o_custkey) SELECT k, z, round(CAST(n AS DOUBLE) / CAST(z AS DOUBLE), 2) AS r_inf, "
@@ -2570,14 +2586,15 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRoundOfIntegerSumRatios)
 
 /**
  * F24: other integer casts under round keep the Round policy's refusal: a widening written in the
- * SQL, the widening of a computed integer, a cast to DECIMAL, a widening outside SUM and AVG of an
- * INTEGER (the DuckDB row counts are in f24_guard_batch_duckdb.py).
+ * SQL, the widening of a computed integer (also through a subquery column), a cast to DECIMAL, a
+ * widening outside SUM and AVG of an INTEGER (the DuckDB row counts are in
+ * f24_guard_batch_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsRoundOfOtherIntegerCasts)
 {
   constexpr std::string_view grammar =
     "GQE supports round only of DOUBLE values in the verified grammar";
-  constexpr std::array<std::string_view, 5> cases{{
+  constexpr std::array<std::string_view, 6> cases{{
     // round_written_bigint_cast (DuckDB 1.5.6: 1 rows)
     "SELECT round(CAST(sum(CAST(p_size AS BIGINT)) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r "
     "FROM part",
@@ -2592,6 +2609,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsRoundOfOtherIntegerCasts)
     "< 3",
     // round_avg_of_integer (DuckDB 1.5.6: 1 rows)
     "SELECT round(avg(p_size), 2) AS r FROM part",
+    // round_sum_of_projected_integer (DuckDB 1.5.6: 1 rows)
+    "SELECT round(CAST(sum(q) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM (SELECT p_size "
+    "+ p_size AS q FROM part) s",
   }};
   for (auto const& sql : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
