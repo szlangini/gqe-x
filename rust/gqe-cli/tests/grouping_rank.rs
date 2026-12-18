@@ -38,6 +38,7 @@ use datafusion::common::TableReference;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
@@ -52,7 +53,7 @@ enum Col {
 
 use Col::{Integer, Money, Varchar};
 
-const TABLES: [(&str, &[(&str, Col)]); 3] = [
+const TABLES: [(&str, &[(&str, Col)]); 4] = [
     (
         "web_sales",
         &[
@@ -70,6 +71,15 @@ const TABLES: [(&str, &[(&str, Col)]); 3] = [
         ],
     ),
     ("big", &[("g", Varchar), ("k", Integer), ("v", Money(15))]),
+    (
+        "store_sales",
+        &[
+            ("ss_item_sk", Varchar),
+            ("ss_quantity", Integer),
+            ("ss_sales_price", Money(7)),
+            ("ss_net_profit", Money(7)),
+        ],
+    ),
 ];
 
 /// The load manifest of [`TABLES`].
@@ -241,6 +251,20 @@ const BIG: [(&str, i32, i128); 27] = [
     ("a", 3, -800_000_000_000_000),
 ];
 
+/// (ss_item_sk, ss_quantity, ss_sales_price, ss_net_profit in cents) (Codex F28a r1 A2, A3): s1
+/// to s4 share the AVG profit 5.00 and s1/s2 also the quantity sum, s5's quantity sums to 0.
+const STORE_SALES: [(&str, Option<i32>, Option<i128>, Option<i128>); 9] = [
+    ("s1", Some(3), Some(100), Some(400)),
+    ("s1", Some(1), Some(100), Some(600)),
+    ("s2", Some(4), Some(250), Some(500)),
+    ("s3", Some(2), Some(250), Some(500)),
+    ("s3", None, None, Some(500)),
+    ("s4", Some(7), Some(100), Some(500)),
+    ("s5", Some(0), Some(300), Some(-100)),
+    ("s6", Some(5), None, Some(900)),
+    ("s6", Some(-5), Some(300), None),
+];
+
 enum Value {
     Str(Option<String>),
     Int(Option<i32>),
@@ -267,6 +291,17 @@ fn rows(table: &str) -> Vec<Vec<Value>> {
         "big" => BIG
             .iter()
             .map(|(g, k, v)| vec![s(Some(g)), Value::Int(Some(*k)), Value::Cents(Some(*v))])
+            .collect(),
+        "store_sales" => STORE_SALES
+            .iter()
+            .map(|(item, q, price, profit)| {
+                vec![
+                    s(Some(item)),
+                    Value::Int(*q),
+                    Value::Cents(*price),
+                    Value::Cents(*profit),
+                ]
+            })
             .collect(),
         _ => unreachable!(),
     }
@@ -323,8 +358,9 @@ fn data_context() -> SessionContext {
     ctx
 }
 
-/// The rows of the plan GQE would receive for `sql`, executed by DataFusion: `|`-joined, NULL for
-/// SQL NULL, in the returned order. The plan must call `function` (the lowering).
+/// The rows of the plan GQE would receive for `sql`, serialized to Substrait and read back (Codex
+/// F28a r1 A1: the serialized plan, not the in-memory one), executed by DataFusion: `|`-joined,
+/// NULL for SQL NULL, in the returned order. The plan must call `function` (the lowering).
 fn execute(
     ctx: &SessionContext,
     sql: &str,
@@ -332,12 +368,13 @@ fn execute(
 ) -> datafusion::common::Result<Vec<String>> {
     runtime().block_on(async {
         let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
-        to_substrait_plan(&plan, &ctx.state())?;
         let text = plan.display_indent().to_string();
         assert!(
             text.contains(function),
             "{sql}\ndoes not call {function}:\n{text}"
         );
+        let substrait = to_substrait_plan(&plan, &ctx.state())?;
+        let plan = from_substrait_plan(&ctx.state(), &substrait).await?;
         let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
         let mut rows = vec![];
         for batch in &batches {
@@ -389,6 +426,20 @@ const PLAIN_QUOTIENT: &str = "SELECT item, a, rank() OVER (ORDER BY a) AS r FROM
      ws_item_sk AS item, CAST(SUM(ws_net_paid) AS DOUBLE) / CAST(SUM(ws_ext_sales_price) AS \
      DOUBLE) AS a FROM web_sales GROUP BY ws_item_sk) v ORDER BY r, item";
 
+/// Codex F28a r1 A2: an AVG rank with an INTEGER SUM tie-breaker (with and without HAVING over
+/// it) and an INTEGER SUM as an outer sort key: the integer SUM is a base key, never lowered.
+const AVG_THEN_SUM: &str = "SELECT ss_item_sk, rank() OVER (ORDER BY avg(ss_net_profit), \
+     sum(ss_quantity)) AS r FROM store_sales GROUP BY ss_item_sk HAVING sum(ss_quantity) > 0 \
+     ORDER BY r, ss_item_sk";
+
+const AVG_THEN_SUM_NO_HAVING: &str = "SELECT ss_item_sk, rank() OVER (ORDER BY \
+     avg(ss_net_profit), sum(ss_quantity)) AS r FROM store_sales GROUP BY ss_item_sk ORDER BY r, \
+     ss_item_sk";
+
+const INTEGER_SUM_SORT: &str = "SELECT item, q, r FROM (SELECT ss_item_sk AS item, \
+     sum(ss_quantity) AS q, rank() OVER (ORDER BY avg(ss_net_profit)) AS r FROM store_sales \
+     GROUP BY ss_item_sk) v ORDER BY q, item";
+
 /// DuckDB 1.5.6's rows (`$SP/f28r/oracle.py`), its DECIMAL sums as DOUBLE.
 const QUERY_11_ROWS: [&str; 11] = [
     "74.5|NULL|NULL|2|1",
@@ -433,6 +484,13 @@ const PLAIN_QUOTIENT_ROWS: [&str; 8] = [
     "i8|1.0|8",
 ];
 
+const AVG_THEN_SUM_ROWS: [&str; 4] = ["s3|1", "s1|2", "s2|2", "s4|4"];
+
+const AVG_THEN_SUM_NO_HAVING_ROWS: [&str; 6] = ["s5|1", "s3|2", "s1|3", "s2|3", "s4|5", "s6|6"];
+
+const INTEGER_SUM_SORT_ROWS: [&str; 6] =
+    ["s5|0|1", "s6|0|6", "s3|2|2", "s1|4|2", "s2|4|2", "s4|7|2"];
+
 const BIG_ROWS: [&str; 5] = [
     "80000000000000.02|a|2|0|1",
     "80000000000000.02|a|1|0|2",
@@ -469,6 +527,24 @@ fn rollup_ranks_as_duckdb() {
             PLAIN_QUOTIENT,
             "gqe_decimal_range",
             &PLAIN_QUOTIENT_ROWS[..],
+        ),
+        (
+            "AVG then INTEGER SUM, HAVING",
+            AVG_THEN_SUM,
+            "gqe_decimal_avg",
+            &AVG_THEN_SUM_ROWS[..],
+        ),
+        (
+            "AVG then INTEGER SUM",
+            AVG_THEN_SUM_NO_HAVING,
+            "gqe_decimal_avg",
+            &AVG_THEN_SUM_NO_HAVING_ROWS[..],
+        ),
+        (
+            "INTEGER SUM sort key",
+            INTEGER_SUM_SORT,
+            "gqe_decimal_avg",
+            &INTEGER_SUM_SORT_ROWS[..],
         ),
     ] {
         let rows = execute(&ctx, sql, function).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -515,6 +591,43 @@ fn other_rollup_ranks_are_refused() {
                  ws_item_sk GROUP BY ROLLUP (i_category, i_class)"
             ),
         ));
+    }
+    // Codex F28a r1 A3: a grouping key outside the grammar (a stored DECIMAL, an integer division)
+    // is refused also when the RANK key is an exact SUM, with and without a GROUPING() partition.
+    // m4: ROW_NUMBER over grouping-set outputs stays refused.
+    for (name, sql) in [
+        (
+            "DECIMAL grouping key",
+            "SELECT ss_sales_price, ss_item_sk, sum(ss_net_profit) AS s, rank() OVER (ORDER BY \
+             sum(ss_net_profit)) AS r FROM store_sales GROUP BY GROUPING SETS ((ss_sales_price, \
+             ss_item_sk), (ss_sales_price))",
+        ),
+        (
+            "DECIMAL grouping key, GROUPING() partition",
+            "SELECT ss_sales_price, ss_item_sk, sum(ss_net_profit) AS s, rank() OVER (PARTITION BY \
+             grouping(ss_item_sk) ORDER BY sum(ss_net_profit)) AS r FROM store_sales GROUP BY \
+             GROUPING SETS ((ss_sales_price, ss_item_sk), (ss_sales_price))",
+        ),
+        (
+            "integer division grouping key",
+            "SELECT k, ss_item_sk, sum(ss_net_profit) AS s, rank() OVER (ORDER BY \
+             sum(ss_net_profit)) AS r FROM (SELECT ss_quantity / 2 AS k, ss_item_sk, ss_net_profit \
+             FROM store_sales) t GROUP BY k, ROLLUP (ss_item_sk)",
+        ),
+        (
+            "integer division grouping key, GROUPING() partition",
+            "SELECT k, ss_item_sk, sum(ss_net_profit) AS s, rank() OVER (PARTITION BY \
+             grouping(ss_item_sk) ORDER BY sum(ss_net_profit)) AS r FROM (SELECT ss_quantity / 2 \
+             AS k, ss_item_sk, ss_net_profit FROM store_sales) t GROUP BY k, ROLLUP (ss_item_sk)",
+        ),
+        (
+            "ROW_NUMBER over grouping keys",
+            "SELECT i_category, i_class, count(*) AS c, row_number() OVER (PARTITION BY \
+             grouping(i_category), grouping(i_class) ORDER BY i_category, i_class) AS r FROM item \
+             GROUP BY ROLLUP (i_category, i_class)",
+        ),
+    ] {
+        cases.push((name, context(Types::Server), sql.to_string()));
     }
     for (name, ctx, sql) in &cases {
         let outcome = plan(ctx, sql);

@@ -436,6 +436,52 @@ TEST_F(SubstraitAggregateTest, NullIfIsAnEqualityCaseWithATypedNull)
   }
 }
 
+/** @brief `CASE WHEN true THEN <then> END`, without ELSE (as DataFusion serializes it). */
+std::string case_without_else(std::string const& then)
+{
+  return R"({"ifThen": {"ifs": [{"if": {"literal": {"boolean": true}}, "then": )" + then + "}]}}";
+}
+
+/**
+ * F28a (Codex F28a r1 A1): a CASE without ELSE yields NULL, as in SQL: an if_then_else whose ELSE
+ * is a NULL literal of the THEN type, here INTEGER (n_nationkey) and VARCHAR (n_name). Prod-DS
+ * query_11 and query_21 partition and sort by such CASEs. A CASE whose THEN values differ in type
+ * is refused.
+ */
+TEST_F(SubstraitAggregateTest, CaseWithoutElseIsATypedNull)
+{
+  auto const key =
+    R"({"selection": {"directReference": {"structField": {}}, "rootReference": {}}})";
+  auto const name = R"({"selection": {"directReference": {"structField": {"field": 1}},
+                        "rootReference": {}}})";
+  for (auto const& [then, type] :
+       {std::pair<std::string, cudf::type_id>{key,
+                                              catalog.column_type("nation", "n_nationkey").id()},
+        std::pair<std::string, cudf::type_id>{name, cudf::type_id::STRING}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries = parser.from_json(project_plan("is_null", case_without_else(then)));
+    ASSERT_EQ(queries.size(), 1u) << then;
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    auto const* result      = project->output_expressions_unsafe().front();
+    auto const* conditional = dynamic_cast<gqe::if_then_else_expression const*>(result);
+    ASSERT_NE(conditional, nullptr) << result->to_string();
+    auto const parts = conditional->children();
+    ASSERT_EQ(parts.size(), 3u);
+    EXPECT_TRUE(is_null_literal(parts[2])) << parts[2]->to_string();
+    auto const input_types = project->children_unsafe()[0]->data_types();
+    EXPECT_EQ(parts[2]->data_type(input_types).id(), type) << then;
+    EXPECT_EQ(result->data_type(input_types).id(), type) << then;
+  }
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const mixed = R"({"ifThen": {"ifs": [{"if": {"literal": {"boolean": true}}, "then": )" +
+                     std::string(key) + R"(}, {"if": {"literal": {"boolean": false}}, "then": )" +
+                     name + "}]}}";
+  EXPECT_THROW(static_cast<void>(parser.from_json(project_plan("is_null", mixed))),
+               std::invalid_argument);
+}
+
 /**
  * @brief `SELECT l_orderkey FROM lineitem WHERE <filter>` with the filter in the ReadRel over the
  * full base schema, l_comment included (the TPC-H test catalog omits it). Extension function 0 is

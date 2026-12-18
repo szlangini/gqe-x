@@ -1728,14 +1728,14 @@ const CASES: &[(&str, &str, Expect)] = &[
     // (F12 expands it into a UNION ALL, F13 projects GROUPING() as a BIGINT per branch), partitioned
     // by GROUPING() sums and `CASE WHEN GROUPING(k) = 0 THEN k END`, the final ORDER BY over the
     // GROUPING() sum, that CASE and the rank.
+    // One GROUPING() column: DataFusion orders several of them in a projection nondeterministically
+    // (base a7f1fd2 too, e.g. Prod-DS query_36), and a Plans case compares two plannings.
     (
         "F28 query_11 shape",
-        "SELECT count(*) AS c, n_regionkey, n_name, grouping(n_regionkey) + grouping(n_name) AS l, \
-         rank() OVER (PARTITION BY grouping(n_regionkey) + grouping(n_name), CASE WHEN \
-         grouping(n_name) = 0 THEN n_regionkey END ORDER BY count(*) DESC) AS r FROM nation \
-         GROUP BY ROLLUP (n_regionkey, n_name) ORDER BY grouping(n_regionkey) + grouping(n_name) \
-         DESC, CASE WHEN grouping(n_regionkey) + grouping(n_name) = 0 THEN n_regionkey END, r, \
-         n_name",
+        "SELECT count(*) AS c, n_regionkey, n_name, grouping(n_name) AS l, rank() OVER (PARTITION \
+         BY grouping(n_name), CASE WHEN grouping(n_name) = 0 THEN n_regionkey END ORDER BY \
+         count(*) DESC) AS r FROM nation GROUP BY ROLLUP (n_regionkey, n_name) ORDER BY \
+         grouping(n_name) DESC, CASE WHEN grouping(n_name) = 0 THEN n_regionkey END, r, n_name",
         Plans,
     ),
     (
@@ -1744,6 +1744,15 @@ const CASES: &[(&str, &str, Expect)] = &[
          sum(n_nationkey) DESC) AS r FROM nation GROUP BY GROUPING SETS ((n_regionkey), \
          (n_regionkey, n_name)) ORDER BY r, n_regionkey, n_name",
         Plans,
+    ),
+    // Codex F28a r1 m5: the engine returns RANK as a signed INT64, so the written CASE of the rank
+    // and an integer literal is one integer type; the coerced plan then widens DataFusion's
+    // UInt64 rank and the BIGINT literal to DECIMAL(20, 0), which stays refused.
+    (
+        "Codex F28a r1 m5",
+        "SELECT n_regionkey, rank() OVER (ORDER BY n_regionkey) AS r FROM nation GROUP BY \
+         n_regionkey ORDER BY CASE WHEN n_regionkey IS NULL THEN r ELSE 0 END, n_regionkey",
+        Fails("GQE does not support a computed sort key over CAST(r AS Decimal128(20, 0))"),
     ),
     // Refused: a DOUBLE rank key, a CASE comparing a DECIMAL with an integer literal, and a CASE
     // comparing GROUPING() with a DOUBLE literal.
