@@ -69,6 +69,7 @@
 #include <gqe/storage/table_provider.hpp>
 #include <gqe/storage/writeable_view.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/logger.hpp>
 
 #include <cudf/aggregation.hpp>
 #include <cudf/types.hpp>
@@ -76,12 +77,14 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -977,6 +980,36 @@ class qep_lowering_visitor : public physical::relation_visitor {
                 "physical_qep_transformation: broadcast join key counts differ");
     auto const& left_data_types  = children[0]->output_data_types();
     auto const& right_data_types = children[1]->output_data_types();
+    // Diagnostic for Prod-DS query_46 ("broadcast join key types differ", F24b): with
+    // GQE_DEBUG_JOIN_KEYS set, log the join, its key pairs and both inputs' column types.
+    if (std::getenv("GQE_DEBUG_JOIN_KEYS") != nullptr) {
+      std::ostringstream text;
+      auto const types = [&text](auto const& data_types) {
+        text << "[";
+        for (std::size_t c = 0; c < data_types.size(); ++c) {
+          text << (c == 0 ? "" : ",") << static_cast<int>(data_types[c].id()) << ":"
+               << data_types[c].scale();
+        }
+        text << "]";
+      };
+      text << "join_type=" << static_cast<int>(rel->join_type()) << " semi_anti=" << is_semi_anti
+           << " mark=" << is_mark_join << " materialized_right=" << materialized_is_right
+           << " perfect_hash=" << use_perfect_hashing
+           << " null_equality=" << static_cast<int>(keys.null_equality) << " keys=";
+      for (std::size_t i = 0; i < keys.left.size(); ++i) {
+        text << (i == 0 ? "" : ",") << keys.left[i] << "=" << keys.right[i];
+      }
+      text << " left_columns=" << left_column_count << " left_types=";
+      types(left_data_types);
+      text << " right_columns=" << right_column_count_size << " right_types=";
+      types(right_data_types);
+      text << " projection=";
+      for (auto index : rel->projection_indices()) {
+        text << index << ",";
+      }
+      text << " residual=" << (condition_analysis->residual != nullptr);
+      GQE_LOG_WARN("GQE_DEBUG_JOIN_KEYS {}", text.str());
+    }
     for (std::size_t i = 0; i < keys.left.size(); ++i) {
       GQE_EXPECTS(keys.left[i] >= 0 && keys.left[i] < left_column_count && keys.right[i] >= 0 &&
                     keys.right[i] < static_cast<cudf::size_type>(right_column_count_size),
