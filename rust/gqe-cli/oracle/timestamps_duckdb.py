@@ -274,10 +274,8 @@ REJECTIONS = {
         "GQE does not convert a timestamp to Utf8View (CAST(t.ts AS Utf8View))",
     "SELECT k, CAST(tz AS VARCHAR) FROM t":
         "GQE does not convert a timestamp to Utf8View (CAST(t.tz AS Utf8View))",
-    "SELECT k FROM t WHERE CAST(ts AS DATE) = DATE '2016-01-01'":
-        "GQE does not convert a timestamp to Date32 (CAST(t.ts AS Date32))",
     "SELECT k, ts + INTERVAL '1 hour' FROM t":
-        "GQE does not support temporal arithmetic (t.ts + IntervalMonthDayNano(\"I",
+        "GQE supports TIMESTAMP ± INTERVAL (t.ts + IntervalMonthDayNano(\"IntervalMon",
     "SELECT k, ts - TIMESTAMP '2000-01-01' FROM t":
         "GQE does not support temporal arithmetic (t.ts - CAST(CAST(Utf8(\"2000-01",
     "SELECT k FROM t WHERE ts > now()":
@@ -492,7 +490,7 @@ reject("SELECT k, extract(minute FROM tz) FROM t")
 reject("SELECT k, CAST(ts AS DATE) FROM t")
 reject("SELECT k, CAST(ts AS VARCHAR) FROM t")
 reject("SELECT k, CAST(tz AS VARCHAR) FROM t")
-reject("SELECT k FROM t WHERE CAST(ts AS DATE) = DATE '2016-01-01'")
+ok("SELECT k FROM t WHERE CAST(ts AS DATE) = DATE '2016-01-01'")
 reject("SELECT k, ts + INTERVAL '1 hour' FROM t")
 reject("SELECT k, ts - TIMESTAMP '2000-01-01' FROM t")
 reject("SELECT k FROM t WHERE ts > now()")
@@ -543,6 +541,94 @@ reject("SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' "
 reject("SELECT k FROM t WHERE k IN (SELECT '05')")
 reject("SELECT k FROM t WHERE '05' IN (SELECT k FROM t)")
 reject("SELECT k, CASE k WHEN '05' THEN 1 END FROM t")
+
+
+# ---------------------------------------------------------------------------------------------
+# F26 (SNB bi-16, bi-17). A: CAST(<TIMESTAMP column> AS DATE) <op> <DATE literal> as a conjunct of
+# a WHERE or a join condition is the range of microseconds of that civil date (DuckDB floors, also
+# before 1970). Boundaries: VALUES holds midnight -1/0/+1 us of 1970-01-01, 1970-01-02,
+# 2016-01-01 and 1900-03-01, and pre-1970 values.
+F26_DATE_REJECT = "GQE does not convert a timestamp to Date32 (CAST(t.ts AS Date32))"
+F26_DATES = ["1970-01-01", "1969-12-31", "1970-01-02", "2016-01-01", "1900-03-01", "1939-11-24"]
+for d in F26_DATES:
+    for op in ["=", "<", "<=", ">", ">=", "<>"]:
+        ok(f"SELECT k FROM t WHERE CAST(ts AS DATE) {op} DATE '{d}'")
+    ok(f"SELECT k FROM t WHERE DATE '{d}' < CAST(ts AS DATE)")
+    ok(f"SELECT k FROM t WHERE DATE '{d}' >= ts::date")
+ok("SELECT k FROM t WHERE CAST(ts AS DATE) BETWEEN DATE '1969-12-31' AND DATE '1970-01-01'")
+ok("SELECT k FROM t WHERE CAST(ts AS DATE) BETWEEN DATE '1970-01-02' AND DATE '2016-01-01'")
+ok("SELECT k FROM t WHERE CAST(ts AS DATE) BETWEEN DATE '2016-01-01' AND DATE '1970-01-01'")
+# bi-16's spelling, and two conjuncts on the same column (DataFusion would extract the cast as a
+# common subexpression into a projection).
+ok("SELECT k FROM t WHERE ts::date = '1970-01-01 00:00:00'::date")
+ok("SELECT k FROM t WHERE CAST(ts AS DATE) >= DATE '1969-12-31' AND CAST(ts AS DATE) <= DATE '1970-01-02' AND k < 20")
+ok("SELECT a.k, b.k FROM t AS a JOIN t AS b ON a.k = b.k AND CAST(a.ts AS DATE) = DATE '1970-01-01'")
+ok("SELECT a.k, b.k FROM t AS a LEFT JOIN t AS b ON a.k = b.k AND CAST(b.ts AS DATE) <> DATE '1970-01-01'")
+ok("SELECT count(*), count(DISTINCT k) FROM t WHERE CAST(ts AS DATE) < DATE '1970-01-01'")
+for sql in [
+    "SELECT k FROM t WHERE CAST(tz AS DATE) = DATE '2016-01-01'",
+    "SELECT k FROM t WHERE CAST(ts AS DATE) IN (DATE '1970-01-01', DATE '2016-01-01')",
+    "SELECT k FROM t WHERE CAST(ts AS DATE) NOT BETWEEN DATE '1969-12-31' AND DATE '1970-01-01'",
+    "SELECT k FROM t WHERE CAST(ts AS DATE) = DATE '1970-01-01' OR k = 1",
+    "SELECT k FROM t WHERE NOT (CAST(ts AS DATE) = DATE '1970-01-01')",
+    "SELECT k FROM t WHERE CAST(ts AS DATE) = CAST(ts AS DATE)",
+    "SELECT k FROM t WHERE CAST(ts AS DATE) < DATE '2016-01-01' + INTERVAL '1 day'",
+    "SELECT CAST(ts AS DATE) AS d, count(*) FROM t GROUP BY 1",
+    "SELECT k, CAST(ts AS DATE) = DATE '1970-01-01' FROM t",
+    "SELECT k FROM t WHERE CASE WHEN CAST(ts AS DATE) = DATE '1970-01-01' THEN true ELSE false END",
+    "SELECT k FROM t WHERE CAST(coalesce(ts, ts) AS DATE) = DATE '1970-01-01'",
+]:
+    REJECTIONS[sql] = F26_DATE_REJECT.replace("t.ts", "t.tz") if "tz" in sql else (
+        "GQE does not convert a timestamp to Date32 (CAST(coalesce(" if "coalesce" in sql
+        else F26_DATE_REJECT)
+    reject(sql)
+REJECTIONS["SELECT k FROM t WHERE CAST(ts AS DATE) < '2016-01-01 12:00:00'::date"] = F26_DATE_REJECT
+reject("SELECT k FROM t WHERE CAST(ts AS DATE) < '2016-01-01 12:00:00'::date")
+
+# C: TIMESTAMP ± INTERVAL of days to microseconds, of a column with proven bounds, as an operand of
+# a comparison (DuckDB adds a day as 24 hours to a TIMESTAMP). Boundaries -1/0/+1 us around the
+# shifted constants.
+for interval, shifted in [
+    ("INTERVAL '15 hour'", "1970-01-01 15:00:00"),
+    ("'15 hour'::INTERVAL", "1970-01-01 15:00:00"),
+    ("INTERVAL '1 day'", "1970-01-02"),
+    ("INTERVAL 90 MINUTE", "1970-01-01 01:30:00"),
+    ("INTERVAL '1 microsecond'", "1970-01-01 00:00:00.000001"),
+    ("INTERVAL '1000 milliseconds'", "1970-01-01 00:00:01"),
+    ("INTERVAL '2 seconds'", "1970-01-01 00:00:02"),
+]:
+    ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + {interval} < TIMESTAMP '{shifted}'")
+    ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + {interval} >= TIMESTAMP '{shifted}'")
+ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts - INTERVAL '1 day' >= TIMESTAMP '1969-12-31'")
+ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts - INTERVAL '1 microsecond' <= TIMESTAMP '1969-12-31 23:59:59.999999'")
+ok(f"SELECT k FROM t WHERE {IN_RANGE} AND INTERVAL '1 day' + ts > DATE '1970-01-02'")
+ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 hour' BETWEEN TIMESTAMP '1970-01-01 01:00:00' AND TIMESTAMP '1970-01-02 01:00:00'")
+ok(f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 hour' = TIMESTAMP '1970-01-01 01:00:00'")
+# bi-17's shape: a non-equi join condition, bounds from filters below the join.
+ok(f"SELECT a.k, b.k FROM (SELECT k, ts FROM t WHERE {IN_RANGE}) AS a JOIN t AS b "
+   "ON a.ts + INTERVAL '15 hour' < b.ts AND a.k < 3 AND b.k < 20")
+ok(f"SELECT a.k, count(DISTINCT b.k) AS n FROM (SELECT k, ts FROM t WHERE {IN_RANGE}) AS a "
+   "JOIN t AS b ON (a.ts + '15 hour'::interval) < b.ts GROUP BY a.k ORDER BY n DESC, a.k")
+F26_POSITION = "GQE supports TIMESTAMP ± INTERVAL ("
+F26_ARITHMETIC = "GQE does not support temporal arithmetic ("
+F26_BOUNDS = "GQE cannot prove that t.ts ± INTERVAL stays in range"
+for sql, message in [
+    ("SELECT k FROM t WHERE ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_BOUNDS),
+    ("SELECT k FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_BOUNDS),
+    ("SELECT k FROM t WHERE k > 0 OR ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' AND ts + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_BOUNDS),
+    (f"SELECT k, ts + INTERVAL '1 hour' FROM t WHERE {IN_RANGE}", F26_POSITION),
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 hour' + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_ARITHMETIC),
+    (f"SELECT max(ts + INTERVAL '1 hour') FROM t WHERE {IN_RANGE}", F26_POSITION),
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND CAST(ts + INTERVAL '1 hour' AS DATE) = DATE '2016-01-01'", "GQE does not convert a timestamp to Date32"),
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND coalesce(ts, ts) + INTERVAL '1 hour' < TIMESTAMP '2016-01-01'", F26_ARITHMETIC),
+    (f"SELECT k FROM t WHERE {TZ_IN_RANGE} AND tz + INTERVAL '1 hour' < tz", F26_ARITHMETIC),
+    (f"SELECT k FROM t WHERE {TZ_IN_RANGE} AND tz + INTERVAL '1 day' < tz", F26_ARITHMETIC),
+    (f"SELECT k FROM t WHERE {TZ_IN_RANGE} AND tz - INTERVAL '1 microsecond' < tz", F26_ARITHMETIC),
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND ts + INTERVAL '1 month' < TIMESTAMP '2016-01-01'", "GQE does not support the interval INTERVAL '1 month'"),
+    (f"SELECT k FROM t WHERE {IN_RANGE} AND DATE '2016-01-01' + INTERVAL '1 hour' < ts", F26_ARITHMETIC),
+]:
+    REJECTIONS[sql] = message
+    reject(sql)
 
 
 # The rows of the extremes. DuckDB 1.5.6 propagates column statistics through date_trunc and

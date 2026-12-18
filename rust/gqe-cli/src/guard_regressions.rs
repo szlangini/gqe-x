@@ -1647,6 +1647,64 @@ const CASES: &[(&str, &str, Expect)] = &[
          p_size AS q FROM part) s",
         Plans,
     ),
+    // ---------------------------------------------------------------- F26 (SNB temporal)
+    // bi-16: CAST(<TIMESTAMP> AS DATE) = <DATE> as a WHERE conjunct, and the sort key of two
+    // COUNT(DISTINCT <key>), an exact INT64.
+    (
+        "SNB bi-16 (F26)",
+        "SELECT a.id, a.cm, b.cm FROM (SELECT id, count(DISTINCT d) AS cm FROM ev WHERE ts::date = \
+         '2012-10-08 00:00:00'::date GROUP BY id HAVING count(DISTINCT ts) <= 5) a JOIN (SELECT \
+         id, count(DISTINCT ts) AS cm FROM ev WHERE CAST(ts AS DATE) = DATE '2012-02-21' GROUP BY \
+         id) b ON a.id = b.id ORDER BY a.cm + b.cm DESC, a.id LIMIT 20",
+        Plans,
+    ),
+    // bi-17: TIMESTAMP + INTERVAL in a non-equi join condition, bounded by the filters below.
+    (
+        "SNB bi-17 (F26)",
+        "SELECT a.id, count(DISTINCT b.id) AS n FROM (SELECT id, ts FROM ev WHERE ts >= TIMESTAMP \
+         '2010-01-01' AND ts < TIMESTAMP '2013-01-01') a JOIN ev b ON (a.ts + '15 hour'::interval) \
+         < b.ts GROUP BY a.id ORDER BY n DESC, a.id LIMIT 10",
+        Plans,
+    ),
+    (
+        "F26 COUNT(DISTINCT) beside COUNT(*)",
+        "SELECT id FROM ev GROUP BY id ORDER BY count(DISTINCT d) + count(*) DESC, id",
+        Plans,
+    ),
+    // COUNT(DISTINCT) only as an exact INT64: no cast on top, a key argument, no FILTER, and no
+    // other DISTINCT aggregate.
+    (
+        "F26 cast of COUNT(DISTINCT)",
+        "SELECT id, round(CAST(count(DISTINCT d) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r \
+         FROM ev GROUP BY id",
+        Fails(ROUND),
+    ),
+    (
+        "F26 cast of COUNT(DISTINCT) in a sort key",
+        "SELECT id FROM ev GROUP BY id ORDER BY CAST(count(DISTINCT d) AS DOUBLE) + 1.0, id",
+        Fails(SORT),
+    ),
+    (
+        "F26 COUNT(DISTINCT) of a DOUBLE",
+        "SELECT g FROM l1 GROUP BY g ORDER BY count(DISTINCT dbl) + count(*), g",
+        Fails(SORT),
+    ),
+    (
+        "F26 COUNT(DISTINCT) of a stored DECIMAL",
+        "SELECT g FROM l1 GROUP BY g ORDER BY count(DISTINCT d7) + count(*), g",
+        Fails(SORT),
+    ),
+    (
+        "F26 COUNT(DISTINCT) with FILTER",
+        "SELECT id FROM ev GROUP BY id ORDER BY count(DISTINCT d) FILTER (WHERE id > 3) + \
+         count(*), id",
+        Fails(SORT),
+    ),
+    (
+        "F26 SUM(DISTINCT)",
+        "SELECT id FROM ev GROUP BY id ORDER BY sum(DISTINCT id) + count(*), id",
+        Fails(SORT),
+    ),
 ];
 
 #[test]
