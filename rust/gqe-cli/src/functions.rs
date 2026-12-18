@@ -233,6 +233,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         }
         *state = builder.build();
     }
+    // F26: CAST(<TIMESTAMP> AS DATE) comparisons as ranges, before the coerced-plan check.
+    ctx.add_analyzer_rule(Arc::new(crate::timestamps::TimestampDateRanges));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));

@@ -30,6 +30,11 @@
 //!   modulus); `date_trunc` (second to day) and `date_part` (minute, hour; F20a: year, month) of
 //!   a timestamp without time zone are integer arithmetic as well. DuckDB truncates and extracts a
 //!   TIMESTAMP WITH TIME ZONE in its session time zone, so neither is lowered for one.
+//! - F26 (SNB bi-16, bi-17): `CAST(t AS DATE) <op> DATE 'd'` conjuncts become ranges of
+//!   microseconds before the coerced-plan check ([`TimestampDateRanges`]), and `t ± INTERVAL` of
+//!   days to microseconds of a TIMESTAMP column with proven bounds, as an operand of a comparison,
+//!   is `t + <microseconds>` ([`lower_timestamp_shift`]). Neither applies to a TIMESTAMP WITH TIME
+//!   ZONE, whose dates and calendar arithmetic depend on DuckDB's session time zone.
 //!
 //! Every other timestamp expression is rejected, and so is any timestamp type left in the
 //! lowered plan. [`check_coerced_timestamps`] rejects, before DataFusion folds them, the
@@ -245,7 +250,8 @@ pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let schema = expression_schema(node)?;
         node.apply_expressions(|expr| {
-            let compared = compared_date_arithmetic(expr, &schema);
+            let mut compared = compared_date_arithmetic(expr, &schema);
+            compared.extend(shift_interval_casts(expr, &schema));
             // Inner conversions of numbers and TRY_CASTs first, for a precise message.
             expr.apply(|e| {
                 check_number_to_temporal(e, &schema)?;
@@ -323,17 +329,47 @@ fn compared_date_arithmetic(expr: &Expr, schema: &DFSchema) -> std::collections:
             Expr::Between(b) => {
                 mark(&b.low, &[&b.expr]);
                 mark(&b.high, &[&b.expr]);
+                mark(&b.expr, &[&b.low, &b.high]);
             }
             Expr::InList(list) => {
                 for item in &list.list {
                     mark(item, &[&list.expr]);
                 }
+                mark(&list.expr, &list.list.iter().collect::<Vec<_>>());
             }
             _ => {}
         }
         Ok(TreeNodeRecursion::Continue)
     });
     compared
+}
+
+/// F26: the casts `'<n> <unit>'::INTERVAL` ([`exact_interval_micros`]) of `expr` that are the
+/// interval of a TIMESTAMP column ± INTERVAL; the coerced-plan check admits only these casts to an
+/// interval.
+fn shift_interval_casts(expr: &Expr, schema: &DFSchema) -> Vec<*const Expr> {
+    let column = |x: &Expr| {
+        matches!(strip_alias(x), Expr::Column(_))
+            && matches!(x.get_type(schema), Ok(DataType::Timestamp(TimeUnit::Microsecond, None)))
+    };
+    let cast = |x: &Expr| {
+        matches!(strip_alias(x), Expr::Cast(_)) && exact_interval_micros(x).is_some()
+    };
+    let mut casts = vec![];
+    let _ = expr.apply(|e| {
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e {
+            match op {
+                Operator::Plus if column(left) && cast(right) => casts.push(&**right as *const Expr),
+                Operator::Plus if column(right) && cast(left) => casts.push(&**left as *const Expr),
+                Operator::Minus if column(left) && cast(right) => {
+                    casts.push(&**right as *const Expr)
+                }
+                _ => {}
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    casts
 }
 
 fn is_temporal(t: &DataType) -> bool {
@@ -432,6 +468,8 @@ fn check_typed_expr(
                         );
                     }
                 }
+                // F26: '<n> <unit>'::INTERVAL as the interval of TIMESTAMP ± INTERVAL.
+                (_, to) if is_unlowered(to) && compared.contains(&(e as *const Expr)) => {}
                 (_, to) if is_unlowered(to) => {
                     return plan_err!("GQE does not convert {from} to {to} ({e})");
                 }
@@ -475,10 +513,29 @@ fn check_typed_expr(
                     Operator::Minus => lt == DataType::Date32 && whole_days(right),
                     _ => false,
                 };
-                if !date_plus_days {
+                // F26 (SNB bi-17): a TIMESTAMP column ± an interval of days to microseconds.
+                let column = |x: &Expr, t: &DataType| {
+                    matches!(t, DataType::Timestamp(TimeUnit::Microsecond, None))
+                        && matches!(strip_alias(x), Expr::Column(_))
+                };
+                let timestamp_shift = match op {
+                    Operator::Plus => {
+                        (column(left, &lt) && exact_interval_micros(right).is_some())
+                            || (column(right, &rt) && exact_interval_micros(left).is_some())
+                    }
+                    Operator::Minus => column(left, &lt) && exact_interval_micros(right).is_some(),
+                    _ => false,
+                };
+                if !date_plus_days && !timestamp_shift {
                     return plan_err!(
                         "GQE does not support temporal arithmetic ({e}) in a query on timestamp \
                          columns: only DATE ± INTERVAL of whole days is exact"
+                    );
+                }
+                if timestamp_shift && !compared.contains(&(e as *const Expr)) {
+                    return plan_err!(
+                        "GQE supports TIMESTAMP ± INTERVAL ({e}) only as an operand of a \
+                         comparison with a date or timestamp"
                     );
                 }
                 if !compared.contains(&(e as *const Expr)) {
@@ -498,6 +555,26 @@ fn check_typed_expr(
         _ => {}
     }
     Ok(())
+}
+
+/// F26: the microseconds of an interval that DuckDB adds to a TIMESTAMP as a fixed duration: a
+/// literal without months (days are 24 hours for a TIMESTAMP) and without sub-microsecond parts,
+/// or a string `'<n> <unit>'` (microseconds to days, [`crate::validate::interval_text_micros`])
+/// cast to an interval, which DuckDB and DataFusion read alike.
+fn exact_interval_micros(e: &Expr) -> Option<i64> {
+    match strip_alias(e) {
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(i)), _) => {
+            if i.months != 0 || i.nanoseconds % 1000 != 0 {
+                return None;
+            }
+            i64::from(i.days).checked_mul(MICROS_PER_DAY)?.checked_add(i.nanoseconds / 1000)
+        }
+        Expr::Cast(Cast {
+            expr,
+            data_type: DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano),
+        }) => crate::validate::interval_text_micros(string_literal(expr)?, true),
+        _ => None,
+    }
 }
 
 /// Rejects a subquery whose output expressions convert a string to a date or time, which
@@ -792,6 +869,183 @@ pub fn timestamp_text(text: &str) -> Option<TimestampText> {
 }
 
 // ------------------------------------------------------------------------------------------------
+// F26: dates of timestamps as ranges
+
+/// F26 (SNB bi-16): the analyzer rule that turns `CAST(t AS DATE) <op> DATE 'd'`, with `t` a
+/// TIMESTAMP (without time zone) column and op one of =, <>, <, <=, >, >= (either orientation) or
+/// `BETWEEN DATE 'd1' AND DATE 'd2'`, into the range of microseconds of those civil dates. With
+/// D = d * 86400000000 and E = D + one day:
+///
+/// | conjunct             | range                      |
+/// |----------------------|----------------------------|
+/// | `= d`                | `t >= D AND t < E`         |
+/// | `<> d`               | `t < D OR t >= E`          |
+/// | `< d` / `<= d`       | `t < D` / `t < E`          |
+/// | `> d` / `>= d`       | `t >= E` / `t >= D`        |
+/// | `BETWEEN d1 AND d2`  | `t >= D1 AND t < E2`       |
+///
+/// DuckDB floors a TIMESTAMP to its civil date (also before 1970), so the range holds exactly the
+/// values whose date compares so, and a NULL `t` is NULL on both sides. Only top-level conjuncts
+/// of a WHERE (Filter) or a join condition are rewritten, with a DATE literal or a string literal
+/// `'YYYY-MM-DD[ 00:00:00]'` cast to DATE ([`timestamp_text`]); D and E are checked for overflow.
+/// The rule runs before the coerced-plan check ([`check_coerced_timestamps`]), which still
+/// refuses every other conversion of a timestamp to DATE (a TIMESTAMP WITH TIME ZONE, whose date
+/// depends on DuckDB's session time zone, IN, NOT BETWEEN, OR, projections, ...). Rewriting
+/// before the optimizer keeps the cast from being extracted into a projection as a common
+/// subexpression.
+#[derive(Debug, Default)]
+pub struct TimestampDateRanges;
+
+impl datafusion::optimizer::analyzer::AnalyzerRule for TimestampDateRanges {
+    fn analyze(
+        &self,
+        plan: LogicalPlan,
+        _config: &datafusion::common::config::ConfigOptions,
+    ) -> Result<LogicalPlan> {
+        if !references_timestamp_columns(&plan)? {
+            return Ok(plan);
+        }
+        plan.transform_up_with_subqueries(date_ranges_of_node).map(|t| t.data)
+    }
+
+    fn name(&self) -> &str {
+        "gqe_timestamp_date_ranges"
+    }
+}
+
+fn date_ranges_of_node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    match node {
+        LogicalPlan::Filter(mut filter) => {
+            match date_range_conjuncts(&filter.predicate, filter.input.schema()) {
+                Some(predicate) => {
+                    filter.predicate = predicate;
+                    Ok(Transformed::yes(LogicalPlan::Filter(filter)))
+                }
+                None => Ok(Transformed::no(LogicalPlan::Filter(filter))),
+            }
+        }
+        LogicalPlan::Join(mut join) => {
+            let rewritten = match &join.filter {
+                Some(f) => {
+                    let schema = join.left.schema().join(join.right.schema())?;
+                    date_range_conjuncts(f, &schema)
+                }
+                None => None,
+            };
+            match rewritten {
+                Some(f) => {
+                    join.filter = Some(f);
+                    Ok(Transformed::yes(LogicalPlan::Join(join)))
+                }
+                None => Ok(Transformed::no(LogicalPlan::Join(join))),
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    }
+}
+
+/// `predicate` with its date-of-timestamp conjuncts as ranges, or `None` if it has none.
+fn date_range_conjuncts(predicate: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let conjuncts = datafusion::logical_expr::utils::split_conjunction(predicate);
+    let mut changed = false;
+    let rewritten: Vec<Expr> = conjuncts
+        .into_iter()
+        .map(|c| match date_range(c, schema) {
+            Some(range) => {
+                changed = true;
+                range
+            }
+            None => c.clone(),
+        })
+        .collect();
+    if changed { datafusion::logical_expr::utils::conjunction(rewritten) } else { None }
+}
+
+/// The range of the conjunct `c` (see [`TimestampDateRanges`]), or `None`.
+fn date_range(c: &Expr, schema: &DFSchema) -> Option<Expr> {
+    match c {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            if let (Some(t), Some(d)) = (date_of_timestamp(left, schema), date_literal(right)) {
+                date_comparison_range(t, *op, d)
+            } else if let (Some(t), Some(d)) =
+                (date_of_timestamp(right, schema), date_literal(left))
+            {
+                date_comparison_range(t, op.swap()?, d)
+            } else {
+                None
+            }
+        }
+        Expr::Between(datafusion::logical_expr::Between { expr, negated: false, low, high }) => {
+            let t = date_of_timestamp(expr, schema)?;
+            let (start, _) = day_range(date_literal(low)?)?;
+            let (_, end) = day_range(date_literal(high)?)?;
+            Some(t.clone().gt_eq(micros_literal(start)).and(t.lt(micros_literal(end))))
+        }
+        _ => None,
+    }
+}
+
+/// The range of `t`'s date `op` the date `days` (days since 1970-01-01).
+fn date_comparison_range(t: Expr, op: Operator, days: i32) -> Option<Expr> {
+    let (start, end) = day_range(days)?;
+    Some(match op {
+        Operator::Eq => t.clone().gt_eq(micros_literal(start)).and(t.lt(micros_literal(end))),
+        Operator::NotEq => t.clone().lt(micros_literal(start)).or(t.gt_eq(micros_literal(end))),
+        Operator::Lt => t.lt(micros_literal(start)),
+        Operator::LtEq => t.lt(micros_literal(end)),
+        Operator::Gt => t.gt_eq(micros_literal(end)),
+        Operator::GtEq => t.gt_eq(micros_literal(start)),
+        _ => return None,
+    })
+}
+
+/// The first microsecond of the date `days` and of the next date, if both fit an Int64.
+pub(crate) fn day_range(days: i32) -> Option<(i64, i64)> {
+    let start = i64::from(days).checked_mul(MICROS_PER_DAY)?;
+    Some((start, start.checked_add(MICROS_PER_DAY)?))
+}
+
+fn micros_literal(micros: i64) -> Expr {
+    lit(ScalarValue::TimestampMicrosecond(Some(micros), None))
+}
+
+/// The column `t` of `CAST(t AS DATE)`, where `t` is a TIMESTAMP (microseconds, without time zone)
+/// column.
+fn date_of_timestamp(e: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let Expr::Cast(Cast { expr, data_type: DataType::Date32 }) = strip_alias(e) else {
+        return None;
+    };
+    let column @ Expr::Column(_) = strip_alias(expr) else {
+        return None;
+    };
+    matches!(
+        column.get_type(schema),
+        Ok(DataType::Timestamp(TimeUnit::Microsecond, None))
+    )
+    .then(|| column.clone())
+}
+
+/// The days since 1970-01-01 of a DATE literal, or of a string literal `'YYYY-MM-DD[ 00:00:00]'`
+/// cast to DATE, which DuckDB and DataFusion read alike ([`timestamp_text`]).
+fn date_literal(e: &Expr) -> Option<i32> {
+    match strip_alias(e) {
+        Expr::Literal(ScalarValue::Date32(Some(days)), _) => Some(*days),
+        Expr::Cast(Cast { expr, data_type: DataType::Date32 }) => {
+            let text = string_literal(expr)?;
+            let read = timestamp_text(text)?;
+            if read.offset.is_some() || !read.midnight {
+                return None;
+            }
+            match ScalarValue::Utf8(Some(text.to_string())).cast_to(&DataType::Date32) {
+                Ok(ScalarValue::Date32(Some(days))) => Some(days),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Lowering
 
 /// Lowers every timestamp expression of DataFusion's optimized `plan` to Int64 microseconds (see
@@ -933,9 +1187,12 @@ fn lower_plan(plan: &LogicalPlan) -> Result<LogicalPlan> {
     }
     let schema = expression_schema(plan)?;
     let original_inputs = plan.inputs();
-    // The rows that the expressions see, to bound the arguments of time_bucket and date_trunc.
+    // The rows that the expressions see, to bound the arguments of time_bucket and date_trunc, and
+    // (F26) of TIMESTAMP ± INTERVAL: a join's conditions see the rows of both sides ([`bound`]
+    // finds each column's side).
     let input = match original_inputs.as_slice() {
         [input] => Some(*input),
+        [_, _] if matches!(plan, LogicalPlan::Join(_)) => Some(plan),
         _ => None,
     };
     let inputs =
@@ -986,10 +1243,13 @@ fn lower_scan(scan: &TableScan) -> Result<LogicalPlan> {
     let source = Arc::new(LoweredSource { schema: lowered_schema, inner: scan.source.clone() });
     let filter_schema =
         DFSchema::try_from_qualified_schema(scan.table_name.clone(), &source_schema)?;
+    // A pushed-down filter sees the scanned rows; its bounds are the scan's other filters and the
+    // loaded data's bounds ([`bound`]), as for the Filter above it (F26).
+    let scanned = LogicalPlan::TableScan(scan.clone());
     let filters = scan
         .filters
         .iter()
-        .map(|f| lower_expr(f, &filter_schema, None))
+        .map(|f| lower_expr(f, &filter_schema, Some(&scanned)))
         .collect::<Result<Vec<_>>>()?;
     Ok(LogicalPlan::TableScan(TableScan::try_new(
         scan.table_name.clone(),
@@ -1094,6 +1354,9 @@ fn lower_expr(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>) -> Resul
                     | Operator::IsNotDistinctFrom
             );
             if temporal && !comparison {
+                if let Some(shifted) = lower_timestamp_shift(left, *op, right, schema, input)? {
+                    return Ok(shifted);
+                }
                 return plan_err!("GQE does not support {op} with a timestamp ({e})");
             }
             Ok(Expr::BinaryExpr(BinaryExpr::new(
@@ -1386,6 +1649,76 @@ fn bounded_column(
         );
     }
     lower_expr(&Expr::Column(column.clone()), schema, input)
+}
+
+/// F26 (SNB bi-17): `t ± i` (or `i + t`), with `t` a TIMESTAMP (without time zone) column and `i`
+/// an interval literal without months or sub-microsecond parts, as `t + <microseconds>` in Int64.
+/// DuckDB adds the days of an interval to a TIMESTAMP as 24 hours, so the value is DuckDB's. Where
+/// DuckDB fails (a result outside its timestamp range) the Int64 sum would return a value or wrap,
+/// so `t` must have bounds below this node (filters, or the loaded data's bounds,
+/// [`bound`]) that keep it and the sum within [[`SAFE_MIN_MICROS`], [`SAFE_MAX_MICROS`]].
+/// `None` if the expression has another form. The coerced-plan check admits the form only as an
+/// operand of a comparison ([`check_coerced_timestamps`]).
+fn lower_timestamp_shift(
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+    schema: &DFSchema,
+    input: Option<&LogicalPlan>,
+) -> Result<Option<Expr>> {
+    let interval = |x: &Expr| match strip_alias(x) {
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(i)), _)
+            if i.months == 0 && i.nanoseconds % 1000 == 0 =>
+        {
+            i64::from(i.days).checked_mul(MICROS_PER_DAY)?.checked_add(i.nanoseconds / 1000)
+        }
+        _ => None,
+    };
+    let column = |x: &Expr| -> Result<Option<datafusion::common::Column>> {
+        Ok(match strip_alias(x) {
+            Expr::Column(c)
+                if matches!(
+                    type_of(x, schema)?,
+                    DataType::Timestamp(TimeUnit::Microsecond, None)
+                ) =>
+            {
+                Some(c.clone())
+            }
+            _ => None,
+        })
+    };
+    let (t, shift) = match op {
+        Operator::Plus => match (column(left)?, interval(right), column(right)?, interval(left)) {
+            (Some(t), Some(i), _, _) | (_, _, Some(t), Some(i)) => (t, i),
+            _ => return Ok(None),
+        },
+        Operator::Minus => match (column(left)?, interval(right).and_then(i64::checked_neg)) {
+            (Some(t), Some(i)) => (t, i),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let lower = input.and_then(|input| bound(input, &t, true));
+    let upper = input.and_then(|input| bound(input, &t, false));
+    if !shift_in_range(lower, upper, shift) {
+        return plan_err!(
+            "GQE cannot prove that {t} ± INTERVAL stays in range: it needs filters {t} >= \
+             <timestamp> and {t} < <timestamp> below it (within about 292000 years of 1970), \
+             because the Int64 sum would return values where DuckDB fails"
+        );
+    }
+    let lowered = lower_expr(&Expr::Column(t), schema, input)?;
+    Ok(Some(binary(lowered, Operator::Plus, lit(shift))))
+}
+
+/// Whether values in [`lower`, `upper`] and the same values plus `shift` all lie within
+/// [[`SAFE_MIN_MICROS`], [`SAFE_MAX_MICROS`]]; false without both bounds.
+fn shift_in_range(lower: Option<i64>, upper: Option<i64>, shift: i64) -> bool {
+    let safe = |v: Option<i64>| v.is_some_and(|v| (SAFE_MIN_MICROS..=SAFE_MAX_MICROS).contains(&v));
+    let (Some(l), Some(u)) = (lower, upper) else {
+        return false;
+    };
+    safe(Some(l)) && safe(Some(u)) && safe(l.checked_add(shift)) && safe(u.checked_add(shift))
 }
 
 /// A lower (`lower`) or upper bound, in microseconds, of the non-NULL values of column `column`
@@ -2036,6 +2369,29 @@ mod tests {
 
     /// time_bucket in 128 bits: exact for every Int64, and an error only where the bucket leaves
     /// Int64 (where DuckDB fails too).
+    /// F26: the date ranges and interval shifts refuse what does not fit an Int64 or leaves the
+    /// safe range (unreachable from SQL text, whose dates and bounds lie in 1678-2261).
+    #[test]
+    fn date_ranges_and_shifts_check_overflow() {
+        assert_eq!(day_range(0), Some((0, MICROS_PER_DAY)));
+        assert_eq!(day_range(-1), Some((-MICROS_PER_DAY, 0)));
+        assert_eq!(day_range(i32::MAX), None);
+        assert_eq!(day_range(i32::MIN), None);
+        let max_day = (i64::MAX / MICROS_PER_DAY) as i32;
+        assert_eq!(day_range(max_day), None, "the next day's start overflows");
+        assert!(day_range(max_day - 1).is_some());
+        let hour = 3600 * MICROS_PER_SECOND;
+        assert!(shift_in_range(Some(0), Some(hour), hour));
+        assert!(shift_in_range(Some(0), Some(hour), -hour));
+        assert!(!shift_in_range(None, Some(hour), hour));
+        assert!(!shift_in_range(Some(0), None, hour));
+        assert!(shift_in_range(Some(0), Some(SAFE_MAX_MICROS - hour), hour));
+        assert!(!shift_in_range(Some(0), Some(SAFE_MAX_MICROS - hour + 1), hour));
+        assert!(!shift_in_range(Some(SAFE_MIN_MICROS), Some(0), -1));
+        assert!(!shift_in_range(Some(i64::MIN), Some(0), 0));
+        assert!(!shift_in_range(Some(0), Some(i64::MAX), i64::MAX));
+    }
+
     #[test]
     fn bucket_helper_covers_the_int64_range() {
         let minute = 60 * MICROS_PER_SECOND;

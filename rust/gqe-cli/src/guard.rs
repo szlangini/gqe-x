@@ -24,7 +24,8 @@
 //!   wraps in INT64 where DuckDB widens, which is the base SUM's INT64 domain, class B); `/` of
 //!   DOUBLE values; `CAST(<numeric> AS DOUBLE)`. No other operator or cast.
 //! - **Aggregates and window values** (without DISTINCT, FILTER, ORDER BY or a null treatment;
-//!   windows partition-only): COUNT; SUM of integers or stored DECIMALs; MIN and MAX; AVG of
+//!   windows partition-only): COUNT, and (F26) `COUNT(DISTINCT <key>)` as an exact INT64 that is
+//!   never cast; SUM of integers or stored DECIMALs; MIN and MAX; AVG of
 //!   stored DECIMALs, whose result is a DOUBLE (with the stored-DECIMAL provenance). A DOUBLE
 //!   result of an aggregate is not summed, rounded or used as a key. The GROUP BY keys of every
 //!   aggregate, the PARTITION BY keys of every window and the columns of every DISTINCT that a
@@ -502,6 +503,9 @@ struct Value {
     float_aggregate: bool,
     /// The engine's integer type of an integer value ([`integer_type`]), 0 for other classes.
     integer: u8,
+    /// F26: whether a COUNT(DISTINCT) is in the lineage; it is admitted only as an exact INT64,
+    /// never cast.
+    distinct_count: bool,
 }
 
 /// INT64, the engine's type of integer `+`, `-`, SUM and COUNT (binary_op.cpp).
@@ -545,6 +549,7 @@ impl Value {
             stored: class == Class::Decimal,
             float_aggregate: false,
             integer: if class == Class::Integer { INT64 } else { 0 },
+            distinct_count: false,
         }
     }
 
@@ -561,6 +566,7 @@ impl Value {
         Value {
             stored: self.stored || other.stored,
             float_aggregate: self.float_aggregate || other.float_aggregate,
+            distinct_count: self.distinct_count || other.distinct_count,
             ..self
         }
     }
@@ -1176,6 +1182,13 @@ impl Tracer {
             }
             Expr::Cast(cast) if cast.data_type == DataType::Float64 => {
                 let inner = self.value(&cast.expr, plan, phase, depth + 1)?;
+                if inner.distinct_count {
+                    return Err(why!(
+                        "the cast {} of a COUNT(DISTINCT), which is admitted only as an exact \
+                         INT64",
+                        render(e)
+                    ));
+                }
                 match inner.class {
                     Integer | Double | Decimal => Ok(Value::of(Double).with(inner)),
                     _ => Err(why!("the cast {} of a non-numeric value", render(e))),
@@ -1194,6 +1207,19 @@ impl Tracer {
             },
             Expr::AggregateFunction(function) => {
                 let params = &function.params;
+                // F26 (SNB bi-16): COUNT(DISTINCT <key>) is an exact INT64. GQE's DISTINCT rewrite
+                // counts the distinct keys per group (crate::distinct, whose domain check keeps the
+                // key's distinct set DuckDB's); keys are integers, DATE, TIMESTAMP or VARCHAR.
+                if let ("count", [argument]) = (function.func.name(), params.args.as_slice()) {
+                    if params.distinct
+                        && params.filter.is_none()
+                        && params.order_by.is_empty()
+                        && params.null_treatment.is_none()
+                    {
+                        self.key(argument, plan, phase, depth + 1)?;
+                        return Ok(Value { distinct_count: true, ..Value::integer(INT64) });
+                    }
+                }
                 if params.distinct
                     || params.filter.is_some()
                     || !params.order_by.is_empty()

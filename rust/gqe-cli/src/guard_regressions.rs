@@ -1660,7 +1660,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     ),
     // bi-17: TIMESTAMP + INTERVAL in a non-equi join condition, bounded by the filters below.
     (
-        "SNB bi-17 (F26)",
+        "F26 bi-17 shape (no new sort key; planned also without the manifest)",
         "SELECT a.id, count(DISTINCT b.id) AS n FROM (SELECT id, ts FROM ev WHERE ts >= TIMESTAMP \
          '2010-01-01' AND ts < TIMESTAMP '2013-01-01') a JOIN ev b ON (a.ts + '15 hour'::interval) \
          < b.ts GROUP BY a.id ORDER BY n DESC, a.id LIMIT 10",
@@ -1698,7 +1698,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F26 COUNT(DISTINCT) with FILTER",
         "SELECT id FROM ev GROUP BY id ORDER BY count(DISTINCT d) FILTER (WHERE id > 3) + \
          count(*), id",
-        Fails(SORT),
+        Fails("GQE does not support count(DISTINCT ...) with this form"),
     ),
     (
         "F26 SUM(DISTINCT)",
