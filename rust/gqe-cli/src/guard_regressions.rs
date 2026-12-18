@@ -2100,3 +2100,42 @@ fn typed_nulls_decide_the_class() {
         plan(&ctx, control, &[]).unwrap()
     );
 }
+
+/// Prod-DS query_92: `c_birth_country <> upper(ca_country)` beside `ca_country = 'United States'`.
+/// GQE has no upper (cuDF's case mapping is not DuckDB's beyond ASCII); in a WHERE conjunction with
+/// `col = '<ASCII literal>'`, upper(col) and lower(col) are the literal's ASCII upper and lower
+/// case on every row that the WHERE keeps. Every other upper and lower stays and fails in GQE.
+#[test]
+fn upper_of_a_column_equal_to_an_ascii_literal() {
+    let ctx = context();
+    let rewritten = [
+        "SELECT c_name FROM customer, nation WHERE c_nationkey = n_nationkey AND c_name <> \
+         upper(n_name) AND n_name = 'United States'",
+        "SELECT c_name FROM customer JOIN nation ON c_nationkey = n_nationkey WHERE 'United \
+         States' = n_name AND lower(n_name) <> c_name",
+        "SELECT n_name FROM nation WHERE n_name = 'France' AND CASE WHEN upper(n_name) = 'FRANCE' \
+         THEN true ELSE false END",
+    ];
+    for sql in rewritten {
+        let plan = plan(&ctx, sql, &Policy::ALL).unwrap();
+        assert!(!plan.contains("upper") && !plan.contains("lower"), "{sql}\n{plan}");
+    }
+    let united = plan(&ctx, rewritten[0], &Policy::ALL).unwrap();
+    assert!(united.contains("\"UNITED STATES\""), "{united}");
+    let lowered = plan(&ctx, rewritten[1], &Policy::ALL).unwrap();
+    assert!(lowered.contains("\"united states\""), "{lowered}");
+    let kept = [
+        // No equality, a non-ASCII literal, a disjunction, a projection, another column.
+        ("SELECT n_name FROM nation WHERE n_name <> upper(n_name)", "upper"),
+        ("SELECT n_name FROM nation WHERE n_name = 'Straße' AND upper(n_name) <> 'X'", "upper"),
+        ("SELECT n_name FROM nation WHERE n_name = 'France' OR upper(n_name) = 'FRANCE'", "upper"),
+        ("SELECT upper(n_name) AS u FROM nation WHERE n_name = 'France'", "upper"),
+        ("SELECT c_name FROM customer, nation WHERE c_nationkey = n_nationkey AND n_name = \
+          'France' AND upper(c_name) <> 'X'", "upper"),
+        ("SELECT n_name FROM nation WHERE n_name = 'France' AND lower(n_name || 'X') <> 'x'", "lower"),
+    ];
+    for (sql, function) in kept {
+        let plan = plan(&ctx, sql, &Policy::ALL).unwrap();
+        assert!(plan.contains(function), "{sql}\n{plan}");
+    }
+}
