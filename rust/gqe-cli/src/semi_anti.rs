@@ -127,7 +127,9 @@ fn has_empty_grouping_set(group_expr: &[Expr]) -> bool {
 }
 
 /// The reason why the correlated subquery `subquery` loses rows in decorrelation, if it does.
-fn correlated_unsound(subquery: &datafusion::logical_expr::Subquery) -> Option<&'static str> {
+pub(crate) fn correlated_unsound(
+    subquery: &datafusion::logical_expr::Subquery,
+) -> Option<&'static str> {
     if subquery.outer_ref_columns.is_empty() {
         return None;
     }

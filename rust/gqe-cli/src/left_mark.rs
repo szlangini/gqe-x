@@ -38,20 +38,25 @@
 //! DataFusion's mark is the SQL value of EXISTS. For `x [NOT] IN (subquery)` SQL is NULL where x
 //! is NULL, or where no row matches and the subquery has a NULL, and DataFusion's mark is false
 //! (DuckDB: `k < 0 OR k NOT IN (SELECT k FROM r)` with r = {1, NULL} returns no row, DataFusion
-//! the rows with k = 2 or NULL). Its optimized plan is that of an EXISTS, so the IN subqueries are
-//! checked on the analyzed plan ([`check_in_subqueries`]): every IN subquery that is not a
-//! top-level conjunct of a filter (DataFusion's semi and anti joins) must have an operand and a
-//! subquery column that cannot be NULL. Refused as well: a mark join with a further condition or
-//! without an equality key, and one whose keys match NULL.
+//! the rows with k = 2 or NULL). Its optimized plan is that of an EXISTS, and nullability cannot be
+//! proven soundly through DataFusion's schemas (a scalar subquery typed NOT NULL is NULL over no
+//! row; Codex F25a r1 A1), so the origins are checked on the analyzed plan before simplification
+//! ([`check_origins`], r2): a plan with a mark join is refused if any IN subquery is not a top-level
+//! conjunct of a filter (those are DataFusion's semi and anti joins, not marks), or if an IN list
+//! has a subquery (the simplifier turns a one-element list into an IN subquery; A2). Only EXISTS
+//! and NOT EXISTS marks remain. Refused as well, with the guard of [`crate::semi_anti`]: a
+//! correlated EXISTS or IN over an ungrouped aggregate or with a LIMIT, whose row or limit
+//! decorrelation loses (B2). And refused per join: a further condition, no equality key, keys that
+//! match NULL, and a key that is not a plain column (GQE's left join takes column keys only; A3).
+//! The generated column names avoid the names of both inputs (B).
 
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, NullEquality, Result, plan_err};
-use datafusion::logical_expr::expr::InSubquery;
+use datafusion::common::{Column, NullEquality, Result, plan_err};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
-    Aggregate, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Projection, lit,
+    Aggregate, Expr, Join, JoinConstraint, JoinType, LogicalPlan, Projection, lit,
 };
 
 /// The prefix of the columns that [`lower_left_marks`] adds.
@@ -71,8 +76,8 @@ fn has_left_mark(plan: &LogicalPlan) -> bool {
 }
 
 /// Lowers every LeftMark join of the optimized `plan` (module documentation). `analyzed` returns
-/// the statement's analyzed, not yet optimized plan; it is called only if `plan` has a LeftMark
-/// join, so a plan without one is returned unchanged.
+/// the statement's analyzed, not yet optimized plan (its origins are checked); it is called only
+/// if `plan` has a LeftMark join, so a plan without one is returned unchanged.
 pub fn lower_left_marks(
     plan: LogicalPlan,
     analyzed: impl FnOnce() -> Result<LogicalPlan>,
@@ -80,7 +85,7 @@ pub fn lower_left_marks(
     if !has_left_mark(&plan) {
         return Ok(plan);
     }
-    check_in_subqueries(&analyzed()?)?;
+    check_origins(&analyzed()?)?;
     let mut next = 0usize;
     let lowered = plan
         .transform_up_with_subqueries(|node| match node {
@@ -99,26 +104,51 @@ pub fn lower_left_marks(
 fn lower_join(join: Join, n: usize) -> Result<LogicalPlan> {
     if join.null_equality != NullEquality::NullEqualsNothing {
         return plan_err!(
-            "GQE plans an EXISTS or IN subquery inside an expression (a mark join) only on keys \
-             that never match NULL"
+            "GQE plans an EXISTS subquery inside an expression (a mark join) only on keys that \
+             never match NULL"
         );
     }
     if let Some(filter) = &join.filter {
         return plan_err!(
-            "GQE plans an EXISTS or IN subquery inside an expression (a mark join) only on equality \
-             keys, not with the further condition {filter}"
+            "GQE plans an EXISTS subquery inside an expression (a mark join) only on equality keys, \
+             not with the further condition {filter}"
         );
     }
     if join.on.is_empty() {
         return plan_err!(
-            "GQE plans an EXISTS or IN subquery inside an expression (a mark join) only on equality \
-             keys, and this one has none"
+            "GQE plans an EXISTS subquery inside an expression (a mark join) only on equality keys, \
+             and this one has none"
         );
     }
-    let keys: Vec<String> = (0..join.on.len())
-        .map(|i| format!("{MARK_PREFIX}{n}_k{i}"))
+    if let Some((left, right)) = join
+        .on
+        .iter()
+        .find(|(l, r)| !matches!(l, Expr::Column(_)) || !matches!(r, Expr::Column(_)))
+    {
+        return plan_err!(
+            "GQE plans an EXISTS subquery inside an expression (a mark join) only on plain column \
+             keys, not on {left} = {right}"
+        );
+    }
+    // The first numbering from `n` whose names no column of either input has (Codex F25a r1 B).
+    let taken: std::collections::HashSet<&String> = join
+        .left
+        .schema()
+        .fields()
+        .iter()
+        .chain(join.right.schema().fields().iter())
+        .map(|f| f.name())
         .collect();
-    let marker = format!("{MARK_PREFIX}{n}");
+    let names = |t: usize| {
+        let keys: Vec<String> = (0..join.on.len())
+            .map(|i| format!("{MARK_PREFIX}{t}_k{i}"))
+            .collect();
+        (format!("{MARK_PREFIX}{t}"), keys)
+    };
+    let (marker, keys) = (n..)
+        .map(names)
+        .find(|(marker, keys)| !taken.contains(marker) && keys.iter().all(|k| !taken.contains(k)))
+        .expect("a free numbering");
     let key_column = |name: &str| Expr::Column(Column::new_unqualified(name));
 
     let (left_keys, right_keys): (Vec<Expr>, Vec<Expr>) = join.on.iter().cloned().unzip();
@@ -182,49 +212,53 @@ fn lower_join(join: Join, n: usize) -> Result<LogicalPlan> {
     Ok(LogicalPlan::Projection(lowered))
 }
 
-/// Refuses an IN subquery of the analyzed `plan` (any depth) that DataFusion may plan as a mark
-/// join, i.e. that is not a top-level conjunct `[NOT] x [NOT] IN (...)` of a filter, unless its
-/// operand and its subquery column cannot be NULL.
-fn check_in_subqueries(plan: &LogicalPlan) -> Result<()> {
-    let mut refused = None;
+/// Refuses the analyzed `plan` (any depth) of a query with a mark join if a mark may come from an
+/// IN subquery or an IN list with a subquery, or if a correlated subquery loses rows in
+/// decorrelation ([`crate::semi_anti::correlated_unsound`]). IN subqueries that are a top-level
+/// conjunct `x [NOT] IN (...)` or `NOT x IN (...)` of a filter are DataFusion's semi and anti
+/// joins, not marks.
+fn check_origins(plan: &LogicalPlan) -> Result<()> {
+    let mut refused: Option<(String, &'static str)> = None;
     plan.apply_with_subqueries(|node| {
-        let schema: &DFSchema = match node.inputs().as_slice() {
-            [input] => input.schema(),
-            _ => node.schema(),
-        };
-        let mut check = |expr: &Expr| {
+        // The top-level IN subqueries of a filter.
+        let mut top_level: Vec<*const Expr> = vec![];
+        if let LogicalPlan::Filter(filter) = node {
+            for conjunct in split_conjunction(&filter.predicate) {
+                let top = match conjunct {
+                    Expr::Not(inner) => inner.as_ref(),
+                    conjunct => conjunct,
+                };
+                if matches!(top, Expr::InSubquery(_)) {
+                    top_level.push(top as *const Expr);
+                }
+            }
+        }
+        node.apply_expressions(|expr| {
             expr.apply(|e| {
-                if let Expr::InSubquery(in_subquery) = e {
-                    if may_be_null(in_subquery, schema) {
-                        refused = Some(e.to_string());
-                        return Ok(TreeNodeRecursion::Stop);
+                let reason = match e {
+                    Expr::InSubquery(_) if !top_level.contains(&(e as *const Expr)) => {
+                        Some("an IN subquery inside an expression")
                     }
+                    Expr::InList(list)
+                        if list
+                            .list
+                            .iter()
+                            .chain([list.expr.as_ref()])
+                            .any(has_subquery) =>
+                    {
+                        Some("an IN list with a subquery")
+                    }
+                    Expr::InSubquery(i) => crate::semi_anti::correlated_unsound(&i.subquery),
+                    Expr::Exists(x) => crate::semi_anti::correlated_unsound(&x.subquery),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    refused = Some((e.to_string(), reason));
+                    return Ok(TreeNodeRecursion::Stop);
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
-        };
-        match node {
-            LogicalPlan::Filter(filter) => {
-                for conjunct in split_conjunction(&filter.predicate) {
-                    let top = match conjunct {
-                        Expr::Not(inner) => match inner.as_ref() {
-                            Expr::InSubquery(in_subquery) => Some(in_subquery),
-                            _ => None,
-                        },
-                        Expr::InSubquery(in_subquery) => Some(in_subquery),
-                        _ => None,
-                    };
-                    match top {
-                        // DataFusion's semi or anti join; only its operand is checked.
-                        Some(in_subquery) => check(&in_subquery.expr)?,
-                        None => check(conjunct)?,
-                    };
-                }
-            }
-            node => {
-                node.apply_expressions(|e| check(e))?;
-            }
-        }
+        })?;
         Ok(if refused.is_some() {
             TreeNodeRecursion::Stop
         } else {
@@ -232,20 +266,32 @@ fn check_in_subqueries(plan: &LogicalPlan) -> Result<()> {
         })
     })?;
     match refused {
-        Some(expr) => plan_err!(
-            "GQE does not plan an IN subquery inside an expression whose operand or subquery \
-             column may be NULL ({expr}): DataFusion's mark join makes it false where SQL makes it \
-             NULL"
+        Some((expr, reason)) if reason.starts_with("an IN") => plan_err!(
+            "GQE plans a subquery inside an expression (a mark join) only for EXISTS and NOT \
+             EXISTS, and this query has {reason} ({expr}): DataFusion's mark makes it false where \
+             SQL makes it NULL"
+        ),
+        Some((expr, reason)) => plan_err!(
+            "GQE does not plan a subquery inside an expression (a mark join) in a query with \
+             {reason} ({expr}): decorrelation loses its rows"
         ),
         None => Ok(()),
     }
 }
 
-/// Whether the operand or the subquery column of `in_subquery` may be NULL (also if that cannot
-/// be decided). `schema` is the schema of the operand.
-fn may_be_null(in_subquery: &InSubquery, schema: &DFSchema) -> bool {
-    let operand = in_subquery.expr.nullable(schema).unwrap_or(true);
-    let fields = in_subquery.subquery.subquery.schema().fields();
-    let column = fields.first().is_none_or(|f| f.is_nullable());
-    operand || column
+/// Whether `e` contains a subquery expression.
+fn has_subquery(e: &Expr) -> bool {
+    let mut found = false;
+    let _ = e.apply(|x| {
+        found = matches!(
+            x,
+            Expr::ScalarSubquery(_) | Expr::InSubquery(_) | Expr::Exists(_)
+        );
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
 }

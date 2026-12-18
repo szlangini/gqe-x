@@ -30,6 +30,10 @@ use gqe_cli::validate::{gqe_plan, plan_sql};
 const REFUSAL: &str =
     "GQE does not support a semi or anti join on a non-numeric key in a query with";
 
+/// F25a r2 (`left_mark.rs`): a query whose mark may come from an IN subquery is refused before
+/// [`gqe_cli::semi_anti::check_sources`] sees its join.
+const F25_IN_MARK_REFUSAL: &str = "only for EXISTS and NOT EXISTS";
+
 /// The TPC-H fixture tables, typed as discovery types them (every field nullable).
 fn context() -> SessionContext {
     let ctx = SessionContext::new();
@@ -206,6 +210,8 @@ fn unsound_sources_of_non_numeric_semi_anti_joins_are_refused() {
         for sql in REFUSED {
             match plan(sql).await {
                 Err(error) if error.contains(REFUSAL) => {}
+                // F25a r2 refuses the mark of an IN subquery earlier, whatever its key type.
+                Err(error) if error.contains(F25_IN_MARK_REFUSAL) => {}
                 other => failures.push(format!("{sql}\n  => {other:?}")),
             }
         }
