@@ -124,6 +124,22 @@ const REFUSED: &[&str] = &[
      = r_name) ORDER BY k",
     "SELECT r_regionkey AS k FROM region WHERE NOT EXISTS (SELECT count(*) FROM nation WHERE \
      n_name = r_name) ORDER BY k",
+    // GROUPING SETS with an empty set, ROLLUP and CUBE: one row over an empty input (Codex F23a
+    // r1 A1; DuckDB: every customer)
+    "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE \
+     o_orderstatus = c_mktsegment GROUP BY GROUPING SETS (()))",
+    "SELECT count(*) AS c FROM customer WHERE NOT EXISTS (SELECT count(*) FROM orders WHERE \
+     o_orderstatus = c_mktsegment GROUP BY GROUPING SETS ((o_custkey), ()))",
+    "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE \
+     o_orderstatus = c_mktsegment GROUP BY ROLLUP (o_custkey))",
+    "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE \
+     o_orderstatus = c_mktsegment GROUP BY CUBE (o_custkey))",
+    // INTERSECT ALL and EXCEPT ALL: DataFusion's semi/anti join ignores the right multiplicity
+    // (Codex F23a r1 B; DuckDB: A once, the semi join: A three times)
+    "SELECT substr(r_name, 1, 1) AS f FROM region INTERSECT ALL SELECT substr(n_name, 1, 1) \
+     FROM nation WHERE n_nationkey < 1 ORDER BY f",
+    "SELECT substr(n_name, 1, 1) AS f FROM nation EXCEPT ALL SELECT substr(r_name, 1, 1) FROM \
+     region ORDER BY f",
     // IN subqueries inside an expression of WHERE or HAVING
     "SELECT r_regionkey AS k FROM region WHERE CASE WHEN r_name IN (SELECT n_name FROM nation) \
      THEN false ELSE true END ORDER BY k",
@@ -176,6 +192,8 @@ const PLANNED: &[&str] = &[
     "SELECT r_regionkey AS k FROM region WHERE r_name NOT IN (coalesce((SELECT CASE WHEN \
      n_nationkey = 0 THEN NULL ELSE n_name END AS m FROM nation WHERE n_nationkey = 0), \
      r_name)) ORDER BY k",
+    // INTERSECT ALL on numeric keys keeps the base hash join (class B)
+    "SELECT n_regionkey AS k FROM nation INTERSECT ALL SELECT r_regionkey FROM region ORDER BY k",
     // a tainted query without a semi or anti join on a non-numeric key
     "SELECT r_regionkey AS k FROM region WHERE r_regionkey NOT IN (SELECT n_regionkey FROM \
      nation) AND r_name = 'ASIA' ORDER BY k",
@@ -211,4 +229,3 @@ fn sound_semi_anti_joins_plan_as_on_the_base() {
 fn runtime_block<F: std::future::Future<Output = ()>>(future: F) {
     tokio::runtime::Runtime::new().unwrap().block_on(future)
 }
-

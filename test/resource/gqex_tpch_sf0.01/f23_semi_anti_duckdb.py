@@ -114,6 +114,28 @@ REFUSED = [
     ("anti_not_exists_ungrouped_count",
      "SELECT r_regionkey AS k FROM region WHERE NOT EXISTS (SELECT count(*) FROM nation WHERE "
      "n_name = r_name) ORDER BY k"),
+    # Codex F23a r1 A1: GROUPING SETS with an empty set, ROLLUP and CUBE (one row over an empty
+    # input)
+    ("exists_grouping_sets_empty",
+     "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+     "o_orderstatus = c_mktsegment GROUP BY GROUPING SETS (()))"),
+    ("not_exists_grouping_sets_with_empty",
+     "SELECT count(*) AS c FROM customer WHERE NOT EXISTS (SELECT count(*) FROM orders WHERE "
+     "o_orderstatus = c_mktsegment GROUP BY GROUPING SETS ((o_custkey), ()))"),
+    ("exists_rollup",
+     "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+     "o_orderstatus = c_mktsegment GROUP BY ROLLUP (o_custkey))"),
+    ("exists_cube",
+     "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+     "o_orderstatus = c_mktsegment GROUP BY CUBE (o_custkey))"),
+    # Codex F23a r1 B: INTERSECT ALL and EXCEPT ALL ignore the right multiplicity as semi/anti
+    # joins
+    ("intersect_all_string",
+     "SELECT substr(r_name, 1, 1) AS f FROM region INTERSECT ALL SELECT substr(n_name, 1, 1) "
+     "FROM nation WHERE n_nationkey < 1 ORDER BY f"),
+    ("except_all_string",
+     "SELECT substr(n_name, 1, 1) AS f FROM nation EXCEPT ALL SELECT substr(r_name, 1, 1) FROM "
+     "region ORDER BY f"),
     # IN subqueries inside an expression of a WHERE or HAVING clause
     ("in_subquery_in_case",
      "SELECT r_regionkey AS k FROM region WHERE CASE WHEN r_name IN (SELECT n_name FROM nation) "

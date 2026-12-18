@@ -4370,7 +4370,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSemiAntiJoinsOnStringKeys)
 TEST_F(QepFlightSqlTpchTest, RefusesUnsoundSubqueriesOnStringKeys)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::string_view, 13> queries{{
+  constexpr std::array<std::string_view, 19> queries{{
     // anti_not_in_null (DuckDB 1.5.6: no row)
     "SELECT r_regionkey AS k FROM region WHERE r_name NOT IN (SELECT CASE WHEN n_nationkey = 0 "
     "THEN NULL ELSE n_name END FROM nation) ORDER BY k",
@@ -4403,6 +4403,24 @@ TEST_F(QepFlightSqlTpchTest, RefusesUnsoundSubqueriesOnStringKeys)
     // anti_not_exists_ungrouped_count (DuckDB 1.5.6: no row)
     "SELECT r_regionkey AS k FROM region WHERE NOT EXISTS (SELECT count(*) FROM nation WHERE "
     "n_name = r_name) ORDER BY k",
+    // exists_grouping_sets_empty (DuckDB 1.5.6: 1500)
+    "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+    "o_orderstatus = c_mktsegment GROUP BY GROUPING SETS (()))",
+    // not_exists_grouping_sets_with_empty (DuckDB 1.5.6: 0)
+    "SELECT count(*) AS c FROM customer WHERE NOT EXISTS (SELECT count(*) FROM orders WHERE "
+    "o_orderstatus = c_mktsegment GROUP BY GROUPING SETS ((o_custkey), ()))",
+    // exists_rollup (DuckDB 1.5.6: 1500)
+    "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+    "o_orderstatus = c_mktsegment GROUP BY ROLLUP (o_custkey))",
+    // exists_cube (DuckDB 1.5.6: 1500)
+    "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+    "o_orderstatus = c_mktsegment GROUP BY CUBE (o_custkey))",
+    // intersect_all_string (DuckDB 1.5.6: A)
+    "SELECT substr(r_name, 1, 1) AS f FROM region INTERSECT ALL SELECT substr(n_name, 1, 1) FROM "
+    "nation WHERE n_nationkey < 1 ORDER BY f",
+    // except_all_string (DuckDB 1.5.6: 21 rows, B to V)
+    "SELECT substr(n_name, 1, 1) AS f FROM nation EXCEPT ALL SELECT substr(r_name, 1, 1) FROM "
+    "region ORDER BY f",
     // in_subquery_in_case (DuckDB 1.5.6: 0, 1, 2, 3, 4)
     "SELECT r_regionkey AS k FROM region WHERE CASE WHEN r_name IN (SELECT n_name FROM nation) "
     "THEN false ELSE true END ORDER BY k",
