@@ -192,14 +192,92 @@ pub fn non_numeric_semi_anti_join(plan: &LogicalPlan) -> Option<String> {
     found
 }
 
+/// The expression that defines the output column `column` of `plan`, through projections,
+/// subquery aliases and the schema-preserving filter, sort, limit and distinct, or `None`.
+fn defining_expr(column: &Expr, plan: &LogicalPlan, depth: usize) -> Option<Expr> {
+    if depth > 64 {
+        return None;
+    }
+    let Expr::Column(c) = column else {
+        return Some(column.clone());
+    };
+    let index = plan.schema().index_of_column(c).ok()?;
+    match plan {
+        LogicalPlan::Projection(p) => {
+            let e = p.expr.get(index)?.clone().unalias_nested().data;
+            match &e {
+                Expr::Column(_) => defining_expr(&e, &p.input, depth + 1),
+                _ => Some(e),
+            }
+        }
+        LogicalPlan::SubqueryAlias(a) => {
+            let (q, f) = a.input.schema().qualified_field(index);
+            let inner = Expr::Column(datafusion::common::Column::new(q.cloned(), f.name()));
+            defining_expr(&inner, &a.input, depth + 1)
+        }
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Distinct(_) => {
+            let input = plan.inputs()[0];
+            defining_expr(column, input, depth + 1)
+        }
+        _ => Some(column.clone()),
+    }
+}
+
+/// The first semi or anti join of `plan` with a key that is not an integer, a float or a boolean
+/// and whose defining expression on either side reads no column (a constant), as text. Such a
+/// key is projected over a read without columns, whose row-count-only output GQE's projection
+/// cannot consume (build-075: project.cpp "input is not a column-bearing logical relation").
+pub fn constant_non_numeric_key(plan: &LogicalPlan) -> Option<String> {
+    let mut found = None;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Join(join) = node {
+            let semi_anti = matches!(
+                join.join_type,
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightSemi | JoinType::RightAnti
+            );
+            let numeric = |e: &Expr, schema| {
+                e.get_type(schema).is_ok_and(|t| {
+                    t.is_integer()
+                        || t.is_floating()
+                        || t == datafusion::arrow::datatypes::DataType::Boolean
+                })
+            };
+            let constant = |e: &Expr, side: &LogicalPlan| {
+                defining_expr(e, side, 0).is_none_or(|d| d.column_refs().is_empty())
+            };
+            if semi_anti
+                && let Some((l, r)) = join.on.iter().find(|(l, r)| {
+                    (!numeric(l, join.left.schema().as_ref())
+                        || !numeric(r, join.right.schema().as_ref()))
+                        && (constant(l, &join.left) || constant(r, &join.right))
+                })
+            {
+                found = Some(format!("{} join on {l} = {r}", join.join_type));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
 /// Refuses the query of the written plan `written` (an EXPLAIN's input for an EXPLAIN) and the
-/// final plan `plan` if [`unsound_source`] finds a shape and `plan` has a
-/// [`non_numeric_semi_anti_join`].
+/// final plan `plan` if `plan` has a [`constant_non_numeric_key`], or if [`unsound_source`] finds
+/// a shape and `plan` has a [`non_numeric_semi_anti_join`].
 pub fn check_sources(written: &LogicalPlan, plan: &LogicalPlan) -> Result<()> {
     let written = match written {
         LogicalPlan::Explain(explain) => explain.plan.as_ref(),
         other => other,
     };
+    if let Some(join) = constant_non_numeric_key(plan) {
+        return plan_err!(
+            "GQE does not support a semi or anti join on a non-numeric key that is a constant \
+             ({join}): its input reads no column, and GQE cannot project over a row count"
+        );
+    }
     let Some(join) = non_numeric_semi_anti_join(plan) else {
         return Ok(());
     };
