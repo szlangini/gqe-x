@@ -30,6 +30,7 @@ pub mod regexp;
 pub mod semi_anti;
 pub mod server;
 pub mod sql_dialect;
+pub mod string_case;
 pub mod subqueries;
 mod subquery_join;
 pub mod substrait_ext;

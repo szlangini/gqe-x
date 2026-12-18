@@ -233,6 +233,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         }
         *state = builder.build();
     }
+    // Prod-DS query_92: upper/lower of a column that the same WHERE fixes to an ASCII literal.
+    ctx.add_analyzer_rule(Arc::new(crate::string_case::StringCaseOfEquals));
     // F26: CAST(<TIMESTAMP> AS DATE) comparisons as ranges, before the coerced-plan check.
     ctx.add_analyzer_rule(Arc::new(crate::timestamps::TimestampDateRanges));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
