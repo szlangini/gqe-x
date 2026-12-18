@@ -14,7 +14,9 @@
 //!   join), so a NULL in the subquery or in `x` does not empty the result;
 //! - an IN list with a subquery (`x NOT IN (CASE WHEN .. THEN (SELECT ..) END)`), which the
 //!   simplifier turns into an IN subquery after any check of the written IN subqueries;
-//! - an IN or EXISTS subquery correlated with the outer query over an ungrouped aggregate (one row
+//! - INTERSECT ALL and EXCEPT ALL, a semi/anti join that ignores the right input's multiplicity;
+//! - an IN or EXISTS subquery correlated with the outer query over an ungrouped aggregate or a
+//!   grouping set without keys (GROUPING SETS (()), ROLLUP, CUBE) (one row
 //!   also over an empty input, `count(*)` = 0), a LIMIT or a window: decorrelation groups or joins
 //!   by the correlation key and loses that row or the limit.
 //!
@@ -25,11 +27,12 @@
 //! these shapes. The check is per query, so it also refuses such a query whose non-numeric join
 //! the base ran with the larger input on the left (fail closed, Codex F8 r7 #3).
 
+use datafusion::common::NullEquality;
 use datafusion::common::Result;
 use datafusion::common::plan_err;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{Expr, ExprSchemable, JoinType, LogicalPlan};
+use datafusion::logical_expr::{Expr, ExprSchemable, GroupingSet, JoinType, LogicalPlan};
 
 /// The first shape of `written` (the plan before analysis and optimization) whose semi/anti join
 /// has other semantics than DataFusion's plain semi/anti join, or `None`.
@@ -43,6 +46,17 @@ pub fn unsound_source(written: &LogicalPlan) -> Option<&'static str> {
                 if matches!(conjunct, Expr::InSubquery(i) if !i.negated) {
                     top_level.push(conjunct as *const Expr);
                 }
+            }
+        }
+        // INTERSECT ALL and EXCEPT ALL: a NULL-equal semi/anti join without the DISTINCT of
+        // INTERSECT and EXCEPT, which ignores the multiplicity of the right input (Codex F23a r1).
+        if let LogicalPlan::Join(join) = node {
+            if matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                && join.null_equality == NullEquality::NullEqualsNull
+                && !matches!(join.left.as_ref(), LogicalPlan::Distinct(_))
+            {
+                found = Some("INTERSECT ALL or EXCEPT ALL");
+                return Ok(TreeNodeRecursion::Stop);
             }
         }
         node.apply_expressions(|e| {
@@ -101,6 +115,17 @@ fn has_subquery(e: &Expr) -> bool {
     found
 }
 
+/// Whether `group_expr` has a grouping set without keys: `GROUPING SETS (.., (), ..)`, ROLLUP or
+/// CUBE. Such an aggregate returns a row also over an empty input, as an ungrouped one does
+/// (Codex F23a r1 A1).
+fn has_empty_grouping_set(group_expr: &[Expr]) -> bool {
+    group_expr.iter().any(|e| match e {
+        Expr::GroupingSet(GroupingSet::Rollup(_) | GroupingSet::Cube(_)) => true,
+        Expr::GroupingSet(GroupingSet::GroupingSets(sets)) => sets.iter().any(|set| set.is_empty()),
+        _ => false,
+    })
+}
+
 /// The reason why the correlated subquery `subquery` loses rows in decorrelation, if it does.
 fn correlated_unsound(subquery: &datafusion::logical_expr::Subquery) -> Option<&'static str> {
     if subquery.outer_ref_columns.is_empty() {
@@ -109,7 +134,9 @@ fn correlated_unsound(subquery: &datafusion::logical_expr::Subquery) -> Option<&
     let mut found = None;
     let _ = subquery.subquery.apply_with_subqueries(|node| {
         found = match node {
-            LogicalPlan::Aggregate(a) if a.group_expr.is_empty() => {
+            LogicalPlan::Aggregate(a)
+                if a.group_expr.is_empty() || has_empty_grouping_set(&a.group_expr) =>
+            {
                 Some("a correlated subquery over an ungrouped aggregate")
             }
             LogicalPlan::Limit(_) => Some("a correlated subquery with a LIMIT"),
