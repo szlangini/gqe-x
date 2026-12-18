@@ -1018,23 +1018,7 @@ impl Tracer {
             Ok(Definition::Expr(e, input)) => self.value(e, input, phase, depth + 1),
             // The GROUP BY keys decide the value (Codex framework r3), checked once per node.
             Ok(Definition::Aggregate(e, input, node, groups)) => self
-                .node_keys(node, phase, depth, |tracer| {
-                    groups.iter().try_for_each(|key| {
-                        tracer.visit(depth + 1)?;
-                        match key {
-                            // F28: every distinct key of the sets is a grammar key (the expansion
-                            // pads it with a NULL of its type, which a key may hold).
-                            Expr::GroupingSet(set) if expanded_set(set) => {
-                                set.distinct_expr().into_iter().try_for_each(|k| {
-                                    tracer.visit(depth + 1)?;
-                                    tracer.key(k, input, phase, depth + 1)
-                                })
-                            }
-                            Expr::GroupingSet(_) => Err("a grouping-set output".to_string()),
-                            key => tracer.key(key, input, phase, depth + 1),
-                        }
-                    })
-                })
+                .group_keys(node, input, groups, phase, depth)
                 .and_then(|()| match grouping_call(e, groups) {
                     Some(result) => result.map(|()| Value::integer(INT64)),
                     None => self.value(e, input, phase, depth + 1),
@@ -1128,6 +1112,87 @@ impl Tracer {
             self.nodes.insert(key, result.clone());
         }
         result
+    }
+
+    /// The GROUP BY keys of aggregate `node` over `input` (checked once per node and phase): every
+    /// key, and (F28) every distinct key of an expanded grouping set, is a grammar key (the
+    /// expansion pads it with a NULL of its type, which a key may hold).
+    fn group_keys(
+        &mut self,
+        node: &LogicalPlan,
+        input: &LogicalPlan,
+        groups: &[Expr],
+        phase: Phase,
+        depth: usize,
+    ) -> Result<(), String> {
+        self.node_keys(node, phase, depth, |tracer| {
+            groups.iter().try_for_each(|key| {
+                tracer.visit(depth + 1)?;
+                match key {
+                    Expr::GroupingSet(set) if expanded_set(set) => {
+                        set.distinct_expr().into_iter().try_for_each(|k| {
+                            tracer.visit(depth + 1)?;
+                            tracer.key(k, input, phase, depth + 1)
+                        })
+                    }
+                    Expr::GroupingSet(_) => Err("a grouping-set output".to_string()),
+                    key => tracer.key(key, input, phase, depth + 1),
+                }
+            })
+        })
+    }
+
+    /// F28 (Codex F28a r1 A3, m4): visits the aggregates in the lineage of `e` over `plan`
+    /// (through projections, pass-through nodes, windows and UNION inputs; not below an
+    /// aggregate). `check` sees each aggregate node, its input and its GROUP BY expressions.
+    fn lineage_aggregates(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+        check: &mut dyn FnMut(
+            &mut Tracer,
+            &LogicalPlan,
+            &LogicalPlan,
+            &[Expr],
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit(depth)?;
+        for c in e.column_refs() {
+            let index = plan
+                .schema()
+                .index_of_column(c)
+                .map_err(|_| why!("the column {c}, not in its input"))?;
+            self.lineage_column(plan, index, depth + 1, check)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::lineage_aggregates`] of output column `index` of `plan`.
+    fn lineage_column(
+        &mut self,
+        plan: &LogicalPlan,
+        index: usize,
+        depth: usize,
+        check: &mut dyn FnMut(
+            &mut Tracer,
+            &LogicalPlan,
+            &LogicalPlan,
+            &[Expr],
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit(depth)?;
+        match Self::definition(plan, index)? {
+            Definition::Source(_) => Ok(()),
+            Definition::Expr(e, input) => self.lineage_aggregates(e, input, depth + 1, check),
+            Definition::Aggregate(_, input, node, groups) => check(self, node, input, groups),
+            Definition::Column(input, i) | Definition::Distinct(_, input, i) => {
+                self.lineage_column(input, i, depth + 1, check)
+            }
+            Definition::Union(inputs, i) => inputs
+                .iter()
+                .try_for_each(|input| self.lineage_column(input, i, depth + 1, check)),
+        }
     }
 
     /// Every input column in the grammar, of one kind (a constant UNION branch is not).
@@ -1267,7 +1332,9 @@ impl Tracer {
             {
                 verified_ordered_window(function, plan, phase, self, depth + 1)
                     .map_err(|why| why!("the window function {}: {why}", render(e)))?;
-                Ok(Value::integer(0x80 | INT64))
+                // The engine returns RANK and ROW_NUMBER as signed INT64 (window.cpp,
+                // ordered_window.cpp; Codex F28a r1 m5), whatever DataFusion's UInt64.
+                Ok(Value::integer(INT64))
             }
             Expr::WindowFunction(function) => {
                 let params = &function.params;
@@ -2052,6 +2119,21 @@ fn verified_ordered_window(
         ("rank" | "row_number", []) => {
             // RANK gives peers one rank whatever their order; ROW_NUMBER needs unique (partition,
             // order) tuples, which the engine checks on the GPU (Codex F19 design review #1).
+            // F28 admits only RANK over the outputs of grouping sets (Codex F28a r1 m4).
+            if function.fun.name() == "row_number" {
+                for key in params
+                    .partition_by
+                    .iter()
+                    .chain(params.order_by.iter().map(|s| &s.expr))
+                {
+                    tracer.lineage_aggregates(key, input, depth + 1, &mut |_, _, _, groups| {
+                        match groups.iter().any(|g| matches!(g, Expr::GroupingSet(_))) {
+                            true => Err("ROW_NUMBER over a grouping-set output".to_string()),
+                            false => Ok(()),
+                        }
+                    })?;
+                }
+            }
             for key in &params.partition_by {
                 tracer.key(key, input, phase, depth + 1)?;
             }
@@ -2066,6 +2148,16 @@ fn verified_ordered_window(
                     {
                         return Err(why);
                     }
+                    // The exception covers the exact measure only: the GROUP BY keys of every
+                    // aggregate in its lineage must pass on their own (Codex F28a r1 A3).
+                    tracer.lineage_aggregates(
+                        &sort.expr,
+                        input,
+                        depth + 1,
+                        &mut |tracer, node, input, groups| {
+                            tracer.group_keys(node, input, groups, phase, depth + 1)
+                        },
+                    )?;
                     crate::rank::note();
                 }
             }

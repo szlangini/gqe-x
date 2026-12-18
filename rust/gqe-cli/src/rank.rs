@@ -843,6 +843,15 @@ fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
                     continue;
                 }
                 for sort in &function.params.order_by {
+                    // An integer key (an INTEGER SUM among them) is a key of the base grammar,
+                    // never lowered: the plan keeps the base's (Codex F28a r1 A2).
+                    if sort
+                        .expr
+                        .get_type(w.input.schema())
+                        .is_ok_and(|t| t.is_integer())
+                    {
+                        continue;
+                    }
                     if let Some(index) = bare_column(&sort.expr, &w.input) {
                         if exact_at(&w.input, index, 0, false, true) {
                             mark(&w.input, index, &mut required, 0);

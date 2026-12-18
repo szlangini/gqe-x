@@ -452,22 +452,49 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_if_then_expression
     throw std::invalid_argument("IfThen expression must have at least one if clause");
   }
 
-  // Parse the ELSE expression (default value)
-  auto else_expr = parse_expression(if_then_expression.else_(), subquery_relations);
+  // The ELSE expression (default value), then the clauses from the last to the first (the order
+  // in which subquery relations are collected).
+  std::unique_ptr<gqe::expression> else_expr;
+  if (if_then_expression.has_else_()) {
+    else_expr = parse_expression(if_then_expression.else_(), subquery_relations);
+  }
+  std::vector<std::unique_ptr<gqe::expression>> conditions(num_ifs);
+  std::vector<std::unique_ptr<gqe::expression>> values(num_ifs);
+  for (int i = num_ifs - 1; i >= 0; --i) {
+    conditions[i] = parse_expression(if_then_expression.ifs(i).if_(), subquery_relations);
+    values[i]     = parse_expression(if_then_expression.ifs(i).then(), subquery_relations);
+  }
+
+  // Without an ELSE, SQL's CASE yields NULL: a NULL literal of the CASE's type, which is the type
+  // of its THEN values (the producer coerces them to one type; F28a, Codex F28a r1 A1).
+  if (else_expr == nullptr) {
+    if (_expression_input_types == nullptr) {
+      throw std::invalid_argument("SubstraitParser: the type of a CASE without ELSE is unknown (" +
+                                  values.front()->to_string() + " outside a relation)");
+    }
+    auto const type = values.front()->data_type((*_expression_input_types)(*values.front()));
+    for (auto const& value : values) {
+      if (value->data_type((*_expression_input_types)(*value)) != type) {
+        throw std::invalid_argument(
+          "SubstraitParser: a CASE without ELSE whose THEN values differ in type (" +
+          values.front()->to_string() + ", " + value->to_string() + ")");
+      }
+    }
+    else_expr = typed_null_literal(type);
+    if (else_expr == nullptr) {
+      throw std::invalid_argument("SubstraitParser: a CASE without ELSE of type " +
+                                  gqe::utility::data_type_to_string(type) +
+                                  " is not supported (no NULL literal of that type)");
+    }
+  }
 
   // Build nested if_then_else expressions from right to left (innermost to outermost)
   // For CASE WHEN c1 THEN v1 WHEN c2 THEN v2 WHEN c3 THEN v3 ELSE default:
   // Build: IF c1 THEN v1 ELSE (IF c2 THEN v2 ELSE (IF c3 THEN v3 ELSE default))
   std::unique_ptr<gqe::expression> current_else = std::move(else_expr);
-
-  // Process if clauses in reverse order to build nested structure
   for (int i = num_ifs - 1; i >= 0; --i) {
-    auto if_expr   = parse_expression(if_then_expression.ifs(i).if_(), subquery_relations);
-    auto then_expr = parse_expression(if_then_expression.ifs(i).then(), subquery_relations);
-
-    // Create nested if_then_else: IF condition THEN value ELSE (previous_else)
     current_else = std::make_unique<gqe::if_then_else_expression>(
-      std::move(if_expr), std::move(then_expr), std::move(current_else));
+      std::move(conditions[i]), std::move(values[i]), std::move(current_else));
   }
 
   return current_else;
