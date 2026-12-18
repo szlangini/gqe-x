@@ -4716,6 +4716,145 @@ TEST_F(QepFlightSqlTpchTest, RejectsStringSemiAntiResidualsWithCasts)
   }
 }
 
+/**
+ * @brief F25a: an EXISTS or IN subquery inside an expression of a filter (Prod-DS query_26,
+ * query_47), which DataFusion plans as a LeftMark join (Substrait join type 11). gqe-cli lowers it
+ * to a left join with the distinct right keys and a constant marker; the mark is `marker IS NOT
+ * NULL` and never NULL. The cases cover NULL keys on both sides, duplicate right keys, NOT and
+ * CASE above the mark (three-valued logic), a VARCHAR key, two keys and query_26's shape.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesMarkJoins)
+{
+  constexpr std::array<exact_case, 8> cases{{
+    // f25_exists_or: NULL keys on both sides (every fifth customer, every third order),
+    // duplicate right keys
+    {"SELECT count(*) AS n, count(c.k) AS nk, sum(c.c_nationkey) AS s FROM (SELECT CASE WHEN "
+     "c_custkey % 5 = 0 THEN NULL ELSE c_custkey END AS k, c_nationkey FROM customer) AS c "
+     "WHERE c.c_nationkey < 3 OR EXISTS (SELECT 1 FROM (SELECT CASE WHEN o_orderkey % 3 = 0 "
+     "THEN NULL ELSE o_custkey END AS ck FROM orders) AS o WHERE o.ck = c.k)",
+     "Results (1 rows):\n"
+     "+-----+-----+------+\n"
+     "| n   | nk  | s    |\n"
+     "+-----+-----+------+\n"
+     "| 886 | 845 | 9463 |\n"
+     "+-----+-----+------+\n"},
+    // f25_not_exists_or: the negated mark: a NULL key has no match, so NOT EXISTS holds
+    {"SELECT count(*) AS n, count(c.k) AS nk, sum(c.c_nationkey) AS s FROM (SELECT CASE WHEN "
+     "c_custkey % 5 = 0 THEN NULL ELSE c_custkey END AS k, c_nationkey FROM customer) AS c "
+     "WHERE c.c_nationkey < 3 OR NOT EXISTS (SELECT 1 FROM (SELECT CASE WHEN o_orderkey % 3 = 0 "
+     "THEN NULL ELSE o_custkey END AS ck FROM orders) AS o WHERE o.ck = c.k)",
+     "Results (1 rows):\n"
+     "+-----+-----+------+\n"
+     "| n   | nk  | s    |\n"
+     "+-----+-----+------+\n"
+     "| 802 | 502 | 8516 |\n"
+     "+-----+-----+------+\n"},
+    // f25_not_of_or: NOT ((NULL OR false) AND true) is NULL and filters the row
+    {"SELECT count(*) AS n, count(c.k) AS nk, sum(c.c_nationkey) AS s FROM (SELECT CASE WHEN "
+     "c_custkey % 5 = 0 THEN NULL ELSE c_custkey END AS k, c_nationkey FROM customer) AS c "
+     "WHERE NOT ((c.k > 1400 OR EXISTS (SELECT 1 FROM (SELECT CASE WHEN o_orderkey % 3 = 0 THEN "
+     "NULL ELSE o_custkey END AS ck FROM orders) AS o WHERE o.ck = c.k)) AND c.c_nationkey < "
+     "20)",
+     "Results (1 rows):\n"
+     "+-----+-----+------+\n"
+     "| n   | nk  | s    |\n"
+     "+-----+-----+------+\n"
+     "| 590 | 530 | 9323 |\n"
+     "+-----+-----+------+\n"},
+    // f25_case_mark: the mark as a CASE condition inside the filter
+    {"SELECT count(*) AS n, count(c.k) AS nk, sum(c.c_nationkey) AS s FROM (SELECT CASE WHEN "
+     "c_custkey % 5 = 0 THEN NULL ELSE c_custkey END AS k, c_nationkey FROM customer) AS c "
+     "WHERE CASE WHEN EXISTS (SELECT 1 FROM (SELECT CASE WHEN o_orderkey % 3 = 0 THEN NULL ELSE "
+     "o_custkey END AS ck FROM orders) AS o WHERE o.ck = c.k) THEN c.c_nationkey < 10 ELSE "
+     "c.c_nationkey >= 20 END",
+     "Results (1 rows):\n"
+     "+-----+-----+------+\n"
+     "| n   | nk  | s    |\n"
+     "+-----+-----+------+\n"
+     "| 459 | 399 | 4315 |\n"
+     "+-----+-----+------+\n"},
+    // f25_varchar_key: a VARCHAR key with NULLs on the right
+    {"SELECT count(*) AS n, sum(n.n_nationkey) AS s FROM nation AS n WHERE n.n_regionkey = 1 OR "
+     "EXISTS (SELECT 1 FROM (SELECT CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE n_name END AS "
+     "nm FROM nation WHERE n_regionkey <> 2) AS x WHERE x.nm = n.n_name)",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| n  | s   |\n"
+     "+----+-----+\n"
+     "| 16 | 192 |\n"
+     "+----+-----+\n"},
+    // f25_two_keys: two keys, the second NULL for every third nation, many orders per key
+    {"SELECT count(*) AS n, count(c.p) AS np, sum(c.c_custkey) AS s FROM (SELECT c_custkey, "
+     "c_nationkey, CASE c_nationkey % 3 WHEN 0 THEN '1-URGENT' WHEN 1 THEN '2-HIGH' ELSE NULL "
+     "END AS p FROM customer) AS c WHERE c.c_nationkey = 8 OR EXISTS (SELECT 1 FROM orders AS o "
+     "WHERE o.o_custkey = c.c_custkey AND o.o_orderpriority = c.p)",
+     "Results (1 rows):\n"
+     "+-----+-----+--------+\n"
+     "| n   | np  | s      |\n"
+     "+-----+-----+--------+\n"
+     "| 692 | 632 | 513607 |\n"
+     "+-----+-----+--------+\n"},
+    // f25_q26_shape: Prod-DS query_26's shape: a semi join and two marks under OR
+    {"SELECT count(*) AS n, sum(c.c_custkey) AS s FROM customer AS c WHERE EXISTS (SELECT 1 "
+     "FROM orders WHERE o_custkey = c.c_custkey AND o_orderstatus = 'F') AND (EXISTS (SELECT 1 "
+     "FROM orders WHERE o_custkey = c.c_custkey AND o_orderpriority = '1-URGENT') OR EXISTS "
+     "(SELECT 1 FROM orders WHERE o_custkey = c.c_custkey AND o_orderpriority = '2-HIGH'))",
+     "Results (1 rows):\n"
+     "+-----+--------+\n"
+     "| n   | s      |\n"
+     "+-----+--------+\n"
+     "| 990 | 742321 |\n"
+     "+-----+--------+\n"},
+    // f25_in_coalesce: IN whose operand and subquery column cannot be NULL (COALESCE with a
+    // literal)
+    {"SELECT count(*) AS n, sum(c.c_custkey) AS s FROM customer AS c WHERE c.c_nationkey < 3 OR "
+     "coalesce(c.c_custkey, 0) IN (SELECT coalesce(o_custkey, 0) FROM orders WHERE "
+     "o_orderpriority = '1-URGENT')",
+     "Results (1 rows):\n"
+     "+-----+--------+\n"
+     "| n   | s      |\n"
+     "+-----+--------+\n"
+     "| 991 | 739441 |\n"
+     "+-----+--------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F25a: marks that DataFusion computes differently from DuckDB, or that the lowering cannot
+ * express, are refused while planning: an IN subquery inside an expression whose sides may be NULL
+ * (every column of a server table is planned as nullable), and a mark join with a further
+ * condition.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsMarkJoinsOutsideExistsSemantics)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 3> cases{{
+    // not_in_nullable (DuckDB: NULL where DataFusion's mark is false)
+    {"SELECT count(*) AS n FROM customer AS c WHERE c.c_nationkey < 3 OR c.c_custkey NOT IN "
+     "(SELECT o_custkey FROM orders WHERE o_orderpriority = '1-URGENT')",
+     "an IN subquery inside an expression"},
+    // in_nullable
+    {"SELECT count(*) AS n FROM customer AS c WHERE c.c_nationkey < 3 OR c.c_custkey IN (SELECT "
+     "o_custkey FROM orders WHERE o_orderpriority = '1-URGENT')",
+     "an IN subquery inside an expression"},
+    // residual
+    {"SELECT count(*) AS n FROM customer AS c WHERE c.c_nationkey < 3 OR EXISTS (SELECT 1 FROM "
+     "orders WHERE o_custkey = c.c_custkey AND o_totalprice > c.c_acctbal)",
+     "only on equality keys"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
