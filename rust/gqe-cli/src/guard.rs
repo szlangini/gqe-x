@@ -1311,12 +1311,14 @@ impl Tracer {
                 self.visit(depth + 1)?;
                 Value::integer(INT64)
             }
-            // COUNT keeps its argument's provenance (Codex framework r3).
+            // COUNT keeps its argument's provenance (Codex framework r3), also of a
+            // COUNT(DISTINCT) (Codex F26 r1 A4).
             ("count", [argument]) => {
                 let v = self.value(argument, plan, phase, depth + 1)?;
                 Value {
                     stored: v.stored,
                     float_aggregate: v.float_aggregate,
+                    distinct_count: v.distinct_count,
                     ..Value::integer(INT64)
                 }
             }

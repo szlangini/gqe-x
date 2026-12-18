@@ -32,8 +32,9 @@
 //!   TIMESTAMP WITH TIME ZONE in its session time zone, so neither is lowered for one.
 //! - F26 (SNB bi-16, bi-17): `CAST(t AS DATE) <op> DATE 'd'` conjuncts become ranges of
 //!   microseconds before the coerced-plan check ([`TimestampDateRanges`]), and `t ± INTERVAL` of
-//!   days to microseconds of a TIMESTAMP column with proven bounds, as an operand of a comparison,
-//!   is `t + <microseconds>` ([`lower_timestamp_shift`]). Neither applies to a TIMESTAMP WITH TIME
+//!   days to microseconds of a TIMESTAMP column whose loaded data has bounds (F20a), as an operand
+//!   of a comparison that is a conjunct of a WHERE or join condition, is `t + <microseconds>`
+//!   ([`lower_timestamp_shift`]). Neither applies to a TIMESTAMP WITH TIME
 //!   ZONE, whose dates and calendar arithmetic depend on DuckDB's session time zone.
 //!
 //! Every other timestamp expression is rejected, and so is any timestamp type left in the
@@ -252,6 +253,16 @@ pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
         node.apply_expressions(|expr| {
             let mut compared = compared_date_arithmetic(expr, &schema);
             compared.extend(shift_interval_casts(expr, &schema));
+            // F26: TIMESTAMP ± INTERVAL only as an operand of a comparison that is a conjunct of
+            // a WHERE or join condition (Codex F26 r1 A5).
+            let conjunct = match node {
+                LogicalPlan::Filter(filter) => std::ptr::eq(expr, &filter.predicate),
+                LogicalPlan::Join(join) => join.filter.as_ref().is_some_and(|f| std::ptr::eq(expr, f)),
+                _ => false,
+            };
+            let shift_positions =
+                if conjunct { compared_conjunct_operands(expr) } else { Default::default() };
+            let compared = Compared { any: compared, shift: shift_positions };
             // Inner conversions of numbers and TRY_CASTs first, for a precise message.
             expr.apply(|e| {
                 check_number_to_temporal(e, &schema)?;
@@ -349,7 +360,7 @@ fn compared_date_arithmetic(expr: &Expr, schema: &DFSchema) -> std::collections:
 /// interval.
 fn shift_interval_casts(expr: &Expr, schema: &DFSchema) -> Vec<*const Expr> {
     let column = |x: &Expr| {
-        matches!(strip_alias(x), Expr::Column(_))
+        matches!(strip_alias(x), Expr::Column(_) | Expr::OuterReferenceColumn(..))
             && matches!(x.get_type(schema), Ok(DataType::Timestamp(TimeUnit::Microsecond, None)))
     };
     let cast = |x: &Expr| {
@@ -420,11 +431,59 @@ fn check_number_to_temporal(e: &Expr, schema: &DFSchema) -> Result<()> {
 }
 
 /// The checks of [`check_coerced_timestamps`] for a plan with timestamp columns.
-fn check_typed_expr(
-    e: &Expr,
-    schema: &DFSchema,
-    compared: &std::collections::HashSet<*const Expr>,
-) -> Result<()> {
+/// The expressions that the coerced-plan check admits by their position.
+struct Compared {
+    /// Operands of comparisons ([`compared_date_arithmetic`]) and the interval casts of
+    /// TIMESTAMP ± INTERVAL ([`shift_interval_casts`]).
+    any: std::collections::HashSet<*const Expr>,
+    /// Operands of comparisons that are conjuncts of a WHERE or join condition
+    /// ([`compared_conjunct_operands`]).
+    shift: std::collections::HashSet<*const Expr>,
+}
+
+impl Compared {
+    fn contains(&self, e: &*const Expr) -> bool {
+        self.any.contains(e)
+    }
+}
+
+/// F26: the operands of the comparisons (=, <>, <, <=, >, >=, BETWEEN) that are conjuncts of
+/// `predicate`, also within a cast to a timestamp without time zone that the type coercion adds
+/// (to compare with a DATE).
+fn compared_conjunct_operands(predicate: &Expr) -> std::collections::HashSet<*const Expr> {
+    fn operand(e: &Expr) -> *const Expr {
+        match strip_alias(e) {
+            Expr::Cast(Cast { expr, data_type: DataType::Timestamp(_, None) }) => operand(expr),
+            e => e as *const Expr,
+        }
+    }
+    let mut operands = std::collections::HashSet::new();
+    for c in datafusion::logical_expr::utils::split_conjunction(predicate) {
+        match strip_alias(c) {
+            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                if matches!(
+                    op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                ) =>
+            {
+                operands.insert(operand(left));
+                operands.insert(operand(right));
+            }
+            Expr::Between(b) if !b.negated => {
+                operands.insert(operand(&b.expr));
+            }
+            _ => {}
+        }
+    }
+    operands
+}
+
+fn check_typed_expr(e: &Expr, schema: &DFSchema, compared: &Compared) -> Result<()> {
     let type_of = |x: &Expr| match x.get_type(schema) {
         Ok(t) => Ok(t),
         Err(error) => plan_err!("GQE cannot type {x} while checking timestamps: {error}"),
@@ -514,9 +573,10 @@ fn check_typed_expr(
                     _ => false,
                 };
                 // F26 (SNB bi-17): a TIMESTAMP column ± an interval of days to microseconds.
+                // A correlated subquery's outer column becomes a join's column (EXISTS).
                 let column = |x: &Expr, t: &DataType| {
                     matches!(t, DataType::Timestamp(TimeUnit::Microsecond, None))
-                        && matches!(strip_alias(x), Expr::Column(_))
+                        && matches!(strip_alias(x), Expr::Column(_) | Expr::OuterReferenceColumn(..))
                 };
                 let timestamp_shift = match op {
                     Operator::Plus => {
@@ -532,7 +592,8 @@ fn check_typed_expr(
                          columns: only DATE ± INTERVAL of whole days is exact"
                     );
                 }
-                if timestamp_shift && !compared.contains(&(e as *const Expr)) {
+                let at = e as *const Expr;
+                if timestamp_shift && !(compared.contains(&at) && compared.shift.contains(&at)) {
                     return plan_err!(
                         "GQE supports TIMESTAMP ± INTERVAL ({e}) only as an operand of a \
                          comparison with a date or timestamp"
@@ -1187,13 +1248,13 @@ fn lower_plan(plan: &LogicalPlan) -> Result<LogicalPlan> {
     }
     let schema = expression_schema(plan)?;
     let original_inputs = plan.inputs();
-    // The rows that the expressions see, to bound the arguments of time_bucket and date_trunc, and
-    // (F26) of TIMESTAMP ± INTERVAL: a join's conditions see the rows of both sides ([`bound`]
-    // finds each column's side).
+    // The rows that the expressions see: the input bounds the arguments of time_bucket and
+    // date_trunc (filters below, F20a data); a join's conditions see the rows of both sides, whose
+    // loaded data alone bounds TIMESTAMP ± INTERVAL (F26, [`data_bound`]).
     let input = match original_inputs.as_slice() {
-        [input] => Some(*input),
-        [_, _] if matches!(plan, LogicalPlan::Join(_)) => Some(plan),
-        _ => None,
+        [input] => Rows { input: Some(*input), data: Some(*input) },
+        [_, _] if matches!(plan, LogicalPlan::Join(_)) => Rows { input: None, data: Some(plan) },
+        _ => Rows { input: None, data: None },
     };
     let inputs =
         original_inputs.iter().map(|i| lower_plan(i)).collect::<Result<Vec<LogicalPlan>>>()?;
@@ -1243,13 +1304,13 @@ fn lower_scan(scan: &TableScan) -> Result<LogicalPlan> {
     let source = Arc::new(LoweredSource { schema: lowered_schema, inner: scan.source.clone() });
     let filter_schema =
         DFSchema::try_from_qualified_schema(scan.table_name.clone(), &source_schema)?;
-    // A pushed-down filter sees the scanned rows; its bounds are the scan's other filters and the
-    // loaded data's bounds ([`bound`]), as for the Filter above it (F26).
+    // A pushed-down filter sees the scanned rows, whose loaded data bounds TIMESTAMP ± INTERVAL
+    // (F26, [`data_bound`]); time_bucket and date_trunc are not bounded there.
     let scanned = LogicalPlan::TableScan(scan.clone());
     let filters = scan
         .filters
         .iter()
-        .map(|f| lower_expr(f, &filter_schema, Some(&scanned)))
+        .map(|f| lower_expr(f, &filter_schema, Rows { input: None, data: Some(&scanned) }))
         .collect::<Result<Vec<_>>>()?;
     Ok(LogicalPlan::TableScan(TableScan::try_new(
         scan.table_name.clone(),
@@ -1293,6 +1354,18 @@ impl TableSource for LoweredSource {
     }
 }
 
+/// The rows that the expressions of a node see, for the range proofs of the lowering.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    /// The node's only input, whose filters and loaded data bound the arguments of time_bucket
+    /// and date_trunc ([`bound`]); `None` for a join or a scan.
+    input: Option<&'a LogicalPlan>,
+    /// The plan whose output (or, for a join, either side's output) holds the referenced columns:
+    /// the only input, the join or the scan. Only its loaded data bounds TIMESTAMP ± INTERVAL
+    /// ([`data_bound`]).
+    data: Option<&'a LogicalPlan>,
+}
+
 fn strip_alias(e: &Expr) -> &Expr {
     match e {
         Expr::Alias(a) => strip_alias(&a.expr),
@@ -1324,7 +1397,7 @@ const VALUE_AGGREGATES: [&str; 5] = ["min", "max", "first_value", "last_value", 
 /// Scalar functions whose timestamp result is one of their timestamp arguments.
 const VALUE_SCALARS: [&str; 4] = ["coalesce", "nullif", "greatest", "least"];
 
-fn lower_expr(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>) -> Result<Expr> {
+fn lower_expr(e: &Expr, schema: &DFSchema, input: Rows<'_>) -> Result<Expr> {
     match e {
         Expr::Literal(value, _) => lower_literal(value),
         Expr::Cast(Cast { expr, data_type }) => {
@@ -1406,7 +1479,7 @@ fn lower_expr(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>) -> Resul
     }
 }
 
-fn lower_children(e: &Expr, schema: &DFSchema, input: Option<&LogicalPlan>) -> Result<Expr> {
+fn lower_children(e: &Expr, schema: &DFSchema, input: Rows<'_>) -> Result<Expr> {
     e.clone()
         .map_children(|child| lower_expr(&child, schema, input).map(Transformed::yes))
         .map(|t| t.data)
@@ -1465,7 +1538,7 @@ fn lower_cast(
     inner: &Expr,
     to: &DataType,
     schema: &DFSchema,
-    input: Option<&LogicalPlan>,
+    input: Rows<'_>,
     try_cast: bool,
 ) -> Result<Expr> {
     let from = type_of(inner, schema)?;
@@ -1521,7 +1594,7 @@ fn lower_scalar_function(
     e: &Expr,
     f: &ScalarFunction,
     schema: &DFSchema,
-    input: Option<&LogicalPlan>,
+    input: Rows<'_>,
 ) -> Result<Expr> {
     let name = f.func.name();
     let arg_types = f.args.iter().map(|a| type_of(a, schema)).collect::<Result<Vec<_>>>()?;
@@ -1632,14 +1705,14 @@ fn temporal_part<'a>(
 fn bounded_column(
     t: &Expr,
     schema: &DFSchema,
-    input: Option<&LogicalPlan>,
+    input: Rows<'_>,
     function: &str,
 ) -> Result<Expr> {
     let Some(column) = column_of(t) else {
         return plan_err!("GQE supports {function} only of a column, not of {t}");
     };
-    let lower = input.and_then(|input| bound(input, column, true));
-    let upper = input.and_then(|input| bound(input, column, false));
+    let lower = input.input.and_then(|input| bound(input, column, true));
+    let upper = input.input.and_then(|input| bound(input, column, false));
     if !(lower.is_some_and(|b| b >= SAFE_MIN_MICROS) && upper.is_some_and(|b| b <= SAFE_MAX_MICROS))
     {
         return plan_err!(
@@ -1655,8 +1728,9 @@ fn bounded_column(
 /// an interval literal without months or sub-microsecond parts, as `t + <microseconds>` in Int64.
 /// DuckDB adds the days of an interval to a TIMESTAMP as 24 hours, so the value is DuckDB's. Where
 /// DuckDB fails (a result outside its timestamp range) the Int64 sum would return a value or wrap,
-/// so `t` must have bounds below this node (filters, or the loaded data's bounds,
-/// [`bound`]) that keep it and the sum within [[`SAFE_MIN_MICROS`], [`SAFE_MAX_MICROS`]].
+/// so the loaded data of `t`'s table column ([`data_bound`]) must keep it and the sum within
+/// [[`SAFE_MIN_MICROS`], [`SAFE_MAX_MICROS`]]. Filters and join partners prove nothing here:
+/// DuckDB evaluates the sum on rows that another conjunct removes (Codex F26 r1 A1, A2).
 /// `None` if the expression has another form. The coerced-plan check admits the form only as an
 /// operand of a comparison ([`check_coerced_timestamps`]).
 fn lower_timestamp_shift(
@@ -1664,7 +1738,7 @@ fn lower_timestamp_shift(
     op: Operator,
     right: &Expr,
     schema: &DFSchema,
-    input: Option<&LogicalPlan>,
+    input: Rows<'_>,
 ) -> Result<Option<Expr>> {
     let interval = |x: &Expr| match strip_alias(x) {
         Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(i)), _)
@@ -1698,13 +1772,12 @@ fn lower_timestamp_shift(
         },
         _ => return Ok(None),
     };
-    let lower = input.and_then(|input| bound(input, &t, true));
-    let upper = input.and_then(|input| bound(input, &t, false));
-    if !shift_in_range(lower, upper, shift) {
+    let bounds = input.data.and_then(|data| data_bound(data, &t));
+    if !shift_in_range(bounds.map(|b| b.0), bounds.map(|b| b.1), shift) {
         return plan_err!(
-            "GQE cannot prove that {t} ± INTERVAL stays in range: it needs filters {t} >= \
-             <timestamp> and {t} < <timestamp> below it (within about 292000 years of 1970), \
-             because the Int64 sum would return values where DuckDB fails"
+            "GQE cannot prove that {t} ± INTERVAL stays in range: it needs the loaded data's \
+             bounds of the table column (load manifest, Parquet footers) within about 292000 \
+             years of 1970, because the Int64 sum would return values where DuckDB fails"
         );
     }
     let lowered = lower_expr(&Expr::Column(t), schema, input)?;
@@ -1719,6 +1792,66 @@ fn shift_in_range(lower: Option<i64>, upper: Option<i64>, shift: i64) -> bool {
         return false;
     };
     safe(Some(l)) && safe(Some(u)) && safe(l.checked_add(shift)) && safe(u.checked_add(shift))
+}
+
+/// F26: the least and greatest value, in microseconds, of the loaded data ([`crate::data_bounds`],
+/// F20a) of the table column whose values column `column` of `plan`'s output (for a join: of
+/// either side's output) carries, through nodes that keep or drop rows (never filters or join
+/// partners as bounds) and min/max-like aggregates; `None` if it has none.
+fn data_bound(plan: &LogicalPlan, column: &datafusion::common::Column) -> Option<(i64, i64)> {
+    if let LogicalPlan::Join(join) = plan {
+        // Either side, also the side of a semi or anti join that its output omits.
+        return if join.left.schema().index_of_column(column).is_ok() {
+            data_bound(&join.left, column)
+        } else if join.right.schema().index_of_column(column).is_ok() {
+            data_bound(&join.right, column)
+        } else {
+            None
+        };
+    }
+    let index = plan.schema().index_of_column(column).ok()?;
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let field = scan.source.schema().field_with_name(&column.name).ok()?.clone();
+            crate::data_bounds::field_bounds(&field, &crate::l2::data_token())
+        }
+        LogicalPlan::Projection(projection) => {
+            column_of(&projection.expr[index]).and_then(|c| data_bound(&projection.input, c))
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            if aggregate.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
+                return None;
+            }
+            let group_count = aggregate.group_expr.len();
+            if index < group_count {
+                return column_of(&aggregate.group_expr[index])
+                    .and_then(|c| data_bound(&aggregate.input, c));
+            }
+            match strip_alias(aggregate.aggr_expr.get(index - group_count)?) {
+                Expr::AggregateFunction(AggregateFunction { func, params })
+                    if VALUE_AGGREGATES.contains(&func.name()) && params.args.len() == 1 =>
+                {
+                    column_of(&params.args[0]).and_then(|c| data_bound(&aggregate.input, c))
+                }
+                _ => None,
+            }
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            let inner = datafusion::common::Column::from(alias.input.schema().qualified_field(index));
+            data_bound(&alias.input, &inner)
+        }
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(_)) => {
+            let input = plan.inputs()[0];
+            input.schema().index_of_column(column).ok()?;
+            data_bound(input, column)
+        }
+        _ => None,
+    }
 }
 
 /// A lower (`lower`) or upper bound, in microseconds, of the non-NULL values of column `column`
