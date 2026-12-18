@@ -1421,8 +1421,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExactDecimalRanks)
 /**
  * F22a: outside the lineage or the exact range the ranks fail loudly: a RANK over a DECIMAL SUM
  * (F22b) is refused by gqe-cli; a SUM beyond the precision of its DECIMAL cast fails on the GPU
- * as DuckDB's CAST fails; a NaN (0 / 0) or -0.0 (0 / negative) quotient fails the ordered window's
- * check (DuckDB orders NaN last and -0.0 as 0.0).
+ * as DuckDB's CAST fails, and a group beyond the static count limit of the exact sum fails before
+ * that check (fail closed); a NaN (0 / 0) or -0.0 (0 / negative) quotient fails the ordered
+ * window's check (DuckDB orders NaN last and -0.0 as 0.0).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsDecimalRanksOutsideTheLineage)
 {
@@ -1432,13 +1433,21 @@ TEST_F(QepFlightSqlTpchTest, RejectsDecimalRanksOutsideTheLineage)
     std::string_view sql;
     std::string_view error;
   };
-  constexpr std::array<rejected_case, 4> cases{{
+  constexpr std::array<rejected_case, 5> cases{{
     {"SELECT k, rank() OVER (ORDER BY s DESC) AS r FROM (SELECT c_nationkey AS k, sum(c_acctbal) "
      "AS s FROM customer GROUP BY c_nationkey) AS t",
      "GQE supports ordered windows only"},
+    // the range check of the cast (DuckDB: "Casting value 32617461.45 to type DECIMAL(15,9)
+    // failed"); at most 244 values per group
+    {"SELECT x, rank() OVER (ORDER BY x) AS r FROM (SELECT o_orderstatus, CAST(CAST(SUM("
+     "o_totalprice) AS DECIMAL(15,9)) AS DOUBLE) AS x FROM orders WHERE o_orderkey < 2000 GROUP BY "
+     "o_orderstatus) AS t",
+     "outside the precision of a DECIMAL cast"},
+    // the static count limit of an exact sum: (2^62 - 1) / (10^15 - 1) = 4611 values of a
+    // DECIMAL(15,2) source per group; the F group has 7333
     {"SELECT x, rank() OVER (ORDER BY x) AS r FROM (SELECT o_orderstatus, CAST(CAST(SUM("
      "o_totalprice) AS DECIMAL(15,9)) AS DOUBLE) AS x FROM orders GROUP BY o_orderstatus) AS t",
-     "outside the precision of a DECIMAL cast"},
+     "more than 4611 values in a group"},
     {"SELECT k, x, rank() OVER (ORDER BY x) AS r FROM (SELECT c.c_nationkey AS k, CAST(CAST(SUM("
      "COALESCE(o.o_shippriority, 0)) AS DECIMAL(15,4)) AS DOUBLE) / CAST(CAST(SUM(COALESCE("
      "o.o_shippriority, 0)) AS DECIMAL(15,4)) AS DOUBLE) AS x FROM customer AS c LEFT OUTER JOIN "
@@ -4593,12 +4602,13 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSemiAntiJoinsOnStringKeys)
     {"SELECT count(*) AS c, sum(k) AS s FROM (SELECT c_custkey AS k FROM customer WHERE "
      "c_mktsegment IN (SELECT CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'HOUSEHOLD' END "
      "FROM orders) AND c_name IN (SELECT c_name FROM customer WHERE c_nationkey < 5) UNION ALL "
-     "SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT 'AUTOMOBILE' FROM orders))",
+     "SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT CASE WHEN o_orderstatus = "
+     "'P' THEN 'AUTOMOBILE' ELSE 'MACHINERY' END FROM orders))",
      "Results (1 rows):\n"
      "+-----+--------+\n"
      "| c   | s      |\n"
      "+-----+--------+\n"
-     "| 435 | 325628 |\n"
+     "| 723 | 550294 |\n"
      "+-----+--------+\n"},
   }};
   expect_exact_results(cases);
@@ -4615,7 +4625,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSemiAntiJoinsOnStringKeys)
 TEST_F(QepFlightSqlTpchTest, RefusesUnsoundSubqueriesOnStringKeys)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::string_view, 19> queries{{
+  constexpr std::array<std::string_view, 20> queries{{
     // anti_not_in_null (DuckDB 1.5.6: no row)
     "SELECT r_regionkey AS k FROM region WHERE r_name NOT IN (SELECT CASE WHEN n_nationkey = 0 "
     "THEN NULL ELSE n_name END FROM nation) ORDER BY k",
@@ -4675,13 +4685,21 @@ TEST_F(QepFlightSqlTpchTest, RefusesUnsoundSubqueriesOnStringKeys)
     // in_subquery_in_or (DuckDB 1.5.6: 1, 2, 3, 4)
     "SELECT r_regionkey AS k FROM region WHERE r_regionkey > 0 OR r_name IN (SELECT n_name FROM "
     "nation) ORDER BY k",
+    // semi_constant_key: the right key is a literal over a read without columns, which GQE's
+    // projection cannot consume (build-075: project.cpp "input is not a column-bearing logical
+    // relation"; DuckDB 1.5.5: 302, 229056)
+    "SELECT count(*) AS c, sum(c_custkey) AS s FROM customer WHERE c_mktsegment IN (SELECT "
+    "'AUTOMOBILE' FROM orders)",
   }};
   for (auto const sql : queries) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
-    EXPECT_NE(output.find("GQE does not support a semi or anti join on a non-numeric key"),
-              std::string::npos)
+    // F25a r2 refuses a mark of an IN subquery (in_subquery_in_case, in_subquery_in_or) before
+    // F23a's check sees its join; semi_constant_key has the F23a prefix as well.
+    EXPECT_TRUE(output.find("GQE does not support a semi or anti join on a non-numeric key") !=
+                  std::string::npos ||
+                output.find("only for EXISTS and NOT EXISTS") != std::string::npos)
       << sql << "\nOutput:\n"
       << output;
   }

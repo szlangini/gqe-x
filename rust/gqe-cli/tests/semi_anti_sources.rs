@@ -176,8 +176,8 @@ const PLANNED: &[&str] = &[
     "SELECT count(*) AS c, sum(k) AS s FROM (SELECT c_custkey AS k FROM customer WHERE \
      c_mktsegment IN (SELECT CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'HOUSEHOLD' END \
      FROM orders) AND c_name IN (SELECT c_name FROM customer WHERE c_nationkey < 5) UNION ALL \
-     SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT 'AUTOMOBILE' FROM \
-     orders))",
+     SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT CASE WHEN o_orderstatus \
+     = 'P' THEN 'AUTOMOBILE' ELSE 'MACHINERY' END FROM orders))",
     // query_28: EXISTS and NOT EXISTS with a VARCHAR correlation
     "SELECT count(*) AS c FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE \
      o_orderstatus = c.c_mktsegment) AND NOT EXISTS (SELECT 1 FROM orders WHERE o_orderstatus = \
@@ -234,4 +234,31 @@ fn sound_semi_anti_joins_plan_as_on_the_base() {
 
 fn runtime_block<F: std::future::Future<Output = ()>>(future: F) {
     tokio::runtime::Runtime::new().unwrap().block_on(future)
+}
+
+/// build-075: a non-numeric semi/anti join whose key is a constant over a read without columns
+/// (`IN (SELECT 'AUTOMOBILE' FROM orders)`) crashed the GPU (project.cpp: "input is not a
+/// column-bearing logical relation"); it is refused while planning, on either side and under
+/// NOT IN or EXISTS as well. A computed key over a column plans.
+#[test]
+fn constant_keys_over_column_less_reads_are_refused() {
+    const CONSTANT: &str = "GQE does not support a semi or anti join on a non-numeric key that \
+                            is a constant";
+    runtime_block(async {
+        let mut failures = vec![];
+        for sql in [
+            "SELECT count(*) AS c FROM customer WHERE c_mktsegment IN (SELECT 'AUTOMOBILE' FROM \
+             orders)",
+            "SELECT count(*) AS c FROM customer WHERE EXISTS (SELECT 1 FROM (SELECT 'AUTOMOBILE' \
+             AS m FROM orders) o WHERE o.m = c_mktsegment)",
+            "SELECT count(*) AS c FROM (SELECT 'AUTOMOBILE' AS m FROM nation) n WHERE n.m IN \
+             (SELECT c_mktsegment FROM customer)",
+        ] {
+            match plan(sql).await {
+                Err(error) if error.contains(CONSTANT) => {}
+                other => failures.push(format!("{sql}\n  => {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "not refused:\n{}", failures.join("\n"));
+    });
 }

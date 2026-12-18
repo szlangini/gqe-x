@@ -72,8 +72,8 @@ EXECUTES = [
      "SELECT count(*) AS c, sum(k) AS s FROM (SELECT c_custkey AS k FROM customer WHERE "
      "c_mktsegment IN (SELECT CASE WHEN o_orderstatus = 'F' THEN 'BUILDING' ELSE 'HOUSEHOLD' END "
      "FROM orders) AND c_name IN (SELECT c_name FROM customer WHERE c_nationkey < 5) UNION ALL "
-     "SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT 'AUTOMOBILE' FROM "
-     "orders))"),
+     "SELECT c_custkey AS k FROM customer WHERE c_mktsegment IN (SELECT CASE WHEN o_orderstatus "
+     "= 'P' THEN 'AUTOMOBILE' ELSE 'MACHINERY' END FROM orders))"),
 ]
 
 REFUSED = [
