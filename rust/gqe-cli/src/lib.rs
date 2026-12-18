@@ -24,6 +24,7 @@ pub mod functions;
 pub mod grouping_sets;
 pub mod guard;
 pub mod l2;
+pub mod left_mark;
 pub mod rank;
 pub mod regexp;
 pub mod semi_anti;
