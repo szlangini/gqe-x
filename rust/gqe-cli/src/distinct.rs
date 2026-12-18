@@ -1357,6 +1357,160 @@ mod tests {
         ),
     ];
 
+    /// F24 (Prod-DS query_92, query_69): DISTINCT aggregates over an input whose floating-point
+    /// or DECIMAL aggregate only a plain aggregate of the rewrite reads. Every branch then reads
+    /// the same rows and keys, and the float value is computed once, in the plain branch. The
+    /// DOUBLE sums add integers, so every order gives DuckDB 1.5.6's value over the same rows.
+    #[test]
+    fn distinct_next_to_float_aggregates_matches_duckdb() {
+        let cases: [(&str, &[&str]); 3] = [
+            // query_92: the float sum reaches only sum(s).
+            (
+                "SELECT k2, sum(s), count(DISTINCT x), count(DISTINCT y) FROM (SELECT k2, x, y, \
+                 sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY k2, x, y) GROUP BY k2 \
+                 ORDER BY k2 NULLS LAST",
+                &["a|15.0|2|2", "b|10.0|0|0", "NULL|30.0|2|2"],
+            ),
+            // query_69: float sums in every UNION ALL input, one DISTINCT argument and an
+            // aggregate that single_distinct_to_groupby cannot split.
+            (
+                "SELECT k1, sum(s), count(DISTINCT y), median(CAST(n AS DOUBLE)) FROM (SELECT k1, \
+                 y, sum(CAST(v AS DOUBLE)) AS s, count(*) AS n FROM t GROUP BY k1, y UNION ALL \
+                 SELECT k1, k2, sum(CAST(x AS DOUBLE)), count(x) FROM t GROUP BY k1, k2) \
+                 GROUP BY k1 ORDER BY k1 NULLS LAST",
+                &["1|62.0|4|1.0", "2|10.0|1|0.5", "NULL|153.0|3|2.0"],
+            ),
+            // A DECIMAL sum (FLOAT64 in GQE), without grouping keys.
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y), sum(s) FROM (SELECT x, y, sum(d) AS \
+                 s FROM t GROUP BY x, y)",
+                &["4|4|15.30"],
+            ),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (gqe, reference) = (context(true), context(false));
+            for (sql, expected) in cases {
+                assert!(substrait(&reference, sql).await.contains("invocation: Distinct"), "{sql}");
+                let plan = substrait(&gqe, sql).await;
+                assert!(!plan.contains("invocation: Distinct"), "{sql}");
+                assert_eq!(rows(&gqe, sql).await, expected, "{sql}");
+            }
+        });
+    }
+
+    /// F24: a floating-point aggregate that selects rows or forms keys below a rewritten DISTINCT
+    /// aggregate keeps the refusal: two reads could round it differently and select different
+    /// rows. Nodes and expressions that the taint walk does not know taint every column
+    /// (fail-closed).
+    #[test]
+    fn float_selections_below_distinct_are_rejected() {
+        const FLOAT: &str = "GQE does not support DISTINCT aggregates over an input with a \
+                             floating-point aggregate";
+        const DOMAIN: &str = "GQE does not support DISTINCT over";
+        let cases = [
+            // A WHERE on the float sum.
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, sum(CAST(v AS \
+                 DOUBLE)) AS s FROM t GROUP BY x, y) WHERE s > 3",
+                FLOAT,
+            ),
+            // A HAVING below the DISTINCT aggregate.
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y FROM t GROUP BY x, \
+                 y HAVING sum(CAST(v AS DOUBLE)) > 3)",
+                FLOAT,
+            ),
+            // A join on the float sum.
+            (
+                "SELECT count(DISTINCT q.x), count(DISTINCT t.y) FROM (SELECT x, sum(CAST(v AS \
+                 DOUBLE)) AS s FROM t GROUP BY x) q JOIN t ON CAST(t.v AS DOUBLE) = q.s",
+                FLOAT,
+            ),
+            // The float sum as the rewrite's own grouping key.
+            (
+                "SELECT s, count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, sum(CAST(v AS \
+                 DOUBLE)) AS s FROM t GROUP BY x, y) GROUP BY s",
+                FLOAT,
+            ),
+            // A window ordered by the float sum, and its integer result as a filter.
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, rank() OVER \
+                 (ORDER BY s) AS r FROM (SELECT x, y, sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY \
+                 x, y)) WHERE r < 3",
+                FLOAT,
+            ),
+            // A window partitioned by the float sum.
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y), sum(c) FROM (SELECT x, y, count(*) \
+                 OVER (PARTITION BY s) AS c FROM (SELECT x, y, sum(CAST(v AS DOUBLE)) AS s FROM t \
+                 GROUP BY x, y))",
+                FLOAT,
+            ),
+            // A correlated subquery on the float sum (decorrelated into a join).
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, sum(CAST(v AS \
+                 DOUBLE)) AS s FROM t GROUP BY x, y) q WHERE EXISTS (SELECT 1 FROM t u WHERE \
+                 CAST(u.v AS DOUBLE) = q.s)",
+                FLOAT,
+            ),
+            // An integer computed from the float sum as a grouping key (and, refused earlier by
+            // the domain check, as a DISTINCT argument).
+            (
+                "SELECT c, count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, CASE WHEN s > 3 \
+                 THEN 1 ELSE 0 END AS c FROM (SELECT x, y, sum(CAST(v AS DOUBLE)) AS s FROM t \
+                 GROUP BY x, y)) GROUP BY c",
+                FLOAT,
+            ),
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT c) FROM (SELECT x, y, CASE WHEN s > 3 \
+                 THEN 1 ELSE 0 END AS c FROM (SELECT x, y, sum(CAST(v AS DOUBLE)) AS s FROM t \
+                 GROUP BY x, y))",
+                DOMAIN,
+            ),
+            // A DECIMAL sum in a WHERE (FLOAT64 in GQE).
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, sum(d) AS s FROM t \
+                 GROUP BY x, y) WHERE s > 2",
+                FLOAT,
+            ),
+            // Fail-closed: a node that the taint walk does not know (UNNEST) above the float sum,
+            // on a join side that the DISTINCT arguments do not read.
+            (
+                "SELECT count(DISTINCT t.x), count(DISTINCT t.y) FROM t JOIN (SELECT k1, \
+                 unnest([s]) AS u FROM (SELECT k1, sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY \
+                 k1)) q ON q.k1 = t.k1",
+                FLOAT,
+            ),
+            // The same node on the DISTINCT argument's path: the domain check refuses it first.
+            (
+                "SELECT count(DISTINCT x), count(DISTINCT y) FROM (SELECT x, y, unnest([s]) AS u \
+                 FROM (SELECT x, y, sum(CAST(v AS DOUBLE)) AS s FROM t GROUP BY x, y))",
+                "GQE does not support DISTINCT over an untraceable Unnest",
+            ),
+        ];
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut failures = vec![];
+            for (sql, message) in cases {
+                let result = async {
+                    let plan = gqe.sql(sql).await?.into_optimized_plan()?;
+                    to_substrait_plan(&plan, &gqe.state())
+                }
+                .await;
+                match result {
+                    Ok(_) => failures.push(format!("planned: {sql}")),
+                    Err(e) if !e.to_string().contains(message) => {
+                        failures.push(format!("{sql}\nfails with: {e}\nexpected: {message}"))
+                    }
+                    Err(_) => {}
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        });
+    }
+
     /// r6: DOUBLE constants that DuckDB computes in DOUBLE too, the shape of Prod-DS query_14,
     /// are planned when compared without a DECIMAL coercion.
     #[test]

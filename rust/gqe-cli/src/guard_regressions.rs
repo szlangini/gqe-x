@@ -1565,6 +1565,74 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT rank() OVER () AS r FROM nation",
         Plans,
     ),
+    // ---------------------------------------------------------------- F24 (SUM widening)
+    // Prod-DS query_10: round of a quotient of INTEGER sums; the analyzer widens each SUM argument
+    // to BIGINT (`sum(CAST(p_size AS Int64))` in the coerced plan only). DuckDB sums in HUGEINT,
+    // GQE in INT64: the same value without overflow (class B), cast to DOUBLE exactly below 2^53.
+    (
+        "F24 query_10",
+        "WITH a AS (SELECT p_name AS b, sum(p_size) AS q FROM part GROUP BY p_name), w AS (SELECT \
+         p_name AS b, sum(p_size) AS q FROM part WHERE p_size < 8 GROUP BY p_name) SELECT a.b, \
+         round(CAST(a.q AS DOUBLE) / CAST(coalesce(w.q, 0) + coalesce(w.q, 0) AS DOUBLE), 2) AS r \
+         FROM a LEFT JOIN w ON w.b = a.b",
+        Plans,
+    ),
+    (
+        "F24 query_10 (ungrouped)",
+        "SELECT round(CAST(sum(p_size) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM part",
+        Plans,
+    ),
+    (
+        "F24 query_10 (INTEGER and BIGINT sums)",
+        "SELECT g, round(CAST(sum(g) AS DOUBLE) / CAST(sum(k) AS DOUBLE), 1) AS r FROM b GROUP BY g",
+        Plans,
+    ),
+    // Only the analyzer's widening of a bare narrow integer column as the whole SUM argument.
+    (
+        "F24 written widening",
+        "SELECT round(CAST(sum(CAST(p_size AS BIGINT)) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) \
+         AS r FROM part",
+        Fails(ROUND),
+    ),
+    (
+        "F24 nested: widening of a computed integer",
+        "SELECT round(CAST(sum(p_size + p_size) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r \
+         FROM part",
+        Fails(ROUND),
+    ),
+    (
+        "F24 nested: widening of abs",
+        "SELECT round(CAST(sum(abs(p_size)) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM \
+         part",
+        Fails(ROUND),
+    ),
+    (
+        "F24 nested: widening inside another expression",
+        "SELECT round(CAST(sum(p_size) + sum(p_size) AS DOUBLE) / CAST(count(CAST(p_size AS \
+         BIGINT)) AS DOUBLE), 2) AS r FROM part",
+        Fails(ROUND),
+    ),
+    (
+        "F24 DECIMAL cast",
+        "SELECT round(CAST(sum(CAST(p_size AS DECIMAL(10, 0))) AS DOUBLE) / CAST(count(*) AS \
+         DOUBLE), 2) AS r FROM part",
+        Fails(ROUND),
+    ),
+    (
+        "F24 BIGINT to DOUBLE",
+        "SELECT round(sum(CAST(k AS DOUBLE)) / CAST(count(*) AS DOUBLE), 2) AS r FROM b",
+        Fails(ROUND),
+    ),
+    (
+        "F24 widening outside SUM",
+        "SELECT round(CAST(coalesce(p_size, p_partkey) AS DOUBLE), 1) AS r FROM part",
+        Fails(ROUND),
+    ),
+    (
+        "F24 AVG of an integer",
+        "SELECT round(avg(p_size), 2) AS r FROM part",
+        Fails(ROUND),
+    ),
 ];
 
 #[test]

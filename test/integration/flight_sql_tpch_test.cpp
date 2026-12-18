@@ -508,6 +508,123 @@ TEST_F(QepFlightSqlTpchTest, RejectsDistinctOverLossyCasts)
 }
 
 /**
+ * F24: DISTINCT aggregates over an input with a DOUBLE aggregate that only a plain aggregate of
+ * the rewrite reads (Prod-DS query_92, query_69); before F24 gqe-cli refused any floating-point
+ * aggregate below the rewrite. Every branch reads the same rows and keys, so the branches join
+ * exactly on the grouping keys; NULL keys and an empty input are covered. The DOUBLE sums add
+ * integers, so every order gives one value. Expected tables: DuckDB 1.5.6 over the fixture
+ * (test/resource/gqex_tpch_sf0.01/f24_guard_batch_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDistinctNextToFloatAggregates)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // distinct_query92_shape
+    {"WITH s AS (SELECT c_mktsegment AS seg, c_nationkey AS nk, c_name AS nm, sum(CAST(c_custkey "
+     "AS DOUBLE)) AS paid FROM customer GROUP BY c_mktsegment, c_nationkey, c_name) SELECT seg, "
+     "sum(paid) AS p, count(DISTINCT nk) AS dn, count(DISTINCT nm) AS dm FROM s GROUP BY seg "
+     "HAVING sum(paid) > 0 ORDER BY seg",
+     "Results (5 rows):\n"
+     "+------------+----------+----+-----+\n"
+     "| seg        | p        | dn | dm  |\n"
+     "+------------+----------+----+-----+\n"
+     "| AUTOMOBILE | 229056.0 | 25 | 302 |\n"
+     "| BUILDING   | 263007.0 | 25 | 337 |\n"
+     "| FURNITURE  | 197324.0 | 25 | 279 |\n"
+     "| HOUSEHOLD  | 211697.0 | 25 | 294 |\n"
+     "| MACHINERY  | 224666.0 | 25 | 288 |\n"
+     "+------------+----------+----+-----+\n"},
+    // distinct_query69_shape
+    {"SELECT ch, nk, sum(sales) AS s, sum(cnt) AS n, any_value(nn) AS name, count(DISTINCT seg) AS "
+     "ds FROM (SELECT 'c' AS ch, c_nationkey AS nk, n_name AS nn, c_mktsegment AS seg, "
+     "sum(CAST(c_custkey AS DOUBLE)) AS sales, count(*) AS cnt FROM customer, nation WHERE "
+     "c_nationkey = n_nationkey GROUP BY c_nationkey, n_name, c_mktsegment UNION ALL SELECT 's' AS "
+     "ch, s_nationkey AS nk, n_name AS nn, substr(s_phone, 1, 2) AS seg, sum(CAST(s_suppkey AS "
+     "DOUBLE)) AS sales, count(*) AS cnt FROM supplier, nation WHERE s_nationkey = n_nationkey "
+     "GROUP BY s_nationkey, n_name, substr(s_phone, 1, 2)) y WHERE nk < 4 GROUP BY ch, nk ORDER BY "
+     "ch, nk",
+     "Results (8 rows):\n"
+     "+----+----+---------+----+-----------+----+\n"
+     "| ch | nk | s       | n  | name      | ds |\n"
+     "+----+----+---------+----+-----------+----+\n"
+     "| c  | 0  | 47169.0 | 61 | ALGERIA   | 5  |\n"
+     "| c  | 1  | 39392.0 | 59 | ARGENTINA | 5  |\n"
+     "| c  | 2  | 45234.0 | 68 | BRAZIL    | 5  |\n"
+     "| c  | 3  | 52147.0 | 69 | CANADA    | 5  |\n"
+     "| s  | 0  | 89.0    | 3  | ALGERIA   | 1  |\n"
+     "| s  | 1  | 103.0   | 3  | ARGENTINA | 1  |\n"
+     "| s  | 2  | 113.0   | 2  | BRAZIL    | 1  |\n"
+     "| s  | 3  | 124.0   | 3  | CANADA    | 1  |\n"
+     "+----+----+---------+----+-----------+----+\n"},
+    // distinct_null_keys
+    {"WITH s AS (SELECT CASE WHEN c_nationkey < 3 THEN NULL ELSE c_mktsegment END AS seg, "
+     "c_nationkey AS nk, c_name AS nm, sum(CAST(c_custkey AS DOUBLE)) AS paid FROM customer GROUP "
+     "BY 1, c_nationkey, c_name) SELECT seg, sum(paid) AS p, count(DISTINCT nk) AS dn, "
+     "count(DISTINCT nm) AS dm FROM s GROUP BY seg ORDER BY seg NULLS LAST",
+     "Results (6 rows):\n"
+     "+------------+----------+----+-----+\n"
+     "| seg        | p        | dn | dm  |\n"
+     "+------------+----------+----+-----+\n"
+     "| AUTOMOBILE | 205654.0 | 22 | 270 |\n"
+     "| BUILDING   | 224487.0 | 22 | 288 |\n"
+     "| FURNITURE  | 173316.0 | 22 | 243 |\n"
+     "| HOUSEHOLD  | 187243.0 | 22 | 259 |\n"
+     "| MACHINERY  | 203255.0 | 22 | 252 |\n"
+     "|            | 131795.0 | 3  | 188 |\n"
+     "+------------+----------+----+-----+\n"},
+    // distinct_empty_input
+    {"WITH s AS (SELECT c_mktsegment AS seg, c_nationkey AS nk, c_name AS nm, sum(CAST(c_custkey "
+     "AS DOUBLE)) AS paid FROM customer WHERE c_custkey < 0 GROUP BY c_mktsegment, c_nationkey, "
+     "c_name) SELECT sum(paid) AS p, count(DISTINCT nk) AS dn, count(DISTINCT nm) AS dm FROM s",
+     "Results (1 rows):\n"
+     "+---+----+----+\n"
+     "| p | dn | dm |\n"
+     "+---+----+----+\n"
+     "|   | 0  | 0  |\n"
+     "+---+----+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F24: a DOUBLE aggregate that selects rows or forms keys below a rewritten DISTINCT aggregate
+ * (WHERE, HAVING, a join key, a grouping key, a window order) keeps the refusal: two reads of the
+ * input could round it differently and select different rows (the DuckDB row counts are in
+ * f24_guard_batch_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsDistinctOverFloatSelections)
+{
+  constexpr std::string_view message =
+    "GQE does not support DISTINCT aggregates over an input with a floating-point aggregate";
+  constexpr std::array<std::string_view, 5> cases{{
+    // distinct_float_in_where (DuckDB 1.5.6: 1 rows)
+    "SELECT count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT c_mktsegment AS seg, "
+    "c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, "
+    "c_nationkey) q WHERE s > 50000",
+    // distinct_float_in_having_below (DuckDB 1.5.6: 1 rows)
+    "SELECT count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT c_mktsegment AS seg, "
+    "c_nationkey AS nk FROM customer GROUP BY c_mktsegment, c_nationkey HAVING sum(CAST(c_acctbal "
+    "AS DOUBLE)) > 50000) q",
+    // distinct_float_join_key (DuckDB 1.5.6: 1 rows)
+    "SELECT count(DISTINCT q.nk) AS dn, count(DISTINCT c.c_name) AS dc FROM (SELECT c_nationkey "
+    "AS nk, max(c_custkey) AS m, sum(CAST(c_custkey AS DOUBLE)) AS s FROM customer GROUP BY "
+    "c_nationkey) q JOIN customer c ON CAST(c.c_custkey AS DOUBLE) = q.s",
+    // distinct_float_grouping_key (DuckDB 1.5.6: 125 rows)
+    "SELECT s, count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT c_mktsegment AS "
+    "seg, c_nationkey AS nk, sum(CAST(c_acctbal AS DOUBLE)) AS s FROM customer GROUP BY "
+    "c_mktsegment, c_nationkey) q GROUP BY s",
+    // distinct_float_window_order (DuckDB 1.5.6: 1 rows)
+    "SELECT count(DISTINCT nk) AS dn, count(DISTINCT seg) AS ds FROM (SELECT seg, nk, rank() OVER "
+    "(ORDER BY s) AS r FROM (SELECT c_mktsegment AS seg, c_nationkey AS nk, sum(CAST(c_acctbal AS "
+    "DOUBLE)) AS s FROM customer GROUP BY c_mktsegment, c_nationkey) q) w WHERE r < 20",
+  }};
+  for (auto const& sql : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * @brief End-to-end `CAST(date AS TIMESTAMP)` through the QEP backend.
  *
  * DataFusion plans the cast as a Substrait `precision_timestamp` with precision 9, which GQE maps
@@ -2372,6 +2489,114 @@ TEST_F(QepFlightSqlTpchTest, RejectsRoundOutsideTheGrammar)
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * F24: round of a quotient of INTEGER sums (Prod-DS query_10). The analyzer widens each SUM
+ * argument to BIGINT; gqe-cli admits that widening of a bare INTEGER column as the whole SUM
+ * argument under the Round policy (before F24 the query failed with the policy's reason). DuckDB
+ * sums in HUGEINT and GQE in INT64, and both cast the sum to DOUBLE exactly below 2^53, so the
+ * quotient is bit-identical; a zero denominator gives inf, -inf and NaN in both. Expected tables:
+ * DuckDB 1.5.6 over the fixture (test/resource/gqex_tpch_sf0.01/f24_guard_batch_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRoundOfIntegerSumRatios)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // round_query10_shape
+    {"WITH a AS (SELECT p_brand AS b, sum(p_size) AS q FROM part GROUP BY p_brand), w AS (SELECT "
+     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size < 8 GROUP BY p_brand), c AS (SELECT "
+     "p_brand AS b, sum(p_size) AS q FROM part WHERE p_size > 45 GROUP BY p_brand) SELECT a.b, "
+     "a.q, coalesce(w.q, 0) + coalesce(c.q, 0) AS other, round(CAST(a.q AS DOUBLE) / "
+     "CAST(coalesce(w.q, 0) + coalesce(c.q, 0) AS DOUBLE), 2) AS ratio FROM a LEFT JOIN w ON w.b = "
+     "a.b LEFT JOIN c ON c.b = a.b ORDER BY a.b",
+     "Results (25 rows):\n"
+     "+----------+------+-------+-------+\n"
+     "| b        | q    | other | ratio |\n"
+     "+----------+------+-------+-------+\n"
+     "| Brand#11 | 2251 | 217   | 10.37 |\n"
+     "| Brand#12 | 2142 | 540   | 3.97  |\n"
+     "| Brand#13 | 1947 | 435   | 4.48  |\n"
+     "| Brand#14 | 1931 | 224   | 8.62  |\n"
+     "| Brand#15 | 1837 | 333   | 5.52  |\n"
+     "| Brand#21 | 2124 | 271   | 7.84  |\n"
+     "| Brand#22 | 1756 | 207   | 8.48  |\n"
+     "| Brand#23 | 1896 | 343   | 5.53  |\n"
+     "| Brand#24 | 2078 | 719   | 2.89  |\n"
+     "| Brand#25 | 2061 | 392   | 5.26  |\n"
+     "| Brand#31 | 1816 | 184   | 9.87  |\n"
+     "| Brand#32 | 2195 | 275   | 7.98  |\n"
+     "| Brand#33 | 2131 | 750   | 2.84  |\n"
+     "| Brand#34 | 2156 | 572   | 3.77  |\n"
+     "| Brand#35 | 2307 | 363   | 6.36  |\n"
+     "| Brand#41 | 1863 | 383   | 4.86  |\n"
+     "| Brand#42 | 1782 | 391   | 4.56  |\n"
+     "| Brand#43 | 2190 | 416   | 5.26  |\n"
+     "| Brand#44 | 1937 | 156   | 12.42 |\n"
+     "| Brand#45 | 2174 | 461   | 4.72  |\n"
+     "| Brand#51 | 2104 | 701   | 3.0   |\n"
+     "| Brand#52 | 2186 | 407   | 5.37  |\n"
+     "| Brand#53 | 2065 | 524   | 3.94  |\n"
+     "| Brand#54 | 1925 | 434   | 4.44  |\n"
+     "| Brand#55 | 1657 | 270   | 6.14  |\n"
+     "+----------+------+-------+-------+\n"},
+    // round_division_by_zero
+    {"WITH a AS (SELECT o_custkey AS k, sum(o_shippriority) AS z, count(*) AS n FROM orders GROUP "
+     "BY o_custkey) SELECT k, z, round(CAST(n AS DOUBLE) / CAST(z AS DOUBLE), 2) AS r_inf, "
+     "round(CAST(z - n AS DOUBLE) / CAST(z AS DOUBLE), 2) AS r_minf, round(CAST(z AS DOUBLE) / "
+     "CAST(z AS DOUBLE), 2) AS r_nan FROM a WHERE k < 8 ORDER BY k",
+     "Results (5 rows):\n"
+     "+---+---+-------+--------+-------+\n"
+     "| k | z | r_inf | r_minf | r_nan |\n"
+     "+---+---+-------+--------+-------+\n"
+     "| 1 | 0 | inf   | -inf   | NaN   |\n"
+     "| 2 | 0 | inf   | -inf   | NaN   |\n"
+     "| 4 | 0 | inf   | -inf   | NaN   |\n"
+     "| 5 | 0 | inf   | -inf   | NaN   |\n"
+     "| 7 | 0 | inf   | -inf   | NaN   |\n"
+     "+---+---+-------+--------+-------+\n"},
+    // round_empty_input
+    {"SELECT round(CAST(sum(p_size) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM part WHERE "
+     "p_size < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| r |\n"
+     "+---+\n"
+     "|   |\n"
+     "+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F24: other integer casts under round keep the Round policy's refusal: a widening written in the
+ * SQL, the widening of a computed integer, a cast to DECIMAL, a widening outside SUM and AVG of an
+ * INTEGER (the DuckDB row counts are in f24_guard_batch_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRoundOfOtherIntegerCasts)
+{
+  constexpr std::string_view grammar =
+    "GQE supports round only of DOUBLE values in the verified grammar";
+  constexpr std::array<std::string_view, 5> cases{{
+    // round_written_bigint_cast (DuckDB 1.5.6: 1 rows)
+    "SELECT round(CAST(sum(CAST(p_size AS BIGINT)) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r "
+    "FROM part",
+    // round_sum_of_computed_integer (DuckDB 1.5.6: 1 rows)
+    "SELECT round(CAST(sum(p_size + p_size) AS DOUBLE) / CAST(count(*) AS DOUBLE), 2) AS r FROM "
+    "part",
+    // round_sum_of_decimal_cast (DuckDB 1.5.6: 1 rows)
+    "SELECT round(CAST(sum(CAST(p_size AS DECIMAL(10, 0))) AS DOUBLE) / CAST(count(*) AS DOUBLE), "
+    "2) AS r FROM part",
+    // round_widening_outside_sum (DuckDB 1.5.6: 2 rows)
+    "SELECT round(CAST(coalesce(p_size, p_partkey) AS DOUBLE), 1) AS r FROM part WHERE p_partkey "
+    "< 3",
+    // round_avg_of_integer (DuckDB 1.5.6: 1 rows)
+    "SELECT round(avg(p_size), 2) AS r FROM part",
+  }};
+  for (auto const& sql : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(grammar), std::string::npos) << sql << "\nOutput:\n" << output;
   }
 }
 
