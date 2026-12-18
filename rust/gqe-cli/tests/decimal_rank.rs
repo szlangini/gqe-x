@@ -32,7 +32,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, Decimal128Array, Int16Array, Int32Array, RecordBatch, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::TableReference;
@@ -49,12 +51,14 @@ enum Col {
     Integer,
     /// A rule-L1 DECIMAL(p, 2), stored as DOUBLE.
     Money(u8),
+    /// Inconsistent loader metadata: an INTEGER source declared SMALLINT and stored as Int16.
+    Narrowed,
 }
 
-use Col::{Integer, Money, Varchar};
+use Col::{Integer, Money, Narrowed, Varchar};
 
 /// The tables (Prod-DS names and manifest types, only the columns of the queries) and `big`.
-const TABLES: [(&str, &[(&str, Col)]); 9] = [
+const TABLES: [(&str, &[(&str, Col)]); 10] = [
     (
         "store_sales",
         &[
@@ -133,6 +137,7 @@ const TABLES: [(&str, &[(&str, Col)]); 9] = [
         ],
     ),
     ("big", &[("k", Integer), ("n", Integer), ("v", Money(15))]),
+    ("odd", &[("k", Integer), ("q", Narrowed)]),
 ];
 
 /// The load manifest of [`TABLES`].
@@ -153,6 +158,12 @@ fn manifest() -> String {
                         Integer => (
                             "INTEGER".to_string(),
                             "INTEGER",
+                            format!("\\\"{name}\\\""),
+                            "null",
+                        ),
+                        Narrowed => (
+                            "INTEGER".to_string(),
+                            "SMALLINT",
                             format!("\\\"{name}\\\""),
                             "null",
                         ),
@@ -199,6 +210,7 @@ fn planning_schema(table: &str, types: Types, manifest: bool) -> SchemaRef {
             let t = match (col, types) {
                 (Varchar, _) => DataType::Utf8,
                 (Integer, _) => DataType::Int32,
+                (Narrowed, _) => DataType::Int16,
                 (Money(_), Types::Physical) => DataType::Float64,
                 (Money(_), Types::Server) => DataType::Decimal128(15, 2),
             };
@@ -515,37 +527,38 @@ const QUERY_4_ROWS: [&str; 8] = [
     "8|product02|product06",
     "9|product08|product07",
 ];
+/// In the order of ORDER BY 1, 4, 5, 2 (total).
 const QUERY_48_ROWS: [&str; 30] = [
-    "catalog|c01|0.0|1|10",
     "catalog|c02|0.0|1|1",
     "catalog|c03|0.0|1|1",
-    "catalog|c04|0.07142857142857142|7|7",
-    "catalog|c05|0.1111111111111111|8|5",
-    "catalog|c06|0.75|10|8",
-    "catalog|c07|0.0|1|6",
-    "catalog|c08|0.25|9|9",
     "catalog|c09|0.0|1|1",
     "catalog|c10|0.0|1|1",
+    "catalog|c07|0.0|1|6",
+    "catalog|c01|0.0|1|10",
+    "catalog|c04|0.07142857142857142|7|7",
+    "catalog|c05|0.1111111111111111|8|5",
+    "catalog|c08|0.25|9|9",
+    "catalog|c06|0.75|10|8",
     "store|s02|0.0|1|1",
-    "store|s03|0.24390243902439024|7|6",
-    "store|s04|0.56|9|9",
-    "store|s05|0.21621621621621623|6|8",
     "store|s06|0.0|1|1",
     "store|s07|0.0|1|1",
     "store|s10|0.0|1|1",
     "store|s11|0.0|1|1",
+    "store|s05|0.21621621621621623|6|8",
+    "store|s03|0.24390243902439024|7|6",
     "store|s12|0.4666666666666667|8|7",
+    "store|s04|0.56|9|9",
     "web|w01|0.0|1|1",
     "web|w03|0.0|1|1",
-    "web|w05|0.4411764705882353|7|1",
-    "web|w06|0.3125|6|9",
+    "web|w12|0.0|1|1",
     "web|w08|0.07079646017699115|4|5",
     "web|w09|0.14285714285714285|5|11",
-    "web|w10|1.0|11|10",
-    "web|w12|0.0|1|1",
-    "web|w14|0.8651685393258427|10|6",
+    "web|w06|0.3125|6|9",
+    "web|w05|0.4411764705882353|7|1",
     "web|w20|0.5|8|7",
     "web|w21|0.5|8|7",
+    "web|w14|0.8651685393258427|10|6",
+    "web|w10|1.0|11|10",
 ];
 const AVERAGE_ROWS: [&str; 16] = [
     "i01|-94613.7429313978|1",
@@ -661,6 +674,7 @@ fn rows(table: &str) -> Vec<Vec<Value>> {
             .map(|(d, y, m, name)| vec![s(Some(d)), int(*y), int(*m), s(Some(name))])
             .collect(),
         "item" => items(),
+        "odd" => vec![],
         _ => BIG
             .iter()
             .map(|(k, n, v)| vec![int(*k), Value::Int(*n), Value::Cents(*v)])
@@ -715,6 +729,8 @@ fn data_context() -> SessionContext {
                             })
                             .collect::<Vec<_>>(),
                     )),
+                    // `odd` has no rows.
+                    DataType::Int16 => Arc::new(Int16Array::from(Vec::<Option<i16>>::new())),
                     DataType::Decimal128(..) => Arc::new(
                         Decimal128Array::from(
                             rows.iter()
@@ -749,7 +765,7 @@ fn data_context() -> SessionContext {
 }
 
 /// The rows of the plan GQE would receive for `sql`, executed by DataFusion: `|`-joined, NULL for
-/// SQL NULL, sorted. The plan must call `function` (the lowering).
+/// SQL NULL, in the returned order. The plan must call `function` (the lowering).
 fn execute(
     ctx: &SessionContext,
     sql: &str,
@@ -777,9 +793,32 @@ fn execute(
                 rows.push(values.join("|"));
             }
         }
-        rows.sort();
         Ok(rows)
     })
+}
+
+/// `rows` sorted (a query without a total ORDER BY).
+fn sorted(mut rows: Vec<String>) -> Vec<String> {
+    rows.sort();
+    rows
+}
+
+/// `rows` with each run of peers (equal first values, ORDER BY the first column) sorted: the
+/// order of the runs is the returned one.
+fn peers_sorted(rows: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut run: Vec<String> = vec![];
+    for row in rows {
+        let first = |r: &String| r.split('|').next().unwrap_or("").to_string();
+        if run.last().is_some_and(|last| first(last) != first(&row)) {
+            run.sort();
+            out.append(&mut run);
+        }
+        run.push(row);
+    }
+    run.sort();
+    out.append(&mut run);
+    out
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -851,18 +890,34 @@ const QUERY_48: &str = "SELECT channel, item, return_ratio, return_rank, currenc
 #[test]
 fn query_4_and_query_48_rank_as_duckdb() {
     let ctx = data_context();
-    for (name, sql, function, expected) in [
-        ("query_4", QUERY_4, "gqe_decimal_avg", &QUERY_4_ROWS[..]),
-        ("averages", AVERAGES, "gqe_decimal_avg", &AVERAGE_ROWS[..]),
+    // query_4 orders by the rank only (its peers in any order), the averages not at all, query_48
+    // totally (the returned sequence itself).
+    let order: [(&str, &str, &str, &[&str], fn(Vec<String>) -> Vec<String>); 3] = [
+        (
+            "query_4",
+            QUERY_4,
+            "gqe_decimal_avg",
+            &QUERY_4_ROWS[..],
+            peers_sorted,
+        ),
+        (
+            "averages",
+            AVERAGES,
+            "gqe_decimal_avg",
+            &AVERAGE_ROWS[..],
+            sorted,
+        ),
         (
             "query_48",
             QUERY_48,
             "gqe_decimal_range",
             &QUERY_48_ROWS[..],
+            |rows| rows,
         ),
-    ] {
+    ];
+    for (name, sql, function, expected, ordered) in order {
         let rows = execute(&ctx, sql, function).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(rows, expected, "{name}");
+        assert_eq!(ordered(rows), expected, "{name}");
     }
 }
 
@@ -878,11 +933,11 @@ fn decimal_casts_check_their_precision() {
         )
     };
     assert_eq!(
-        execute(&ctx, &ranked("n", "1, 5"), "gqe_decimal_range").unwrap(),
+        sorted(execute(&ctx, &ranked("n", "1, 5"), "gqe_decimal_range").unwrap()),
         ["1|99999999999.0|2", "5|10.0|1"]
     );
     assert_eq!(
-        execute(&ctx, &ranked("v", "3, 5"), "gqe_decimal_range").unwrap(),
+        sorted(execute(&ctx, &ranked("v", "3, 5"), "gqe_decimal_range").unwrap()),
         ["3|99999999999.99|2", "5|-0.01|1"]
     );
     for (column, keys) in [("n", "2, 5"), ("v", "4, 5")] {
@@ -976,6 +1031,64 @@ fn refused_keys() -> Vec<(&'static str, String)> {
             ranked_by(&cast_sum("ss_net_paid * ss_quantity")),
         ),
         (
+            "a DECIMAL(38,0) COALESCE default (Codex r1 A1)",
+            ranked_by(&cast_sum("COALESCE(ss_net_paid, CAST(0 AS DECIMAL(38,0)))")),
+        ),
+        (
+            "a DECIMAL(36,0) CASE default",
+            ranked_by(&cast_sum(
+                "CASE WHEN ss_net_paid IS NOT NULL THEN ss_net_paid ELSE CAST(0 AS DECIMAL(36,0)) \
+                 END",
+            )),
+        ),
+        (
+            "a BIGINT default",
+            ranked_by(&cast_sum("COALESCE(ss_quantity, CAST(0 AS BIGINT))")),
+        ),
+        (
+            "a default beyond INTEGER",
+            ranked_by(&cast_sum("COALESCE(ss_quantity, 3000000000)")),
+        ),
+        (
+            "a SUM of a widened DECIMAL",
+            ranked_by(&cast_sum("CAST(ss_net_paid AS DECIMAL(18,2))")),
+        ),
+        (
+            "a SUM of a widened INTEGER",
+            ranked_by(&cast_sum("CAST(ss_quantity AS BIGINT)")),
+        ),
+        (
+            "an AVG of a widened DECIMAL (Codex r1 A3)",
+            ranked_by("avg(CAST(ss_net_profit AS DECIMAL(38,25)))"),
+        ),
+        (
+            "an AVG of a widened DECIMAL through an alias",
+            "SELECT item_sk, rank() OVER (ORDER BY a) AS r FROM (SELECT item_sk, avg(p) AS a FROM \
+             (SELECT ss_item_sk AS item_sk, CAST(ss_net_profit AS DECIMAL(38,25)) AS p FROM \
+             store_sales) c GROUP BY item_sk) v"
+                .to_string(),
+        ),
+        (
+            "HAVING over an AVG rounded to DECIMAL(15,6) (Codex r1 A2)",
+            "SELECT item_sk, rank() OVER (ORDER BY a) AS r FROM (SELECT ss_item_sk AS item_sk, \
+             avg(ss_net_profit) AS a FROM store_sales GROUP BY ss_item_sk HAVING \
+             CAST(CAST(avg(ss_net_profit) AS DECIMAL(15,6)) AS DOUBLE) > 12.093333) v"
+                .to_string(),
+        ),
+        (
+            "HAVING over an AVG cast to DOUBLE",
+            "SELECT item_sk, rank() OVER (ORDER BY a) AS r FROM (SELECT ss_item_sk AS item_sk, \
+             avg(ss_net_profit) AS a FROM store_sales GROUP BY ss_item_sk HAVING \
+             CAST(avg(ss_net_profit) AS DOUBLE) > 0) v"
+                .to_string(),
+        ),
+        (
+            "an INTEGER source declared SMALLINT (Codex r1 B)",
+            "SELECT k, rank() OVER (ORDER BY x) AS r FROM (SELECT k, CAST(CAST(SUM(q) AS \
+             DECIMAL(15,4)) AS DOUBLE) AS x FROM odd GROUP BY k) t"
+                .to_string(),
+        ),
+        (
             "HAVING against another aggregate",
             "SELECT item_sk, rank() OVER (ORDER BY a) AS r FROM (SELECT ss_item_sk AS item_sk, \
              avg(ss_net_profit) AS a FROM store_sales GROUP BY ss_item_sk HAVING \
@@ -987,7 +1100,7 @@ fn refused_keys() -> Vec<(&'static str, String)> {
 
 /// The refusal of each [`refused_keys`] case, and of query_4 and query_48 with the physical types
 /// or without the manifest, on the base (fd94d19): F22a must keep them byte for byte.
-const BASE_REFUSALS: [(&str, &str); 21] = [
+const BASE_REFUSALS: [(&str, &str); 32] = [
     (
         "row-level DOUBLE quotient",
         "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key (CAST(web_sales.ws_net_paid AS Float64) / CAST(web_sales.ws_quantity AS Float64)), not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
@@ -1055,6 +1168,50 @@ const BASE_REFUSALS: [(&str, &str); 21] = [
     (
         "HAVING against another aggregate",
         "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key v.a, not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "a DECIMAL(38,0) COALESCE default (Codex r1 A1)",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(coalesce(store_sales.ss_net_paid,Int64(0))) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "a DECIMAL(36,0) CASE default",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(CASE WHEN store_sales.ss_net_paid IS NOT NULL THEN store_sales.ss_net_paid ELSE Int64(0) END) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "a BIGINT default",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(coalesce(store_sales.ss_quantity,Int64(0))) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "a default beyond INTEGER",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(coalesce(store_sales.ss_quantity,Int64(3000000000))) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "a SUM of a widened DECIMAL",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(store_sales.ss_net_paid) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "a SUM of a widened INTEGER",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(store_sales.ss_quantity) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "an AVG of a widened DECIMAL (Codex r1 A3)",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(store_sales.ss_net_profit AS Decimal128(38, 25)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "an AVG of a widened DECIMAL through an alias",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(store_sales.ss_net_profit AS Decimal128(38, 25)), outside the verified grammar in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "HAVING over an AVG rounded to DECIMAL(15,6) (Codex r1 A2)",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key v.a, not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "HAVING over an AVG cast to DOUBLE",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the key v.a, not an integer, DATE, TIMESTAMP or VARCHAR value without a stored DECIMAL in rank() OVER (PARTITION BY )",
+    ),
+    (
+        "an INTEGER source declared SMALLINT (Codex r1 B)",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: CAST(sum(odd.q) AS Decimal128(15, 4)), outside the verified grammar in rank() OVER (PARTITION BY )",
     ),
     (
         "query_4, Physical types, manifest true",
@@ -1200,7 +1357,7 @@ fn common_subexpressions_keep_the_lowering() {
         ratio("COALESCE(n, 0)", "COALESCE(n, 1)"),
         ratio("COALESCE(n, 1)", "COALESCE(n, 1)"),
     ] {
-        let lowered = execute(&ctx, &sql, "gqe_decimal_range").unwrap();
+        let lowered = sorted(execute(&ctx, &sql, "gqe_decimal_range").unwrap());
         assert_eq!(lowered, execute_as_written(&ctx, &sql), "{sql}");
     }
 }
