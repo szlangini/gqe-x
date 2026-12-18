@@ -509,8 +509,9 @@ const FLOAT_SELECTION: &str =
 /// F24: whether every branch of a DISTINCT rewrite of `aggregate` reads the same rows and keys
 /// although its input holds an order-dependent floating-point aggregate (Prod-DS query_69,
 /// query_92). A column-level taint walk: the outputs of such aggregates and windows are tainted,
-/// and so is every value computed from a tainted value (COUNT excepted). A tainted value may only
-/// reach the plain aggregates of the rewrite, which the plain branch computes once. It must not
+/// and so is every value computed from a tainted value (also a COUNT of it, whose NULLs can depend
+/// on it). A tainted value may only reach the plain aggregates of the rewrite, which the plain
+/// branch computes once, and no plain aggregate argument may hold a subquery. It must not
 /// reach a filter, a join condition, a grouping key, a DISTINCT, a window's PARTITION BY or ORDER
 /// BY, a sort, a subquery, an aggregate's FILTER or ORDER BY, the rewrite's grouping keys or a
 /// DISTINCT argument. A node that the walk does not know refuses any tainted input
@@ -530,8 +531,11 @@ fn float_selection(aggregate: &Aggregate) -> std::result::Result<(), &'static st
             }
             Some(f) => {
                 let params = &f.params;
+                // Codex F24 r1 #3: a subquery in a plain aggregate's argument is refused here, not
+                // left to the Substrait producer.
                 if params.filter.as_ref().is_some_and(|e| reads(e, &input, schema))
                     || params.order_by.iter().any(|o| reads(&o.expr, &input, schema))
+                    || params.args.iter().any(has_subquery)
                 {
                     return Err(FLOAT_SELECTION);
                 }
@@ -540,6 +544,16 @@ fn float_selection(aggregate: &Aggregate) -> std::result::Result<(), &'static st
         }
     }
     Ok(())
+}
+
+/// Whether `expr` holds a subquery.
+fn has_subquery(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|e| {
+        found = matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_));
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    found
 }
 
 /// Whether `expr` over a node with `schema` and input taint `input` reads a tainted value. A
@@ -676,9 +690,11 @@ fn taint(plan: &LogicalPlan) -> std::result::Result<Vec<bool>, &'static str> {
                     params.filter.as_ref().is_some_and(|e| reads(e, &input, schema))
                         || params.order_by.iter().any(|o| reads(&o.expr, &input, schema)),
                 )?;
+                // Codex F24 r1 #1: COUNT inherits its argument's taint too (the argument's NULLs
+                // can depend on a floating value); only COUNT(*) and untainted arguments are clean.
                 let argument = params.args.iter().any(|e| reads(e, &input, schema));
-                out[first + i] = (argument && f.func.name() != "count")
-                    || floating_result(expr, a.schema.field(first + i).data_type());
+                out[first + i] =
+                    argument || floating_result(expr, a.schema.field(first + i).data_type());
             }
             out
         }
@@ -699,8 +715,7 @@ fn taint(plan: &LogicalPlan) -> std::result::Result<Vec<bool>, &'static str> {
                 )?;
                 let argument = params.args.iter().any(|e| reads(e, &input, schema));
                 out.push(
-                    (argument && f.fun.name() != "count")
-                        || floating_result(expr, w.schema.field(input.len() + i).data_type()),
+                    argument || floating_result(expr, w.schema.field(input.len() + i).data_type()),
                 );
             }
             out

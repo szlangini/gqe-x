@@ -530,10 +530,12 @@ fn widened_column(e: &Expr, plan: &LogicalPlan) -> bool {
         e = &alias.expr;
     }
     matches!(e, Expr::Column(_))
-        && matches!(
-            e.get_type(plan.schema()),
-            Ok(t) if matches!(integer_type(&t), 8 | 16 | 32 | 0x88 | 0x90 | 0xa0)
-        )
+        && matches!(e.get_type(plan.schema()), Ok(t) if is_narrow(integer_type(&t)))
+}
+
+/// An integer type narrower than INT64 ([`integer_type`]), whose sum the analyzer widens.
+fn is_narrow(integer: u8) -> bool {
+    matches!(integer, 8 | 16 | 32 | 0x88 | 0x90 | 0xa0)
 }
 
 impl Value {
@@ -1302,8 +1304,12 @@ impl Tracer {
                     && cast.data_type == DataType::Int64
                     && widened_column(&cast.expr, plan) =>
             {
+                // Codex F24 r1 #2: the traced engine type must be narrow as well (a subquery
+                // column of an integer `+` is INT64 in the engine although planned INTEGER).
                 match self.value(&cast.expr, plan, phase, depth + 1)? {
-                    v if v.class == Integer && !v.float_aggregate => Value::integer(INT64).with(v),
+                    v if v.class == Integer && !v.float_aggregate && is_narrow(v.integer) => {
+                        Value::integer(INT64).with(v)
+                    }
                     _ => {
                         return Err(why!(
                             "{}, a sum of a value that is not an integer or a stored DECIMAL",
