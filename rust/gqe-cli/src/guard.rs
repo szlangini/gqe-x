@@ -957,6 +957,21 @@ impl Tracer {
                     return Err(why!("the output of a {} join", j.join_type));
                 }
             }
+            // F28 (Prod-DS query_11, query_21): an aggregate over grouping sets has the outputs
+            // [distinct keys, __grouping_id, measures] (`Aggregate::try_new`); a key is the key or
+            // the NULL padding of a set without it (F12), of the key's class.
+            LogicalPlan::Aggregate(a) if grouping_set_keys(a).is_some() => {
+                let keys = grouping_set_keys(a).unwrap_or_default();
+                let e = match index.cmp(&keys.len()) {
+                    std::cmp::Ordering::Less => keys[index],
+                    std::cmp::Ordering::Equal => return Err("the grouping id".into()),
+                    std::cmp::Ordering::Greater => match a.aggr_expr.get(index - keys.len() - 1) {
+                        Some(e) => e,
+                        None => return Err("an untraceable aggregate output".into()),
+                    },
+                };
+                Definition::Aggregate(e, &a.input, plan, &a.group_expr)
+            }
             LogicalPlan::Aggregate(a) => {
                 let groups = a.group_expr.len();
                 let e = match index < groups {
@@ -1006,13 +1021,24 @@ impl Tracer {
                 .node_keys(node, phase, depth, |tracer| {
                     groups.iter().try_for_each(|key| {
                         tracer.visit(depth + 1)?;
-                        if matches!(key, Expr::GroupingSet(_)) {
-                            return Err("a grouping-set output".to_string());
+                        match key {
+                            // F28: every distinct key of the sets is a grammar key (the expansion
+                            // pads it with a NULL of its type, which a key may hold).
+                            Expr::GroupingSet(set) if expanded_set(set) => {
+                                set.distinct_expr().into_iter().try_for_each(|k| {
+                                    tracer.visit(depth + 1)?;
+                                    tracer.key(k, input, phase, depth + 1)
+                                })
+                            }
+                            Expr::GroupingSet(_) => Err("a grouping-set output".to_string()),
+                            key => tracer.key(key, input, phase, depth + 1),
                         }
-                        tracer.key(key, input, phase, depth + 1)
                     })
                 })
-                .and_then(|()| self.value(e, input, phase, depth + 1)),
+                .and_then(|()| match grouping_call(e, groups) {
+                    Some(result) => result.map(|()| Value::integer(INT64)),
+                    None => self.value(e, input, phase, depth + 1),
+                }),
             Ok(Definition::Column(input, index)) => self.column(input, index, phase, depth + 1),
             Ok(Definition::Union(inputs, index)) => self.union(inputs, index, phase, depth),
             Ok(Definition::Distinct(node, input, index)) => self
@@ -1231,6 +1257,17 @@ impl Tracer {
                     ));
                 }
                 self.aggregate(function.func.name(), &params.args, e, plan, phase, depth)
+            }
+            // F28 (Prod-DS query_11, query_21 `ORDER BY ..., rank_within_parent`): the rank of an
+            // admitted RANK or ROW_NUMBER is an integer its keys decide (RANK gives peers one
+            // rank; ROW_NUMBER's tuples are unique, checked on the GPU).
+            Expr::WindowFunction(function)
+                if matches!(function.fun.name(), "rank" | "row_number")
+                    && is_ordered_window(function) =>
+            {
+                verified_ordered_window(function, plan, phase, self, depth + 1)
+                    .map_err(|why| why!("the window function {}: {why}", render(e)))?;
+                Ok(Value::integer(0x80 | INT64))
             }
             Expr::WindowFunction(function) => {
                 let params = &function.params;
@@ -1482,9 +1519,10 @@ impl Tracer {
         self.alternatives(branches, Some(predicate), e, plan, phase, depth)
     }
 
-    /// A CASE predicate: `<VARCHAR> = '<text>'` (or `<>`), `<value> IS [NOT] NULL`, or a
-    /// comparison of a DATE or TIMESTAMP value with a DATE literal plus or minus whole days. The
-    /// value tested, for its provenance.
+    /// A CASE predicate: `<VARCHAR> = '<text>'` (or `<>`), `<value> IS [NOT] NULL`, a
+    /// comparison of a DATE or TIMESTAMP value with a DATE literal plus or minus whole days, or
+    /// (F28, `CASE WHEN GROUPING(k) = 0 THEN ...`) an integer key `=` (or `<>`) an integer
+    /// literal, exact in both engines. The value tested, for its provenance.
     fn predicate(
         &mut self,
         p: &Expr,
@@ -1501,6 +1539,16 @@ impl Tracer {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 for (value, literal) in [(left, right), (right, left)] {
                     self.visit(depth + 1)?;
+                    if matches!(op, Eq | NotEq) && integer_literal(literal).is_some() {
+                        return match self.value(value, plan, phase, depth + 1)? {
+                            v if v.class == Class::Integer && v.is_key() => Ok(v),
+                            _ => Err(why!(
+                                "{}, an integer literal compared with a value that is not an \
+                                 integer key",
+                                render(p)
+                            )),
+                        };
+                    }
                     if matches!(op, Eq | NotEq) && string_literal(literal) {
                         return match self.value(value, plan, phase, depth + 1)? {
                             v if v.class == Class::Varchar => Ok(v),
@@ -2242,6 +2290,62 @@ fn verified_nullif(
         _ => return Err(why!("the value {}, not an integer", render(count))),
     }
     tracer.count(count, plan, depth + 1)
+}
+
+/// F28: the distinct keys of an aggregate over an expanded grouping set (F12: several sets), in
+/// output order.
+fn grouping_set_keys(a: &datafusion::logical_expr::Aggregate) -> Option<Vec<&Expr>> {
+    match a.group_expr.as_slice() {
+        [Expr::GroupingSet(set)] if expanded_set(set) => Some(set.distinct_expr()),
+        _ => None,
+    }
+}
+
+/// F28: whether F12 expands `set` into a UNION ALL of plain aggregates (more than one set), whose
+/// `GROUPING()` F13 projects as an INT64 literal per branch.
+fn expanded_set(set: &datafusion::logical_expr::GroupingSet) -> bool {
+    use datafusion::logical_expr::GroupingSet;
+    match set {
+        GroupingSet::Rollup(keys) => !keys.is_empty(),
+        GroupingSet::Cube(keys) => !keys.is_empty(),
+        GroupingSet::GroupingSets(sets) => sets.len() > 1,
+    }
+}
+
+/// F28 (F13): `GROUPING(k, ...)` of an aggregate over an expanded grouping set (`grouping` as
+/// written, the placeholder `gqe_grouping` after the analyzer), every argument one of its keys:
+/// `Some(Ok(()))`, an INT64 value (DuckDB BIGINT, F13's literal per branch); `Some(Err)` for another
+/// `GROUPING()` of such an aggregate; `None` if `e` is no `GROUPING()` call there.
+fn grouping_call(e: &Expr, groups: &[Expr]) -> Option<Result<(), String>> {
+    let e = match e {
+        Expr::Alias(alias) => alias.expr.as_ref(),
+        e => e,
+    };
+    let Expr::AggregateFunction(function) = e else {
+        return None;
+    };
+    if !matches!(function.func.name(), "grouping" | "gqe_grouping") {
+        return None;
+    }
+    let [Expr::GroupingSet(set)] = groups else {
+        return None;
+    };
+    if !expanded_set(set) {
+        return None;
+    }
+    let keys = set.distinct_expr();
+    let params = &function.params;
+    let plain = !params.distinct
+        && params.filter.is_none()
+        && params.order_by.is_empty()
+        && params.null_treatment.is_none()
+        && !params.args.is_empty();
+    Some(
+        match plain && params.args.iter().all(|a| keys.contains(&a)) {
+            true => Ok(()),
+            false => Err(why!("{}, not GROUPING() of the grouping keys", render(e))),
+        },
+    )
 }
 
 /// The sort keys, FULL join conditions and partition-only AVG/MIN/MAX windows of `node`.

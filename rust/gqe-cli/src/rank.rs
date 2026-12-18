@@ -34,10 +34,24 @@
 //!   DECIMAL(p,t) value is RN(K / 10^s).
 //! - **The quotient** of two such casts (DOUBLE division, as in DuckDB).
 //!
+//! F28a (experiment/design/F28-RANK-GROUPING.md, Prod-DS query_11 and query_21) adds:
+//!
+//! - **`SUM(v)` itself** as a RANK order key, v as above: the RANK orders by the checked exact
+//!   sum K, which orders as DuckDB's DECIMAL sum (ties included; RN(K / 10^s) would merge distinct
+//!   sums above 2^46 units). As a root output it is `gqe_decimal_unscale(K, s)`, RN(K / 10^s),
+//!   which fails loudly above 2^53 (an integer SUM stays K).
+//! - **`CAST(SUM(v) AS DOUBLE)`** without the DECIMAL step, alone or in a quotient, also computed
+//!   inside the window's order key: DuckDB's DOUBLE of the DECIMAL(38, s) sum is RN(K / 10^s),
+//!   `gqe_decimal_range(K, 2^53)` keeps K exact in DOUBLE.
+//! - **Grouping sets**: the aggregate may group by ROLLUP, CUBE or several sets (its outputs are
+//!   the distinct keys, `__grouping_id`, then the measures); after F12's expansion each UNION ALL
+//!   branch lowers its own sums, and every branch must lower the same columns.
+//!
 //! Only the lineage of RANK order keys (not ROW_NUMBER, not PARTITION BY) is lowered; the other
 //! consumers of a lowered AVG are pass-through columns, comparisons with an integer, integral
 //! DECIMAL or finite DOUBLE literal, bare sort keys, the RANK order key itself and the root
-//! output; a lowered SUM is read only by its cast chain. Anything else fails the lowering, and the
+//! output; a lowered SUM is read only by its cast chain, as the RANK order key or as a root
+//! output. Anything else fails the lowering, and the
 //! statement is planned again as the base plans it ([`crate::validate::gqe_plan`]), so it keeps
 //! the base's refusal byte for byte. Every RANK or ROW_NUMBER order key of type DOUBLE or DECIMAL
 //! in the final plan must be such a lowered value ([`check_lowered_keys`]).
@@ -462,6 +476,18 @@ fn summed(
     }
 }
 
+/// The measure (index into `aggr_expr`) of output column `index` of `a`, if it is one: after the
+/// keys, and for an aggregate over grouping sets (F28; written and coerced plans, before F12's
+/// expansion) after its distinct keys and DataFusion's `__grouping_id`.
+fn measure_index(a: &Aggregate, index: usize) -> Option<usize> {
+    let keys = match a.group_expr.as_slice() {
+        [Expr::GroupingSet(set)] => set.distinct_expr().len() + 1,
+        groups if groups.iter().any(|g| matches!(g, Expr::GroupingSet(_))) => return None,
+        groups => groups.len(),
+    };
+    index.checked_sub(keys)
+}
+
 /// The output column `index` of `plan` traced through pass-through nodes to an aggregate output:
 /// (the aggregate, the aggregate expression).
 fn aggregate_output(
@@ -486,15 +512,7 @@ fn aggregate_output(
             false => None,
         },
         LogicalPlan::Aggregate(a) => {
-            let groups = a.group_expr.len();
-            if index < groups
-                || a.group_expr
-                    .iter()
-                    .any(|g| matches!(g, Expr::GroupingSet(_)))
-            {
-                return None;
-            }
-            match strip_alias(a.aggr_expr.get(index - groups)?) {
+            match strip_alias(a.aggr_expr.get(measure_index(a, index)?)?) {
                 Expr::AggregateFunction(f) => Some((a, f)),
                 _ => None,
             }
@@ -503,36 +521,77 @@ fn aggregate_output(
     }
 }
 
-/// `CAST(CAST(inner AS DECIMAL(p, t)) AS DOUBLE)`: (inner, p, t).
-fn cast_chain(e: &Expr) -> Option<(&Expr, u8, i8)> {
+/// The DOUBLE cast of a SUM: `CAST(CAST(inner AS DECIMAL(p, t)) AS DOUBLE)` (F22a, `Some((p,
+/// t))`) or (F28, Prod-DS query_21) `CAST(inner AS DOUBLE)` of an inner that is no cast (`None`).
+fn cast_chain(e: &Expr) -> Option<(&Expr, Option<(u8, i8)>)> {
     let Expr::Cast(outer) = strip_alias(e) else {
         return None;
     };
     if outer.data_type != DataType::Float64 {
         return None;
     }
-    let Expr::Cast(inner) = strip_alias(&outer.expr) else {
+    match strip_alias(&outer.expr) {
+        Expr::Cast(inner) => match inner.data_type {
+            DataType::Decimal128(p, t) => Some((&inner.expr, Some((p, t)))),
+            _ => None,
+        },
+        _ => Some((&outer.expr, None)),
+    }
+}
+
+/// The admitted cast chain `e` over `input`: (the scale s of the sum's integers, the limit of
+/// |K| ([`cast_limit`])).
+fn cast_sum(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> Option<(u32, i64)> {
+    let (inner, form) = cast_chain(e)?;
+    let index = bare_column(inner, input)?;
+    let s = sum_scale(input, index, depth + 1, written)?;
+    cast_limit(s, form).map(|limit| (s, limit))
+}
+
+/// The scale s of the integers of the admitted SUM that output column `index` of `plan` is,
+/// through pass-through nodes and (F28) the branches of a UNION ALL (F12's expansion of grouping
+/// sets), every branch a SUM of the same scale.
+fn sum_scale(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> Option<u32> {
+    if depth > MAX_DEPTH {
         return None;
-    };
-    match inner.data_type {
-        DataType::Decimal128(p, t) => Some((&inner.expr, p, t)),
+    }
+    match plan {
+        LogicalPlan::Union(u) => {
+            let mut scales = u
+                .inputs
+                .iter()
+                .map(|i| sum_scale(i, index, depth + 1, written));
+            let first = scales.next()??;
+            scales.all(|s| s == Some(first)).then_some(first)
+        }
+        LogicalPlan::Projection(p) => {
+            let i = bare_column(p.expr.get(index)?, &p.input)?;
+            sum_scale(&p.input, i, depth + 1, written)
+        }
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => sum_scale(plan.inputs()[0], index, depth + 1, written),
+        LogicalPlan::Window(w) => match index < w.input.schema().fields().len() {
+            true => sum_scale(&w.input, index, depth + 1, written),
+            false => None,
+        },
+        LogicalPlan::Aggregate(_) => {
+            let (a, f) = aggregate_output(plan, index, depth + 1)?;
+            summed(f, &a.input, depth + 1, written).map(|s| s.scale)
+        }
         _ => None,
     }
 }
 
-/// The admitted cast chain `e` over `input`: (the scale s of the sum's integers, the limit
-/// 10^(p - t + s) of |K|).
-fn cast_sum(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> Option<(u32, i64)> {
-    let (inner, p, t) = cast_chain(e)?;
-    let index = bare_column(inner, input)?;
-    let (a, f) = aggregate_output(input, index, depth + 1)?;
-    let s = summed(f, &a.input, depth + 1, written)?;
-    cast_limit(s.scale, p, t).map(|limit| (s.scale, limit))
-}
-
-/// The limit 10^(p - t + s) of the integers K of scale s cast to DECIMAL(p, t), if
-/// s <= t <= p <= 15.
-fn cast_limit(s: u32, p: u8, t: i8) -> Option<i64> {
+/// The limit of |K| for integers K of scale s under the cast `form`: for DECIMAL(p, t), 10^(p - t +
+/// s) if s <= t <= p <= 15; for the direct DOUBLE cast (F28), 2^53. DuckDB's DOUBLE of the
+/// DECIMAL(38, s) sum is RN(K / 10^s) for |K| < 2^53 (its integer K is exact in DOUBLE, one
+/// rounding division); a larger |K| fails loudly.
+fn cast_limit(s: u32, form: Option<(u8, i8)>) -> Option<i64> {
+    let Some((p, t)) = form else {
+        return Some(1i64 << 53);
+    };
     let t = u32::try_from(t).ok()?;
     let p = u32::from(p);
     (s <= t && t <= p && p <= u32::from(CAST_DIGITS)).then(|| 10i64.pow(p - t + s))
@@ -577,13 +636,13 @@ fn cast_operand_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool
 
 /// Whether `e` over `input` is an exact F22a value: an admitted AVG (also through columns), an
 /// admitted cast chain, or the quotient of two.
-fn exact(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
+fn exact(e: &Expr, input: &LogicalPlan, depth: usize, written: bool, sum_key: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
     match strip_alias(e) {
         Expr::Column(c) => match input.schema().index_of_column(c) {
-            Ok(index) => exact_at(input, index, depth + 1, written),
+            Ok(index) => exact_at(input, index, depth + 1, written, sum_key),
             Err(_) => false,
         },
         Expr::BinaryExpr(BinaryExpr {
@@ -594,13 +653,16 @@ fn exact(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
             cast_operand(left, input, depth + 1, written)
                 && cast_operand(right, input, depth + 1, written)
         }
-        Expr::AggregateFunction(f) => averaged(f, input, depth + 1).is_some(),
+        Expr::AggregateFunction(f) => {
+            averaged(f, input, depth + 1).is_some()
+                || (sum_key && summed(f, input, depth + 1, written).is_some())
+        }
         e => cast_sum(e, input, depth + 1, written).is_some(),
     }
 }
 
 /// [`exact`] of output column `index` of `plan`.
-fn exact_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bool {
+fn exact_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool, sum_key: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -608,16 +670,17 @@ fn exact_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bo
         LogicalPlan::Projection(p) => p
             .expr
             .get(index)
-            .is_some_and(|e| exact(e, &p.input, depth, written)),
+            .is_some_and(|e| exact(e, &p.input, depth, written, sum_key)),
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
         | LogicalPlan::Distinct(Distinct::All(_)) => {
-            exact_at(plan.inputs()[0], index, depth + 1, written)
+            exact_at(plan.inputs()[0], index, depth + 1, written, sum_key)
         }
         LogicalPlan::Window(w) => {
-            index < w.input.schema().fields().len() && exact_at(&w.input, index, depth + 1, written)
+            index < w.input.schema().fields().len()
+                && exact_at(&w.input, index, depth + 1, written, sum_key)
         }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
@@ -625,27 +688,25 @@ fn exact_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bo
                 return false;
             }
             match index < left {
-                true => exact_at(&j.left, index, depth + 1, written),
-                false => exact_at(&j.right, index - left, depth + 1, written),
+                true => exact_at(&j.left, index, depth + 1, written, sum_key),
+                false => exact_at(&j.right, index - left, depth + 1, written, sum_key),
             }
         }
         LogicalPlan::Union(u) => {
             !u.inputs.is_empty()
                 && u.inputs
                     .iter()
-                    .all(|i| exact_at(i, index, depth + 1, written))
+                    .all(|i| exact_at(i, index, depth + 1, written, sum_key))
         }
         LogicalPlan::Aggregate(a) => {
-            let groups = a.group_expr.len();
-            if index < groups
-                || a.group_expr
-                    .iter()
-                    .any(|g| matches!(g, Expr::GroupingSet(_)))
-            {
+            let Some(j) = measure_index(a, index) else {
                 return false;
-            }
-            match a.aggr_expr.get(index - groups).map(strip_alias) {
-                Some(Expr::AggregateFunction(f)) => averaged(f, &a.input, depth + 1).is_some(),
+            };
+            match a.aggr_expr.get(j).map(strip_alias) {
+                Some(Expr::AggregateFunction(f)) => {
+                    averaged(f, &a.input, depth + 1).is_some()
+                        || (sum_key && summed(f, &a.input, depth + 1, written).is_some())
+                }
                 _ => false,
             }
         }
@@ -656,17 +717,18 @@ fn exact_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bo
 /// Whether the RANK order key `key` over `input` is an exact F22a value, which the guard admits
 /// in F22a mode (`guard::verified_ordered_window`). In the `written` plan only the reviewed forms
 /// without any further cast: AVG of a stored DECIMAL column, `CAST(CAST(SUM(v) AS DECIMAL(p, t))
-/// AS DOUBLE)` of a stored column v or `COALESCE(v, c)` (or its CASE) with an integer literal c,
-/// and quotients of two such casts.
+/// AS DOUBLE)` or (F28) `CAST(SUM(v) AS DOUBLE)` of a stored column v or `COALESCE(v, c)` (or its
+/// CASE) with an integer literal c, quotients of two such casts, and (F28) `SUM(v)` itself, ranked
+/// by its exact integers K. The aggregate may group by grouping sets (F28).
 pub(crate) fn exact_key(key: &Expr, input: &LogicalPlan, written: bool) -> bool {
-    exact(key, input, 0, written)
+    exact(key, input, 0, written, true)
 }
 
 /// Whether the computed grouping key `key` over `input` (the UNION DISTINCT of query_48's
 /// quotients) is an exact F22a value: `validate::check_plan` defers its refusal in F22a mode;
 /// the final check after the lowering decides.
 pub(crate) fn deferrable_key(key: &Expr, input: &LogicalPlan) -> bool {
-    exact(key, input, 0, false)
+    exact(key, input, 0, false, false)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -746,6 +808,23 @@ fn mark(plan: &LogicalPlan, index: usize, required: &mut HashSet<(usize, usize)>
     }
 }
 
+/// The inner expressions of the cast chains of `e`: a cast chain, or a quotient of two.
+fn cast_chain_operands(e: &Expr) -> Vec<&Expr> {
+    match strip_alias(e) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Divide,
+            right,
+        }) => match (cast_chain(left), cast_chain(right)) {
+            (Some((l, _)), Some((r, _))) => vec![l, r],
+            _ => vec![],
+        },
+        e => cast_chain(e)
+            .map(|(inner, _)| vec![inner])
+            .unwrap_or_default(),
+    }
+}
+
 /// Whether `function` is a RANK.
 fn is_rank(function: &WindowFunction) -> bool {
     function.fun.name() == "rank" && function.params.args.is_empty()
@@ -765,8 +844,18 @@ fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
                 }
                 for sort in &function.params.order_by {
                     if let Some(index) = bare_column(&sort.expr, &w.input) {
-                        if exact_at(&w.input, index, 0, false) {
+                        if exact_at(&w.input, index, 0, false, true) {
                             mark(&w.input, index, &mut required, 0);
+                        }
+                        continue;
+                    }
+                    // F28 (Prod-DS query_21): the key itself the cast chains of two SUM columns
+                    // (or one), which the window computes from their lowering.
+                    if exact(&sort.expr, &w.input, 0, false, false) {
+                        for operand in cast_chain_operands(&sort.expr) {
+                            if let Some(index) = bare_column(operand, &w.input) {
+                                mark(&w.input, index, &mut required, 0);
+                            }
                         }
                     }
                 }
@@ -788,9 +877,25 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
         return refuse("no RANK over an exact value in the optimized plan");
     }
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
-    if lows.iter().flatten().any(|l| matches!(l, Low::Sum { .. })) {
-        return refuse("a lowered SUM as an output");
-    }
+    // F28 (Prod-DS query_11): a SUM ranked by its K is also an output. A DOUBLE output (a stored
+    // DECIMAL's SUM) is K / 10^s (`gqe_decimal_unscale` fails loudly above 2^53), DuckDB's DECIMAL
+    // rounded once; an integer output is K itself.
+    let lowered = match lows.iter().any(|l| matches!(l, Some(Low::Sum { .. }))) {
+        false => lowered,
+        true => {
+            let mut exprs = vec![];
+            for (i, (qualifier, field)) in plan.schema().iter().enumerate() {
+                let value = match lows[i] {
+                    Some(Low::Sum { scale }) if !field.data_type().is_integer() => {
+                        unscale(column_at(&lowered, i), scale)
+                    }
+                    _ => column_at(&lowered, i),
+                };
+                exprs.push(value.alias_qualified(qualifier.cloned(), field.name()));
+            }
+            LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(lowered))?)
+        }
+    };
     check_lowered_keys(&lowered)?;
     Ok(lowered)
 }
@@ -1029,13 +1134,13 @@ fn compare_averages(predicate: &Expr, input: &LogicalPlan, lows: &[Option<Low>])
 fn unscale_sums(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Result<Expr> {
     let mut failure: Option<String> = None;
     let rewritten = e.clone().transform_down(|e| {
-        let Some((inner, p, t)) = cast_chain(&e) else {
+        let Some((inner, form)) = cast_chain(&e) else {
             return Ok(Transformed::no(e));
         };
         let Some((index, Low::Sum { scale: s })) = lowered_column(inner, input, lows) else {
             return Ok(Transformed::no(e));
         };
-        match cast_limit(s, p, t) {
+        match cast_limit(s, form) {
             Some(limit) => {
                 let k = call(RANGE, vec![column_at(input, index), lit(limit)]);
                 Ok(Transformed::new(
@@ -1045,7 +1150,7 @@ fn unscale_sums(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Result<E
                 ))
             }
             None => {
-                failure = Some(format!("a cast to DECIMAL({p}, {t}) of a sum of scale {s}"));
+                failure = Some(format!("a cast {form:?} of a sum of scale {s}"));
                 Ok(Transformed::new(e, false, TreeNodeRecursion::Stop))
             }
         }
@@ -1127,31 +1232,99 @@ impl Lowering {
             }
             LogicalPlan::Window(w) => {
                 let (input, lows) = inputs.pop().unwrap();
+                let mut window_expr = vec![];
+                // F28: the order keys computed from lowered SUMs, in a projection below the window.
+                let mut keys = vec![];
                 for e in &w.window_expr {
                     if !uses_lowered(e, &input, &lows) {
+                        window_expr.push(e.clone());
                         continue;
                     }
                     let Expr::WindowFunction(function) = strip_alias(e) else {
                         return refuse("a window expression over a lowered value");
                     };
-                    let keys_only = function.params.order_by.iter().all(|s| {
-                        !uses_lowered(&s.expr, &input, &lows)
-                            || lowered_column(&s.expr, &input, &lows)
-                                .is_some_and(|(_, l)| l == Low::Avg)
-                    }) && function
+                    // An AVG (DOUBLE), or (F28) the exact sum K of a SUM itself: K / 10^s orders
+                    // as DuckDB's DECIMAL sum, ties included; or (F28) the cast chains of lowered
+                    // SUMs (one or a quotient of two), computed from their checked ranges.
+                    let mut keys_only = function
                         .params
                         .partition_by
                         .iter()
                         .all(|k| !uses_lowered(k, &input, &lows));
-                    if !is_rank(function) || !keys_only {
+                    let mut function = function.as_ref().clone();
+                    let mut computed = false;
+                    for s in function.params.order_by.iter_mut() {
+                        if !uses_lowered(&s.expr, &input, &lows)
+                            || lowered_column(&s.expr, &input, &lows).is_some()
+                        {
+                            continue;
+                        }
+                        if cast_chain_operands(&s.expr).is_empty() {
+                            keys_only = false;
+                            break;
+                        }
+                        let value = unscale_sums(strip_alias(&s.expr), &input, &lows)?;
+                        let lowered_refs: Vec<&Column> = value
+                            .column_refs()
+                            .into_iter()
+                            .filter(|c| {
+                                input
+                                    .schema()
+                                    .index_of_column(c)
+                                    .is_ok_and(|i| lows.get(i).copied().flatten().is_some())
+                            })
+                            .collect();
+                        let sums_only = lowered_refs.iter().all(|c| {
+                            value_reads_only_ranges(&value, c)
+                                && lowered_column(&Expr::Column((*c).clone()), &input, &lows)
+                                    .is_some_and(|(_, l)| matches!(l, Low::Sum { .. }))
+                        });
+                        if !sums_only {
+                            keys_only = false;
+                            break;
+                        }
+                        let name = self.name("key");
+                        keys.push(value.alias(name.clone()));
+                        s.expr = Expr::Column(Column::from_name(name));
+                        computed = true;
+                    }
+                    if !is_rank(&function) || !keys_only {
                         return refuse("a window over a lowered value other than a RANK order key");
                     }
+                    window_expr.push(match computed {
+                        true => Expr::WindowFunction(Box::new(function)),
+                        false => e.clone(),
+                    });
                 }
                 let width = w.window_expr.len();
-                let new = Window::try_new(w.window_expr.clone(), Arc::new(input))?;
                 let mut lows = lows;
+                if keys.is_empty() {
+                    let new = Window::try_new(window_expr, Arc::new(input))?;
+                    lows.extend(std::iter::repeat_n(None, width));
+                    return Ok((LogicalPlan::Window(new), lows));
+                }
+                // The input and the keys below the window; above it, the window's own columns
+                // under their names (the nodes above refer to them by name).
+                let inputs = input.schema().fields().len();
+                let mut below: Vec<Expr> = (0..inputs).map(|i| column_at(&input, i)).collect();
+                let extra = keys.len();
+                below.extend(keys);
+                let below = Projection::try_new(below, Arc::new(input))?;
+                let window = LogicalPlan::Window(Window::try_new(
+                    window_expr,
+                    Arc::new(LogicalPlan::Projection(below)),
+                )?);
+                let mut above: Vec<Expr> = (0..inputs).map(|i| column_at(&window, i)).collect();
+                for j in 0..width {
+                    let (qualifier, field) = w.schema.qualified_field(inputs + j);
+                    above.push(
+                        column_at(&window, inputs + extra + j)
+                            .alias_qualified(qualifier.cloned(), field.name()),
+                    );
+                }
+                let new = Projection::try_new(above, Arc::new(window))?;
                 lows.extend(std::iter::repeat_n(None, width));
-                Ok((LogicalPlan::Window(new), lows))
+                Ok((LogicalPlan::Projection(new), lows))
             }
             LogicalPlan::Sort(sort) => {
                 let (input, lows) = inputs.pop().unwrap();
@@ -1210,6 +1383,20 @@ impl Lowering {
                     false => lows.resize(new.schema().fields().len(), None),
                 }
                 Ok((new, lows))
+            }
+            // F28: the UNION ALL of F12's expansion of grouping sets: one lowering per branch, the
+            // same in every branch.
+            LogicalPlan::Union(_) if any_lowered => {
+                let first = inputs[0].1.clone();
+                if inputs.iter().any(|(_, lows)| *lows != first) {
+                    return refuse("UNION branches lowered differently");
+                }
+                let branches = inputs.into_iter().map(|(p, _)| Arc::new(p)).collect();
+                let new = datafusion::logical_expr::Union::try_new_with_loose_types(branches)?;
+                if new.schema.fields().len() != first.len() {
+                    return refuse("a UNION of another width");
+                }
+                Ok((LogicalPlan::Union(new), first))
             }
             LogicalPlan::TableScan(_) | LogicalPlan::EmptyRelation(_) | LogicalPlan::Values(_) => {
                 Ok((plan.clone(), vec![None; plan.schema().fields().len()]))
@@ -1658,10 +1845,10 @@ mod tests {
 
     #[test]
     fn cast_limits() {
-        assert_eq!(cast_limit(0, 15, 4), Some(100_000_000_000));
-        assert_eq!(cast_limit(2, 15, 4), Some(10_000_000_000_000));
-        assert_eq!(cast_limit(2, 15, 1), None);
-        assert_eq!(cast_limit(0, 18, 4), None);
-        assert_eq!(cast_limit(4, 15, 4), Some(1_000_000_000_000_000));
+        assert_eq!(cast_limit(0, Some((15, 4))), Some(100_000_000_000));
+        assert_eq!(cast_limit(2, Some((15, 4))), Some(10_000_000_000_000));
+        assert_eq!(cast_limit(2, Some((15, 1))), None);
+        assert_eq!(cast_limit(0, Some((18, 4))), None);
+        assert_eq!(cast_limit(4, Some((15, 4))), Some(1_000_000_000_000_000));
     }
 }
