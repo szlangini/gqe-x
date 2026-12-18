@@ -522,6 +522,20 @@ fn integer_type(t: &DataType) -> u8 {
     }
 }
 
+/// F24: `e` over `plan` is a bare column (through aliases) whose planned type is a signed or
+/// unsigned integer of at most 32 bits, which BIGINT holds exactly.
+fn widened_column(e: &Expr, plan: &LogicalPlan) -> bool {
+    let mut e = e;
+    while let Expr::Alias(alias) = e {
+        e = &alias.expr;
+    }
+    matches!(e, Expr::Column(_))
+        && matches!(
+            e.get_type(plan.schema()),
+            Ok(t) if matches!(integer_type(&t), 8 | 16 | 32 | 0x88 | 0x90 | 0xa0)
+        )
+}
+
 impl Value {
     fn of(class: Class) -> Value {
         Value {
@@ -1276,6 +1290,26 @@ impl Tracer {
                     stored: v.stored,
                     float_aggregate: v.float_aggregate,
                     ..Value::integer(INT64)
+                }
+            }
+            // F24 (Prod-DS query_10): the analyzer widens the argument of SUM to BIGINT. Only in
+            // the coerced plan, only a bare column of a narrower integer type as the whole
+            // argument: the cast is lossless, and the INT64 sum is the base SUM's domain (DuckDB
+            // sums in HUGEINT; an overflow is class B). A cast written in the SQL is also in the
+            // written plan, where it stays outside the grammar.
+            ("sum", [Expr::Cast(cast)])
+                if phase == Phase::Coerced
+                    && cast.data_type == DataType::Int64
+                    && widened_column(&cast.expr, plan) =>
+            {
+                match self.value(&cast.expr, plan, phase, depth + 1)? {
+                    v if v.class == Integer && !v.float_aggregate => Value::integer(INT64).with(v),
+                    _ => {
+                        return Err(why!(
+                            "{}, a sum of a value that is not an integer or a stored DECIMAL",
+                            render(e)
+                        ));
+                    }
                 }
             }
             // A sum of DOUBLE values depends on the order of the rows.

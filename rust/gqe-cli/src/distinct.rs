@@ -67,9 +67,13 @@
 //!   written or inserted by type coercion;
 //! - an input that is not repeatable: a `LIMIT` or a fetch anywhere below the
 //!   aggregate, a volatile expression, or a floating-point or decimal
-//!   aggregate whose value depends on GQE's concurrent accumulation order. The
-//!   branches read the input independently and could see different rows or
-//!   keys;
+//!   aggregate whose value depends on GQE's concurrent accumulation order and
+//!   selects rows or forms keys (a filter, join condition, grouping key,
+//!   DISTINCT, window key, sort, subquery, the rewrite's keys or DISTINCT
+//!   arguments). The branches read the input independently and could see
+//!   different rows or keys. Such a value may reach the plain aggregates of the
+//!   rewrite, which the plain branch computes once (F24, Prod-DS query_69 and
+//!   query_92);
 //! - a rewrite with more than [`MAX_BRANCHES`] branches, or one nested in
 //!   more than [`MAX_NESTING`] levels of rewrites in total. Every level
 //!   multiplies the reads of the input below it by its number of branches.
@@ -461,9 +465,10 @@ pub(crate) enum Unrepeatable {
 /// What makes `aggregate` unrepeatable for a rewrite that reads its input once per branch: the
 /// DISTINCT rewrite here and the grouping-set expansion ([`crate::grouping_sets`]).
 ///
-/// `floating` also counts a floating-point aggregate below (accumulation order): the DISTINCT
-/// rewrite joins its branches on the keys, so values that differ in the last bit lose rows. The
-/// grouping-set branches are not joined; each output row comes from one read of the input.
+/// `floating` also refuses a floating-point aggregate below whose value selects rows or forms keys
+/// ([`float_selection`], accumulation order): the DISTINCT rewrite joins its branches on the keys,
+/// so values that differ in the last bit lose rows. The grouping-set branches are not joined; each
+/// output row comes from one read of the input.
 pub(crate) fn unrepeatable(
     aggregate: &Aggregate,
     floating: bool,
@@ -477,7 +482,6 @@ pub(crate) fn unrepeatable(
     let mut problem: Option<&'static str> = None;
     aggregate.input.apply_with_subqueries(|node| {
         let found = match node {
-            _ if floating && has_floating_aggregate(node) => Some("a floating-point aggregate"),
             LogicalPlan::Limit(_) => Some("a LIMIT"),
             LogicalPlan::Sort(sort) if sort.fetch.is_some() => Some("a LIMIT"),
             LogicalPlan::TableScan(scan) if scan.fetch.is_some() => Some("a LIMIT"),
@@ -492,7 +496,231 @@ pub(crate) fn unrepeatable(
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
+    if problem.is_none() && floating {
+        problem = float_selection(aggregate).err();
+    }
     Ok(problem.map(Unrepeatable::Input))
+}
+
+/// The refusal of [`float_selection`]: the existing message's subject, with the reason.
+const FLOAT_SELECTION: &str =
+    "a floating-point aggregate that selects rows or forms keys below the DISTINCT aggregate";
+
+/// F24: whether every branch of a DISTINCT rewrite of `aggregate` reads the same rows and keys
+/// although its input holds an order-dependent floating-point aggregate (Prod-DS query_69,
+/// query_92). A column-level taint walk: the outputs of such aggregates and windows are tainted,
+/// and so is every value computed from a tainted value (COUNT excepted). A tainted value may only
+/// reach the plain aggregates of the rewrite, which the plain branch computes once. It must not
+/// reach a filter, a join condition, a grouping key, a DISTINCT, a window's PARTITION BY or ORDER
+/// BY, a sort, a subquery, an aggregate's FILTER or ORDER BY, the rewrite's grouping keys or a
+/// DISTINCT argument. A node that the walk does not know refuses any tainted input
+/// (fail-closed); a column reference that does not resolve is tainted when any input column is.
+fn float_selection(aggregate: &Aggregate) -> std::result::Result<(), &'static str> {
+    let input = taint(&aggregate.input)?;
+    let schema = aggregate.input.schema();
+    if aggregate.group_expr.iter().any(|e| reads(e, &input, schema)) {
+        return Err(FLOAT_SELECTION);
+    }
+    for expr in &aggregate.aggr_expr {
+        match aggregate_function(expr) {
+            Some(f) if needs_distinct(f) => {
+                if f.params.args.iter().any(|a| reads(a, &input, schema)) {
+                    return Err(FLOAT_SELECTION);
+                }
+            }
+            Some(f) => {
+                let params = &f.params;
+                if params.filter.as_ref().is_some_and(|e| reads(e, &input, schema))
+                    || params.order_by.iter().any(|o| reads(&o.expr, &input, schema))
+                {
+                    return Err(FLOAT_SELECTION);
+                }
+            }
+            None => return Err(FLOAT_SELECTION),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `expr` over a node with `schema` and input taint `input` reads a tainted value. A
+/// column that does not resolve in `schema` counts as tainted when any input column is; a
+/// subquery counts as tainted when its own outputs are or when any input column is (its outer
+/// references are not traced).
+fn reads(expr: &Expr, input: &[bool], schema: &DFSchema) -> bool {
+    let any = input.iter().any(|t| *t);
+    if expr.column_refs().into_iter().any(|c| match schema.index_of_column(c) {
+        Ok(i) => input.get(i).copied().unwrap_or(any),
+        Err(_) => any,
+    }) {
+        return true;
+    }
+    let mut subquery = false;
+    let _ = expr.apply(|e| {
+        let plan = match e {
+            Expr::ScalarSubquery(s) => Some(&s.subquery),
+            Expr::Exists(e) => Some(&e.subquery.subquery),
+            Expr::InSubquery(i) => Some(&i.subquery.subquery),
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            if any || taint(plan).map_or(true, |t| t.iter().any(|t| *t)) {
+                subquery = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    subquery
+}
+
+/// Whether an aggregate or window function's result is a floating-point or decimal (FLOAT64 in
+/// GQE) value that depends on the accumulation order. GQE accumulates chunks concurrently, so two
+/// reads of the same input can produce different values, and branches that select rows, group or
+/// join on them would disagree. An expression that is no aggregate or window function counts as
+/// such a value.
+fn floating_result(expr: &Expr, data_type: &DataType) -> bool {
+    let name = match expr.clone().unalias() {
+        Expr::AggregateFunction(f) => f.func.name().to_string(),
+        Expr::WindowFunction(f) => f.fun.name().to_string(),
+        _ => return true,
+    };
+    is_floating(data_type) && !ORDER_INDEPENDENT.contains(&name.as_str())
+}
+
+/// The taint of every output column of `plan`, or the refusal when a tainted value selects rows
+/// or forms keys inside it ([`float_selection`]).
+fn taint(plan: &LogicalPlan) -> std::result::Result<Vec<bool>, &'static str> {
+    let refuse = |b: bool| if b { Err(FLOAT_SELECTION) } else { Ok(()) };
+    let width = plan.schema().fields().len();
+    Ok(match plan {
+        LogicalPlan::TableScan(_) | LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => {
+            vec![false; width]
+        }
+        LogicalPlan::Projection(p) => {
+            let input = taint(&p.input)?;
+            let schema = p.input.schema();
+            p.expr.iter().map(|e| reads(e, &input, schema)).collect()
+        }
+        LogicalPlan::Filter(f) => {
+            let input = taint(&f.input)?;
+            refuse(reads(&f.predicate, &input, f.input.schema()))?;
+            input
+        }
+        LogicalPlan::Sort(s) => {
+            let input = taint(&s.input)?;
+            refuse(s.expr.iter().any(|o| reads(&o.expr, &input, s.input.schema())))?;
+            input
+        }
+        LogicalPlan::Limit(l) => taint(&l.input)?,
+        LogicalPlan::SubqueryAlias(a) => taint(&a.input)?,
+        LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(input)) => {
+            let input = taint(input)?;
+            refuse(input.iter().any(|t| *t))?;
+            input
+        }
+        LogicalPlan::Union(u) => {
+            let mut out = vec![false; width];
+            for input in &u.inputs {
+                let t = taint(input)?;
+                if t.len() != width {
+                    refuse(t.iter().any(|t| *t))?;
+                    out = vec![true; width];
+                    continue;
+                }
+                out.iter_mut().zip(t).for_each(|(o, t)| *o |= t);
+            }
+            out
+        }
+        LogicalPlan::Join(j) => {
+            let (left, right) = (taint(&j.left)?, taint(&j.right)?);
+            for (l, r) in &j.on {
+                refuse(reads(l, &left, j.left.schema()) || reads(r, &right, j.right.schema()))?;
+            }
+            let both: Vec<bool> = left.iter().chain(right.iter()).copied().collect();
+            let joined = DFSchema::join(j.left.schema(), j.right.schema());
+            if let Some(filter) = &j.filter {
+                match &joined {
+                    Ok(schema) => refuse(reads(filter, &both, schema))?,
+                    Err(_) => refuse(both.iter().any(|t| *t))?,
+                }
+            }
+            // The output columns by name in the join's schema (left and right, or one side for
+            // semi and anti joins, or one side and a mark column).
+            let any = both.iter().any(|t| *t);
+            plan.schema()
+                .columns()
+                .iter()
+                .map(|c| match &joined {
+                    Ok(schema) => match schema.index_of_column(c) {
+                        Ok(i) => both[i],
+                        // The mark column: whether a row matched, decided by the (checked) keys.
+                        Err(_) => any,
+                    },
+                    Err(_) => any,
+                })
+                .collect()
+        }
+        LogicalPlan::Aggregate(a) => {
+            let input = taint(&a.input)?;
+            let schema = a.input.schema();
+            refuse(a.group_expr.iter().any(|e| reads(e, &input, schema)))?;
+            let first = width - a.aggr_expr.len();
+            let mut out = vec![false; width];
+            for (i, expr) in a.aggr_expr.iter().enumerate() {
+                let Some(f) = aggregate_function(expr) else {
+                    out[first + i] = true;
+                    continue;
+                };
+                let params = &f.params;
+                refuse(
+                    params.filter.as_ref().is_some_and(|e| reads(e, &input, schema))
+                        || params.order_by.iter().any(|o| reads(&o.expr, &input, schema)),
+                )?;
+                let argument = params.args.iter().any(|e| reads(e, &input, schema));
+                out[first + i] = (argument && f.func.name() != "count")
+                    || floating_result(expr, a.schema.field(first + i).data_type());
+            }
+            out
+        }
+        LogicalPlan::Window(w) => {
+            let input = taint(&w.input)?;
+            let schema = w.input.schema();
+            let mut out = input.clone();
+            for (i, expr) in w.window_expr.iter().enumerate() {
+                let Expr::WindowFunction(f) = expr.clone().unalias() else {
+                    out.push(true);
+                    continue;
+                };
+                let params = &f.params;
+                refuse(
+                    params.partition_by.iter().any(|e| reads(e, &input, schema))
+                        || params.order_by.iter().any(|o| reads(&o.expr, &input, schema))
+                        || params.filter.as_ref().is_some_and(|e| reads(e, &input, schema)),
+                )?;
+                let argument = params.args.iter().any(|e| reads(e, &input, schema));
+                out.push(
+                    (argument && f.fun.name() != "count")
+                        || floating_result(expr, w.schema.field(input.len() + i).data_type()),
+                );
+            }
+            out
+        }
+        // Fail-closed: any other node refuses a tainted input and has untainted outputs only
+        // when none of its inputs is tainted.
+        other => {
+            for input in other.inputs() {
+                refuse(taint(input)?.iter().any(|t| *t))?;
+            }
+            let mut subquery = false;
+            other.apply_subqueries(|s| {
+                subquery |= taint(s).map_or(true, |t| t.iter().any(|t| *t));
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .map_err(|_| FLOAT_SELECTION)?;
+            refuse(subquery)?;
+            vec![false; width]
+        }
+    })
 }
 
 /// Rejects an aggregate whose input the branches could read differently.
@@ -515,37 +743,18 @@ fn check_repeatable(aggregate: &Aggregate) -> Result<()> {
 /// Aggregates whose result does not depend on the order in which GQE accumulates the rows.
 const ORDER_INDEPENDENT: [&str; 4] = ["min", "max", "count", "any_value"];
 
-/// Whether `node` computes a floating-point or decimal (FLOAT64 in GQE) aggregate or window value
-/// that depends on the accumulation order. GQE accumulates chunks concurrently, so two reads of
-/// the same input can produce different values, and branches that group or join on them would
-/// disagree.
-fn has_floating_aggregate(node: &LogicalPlan) -> bool {
-    let floating = |t: &DataType| {
-        matches!(
-            t,
-            DataType::Float16
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Decimal32(..)
-                | DataType::Decimal64(..)
-                | DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-        )
-    };
-    let (exprs, schema) = match node {
-        LogicalPlan::Aggregate(a) => (&a.aggr_expr, &a.schema),
-        LogicalPlan::Window(w) => (&w.window_expr, &w.schema),
-        _ => return false,
-    };
-    let first = schema.fields().len() - exprs.len();
-    exprs.iter().enumerate().any(|(i, expr)| {
-        let name = match expr.clone().unalias() {
-            Expr::AggregateFunction(f) => f.func.name().to_string(),
-            Expr::WindowFunction(f) => f.fun.name().to_string(),
-            _ => String::new(),
-        };
-        floating(schema.field(first + i).data_type()) && !ORDER_INDEPENDENT.contains(&name.as_str())
-    })
+/// A floating-point or decimal type (FLOAT64 in GQE).
+fn is_floating(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..)
+    )
 }
 
 /// Whether `plan` outputs a value column of a rewrite. Such columns exist from the aggregates of
