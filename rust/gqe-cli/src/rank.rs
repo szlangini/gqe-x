@@ -167,11 +167,6 @@ impl Input {
     }
 }
 
-/// An integer type of at most 32 bits.
-fn is_small_integer(t: &DataType) -> bool {
-    matches!(t, DataType::Int8 | DataType::Int16 | DataType::Int32)
-}
-
 /// A signed integer type.
 fn is_integer(t: &DataType) -> bool {
     matches!(
@@ -181,22 +176,22 @@ fn is_integer(t: &DataType) -> bool {
 }
 
 /// Whether `e` over `input` is a stored integer column of at most 32 bits (manifest TINYINT,
-/// SMALLINT or INTEGER, stored as such) under widening integer casts.
-fn integer_source(e: &Expr, input: &LogicalPlan, depth: usize) -> bool {
+/// SMALLINT or INTEGER, stored as such) under widening integer casts (`written`: without any cast).
+fn integer_source(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
     match strip_alias(e) {
         Expr::Column(c) => match input.schema().index_of_column(c) {
-            Ok(index) => integer_source_at(input, index, depth + 1),
+            Ok(index) => integer_source_at(input, index, depth + 1, written),
             Err(_) => false,
         },
-        Expr::Cast(cast) => {
+        Expr::Cast(cast) if !written => {
             is_integer(&cast.data_type)
                 && cast.expr.get_type(input.schema()).is_ok_and(|from| {
                     is_integer(&from) && integer_width(&from) <= integer_width(&cast.data_type)
                 })
-                && integer_source(&cast.expr, input, depth + 1)
+                && integer_source(&cast.expr, input, depth + 1, written)
         }
         _ => false,
     }
@@ -212,7 +207,7 @@ fn integer_width(t: &DataType) -> u32 {
 }
 
 /// [`integer_source`] of output column `index` of `plan`.
-fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
+fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -220,13 +215,13 @@ fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
         LogicalPlan::Projection(p) => p
             .expr
             .get(index)
-            .is_some_and(|e| integer_source(e, &p.input, depth)),
+            .is_some_and(|e| integer_source(e, &p.input, depth, written)),
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
         | LogicalPlan::Distinct(Distinct::All(_)) => {
-            integer_source_at(plan.inputs()[0], index, depth + 1)
+            integer_source_at(plan.inputs()[0], index, depth + 1, written)
         }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
@@ -234,8 +229,8 @@ fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
                 return false;
             }
             match index < left {
-                true => integer_source_at(&j.left, index, depth + 1),
-                false => integer_source_at(&j.right, index - left, depth + 1),
+                true => integer_source_at(&j.left, index, depth + 1, written),
+                false => integer_source_at(&j.right, index - left, depth + 1, written),
             }
         }
         LogicalPlan::TableScan(scan) => {
@@ -248,19 +243,102 @@ fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
             ) else {
                 return false;
             };
-            let small = |name: &str| matches!(name, "TINYINT" | "SMALLINT" | "INTEGER");
-            rule == "none" && small(source) && small(gqe) && is_small_integer(field.data_type())
+            // One width in the source, the GQE declaration and the stored field (as the guard's
+            // integer class; Codex F22a r1 B).
+            let stored = match source.as_str() {
+                "TINYINT" => DataType::Int8,
+                "SMALLINT" => DataType::Int16,
+                "INTEGER" => DataType::Int32,
+                _ => return false,
+            };
+            rule == "none" && gqe == source && *field.data_type() == stored
         }
         _ => false,
     }
 }
 
-/// The input of a summand operand: a stored DECIMAL ([`source`]) or an integer source.
-fn summand_input(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Input> {
-    if let Some(s) = source(e, input, depth) {
+/// The input of a summand operand: a stored DECIMAL ([`source`]) or an integer source. In the
+/// `written` plan without any cast: DataFusion's coercions come later, any written cast is refused.
+fn summand_input(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> Option<Input> {
+    let decimal = match written {
+        true => plain_source(e, input, depth),
+        false => source(e, input, depth),
+    };
+    if let Some(s) = decimal {
         return Some(Input::Decimal(s));
     }
-    integer_source(e, input, depth).then_some(Input::Integer)
+    integer_source(e, input, depth, written).then_some(Input::Integer)
+}
+
+/// The stored DECIMAL source of `e` over `input` without any cast in its lineage (columns through
+/// projections and row-preserving pass-through nodes): its values, scale and AVG are DuckDB's.
+fn plain_source(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Source> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match strip_alias(e) {
+        Expr::Column(c) => {
+            let index = input.schema().index_of_column(c).ok()?;
+            plain_source_at(input, index, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// [`plain_source`] of output column `index` of `plan`.
+fn plain_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Source> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => plain_source(p.expr.get(index)?, &p.input, depth),
+        LogicalPlan::Union(u) => {
+            let mut found: Option<Source> = None;
+            for input in &u.inputs {
+                let s = plain_source_at(input, index, depth + 1)?;
+                if found.is_some_and(|f| f != s) {
+                    return None;
+                }
+                found = Some(s);
+            }
+            found
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => plain_source_at(input, index, depth + 1),
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => plain_source_at(plan.inputs()[0], index, depth + 1),
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return None;
+            }
+            match index < left {
+                true => plain_source_at(&j.left, index, depth + 1),
+                false => plain_source_at(&j.right, index - left, depth + 1),
+            }
+        }
+        // The stored column itself (F16's manifest check).
+        LogicalPlan::TableScan(_) => {
+            let column = Column::from(plan.schema().qualified_field(index));
+            source(&Expr::Column(column), plan, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// The integer default c of a COALESCE or CASE summand: an integer literal of at most 32 bits
+/// (DuckDB types it INTEGER at most, whose common type with a DECIMAL(p <= 18, s) keeps scale s).
+/// In the `written` plan the literal itself, without any cast (a typed default such as
+/// `CAST(0 AS DECIMAL(38,0))` changes DuckDB's common type; Codex F22a r1 A1).
+fn default_value(e: &Expr, written: bool) -> Option<i128> {
+    let c = match (written, strip_alias(e)) {
+        (true, Expr::Literal(ScalarValue::Int64(Some(c)), _)) => i128::from(*c),
+        (true, Expr::Literal(ScalarValue::Int32(Some(c)), _)) => i128::from(*c),
+        (true, _) => return None,
+        (false, e) => integer_literal(e)?,
+    };
+    (c.unsigned_abs() <= i32::MAX as u128).then_some(c)
 }
 
 /// The integer value c of an integer literal or an integral DECIMAL literal, under casts to
@@ -327,18 +405,23 @@ fn defaulted<'e>(e: &'e Expr, input: &LogicalPlan) -> Option<(&'e Expr, &'e Expr
 }
 
 /// The summand `e` of an admitted SUM over `input`: (its input, the integer default c if any).
-fn summand_parts(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<(Input, Option<i128>)> {
-    if let Some(i) = summand_input(e, input, depth) {
+fn summand_parts(
+    e: &Expr,
+    input: &LogicalPlan,
+    depth: usize,
+    written: bool,
+) -> Option<(Input, Option<i128>)> {
+    if let Some(i) = summand_input(e, input, depth, written) {
         return Some((i, None));
     }
     let (value, default) = defaulted(e, input)?;
-    let i = summand_input(value, input, depth)?;
-    Some((i, Some(integer_literal(default)?)))
+    let i = summand_input(value, input, depth, written)?;
+    Some((i, Some(default_value(default, written)?)))
 }
 
 /// The class of the summand `e` over `input`.
-fn summand(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Summand> {
-    let (i, default) = summand_parts(e, input, depth)?;
+fn summand(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> Option<Summand> {
+    let (i, default) = summand_parts(e, input, depth, written)?;
     let mut s = i.summand();
     if let Some(c) = default {
         let k = c.checked_mul(10i128.checked_pow(s.scale)?)?;
@@ -357,18 +440,24 @@ fn is_plain_avg(f: &AggregateFunction) -> bool {
         && f.params.null_treatment.is_none()
 }
 
-/// The source of an admitted AVG over `input`.
+/// The source of an admitted AVG over `input`: a stored DECIMAL without any cast in its lineage,
+/// in every phase (a value-preserving cast changes the scale of DuckDB's AVG; Codex F22a r1 A3).
 fn averaged(f: &AggregateFunction, input: &LogicalPlan, depth: usize) -> Option<Source> {
     match is_plain_avg(f) {
-        true => source(&f.params.args[0], input, depth),
+        true => plain_source(&f.params.args[0], input, depth),
         false => None,
     }
 }
 
 /// The summand of an admitted SUM over `input`.
-fn summed(f: &AggregateFunction, input: &LogicalPlan, depth: usize) -> Option<Summand> {
+fn summed(
+    f: &AggregateFunction,
+    input: &LogicalPlan,
+    depth: usize,
+    written: bool,
+) -> Option<Summand> {
     match is_plain_sum(f) {
-        true => summand(&f.params.args[0], input, depth),
+        true => summand(&f.params.args[0], input, depth, written),
         false => None,
     }
 }
@@ -433,11 +522,11 @@ fn cast_chain(e: &Expr) -> Option<(&Expr, u8, i8)> {
 
 /// The admitted cast chain `e` over `input`: (the scale s of the sum's integers, the limit
 /// 10^(p - t + s) of |K|).
-fn cast_sum(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<(u32, i64)> {
+fn cast_sum(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> Option<(u32, i64)> {
     let (inner, p, t) = cast_chain(e)?;
     let index = bare_column(inner, input)?;
     let (a, f) = aggregate_output(input, index, depth + 1)?;
-    let s = summed(f, &a.input, depth + 1)?;
+    let s = summed(f, &a.input, depth + 1, written)?;
     cast_limit(s.scale, p, t).map(|limit| (s.scale, limit))
 }
 
@@ -451,21 +540,21 @@ fn cast_limit(s: u32, p: u8, t: i8) -> Option<i64> {
 
 /// Whether the quotient operand `e` over `input` is an admitted cast chain, or a column defined by
 /// one through pass-through nodes (a common subexpression in a projection below).
-fn cast_operand(e: &Expr, input: &LogicalPlan, depth: usize) -> bool {
+fn cast_operand(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
-    if cast_sum(e, input, depth + 1).is_some() {
+    if cast_sum(e, input, depth + 1, written).is_some() {
         return true;
     }
     match bare_column(e, input) {
-        Some(index) => cast_operand_at(input, index, depth + 1),
+        Some(index) => cast_operand_at(input, index, depth + 1, written),
         None => false,
     }
 }
 
 /// [`cast_operand`] of output column `index` of `plan`.
-fn cast_operand_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
+fn cast_operand_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -473,13 +562,14 @@ fn cast_operand_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
         LogicalPlan::Projection(p) => p
             .expr
             .get(index)
-            .is_some_and(|e| cast_operand(e, &p.input, depth + 1)),
+            .is_some_and(|e| cast_operand(e, &p.input, depth + 1, written)),
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_) => cast_operand_at(plan.inputs()[0], index, depth + 1),
+        | LogicalPlan::Limit(_) => cast_operand_at(plan.inputs()[0], index, depth + 1, written),
         LogicalPlan::Window(w) => {
-            index < w.input.schema().fields().len() && cast_operand_at(&w.input, index, depth + 1)
+            index < w.input.schema().fields().len()
+                && cast_operand_at(&w.input, index, depth + 1, written)
         }
         _ => false,
     }
@@ -487,39 +577,47 @@ fn cast_operand_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
 
 /// Whether `e` over `input` is an exact F22a value: an admitted AVG (also through columns), an
 /// admitted cast chain, or the quotient of two.
-fn exact(e: &Expr, input: &LogicalPlan, depth: usize) -> bool {
+fn exact(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
     match strip_alias(e) {
         Expr::Column(c) => match input.schema().index_of_column(c) {
-            Ok(index) => exact_at(input, index, depth + 1),
+            Ok(index) => exact_at(input, index, depth + 1, written),
             Err(_) => false,
         },
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::Divide,
             right,
-        }) => cast_operand(left, input, depth + 1) && cast_operand(right, input, depth + 1),
+        }) => {
+            cast_operand(left, input, depth + 1, written)
+                && cast_operand(right, input, depth + 1, written)
+        }
         Expr::AggregateFunction(f) => averaged(f, input, depth + 1).is_some(),
-        e => cast_sum(e, input, depth + 1).is_some(),
+        e => cast_sum(e, input, depth + 1, written).is_some(),
     }
 }
 
 /// [`exact`] of output column `index` of `plan`.
-fn exact_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
+fn exact_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
     match plan {
-        LogicalPlan::Projection(p) => p.expr.get(index).is_some_and(|e| exact(e, &p.input, depth)),
+        LogicalPlan::Projection(p) => p
+            .expr
+            .get(index)
+            .is_some_and(|e| exact(e, &p.input, depth, written)),
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
-        | LogicalPlan::Distinct(Distinct::All(_)) => exact_at(plan.inputs()[0], index, depth + 1),
+        | LogicalPlan::Distinct(Distinct::All(_)) => {
+            exact_at(plan.inputs()[0], index, depth + 1, written)
+        }
         LogicalPlan::Window(w) => {
-            index < w.input.schema().fields().len() && exact_at(&w.input, index, depth + 1)
+            index < w.input.schema().fields().len() && exact_at(&w.input, index, depth + 1, written)
         }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
@@ -527,12 +625,15 @@ fn exact_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
                 return false;
             }
             match index < left {
-                true => exact_at(&j.left, index, depth + 1),
-                false => exact_at(&j.right, index - left, depth + 1),
+                true => exact_at(&j.left, index, depth + 1, written),
+                false => exact_at(&j.right, index - left, depth + 1, written),
             }
         }
         LogicalPlan::Union(u) => {
-            !u.inputs.is_empty() && u.inputs.iter().all(|i| exact_at(i, index, depth + 1))
+            !u.inputs.is_empty()
+                && u.inputs
+                    .iter()
+                    .all(|i| exact_at(i, index, depth + 1, written))
         }
         LogicalPlan::Aggregate(a) => {
             let groups = a.group_expr.len();
@@ -552,17 +653,20 @@ fn exact_at(plan: &LogicalPlan, index: usize, depth: usize) -> bool {
     }
 }
 
-/// Whether the RANK order key `key` over `input` (any phase) is an exact F22a value, which the
-/// guard admits in F22a mode (`guard::verified_ordered_window`).
-pub(crate) fn exact_key(key: &Expr, input: &LogicalPlan) -> bool {
-    exact(key, input, 0)
+/// Whether the RANK order key `key` over `input` is an exact F22a value, which the guard admits
+/// in F22a mode (`guard::verified_ordered_window`). In the `written` plan only the reviewed forms
+/// without any further cast: AVG of a stored DECIMAL column, `CAST(CAST(SUM(v) AS DECIMAL(p, t))
+/// AS DOUBLE)` of a stored column v or `COALESCE(v, c)` (or its CASE) with an integer literal c,
+/// and quotients of two such casts.
+pub(crate) fn exact_key(key: &Expr, input: &LogicalPlan, written: bool) -> bool {
+    exact(key, input, 0, written)
 }
 
 /// Whether the computed grouping key `key` over `input` (the UNION DISTINCT of query_48's
 /// quotients) is an exact F22a value: `validate::check_plan` defers its refusal in F22a mode;
 /// the final check after the lowering decides.
 pub(crate) fn deferrable_key(key: &Expr, input: &LogicalPlan) -> bool {
-    exact(key, input, 0)
+    exact(key, input, 0, false)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -661,7 +765,7 @@ fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
                 }
                 for sort in &function.params.order_by {
                     if let Some(index) = bare_column(&sort.expr, &w.input) {
-                        if exact_at(&w.input, index, 0) {
+                        if exact_at(&w.input, index, 0, false) {
                             mark(&w.input, index, &mut required, 0);
                         }
                     }
@@ -866,14 +970,10 @@ fn double_literal(e: &Expr) -> Option<Expr> {
     }
 }
 
-/// The lowered AVG column under casts (to DOUBLE or DECIMAL types).
+/// The lowered AVG column itself. Under any cast the comparison is not rewritten and the filter is
+/// refused: a cast to a DECIMAL rounds DuckDB's DOUBLE (Codex F22a r1 A2).
 fn avg_operand<'e>(e: &'e Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<&'e Column> {
     match strip_alias(e) {
-        Expr::Cast(cast)
-            if matches!(cast.data_type, DataType::Float64 | DataType::Decimal128(..)) =>
-        {
-            avg_operand(&cast.expr, input, lows)
-        }
         Expr::Column(c) => {
             let index = input.schema().index_of_column(c).ok()?;
             (lows.get(index).copied().flatten() == Some(Low::Avg)).then_some(c)
@@ -1214,7 +1314,7 @@ impl Lowering {
                     let c = Expr::Column(source_column(&f.params.args[0])?.clone());
                     return Some((scale(c.clone(), s.scale), c, s.bound(), s.scale, Low::Avg));
                 }
-                let s = summed(f, &input, 0)?;
+                let s = summed(f, &input, 0, false)?;
                 let k = self.summand_k(&f.params.args[0], &input)?;
                 Some((k.clone(), k, s.bound, s.scale, Low::Sum { scale: s.scale }))
             });
@@ -1287,7 +1387,7 @@ impl Lowering {
                 }
             }
         };
-        let (i, default) = summand_parts(e, input, 0)?;
+        let (i, default) = summand_parts(e, input, 0, false)?;
         match default {
             None => k_of(e, i),
             Some(c) => {

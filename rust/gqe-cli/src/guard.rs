@@ -1946,7 +1946,7 @@ fn verified_ordered_window(
                     let rank = function.fun.name() == "rank";
                     if !(rank
                         && crate::rank::enabled()
-                        && crate::rank::exact_key(&sort.expr, input))
+                        && crate::rank::exact_key(&sort.expr, input, phase == Phase::Written))
                     {
                         return Err(why);
                     }
