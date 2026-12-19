@@ -1787,6 +1787,22 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT n_name FROM nation ORDER BY CASE WHEN n_regionkey = 1 THEN n_name END, n_name",
         Fails(SORT),
     ),
+    // Codex F28a r3 (B): a CASE sort key whose integer predicate reads a GROUPING() value through
+    // 13 projections that each read both GROUPING() columns below stays within the budget.
+    (
+        "Codex F28a r3 shared GROUPING projections",
+        "SELECT cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT a + b AS a, a - b \
+         AS b, cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT a + b AS a, a - b \
+         AS b, cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT a + b AS a, a - b \
+         AS b, cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT a + b AS a, a - b \
+         AS b, cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT a + b AS a, a - b \
+         AS b, cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT a + b AS a, a - b \
+         AS b, cat, c FROM (SELECT a + b AS a, a - b AS b, cat, c FROM (SELECT \
+         grouping(n_regionkey) AS a, grouping(n_name) AS b, n_name AS cat, count(*) AS c FROM \
+         nation GROUP BY ROLLUP (n_regionkey, n_name)) s0) s1) s2) s3) s4) s5) s6) s7) s8) s9) \
+         s10) s11) s12) s13 ORDER BY CASE WHEN a = 0 THEN cat END, cat",
+        Plans,
+    ),
     // Refused: a DOUBLE rank key, a CASE comparing a DECIMAL with an integer literal, and a CASE
     // comparing GROUPING() with a DOUBLE literal.
     (

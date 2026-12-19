@@ -620,6 +620,43 @@ fn other_rollup_ranks_are_refused() {
              grouping(ss_item_sk) ORDER BY sum(ss_net_profit)) AS r FROM (SELECT ss_quantity / 2 \
              AS k, ss_item_sk, ss_net_profit FROM store_sales) t GROUP BY k, ROLLUP (ss_item_sk)",
         ),
+        // Codex F28a r3: an ordinary GROUP BY with a key outside the grammar is refused when the
+        // RANK key is a measure that F28 newly admits (a bare SUM, a direct DOUBLE cast of a SUM).
+        (
+            "integer division key, ordinary GROUP BY",
+            "SELECT k, rank() OVER (ORDER BY sum(ss_net_profit) DESC) AS r FROM (SELECT \
+             ss_quantity / 2 AS k, ss_net_profit FROM store_sales) t GROUP BY k",
+        ),
+        (
+            "integer CASE predicate key, ordinary GROUP BY",
+            "SELECT k, rank() OVER (ORDER BY sum(ss_net_profit) DESC) AS r FROM (SELECT CASE WHEN \
+             ss_quantity / 2 = 1 THEN NULL ELSE ss_quantity END AS k, ss_net_profit FROM \
+             store_sales) t GROUP BY k",
+        ),
+        (
+            "DECIMAL key, ordinary GROUP BY",
+            "SELECT ss_sales_price, rank() OVER (ORDER BY sum(ss_net_profit)) AS r FROM \
+             store_sales GROUP BY ss_sales_price",
+        ),
+        (
+            "integer division key, ordinary GROUP BY, DOUBLE SUM quotient",
+            "SELECT k, rank() OVER (ORDER BY CAST(sum(ss_net_profit) AS DOUBLE) / \
+             CAST(sum(ss_sales_price) AS DOUBLE)) AS r FROM (SELECT ss_quantity / 2 AS k, \
+             ss_net_profit, ss_sales_price FROM store_sales) t GROUP BY k",
+        ),
+        (
+            "integer division key, ordinary GROUP BY, F22a quotient computed in the window",
+            "SELECT k, rank() OVER (ORDER BY CAST(CAST(sum(ss_net_profit) AS DECIMAL(15, 4)) AS \
+             DOUBLE) / CAST(CAST(sum(ss_sales_price) AS DECIMAL(15, 4)) AS DOUBLE)) AS r FROM \
+             (SELECT ss_quantity / 2 AS k, ss_net_profit, ss_sales_price FROM store_sales) t \
+             GROUP BY k",
+        ),
+        (
+            "integer division key, ordinary GROUP BY, F22a cast chain computed in the window",
+            "SELECT k, rank() OVER (ORDER BY CAST(CAST(sum(ss_net_profit) AS DECIMAL(15, 4)) AS \
+             DOUBLE)) AS r FROM (SELECT ss_quantity / 2 AS k, ss_net_profit FROM store_sales) t \
+             GROUP BY k",
+        ),
         (
             "ROW_NUMBER over grouping keys",
             "SELECT i_category, i_class, count(*) AS c, row_number() OVER (PARTITION BY \
