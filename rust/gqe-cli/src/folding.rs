@@ -422,13 +422,20 @@ fn rounds(inner: &Expr, schema: &DFSchema) -> bool {
 /// where `decimal::segment_operands` no longer sees it. The F16 attempt, the only planning in
 /// which [`check_cast`] lets query_81's casts through, declines such a plan.
 pub(crate) fn has_rounding_cast(plan: &LogicalPlan) -> bool {
+    rounding_cast_beyond(plan, |_, _| false)
+}
+
+/// Whether `plan` (subqueries included) has a cast to an integer that [`rounds`] and that
+/// `admitted(node, cast)` does not admit. F36 r3 (Codex F36 r2 minor B): an expression's types
+/// are those of its node's inputs, as in [`check`] (not the merged output schema, in which an
+/// output named like the optimizer's `__common_expr_1` hides the input column).
+pub(crate) fn rounding_cast_beyond(
+    plan: &LogicalPlan,
+    mut admitted: impl FnMut(&LogicalPlan, &Expr) -> bool,
+) -> bool {
     let mut found = false;
     let _ = plan.apply_with_subqueries(|node| {
-        // The columns that the expressions of `node` reference: its inputs' and its own.
-        let mut schema = node.schema().as_ref().clone();
-        for input in node.inputs() {
-            schema.merge(input.schema());
-        }
+        let mut schema = node_schema(node);
         if let LogicalPlan::TableScan(scan) = node {
             if let Ok(source) =
                 DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())
@@ -441,7 +448,7 @@ pub(crate) fn has_rounding_cast(plan: &LogicalPlan) -> bool {
                 if let Expr::Cast(datafusion::logical_expr::Cast { expr, data_type })
                 | Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) = x
                 {
-                    found |= data_type.is_integer() && rounds(expr, &schema);
+                    found |= data_type.is_integer() && rounds(expr, &schema) && !admitted(node, x);
                 }
                 Ok(if found {
                     TreeNodeRecursion::Stop

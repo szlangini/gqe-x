@@ -581,11 +581,30 @@ fn lower_decimal_keys(
     // F36: G-CF let query_81's DOUBLE-to-INT casts through in this attempt only; each must be
     // lowered to its exact key over a proven checked SUM, or the base planning refuses it. Any
     // rounding cast that survives is found by its type (Codex F36 r1: after common subexpression
-    // elimination the cast reads a DOUBLE column).
+    // elimination the cast reads a DOUBLE column). F36 r3 (Codex F36 r2 minor B): before the
+    // optimizer, each rounding cast must be such a key (one that the optimizer folds is not seen
+    // after it), and the key is not cast to BIGINT as written.
     let segments = crate::folding::has_rounding_cast;
+    let analyzed = |coerced: Option<LogicalPlan>| -> Result<LogicalPlan> {
+        match coerced {
+            Some(coerced) => Ok(coerced),
+            None => {
+                let query = match query {
+                    LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
+                    query => query.clone(),
+                };
+                state
+                    .analyzer()
+                    .execute_and_check(query, state.config_options(), |_, _| {})
+            }
+        }
+    };
     if !deferral.happened() {
-        // No rule deferred a key: the plan is the base's.
-        return Ok((!segments(&plan)).then_some(plan));
+        // No rule deferred a key: the plan is the base's, and no key is lowered.
+        if segments(&plan) || segments(&analyzed(coerced)?) {
+            return Ok(None);
+        }
+        return Ok(Some(plan));
     }
     let numerics = state
         .config()
@@ -595,18 +614,15 @@ fn lower_decimal_keys(
     if !numerics.exact {
         return Ok(None);
     }
-    let coerced = match coerced {
-        Some(coerced) => coerced,
-        None => {
-            let query = match query {
-                LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
-                query => query.clone(),
-            };
-            state
-                .analyzer()
-                .execute_and_check(query, state.config_options(), |_, _| {})?
-        }
-    };
+    let coerced = analyzed(coerced)?;
+    if crate::folding::rounding_cast_beyond(&coerced, crate::decimal::proven_segment)
+        || crate::decimal::widens_segment(match query {
+            LogicalPlan::Explain(explain) => explain.plan.as_ref(),
+            query => query,
+        })
+    {
+        return Ok(None);
+    }
     if !crate::decimal::gate(numerics, &coerced) {
         return Ok(None);
     }
