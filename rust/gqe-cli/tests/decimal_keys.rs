@@ -54,6 +54,9 @@ const MANIFEST: &str = r#"{"format": "gqe-x/load_manifest/3", "tables": [
         {"name": "price", "duckdb_type": "DECIMAL(7,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"price\" AS DOUBLE)", "rule": "L1"}]},
     {"gqe_name": "big", "columns": [
         {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
+        {"name": "v", "duckdb_type": "DECIMAL(15,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"v\" AS DOUBLE)", "rule": "L1"}]},
+    {"gqe_name": "segs", "columns": [
+        {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
         {"name": "v", "duckdb_type": "DECIMAL(15,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"v\" AS DOUBLE)", "rule": "L1"}]}]}"#;
 
 const REFUSED: &str = "GQE does not support a grouping key over a computed DECIMAL value";
@@ -111,7 +114,7 @@ fn planning_schema(table: &str, types: Types, manifest: bool) -> SchemaRef {
 fn context(types: Types, manifest: bool) -> SessionContext {
     let ctx = SessionContext::new_with_config(SessionConfig::new());
     gqe_cli::functions::register_gqe_functions(&ctx);
-    for table in ["sales", "t2", "big"] {
+    for table in ["sales", "t2", "big", "segs"] {
         gqe_cli::client::register_planning_table(
             &ctx,
             TableReference::bare(table),
@@ -153,6 +156,24 @@ const SALES: [(i32, &str, Option<i128>, Option<i128>); 7] = [
     (3, "a", Some(10), Some(30)),
 ];
 
+/// F36: `segs` rows (k, v in cents). The sums per k are 0.50, 1.50, 2.50, -1.50, 0.75, 0.10 +
+/// 0.20, 0.30, NULL, 124.99 + 0.01 and 75.00.
+const SEGS: [(i32, Option<i128>); 13] = [
+    (1, Some(25)),
+    (1, Some(25)),
+    (2, Some(150)),
+    (3, Some(250)),
+    (4, Some(-150)),
+    (5, Some(75)),
+    (6, Some(10)),
+    (6, Some(20)),
+    (7, Some(30)),
+    (8, None),
+    (9, Some(12499)),
+    (9, Some(1)),
+    (10, Some(7500)),
+];
+
 fn decimals(values: impl IntoIterator<Item = Option<i128>>) -> ArrayRef {
     Arc::new(
         Decimal128Array::from(values.into_iter().collect::<Vec<_>>())
@@ -167,7 +188,7 @@ fn data_context(big_rows: usize) -> SessionContext {
     let ctx = SessionContext::new_with_config(SessionConfig::new());
     gqe_cli::functions::register_gqe_functions(&ctx);
     let ints = |v: Vec<i32>| -> ArrayRef { Arc::new(Int32Array::from(v)) };
-    let tables: [(&str, Vec<ArrayRef>); 3] = [
+    let tables: [(&str, Vec<ArrayRef>); 4] = [
         (
             "sales",
             vec![
@@ -192,6 +213,13 @@ fn data_context(big_rows: usize) -> SessionContext {
             vec![
                 ints(vec![1; big_rows]),
                 decimals(vec![Some(999_999_999_999_999); big_rows]),
+            ],
+        ),
+        (
+            "segs",
+            vec![
+                ints(SEGS.iter().map(|r| r.0).collect()),
+                decimals(SEGS.iter().map(|r| r.1)),
             ],
         ),
     ];
@@ -320,7 +348,7 @@ const ADMITTED: [(&str, &str); 4] = [
 ];
 
 /// Computed DECIMAL keys that stay refused.
-const REFUSED_KEYS: [(&str, &str); 28] = [
+const REFUSED_KEYS: [(&str, &str); 34] = [
     (
         "price + returned",
         "SELECT price + returned, count(*) FROM sales GROUP BY price + returned",
@@ -335,10 +363,41 @@ const REFUSED_KEYS: [(&str, &str); 28] = [
          SUM(returned) AS rev2 FROM sales GROUP BY k) c WHERE s.k = c.k AND s.rev BETWEEN 0.9 * \
          c.rev2 AND 1.1 * c.rev2 GROUP BY s.k, s.rev",
     ),
+    // F36: only CAST(CAST(SUM AS DOUBLE) / CAST(L AS DOUBLE) AS INT), 1 <= L, L * 10^s < 2^20.
     (
-        "query_81 (CAST(SUM / 50 AS INT))",
-        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) \
+        "F36 BIGINT target",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS \
+         BIGINT) AS seg FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
+    ),
+    (
+        "F36 column divisor",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(k AS DOUBLE) AS INT) \
          AS seg FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
+    ),
+    (
+        "F36 zero divisor",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(0 AS DOUBLE) AS INT) \
+         AS seg FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
+    ),
+    (
+        "F36 large divisor",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(20000 AS DOUBLE) AS \
+         INT) AS seg FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
+    ),
+    (
+        "F36 fractional divisor",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(2.5 AS DOUBLE) AS INT) \
+         AS seg FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
+    ),
+    (
+        "F36 row value",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(price - returned AS DOUBLE) / CAST(50 AS \
+         DOUBLE) AS INT) AS seg FROM sales) GROUP BY seg",
+    ),
+    (
+        "F36 no division",
+        "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) AS INT) AS seg FROM (SELECT \
+         k, SUM(price) AS rev FROM sales GROUP BY k)) GROUP BY seg",
     ),
     (
         "mixed scales",
@@ -568,7 +627,7 @@ fn physical_types_are_not_lowered() {
             }
         }
         plan(&ctx, Q95).unwrap_or_else(|e| panic!("physical, manifest {manifest}: {Q95}: {e}"));
-        let q81 = REFUSED_KEYS[3].1;
+        let q81 = Q81_SALES;
         let error = plan(&ctx, q81).expect_err(q81).to_string();
         assert!(
             error.contains("DuckDB rounds to an integer, DataFusion and GQE truncate"),
@@ -621,6 +680,60 @@ fn checked_sums_fail_loudly() {
     );
     let error = execute(&data_context(10), output).unwrap_err().to_string();
     assert!(error.contains("2^53"), "{error}");
+}
+
+/// F36: query_81's key reads the checked sum K only for |K| < 2^50 (beyond, DuckDB's DOUBLE
+/// quotient may round differently from K / D): one `big` row (K = 999999999999999 < 2^50) gives
+/// round(K / 1048500) = 953743443; two rows (K >= 2^50, K / D still below 2^31) fail loudly.
+#[test]
+fn query_81_keys_fail_loudly_beyond_their_range() {
+    let sql = "SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(10485 AS \
+               DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM big GROUP BY k) r) s \
+               GROUP BY seg";
+    assert_eq!(execute(&data_context(1), sql).unwrap(), ["953743443|1"]);
+    let error = execute(&data_context(2), sql).unwrap_err().to_string();
+    assert!(error.contains("1125899906842624"), "{error}");
+}
+
+/// query_81's shape on `sales` (F36: lowered with the server types, refused for its cast with the
+/// physical ones).
+const Q81_SALES: &str = "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS \
+                         DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(price) AS rev FROM sales \
+                         GROUP BY k)) GROUP BY seg";
+
+/// F36: Prod-DS query_81's key `CAST(CAST(SUM(v) AS DOUBLE) / CAST(L AS DOUBLE) AS INT)`, whose
+/// DOUBLE-to-INT cast DuckDB 1.5.6 rounds half to even (0.5 -> 0, 1.5 -> 2, 2.5 -> 2, -1.5 -> -2;
+/// truncation gives 0, 1, 2, -1), with `segment * L` as in query_81. Rows: DuckDB 1.5.6 over
+/// `SEGS`.
+fn q81(l: i64) -> String {
+    format!(
+        "SELECT seg, count(*) AS n, seg * {l} AS base FROM (SELECT CAST(CAST(rev AS DOUBLE) / \
+         CAST({l} AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) \
+         r) s GROUP BY seg ORDER BY seg, n"
+    )
+}
+
+#[test]
+fn query_81_keys_round_like_duckdb() {
+    let ctx = context(Types::Server, true);
+    for sql in [q81(1), q81(50), Q81_SALES.to_string()] {
+        let plan = plan(&ctx, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(lowered(&plan), "{sql}: not lowered\n{}", plan.display_indent());
+    }
+    let data = data_context(1);
+    let expected: [(i64, &[&str]); 2] = [
+        (
+            1,
+            &[
+                "-2|1|-2", "0|3|0", "125|1|125", "1|1|1", "2|2|2", "75|1|75", "NULL|1|NULL",
+            ],
+        ),
+        (50, &["0|7|0", "2|2|100", "NULL|1|NULL"]),
+    ];
+    for (l, rows) in expected {
+        let sql = q81(l);
+        assert_eq!(execute(&data, &sql).unwrap_or_else(|e| panic!("{sql}: {e}")), rows, "{sql}");
+    }
 }
 
 /// The counterexamples behind the refusal of FLOAT64 arithmetic.

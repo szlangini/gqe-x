@@ -2341,6 +2341,89 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksAboveSemiAntiJoins)
 }
 
 /**
+ * F36 (Prod-DS query_81): a GROUP BY key `CAST(CAST(SUM(x) AS DOUBLE) / CAST(L AS DOUBLE) AS INT)`
+ * of a rule-L1 DECIMAL (the fixture's F22 manifest: o_totalprice). DuckDB 1.5.6 rounds the DOUBLE
+ * quotient to INT half to even; gqe-cli computes the key from the checked exact sum K of the
+ * cents, rounding K / (100 L) half to even in INT64. Truncation changes 6 keys of the q81 case;
+ * the L = 1 case has 10 exact ties with even and odd quotients and sums every key (full fetch).
+ * The expected tables come from f36_segment_keys_duckdb.py (DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSegmentKeys)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 2> cases{{
+    // f36_q81: truncation changes the key of 6 listed customers
+    {"SELECT seg, count(*) AS n, seg * 50 AS base FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 "
+     "AS DOUBLE) AS INT) AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP "
+     "BY o_custkey) AS r) AS s GROUP BY seg ORDER BY seg LIMIT 12",
+     "Results (12 rows):\n"
+     "+-------+---+--------+\n"
+     "| seg   | n | base   |\n"
+     "+-------+---+--------+\n"
+     "| 3269  | 1 | 163450 |\n"
+     "| 3391  | 1 | 169550 |\n"
+     "| 4688  | 1 | 234400 |\n"
+     "| 5650  | 1 | 282500 |\n"
+     "| 5787  | 1 | 289350 |\n"
+     "| 8370  | 1 | 418500 |\n"
+     "| 9193  | 1 | 459650 |\n"
+     "| 9211  | 1 | 460550 |\n"
+     "| 9415  | 1 | 470750 |\n"
+     "| 9677  | 1 | 483850 |\n"
+     "| 9889  | 1 | 494450 |\n"
+     "| 10206 | 1 | 510300 |\n"
+     "+-------+---+--------+\n"},
+    // f36_ties: 10 exact ties, even and odd quotients
+    {"SELECT count(*) AS c, sum(seg) AS s, sum(n) AS customers FROM (SELECT seg, count(*) AS n "
+     "FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT "
+     "o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r) AS s GROUP BY seg) "
+     "AS g",
+     "Results (1 rows):\n"
+     "+------+------------+-----------+\n"
+     "| c    | s          | customers |\n"
+     "+------+------------+-----------+\n"
+     "| 1000 | 2127396831 | 1000      |\n"
+     "+------+------------+-----------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F36: only query_81's shape is lowered. A BIGINT target or a column divisor keeps the base refusal
+ * of the computed DECIMAL key; the cast without a GROUP BY key and the cast of a stored value keep
+ * G-CF's refusal of a rounding DOUBLE-to-INT cast.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsSegmentKeysOutsideTheShape)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::string_view key  = "grouping key over a computed DECIMAL value";
+  constexpr std::string_view cast = "DuckDB rounds to an integer";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+    {"SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS "
+     "BIGINT) AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY "
+     "o_custkey) AS r) AS s GROUP BY seg",
+     key},
+    {"SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(o_custkey AS DOUBLE) "
+     "AS INT) AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY "
+     "o_custkey) AS r) AS s GROUP BY seg",
+     key},
+    {"SELECT seg FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg FROM "
+     "(SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r) AS s ORDER "
+     "BY seg LIMIT 3",
+     cast},
+    {"SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(o_totalprice AS DOUBLE) / CAST(50 AS "
+     "DOUBLE) AS INT) AS seg FROM orders) AS s GROUP BY seg",
+     cast},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F35 r2 (Codex review-f34r2-f35-r1): the ranked exact sums pass a semi or anti join only in a
  * query whose semi/anti joins GQE runs with their SQL semantics. NOT IN and a negated IN become an
  * anti join without NULL awareness, a correlated EXISTS over an ungrouped aggregate loses the row
