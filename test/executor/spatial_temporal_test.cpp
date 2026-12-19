@@ -417,6 +417,53 @@ TEST(SpatialTemporalTest, AveragesFailAsDuckDB)
                   "INTERVAL");
 }
 
+// The order encoding folds back to Interval::GetMicro (days * DAY + micros) up to its limits,
+// on the host and in interval_micros_kernel: no intermediate leaves INT64. Codex review r1:
+// -26,687,971 days encode to -9223362604800000000, whose floor quotient by K1 (-889600) times K1
+// is below INT64_MIN.
+TEST(SpatialTemporalTest, EncodingFoldsAtItsLimits)
+{
+  using gqe::temporal::max_months;
+  std::int64_t const day = gqe::temporal::micros_per_day;
+  std::int64_t const top = max_months * 30 + 29;
+  std::vector<std::int64_t> encoded;
+  std::vector<std::int64_t> expected;
+  for (std::int64_t const days :
+       {top, top - 1, top - 28, top - 29, top - 30, max_months * 30, std::int64_t{26'687'971}}) {
+    for (std::int64_t const sign : {1, -1}) {
+      for (std::int64_t const micros : {std::int64_t{0}, std::int64_t{1}, day / 2, day - 1}) {
+        for (std::int64_t const micros_sign : {1, -1}) {
+          int error           = 0;
+          auto const d        = sign * days;
+          auto const u        = micros_sign * micros;
+          auto const e        = gqe::temporal::encode_interval(d, u, error);
+          __int128 const want = static_cast<__int128>(d) * day + u;
+          ASSERT_EQ(error, 0) << d << " " << u;
+          ASSERT_EQ(gqe::temporal::interval_folded_micros(e), static_cast<std::int64_t>(want))
+            << d << " " << u << " " << e;
+          encoded.push_back(e);
+          expected.push_back(static_cast<std::int64_t>(want));
+        }
+      }
+    }
+  }
+  int error = 0;
+  EXPECT_EQ(gqe::temporal::encode_interval(-26'687'971, 0, error), -9223362604800000000LL);
+  EXPECT_EQ(gqe::temporal::interval_folded_micros(-9223362604800000000LL),
+            -26'687'971LL * day);
+  // One month past the limit does not encode.
+  gqe::temporal::encode_interval(top + 1, 0, error);
+  EXPECT_NE(error, 0);
+  // The kernel.
+  cudf::test::fixed_width_column_wrapper<std::int64_t> const column(encoded.begin(),
+                                                                     encoded.end());
+  auto const got = durations(gqe::temporal::interval_micros(column)->view());
+  ASSERT_EQ(got.size(), expected.size());
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    EXPECT_EQ(got[i], expected[i]) << encoded[i];
+  }
+}
+
 TEST(SpatialTemporalTest, PolygonDistancesAsDuckDB)
 {
   auto const points = trip_points();

@@ -643,6 +643,59 @@ TEST(PhysicalPlanSerdesTest, RoundTripIntervalsAndPolygonDistances)
   EXPECT_THROW((void)deserialize_expression(open_ring), std::invalid_argument);
 }
 
+// Spatial T/S2b r2: a serialized ring end must be a finite integer within the vertices, each
+// ring of at least 4 vertices, the last the vertex count; anything else is refused before any
+// conversion (no truncation of 4.5 to 4, no out-of-range conversion or overflowing difference).
+TEST(PhysicalPlanSerdesTest, PolygonDistancesRejectInvalidRingEnds)
+{
+  auto const g = std::make_shared<column_reference_expression>(0);
+  // One ring of 4 vertices then one of 5: parameters [limit, 2, 4, 9, x0..x8, y0..y8].
+  spatial_polygon_dwithin_expression const polygon(
+    g,
+    std::vector<std::int32_t>{4, 9},
+    std::vector<double>{0, 1, 1, 0, 0, 0, 2, 2, 0},
+    std::vector<double>{0, 0, 1, 0, 0, 0, 0, 2, 0},
+    0.5);
+  auto const msg = serialize_expression(&polygon);
+  ASSERT_EQ(msg.scalar_function().double_parameters_size(), 2 + 2 + 2 * 9);
+  auto const restored = deserialize_expression(msg);
+  EXPECT_TRUE(*restored == polygon);
+  auto const with_end = [&](int ring, double end) {
+    auto changed = msg;
+    changed.mutable_scalar_function()->set_double_parameters(2 + ring, end);
+    return changed;
+  };
+  for (double const end : {4.5,
+                           3.999999,
+                           std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity(),
+                           -1.0,
+                           0.0,
+                           9.0,
+                           10.0,
+                           2147483648.0,
+                           -2147483648.0,
+                           1e300}) {
+    EXPECT_THROW((void)deserialize_expression(with_end(0, end)), std::invalid_argument) << end;
+  }
+  for (double const end : {8.5, 4.0, 3.0, 2147483647.0, -2147483648.0}) {
+    EXPECT_THROW((void)deserialize_expression(with_end(1, end)), std::invalid_argument) << end;
+  }
+  // A ring count that is not an integer.
+  auto rings = msg;
+  rings.mutable_scalar_function()->set_double_parameters(1, 1.5);
+  EXPECT_THROW((void)deserialize_expression(rings), std::invalid_argument);
+  // The constructor refuses decreasing or overflowing ends as well.
+  EXPECT_THROW(spatial_polygon_dwithin_expression(g,
+                                                  std::vector<std::int32_t>{
+                                                    std::numeric_limits<std::int32_t>::min(), 9},
+                                                  std::vector<double>(9, 0.0),
+                                                  std::vector<double>(9, 0.0),
+                                                  0.5),
+               std::invalid_argument);
+}
+
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)
 {
   auto original = make_sort(true);

@@ -7102,16 +7102,24 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialTemporal)
 {
   scoped_spatial_tables const tables;
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<exact_case, 14> cases{{
-    // SpatialBench q03 (verbatim): ST_DWithin of the pickups and a constant POLYGON, per pickup
-    // month (NULL pickups last) the AVG of the trip durations (an INTERVAL, returned as a
+  // SpatialBench q03 and q10 as packaged for the campaign (byte copies of the request's SQL,
+  // spatialbench/), with their comments and terminators; the other queries are semantic fixtures.
+  auto const packaged = [](char const* name) {
+    std::ifstream in(std::filesystem::path(g_config.data_path) / "spatialbench" / name,
+                     std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  std::string const q03 = packaged("q03.sql");
+  std::string const q10 = packaged("q10.sql");
+  ASSERT_TRUE(q03.starts_with("-- SpatialBench Q3:") && q03.ends_with("ORDER BY pickup_month;\n"))
+    << q03;
+  ASSERT_TRUE(q10.starts_with("-- SpatialBench Q10:") && q10.ends_with("z.z_zonekey ASC;\n"))
+    << q10;
+  std::array<exact_case, 18> const cases{{
+    // SpatialBench q03 (the packaged SQL): ST_DWithin of the pickups and a constant POLYGON, per
+    // pickup month (NULL pickups last) the AVG of the trip durations (an INTERVAL, returned as a
     // duration)
-    {"SELECT DATE_TRUNC('month', t.t_pickuptime) AS pickup_month, COUNT(t.t_tripkey) AS "
-     "total_trips, AVG(t.t_distance) AS avg_distance, AVG(t.t_dropofftime - t.t_pickuptime) AS "
-     "avg_duration, AVG(t.t_fare) AS avg_fare FROM trip AS t WHERE "
-     "ST_DWithin(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromText('POLYGON((-111.9060 34.7347, "
-     "-111.6160 34.7347, -111.6160 35.0047, -111.9060 35.0047, -111.9060 34.7347))'), 0.045) GROUP "
-     "BY pickup_month ORDER BY pickup_month",
+    {q03,
      "Results (6 rows):\n"
      "+------------------+-------------+--------------------+-----------------+--------------------+\n"
      "| pickup_month     | total_trips | avg_distance       | avg_duration    | avg_fare           |\n"
@@ -7123,13 +7131,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialTemporal)
      "| 1583020800000000 | 9           | 23.564024444444446 | PT4225.901013S  | 46.17704555555556  |\n"
      "| 1585699200000000 | 2           | 9.10836            | PT4274.891806S  | 71.95073           |\n"
      "+------------------+-------------+--------------------+-----------------+--------------------+\n"},
-    // SpatialBench q10 (verbatim): every zone with the trips within it (LEFT join on
+    // SpatialBench q10 (the packaged SQL): every zone with the trips within it (LEFT join on
     // ST_Within), zones without trips NULL-extended (AVG NULL, COUNT 0, last)
-    {"SELECT z.z_zonekey, z.z_name AS pickup_zone, AVG(t.t_dropofftime - t.t_pickuptime) AS "
-     "avg_duration, AVG(t.t_distance) AS avg_distance, COUNT(t.t_tripkey) AS num_trips FROM zone "
-     "AS z LEFT JOIN trip AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
-     "ST_GeomFromWKB(z.z_boundary)) GROUP BY z.z_zonekey, z.z_name ORDER BY avg_duration DESC "
-     "NULLS LAST, z.z_zonekey ASC",
+    {q10,
      "Results (13 rows):\n"
      "+-----------+--------------------+-----------------+--------------------+-----------+\n"
      "| z_zonekey | pickup_zone        | avg_duration    | avg_distance       | num_trips |\n"
@@ -7323,6 +7327,59 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialTemporal)
      "| 19        |           |\n"
      "| 20        | 434037    |\n"
      "+-----------+-----------+\n"},
+    // Semantic fixture: q10's LEFT join counted. Zone 434037 matches 498 trips, zone 2 270 (one
+    // probe row repeated in many pairs); every pair is kept and only the 4 zones without a trip
+    // are NULL-extended
+    {"SELECT COUNT(*) AS n, COUNT(t.t_tripkey) AS trips, COUNT(DISTINCT z.z_zonekey) AS zones FROM "
+     "zone AS z LEFT JOIN trip AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromWKB(z.z_boundary))",
+     "Results (1 rows):\n"
+     "+-----+-------+-------+\n"
+     "| n   | trips | zones |\n"
+     "+-----+-------+-------+\n"
+     "| 790 | 786   | 13    |\n"
+     "+-----+-------+-------+\n"},
+    // Semantic fixture: q10's LEFT join, count only
+    {"SELECT COUNT(*) AS n FROM zone AS z LEFT JOIN trip AS t ON "
+     "ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary))",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| n   |\n"
+     "+-----+\n"
+     "| 790 |\n"
+     "+-----+\n"},
+    // Semantic fixture: the matches per zone of q10's LEFT join (NULL-extended zones count 1
+    // row, 0 trips)
+    {"SELECT z.z_zonekey, COUNT(*) AS n, COUNT(t.t_tripkey) AS trips FROM zone AS z LEFT JOIN trip "
+     "AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) GROUP BY "
+     "z.z_zonekey ORDER BY z.z_zonekey",
+     "Results (13 rows):\n"
+     "+-----------+-----+-------+\n"
+     "| z_zonekey | n   | trips |\n"
+     "+-----------+-----+-------+\n"
+     "| 2         | 270 | 270   |\n"
+     "| 3         | 1   | 1     |\n"
+     "| 4         | 3   | 3     |\n"
+     "| 5         | 1   | 1     |\n"
+     "| 6         | 2   | 2     |\n"
+     "| 7         | 6   | 6     |\n"
+     "| 8         | 1   | 0     |\n"
+     "| 9         | 1   | 1     |\n"
+     "| 10        | 1   | 0     |\n"
+     "| 11        | 1   | 0     |\n"
+     "| 12        | 1   | 0     |\n"
+     "| 13        | 4   | 4     |\n"
+     "| 434037    | 498 | 498   |\n"
+     "+-----------+-----+-------+\n"},
+    // Semantic fixture: a LEFT join without probe rows
+    {"SELECT COUNT(*) AS n FROM (SELECT * FROM zone WHERE z_zonekey < 0) AS z LEFT JOIN trip AS t "
+     "ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary))",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| n |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
     // A LEFT join on ST_Intersects of the zones with no trip: every zone NULL-extended
     {"SELECT z.z_zonekey, COUNT(t.t_tripkey) AS n FROM zone AS z LEFT JOIN (SELECT * FROM trip "
      "WHERE t_tripkey < 0) AS t ON ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), "

@@ -524,6 +524,13 @@ target_link_libraries(qep_conditional_inner_join_task_test
                       PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
 add_test(NAME qep_conditional_inner_join
          COMMAND qep_conditional_inner_join_task_test)
+set_tests_properties(qep_conditional_inner_join PROPERTIES ENVIRONMENT_MODIFICATION
+                                                           GQE_EVIDENCE=unset:)
+# Spatial S2b: the LEFT join's extension site under evidence.
+add_test(NAME qep_conditional_inner_join_evidence COMMAND qep_conditional_inner_join_task_test
+         --gtest_filter=QepSpatialLeftJoinTaskTest.*)
+set_tests_properties(qep_conditional_inner_join_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                                    GQE_EVIDENCE=set:1)
 
 add_executable(qep_mark_join_task_test qep/operator/mark_join_task_test.cpp)
 target_include_directories(qep_mark_join_task_test

@@ -39,21 +39,14 @@ use gqe_cli::validate::{gqe_plan, plan_sql};
 const FLAGSTAFF: &str = "POLYGON((-111.9060 34.7347, -111.6160 34.7347, -111.6160 35.0047, \
     -111.9060 35.0047, -111.9060 34.7347))";
 
-/// SpatialBench q03 (benchmark SQL verbatim).
-const Q03: &str = "SELECT DATE_TRUNC('month', t.t_pickuptime) AS pickup_month, COUNT(t.t_tripkey) \
-    AS total_trips, AVG(t.t_distance) AS avg_distance, AVG(t.t_dropofftime - t.t_pickuptime) AS \
-    avg_duration, AVG(t.t_fare) AS avg_fare FROM trip AS t WHERE \
-    ST_DWithin(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromText('POLYGON((-111.9060 34.7347, \
-    -111.6160 34.7347, -111.6160 35.0047, -111.9060 35.0047, -111.9060 34.7347))'), 0.045) GROUP \
-    BY pickup_month ORDER BY pickup_month";
+/// SpatialBench q03 as packaged for the campaign (the request's sql/q03.sql, byte for byte, with
+/// its comments and terminator; spatial_temporal_duckdb.py checks its SHA-256).
+const Q03: &str = include_str!("../../../test/resource/gqex_tpch_sf0.01/spatialbench/q03.sql");
 
-/// SpatialBench q10 (benchmark SQL verbatim).
-const Q10: &str = "SELECT z.z_zonekey, z.z_name AS pickup_zone, AVG(t.t_dropofftime - \
-    t.t_pickuptime) AS avg_duration, AVG(t.t_distance) AS avg_distance, COUNT(t.t_tripkey) AS \
-    num_trips FROM zone AS z LEFT JOIN trip AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), \
-    ST_GeomFromWKB(z.z_boundary)) GROUP BY z.z_zonekey, z.z_name ORDER BY avg_duration DESC NULLS \
-    LAST, z.z_zonekey ASC";
+/// SpatialBench q10 as packaged for the campaign (the request's sql/q10.sql, byte for byte).
+const Q10: &str = include_str!("../../../test/resource/gqex_tpch_sf0.01/spatialbench/q10.sql");
 
+// The other queries are semantic fixtures (spatial_temporal_duckdb.py).
 const GROUPS: &str = "SELECT g, AVG(a - b) AS m, COUNT(a - b) AS n FROM gqex_temporal GROUP BY g \
     ORDER BY m DESC NULLS LAST, g";
 const DIFFERENCES: &str = "SELECT k, a - b AS d FROM gqex_temporal WHERE g IN (2, 3, 8, 9) ORDER \
@@ -275,6 +268,131 @@ async fn spatialbench_q10_as_duckdb() {
         "{logical}"
     );
     assert_rows(&got, Q10_ROWS, &logical);
+}
+
+/// The batch client's planning context over the Flight server (gqe-cli client.rs): numeric
+/// literals parsed as DECIMAL (`parse_float_as_decimal`), and the schemas the server advertises
+/// (FLOAT64 as Decimal128(15, 2), src/utility/cudf_to_arrow.cpp) typed by the spatial manifest
+/// (`L2Types::server_table`), as schema-only tables.
+async fn flight_context(dir: &std::path::Path) -> SessionContext {
+    let fixture = std::fs::canonicalize(FIXTURE).unwrap();
+    let manifest = std::fs::read_to_string(format!("{FIXTURE}/load_manifest_spatial.json"))
+        .unwrap()
+        .replace("@DATA@", &fixture.to_string_lossy());
+    let path = dir.join("load_manifest_spatial.json");
+    std::fs::write(&path, manifest).unwrap();
+    let types = gqe_cli::l2::L2Types::from_path(&path).unwrap();
+    let config = datafusion::prelude::SessionConfig::new()
+        .set_str("datafusion.sql_parser.parse_float_as_decimal", "true");
+    let ctx = SessionContext::new_with_config(config);
+    gqe_cli::functions::register_gqe_functions(&ctx);
+    let reader = SessionContext::new();
+    for table in TABLES {
+        let read = reader
+            .read_parquet(format!("{FIXTURE}/{table}/"), ParquetReadOptions::default())
+            .await
+            .unwrap()
+            .schema()
+            .as_arrow()
+            .clone();
+        let server = Schema::new(
+            read.fields()
+                .iter()
+                .map(|f| {
+                    let t = match f.data_type() {
+                        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+                        DataType::Float64 => DataType::Decimal128(15, 2),
+                        t => t.clone(),
+                    };
+                    Field::new(f.name(), t, true)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let planning = types.server_table(table, &server).unwrap().unwrap();
+        gqe_cli::client::register_planning_table(
+            &ctx,
+            datafusion::common::TableReference::bare(table),
+            &planning,
+            None,
+        )
+        .unwrap();
+    }
+    ctx
+}
+
+/// q03 and q10 (the packaged SQL) as the Flight client plans them: q03's radius `0.045` is a
+/// DECIMAL literal whose DOUBLE is the one DuckDB compares with (45 / 10^3, correctly rounded:
+/// the nearest DOUBLE of 0.045), and the averages of the advertised DECIMAL columns plan.
+#[tokio::test]
+async fn spatialbench_plans_as_the_flight_client_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = flight_context(dir.path()).await;
+    for (sql, functions) in [
+        (
+            Q03,
+            &[
+                "gqe_st_dwithin",
+                "gqe_ts_diff",
+                "gqe_interval_avg",
+                "gqe_interval_micros",
+            ][..],
+        ),
+        (
+            Q10,
+            &[
+                "gqe_st_within",
+                "gqe_ts_diff",
+                "gqe_interval_avg",
+                "gqe_interval_micros",
+            ][..],
+        ),
+    ] {
+        let plan = match plan(&ctx, sql).await {
+            Ok(plan) => plan,
+            Err(e) => panic!("{sql}: {e}"),
+        };
+        let logical = format!("{}", plan.display_indent());
+        let substrait = format!("{:?}", to_substrait_plan(&plan, &ctx.state()).unwrap());
+        for name in functions {
+            assert!(
+                substrait.contains(&format!("\"{name}\"")),
+                "{name}: {logical}"
+            );
+        }
+        // The output: the durations as Duration(Microsecond); the averages of the advertised
+        // DECIMAL(15, 2) columns as DataFusion types them.
+        let types: Vec<(String, DataType)> = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| (f.name().clone(), f.data_type().clone()))
+            .collect();
+        let duration = types.iter().find(|(n, _)| n == "avg_duration").unwrap();
+        assert_eq!(
+            duration.1,
+            DataType::Duration(datafusion::arrow::datatypes::TimeUnit::Microsecond),
+            "{logical}"
+        );
+        for (name, t) in &types {
+            if name.starts_with("avg_distance") || name.starts_with("avg_fare") {
+                assert_eq!(*t, DataType::Decimal128(19, 6), "{name}: {logical}");
+            }
+        }
+        if sql == Q03 {
+            // The radius reaches the ST_DWithin call as the DOUBLE 0.045 (the display is the
+            // shortest text that reads back as the same DOUBLE).
+            assert!(logical.contains(", Float64(0.045))"), "{logical}");
+        } else {
+            let joins: Vec<&str> = logical.lines().filter(|l| l.contains("Join")).collect();
+            assert_eq!(joins.len(), 1, "{logical}");
+            assert!(
+                joins[0]
+                    .trim()
+                    .starts_with("Left Join:  Filter: gqe_st_within("),
+                "{logical}"
+            );
+        }
+    }
 }
 
 /// AVG of intervals per group (DuckDB's micros remainder added undivided, negative and mixed

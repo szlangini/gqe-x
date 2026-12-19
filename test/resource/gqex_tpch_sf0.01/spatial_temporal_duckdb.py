@@ -14,7 +14,8 @@ tables in `load_manifest_spatial.json` with their parts and COPY statements unde
 directory `@DATA@` (the tests substitute the fixture directory: the parts give the data bounds
 that DATE_TRUNC needs, crate::data_bounds). It prints, from DuckDB over the same values:
 - the `exact_case` entries of ExecutesSpatialTemporal in flight_sql_tpch_test.cpp (q03 and q10
-  verbatim first) and the DuckDB outcome of each refused or failing query;
+  first: the packaged SQL bytes of spatialbench/, which the tests read; the other queries are
+  semantic fixtures) and the DuckDB outcome of each refused or failing query;
 - the rows of rust/gqe-cli/tests/spatial_temporal.rs;
 - the samples of test/executor/spatial_temporal_test.cpp.
 
@@ -55,15 +56,27 @@ K1 = 120 * DAY
 
 FLAGSTAFF = ("POLYGON((-111.9060 34.7347, -111.6160 34.7347, -111.6160 35.0047, -111.9060 35.0047, "
              "-111.9060 34.7347))")
-Q03 = ("SELECT DATE_TRUNC('month', t.t_pickuptime) AS pickup_month, COUNT(t.t_tripkey) AS total_trips, "
-       "AVG(t.t_distance) AS avg_distance, AVG(t.t_dropofftime - t.t_pickuptime) AS avg_duration, "
-       "AVG(t.t_fare) AS avg_fare FROM trip AS t WHERE ST_DWithin(ST_GeomFromWKB(t.t_pickuploc), "
-       f"ST_GeomFromText('{FLAGSTAFF}'), 0.045) GROUP BY pickup_month ORDER BY pickup_month")
-Q10 = ("SELECT z.z_zonekey, z.z_name AS pickup_zone, AVG(t.t_dropofftime - t.t_pickuptime) AS "
-       "avg_duration, AVG(t.t_distance) AS avg_distance, COUNT(t.t_tripkey) AS num_trips FROM zone AS "
-       "z LEFT JOIN trip AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
-       "ST_GeomFromWKB(z.z_boundary)) GROUP BY z.z_zonekey, z.z_name ORDER BY avg_duration DESC NULLS "
-       "LAST, z.z_zonekey ASC")
+# SpatialBench q03 and q10 as packaged for the campaign (byte copies of the request's sql/q03.sql
+# and sql/q10.sql, with their SHA-256): the tests run these bytes.
+PACKAGED = {
+    "q03.sql": "20e41b78c5d3c5af5fb9c76c041578e1da4451b976c4b87135515a81cec53e41",
+    "q10.sql": "5e793dbeb10ab9cdb6123973f1b948596f322f14bdaef190237a94c83101f33f",
+}
+
+
+def packaged(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spatialbench", name)
+    with open(path, "rb") as f:
+        data = f.read()
+    assert hashlib.sha256(data).hexdigest() == PACKAGED[name], name
+    return data.decode()
+
+
+Q03 = packaged("q03.sql")
+Q10 = packaged("q10.sql")
+# The ST_Within LEFT join of q10, from zone (preserved, probed) to trip (built).
+Q10_JOIN = ("FROM zone AS z LEFT JOIN trip AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
+            "ST_GeomFromWKB(z.z_boundary))")
 
 
 # --- DuckDB's interval arithmetic ---------------------------------------------------------------
@@ -293,11 +306,12 @@ def cpp_string(sql, first, rest):
 
 A = "AVG(a - b)"
 FLIGHT = [
-    ("SpatialBench q03 (verbatim): ST_DWithin of the pickups and a constant POLYGON, per pickup "
-     "month (NULL pickups last) the AVG of the trip durations (an INTERVAL, returned as a duration)",
-     Q03),
-    ("SpatialBench q10 (verbatim): every zone with the trips within it (LEFT join on ST_Within), "
-     "zones without trips NULL-extended (AVG NULL, COUNT 0, last)", Q10),
+    ("SpatialBench q03 (the packaged SQL, spatialbench/q03.sql): ST_DWithin of the pickups and a "
+     "constant POLYGON, per pickup month (NULL pickups last) the AVG of the trip durations (an "
+     "INTERVAL, returned as a duration)", Q03),
+    ("SpatialBench q10 (the packaged SQL, spatialbench/q10.sql): every zone with the trips within "
+     "it (LEFT join on ST_Within), zones without trips NULL-extended (AVG NULL, COUNT 0, last)",
+     Q10),
     ("AVG(TIMESTAMP - TIMESTAMP) per group, ordered by it as DuckDB orders intervals (normalized "
      "months, days, micros: group 3 above group 4), NULL last",
      f"SELECT g, {A} AS m, COUNT(a - b) AS n FROM gqex_temporal GROUP BY g ORDER BY m DESC NULLS "
@@ -326,6 +340,19 @@ FLIGHT = [
      "SELECT t.t_tripkey, z.z_zonekey FROM trip AS t LEFT JOIN zone AS z ON "
      "ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) WHERE t.t_tripkey <= "
      "20 ORDER BY t.t_tripkey, z.z_zonekey"),
+    ("Semantic fixture: q10's LEFT join counted. Zone 434037 matches 498 trips, zone 2 270 (one "
+     "probe row repeated in many pairs); every pair is kept and only the 4 zones without a trip "
+     "are NULL-extended",
+     f"SELECT COUNT(*) AS n, COUNT(t.t_tripkey) AS trips, COUNT(DISTINCT z.z_zonekey) AS zones "
+     f"{Q10_JOIN}"),
+    ("Semantic fixture: q10's LEFT join, count only", f"SELECT COUNT(*) AS n {Q10_JOIN}"),
+    ("Semantic fixture: the matches per zone of q10's LEFT join (NULL-extended zones count 1 row, "
+     "0 trips)",
+     f"SELECT z.z_zonekey, COUNT(*) AS n, COUNT(t.t_tripkey) AS trips {Q10_JOIN} GROUP BY "
+     "z.z_zonekey ORDER BY z.z_zonekey"),
+    ("Semantic fixture: a LEFT join without probe rows",
+     "SELECT COUNT(*) AS n FROM (SELECT * FROM zone WHERE z_zonekey < 0) AS z LEFT JOIN trip AS t "
+     "ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary))"),
     ("A LEFT join on ST_Intersects of the zones with no trip: every zone NULL-extended",
      "SELECT z.z_zonekey, COUNT(t.t_tripkey) AS n FROM zone AS z LEFT JOIN (SELECT * FROM trip "
      "WHERE t_tripkey < 0) AS t ON ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), "
@@ -506,11 +533,12 @@ def main():
     print("// Flight: ExecutesSpatialTemporal")
     for comment, sql in FLIGHT:
         result = con.execute(sql)
+        name = next((n for n in PACKAGED if packaged(n) == sql), None)
         columns = [d[0] for d in result.description]
         table = pretty(columns, result.fetchall())
         print("\n".join(textwrap.wrap(comment, 96, initial_indent="    // ",
                                        subsequent_indent="    // ")))
-        print(cpp_string(sql, "    {", "     ") + ",")
+        print(f"    {{{name},  // read by the test" if name else cpp_string(sql, "    {", "     ") + ",")
         print("\n".join(f'     "{t}\\n"' for t in table[:-1]))
         print(f'     "{table[-1]}\\n"}},')
 
