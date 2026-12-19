@@ -211,6 +211,11 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udf(crate::regexp::regexp_replace_udf());
     // F33: DATE ± INTEGER days (crate::date_days); SQL cannot call it.
     ctx.register_udf(crate::date_days::date_add_days_udf());
+    // Spatial S0/S1: the point functions and their lowered forms (crate::spatial); SQL cannot
+    // call the lowered ones.
+    for udf in crate::spatial::spatial_udfs() {
+        ctx.register_udf(udf);
+    }
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {
