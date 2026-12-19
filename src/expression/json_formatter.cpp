@@ -284,6 +284,12 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
         }
       }
     } break;
+    case gqe::scalar_function_expression::function_kind::st_within:
+      add_expression_type_key_value_pair("st_within_expression");
+      break;
+    case gqe::scalar_function_expression::function_kind::st_intersects:
+      add_expression_type_key_value_pair("st_intersects_expression");
+      break;
     default: expression_visitor::visit(expression);
   }
   const auto children = expression->children();

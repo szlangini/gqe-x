@@ -135,7 +135,7 @@ fixture_table read_fixture(std::string const& table, std::string const& key, std
       continue;
     }
     auto const options =
-      cudf::io::parquet_reader_options::builder(cudf::io::source_info{path}).columns({key, g}).build();
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{path}).column_names({key, g}).build();
     auto const result  = cudf::io::read_parquet(options);
     auto const columns = result.tbl->view();
     auto const [keys, keys_mask] = cudf::test::to_host<std::int64_t>(columns.column(0));

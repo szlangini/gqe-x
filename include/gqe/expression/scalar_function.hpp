@@ -96,7 +96,12 @@ class scalar_function_expression : public expression {
     // st_distance(g, c): FLOAT64 distance to the constant point c
     st_distance,
     // st_dwithin(g, c, r): BOOL8 st_distance(g, c) <= r for the constant point c and distance r
-    st_dwithin
+    st_dwithin,
+    // Spatial S2 (gqe-cli `spatial.rs`): st_within(p, g), st_intersects(p, g): BOOL8 DuckDB
+    // ST_Within / ST_Intersects of a 2D POINT p and a POLYGON or MULTIPOLYGON g, both STRING
+    // rule-L3 texts (`spatial_predicate_expression`)
+    st_within,
+    st_intersects
   };
 
   /**
@@ -813,6 +818,52 @@ class spatial_point_expression : public scalar_function_expression {
   double _constant_x;
   double _constant_y;
   double _limit;
+};
+
+/**
+ * @brief Spatial S2 (experiment/design/SPATIAL-DESIGN.md, gqe-cli `spatial.rs`): DuckDB 1.5.6
+ * spatial's `ST_Within(point, polygonal)` and `ST_Intersects(point, polygonal)` (GEOS 3.14.1
+ * semantics, `gqe/executor/spatial_polygons.hpp`) over two geometries that GQE carries as the
+ * loader's rule-L3 text of their WKB (STRING). The expression has two children: the point and the
+ * polygonal geometry; it is BOOL8, NULL if either is NULL. As a row value it is evaluated by
+ * `gqe::spatial::spatial_point_polygon_predicate`; as the whole condition of a keyless inner join
+ * the QEP conditional inner join evaluates it with `gqe::spatial::spatial_join`.
+ */
+class spatial_predicate_expression : public scalar_function_expression {
+ public:
+  /**
+   * @param fn_kind `st_within` or `st_intersects`
+   * @param point The point (STRING), not null
+   * @param polygonal The POLYGON or MULTIPOLYGON (STRING), not null
+   * @throw std::invalid_argument for another kind or a null argument
+   */
+  spatial_predicate_expression(function_kind fn_kind,
+                               std::shared_ptr<expression> point,
+                               std::shared_ptr<expression> polygonal);
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::BOOL8);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<spatial_predicate_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
 };
 
 }  // namespace gqe

@@ -24,6 +24,7 @@
 #include <gqe/query_context.hpp>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace gqe::qep {
@@ -103,6 +104,12 @@ class conditional_inner_join_build_task : public fold_task {
  * Only fixed-width and STRING consumed columns and the shared cuDF AST subset are supported.
  * Invalid metadata throws before publication. cuDF reports unsupported predicate types and
  * oversized outputs.
+ *
+ * Spatial S2: a residual that is `st_within(p, g)` or `st_intersects(p, g)`
+ * (`spatial_predicate_expression`) of a column of each input is evaluated by
+ * `gqe::spatial::spatial_join` instead of `cudf::conditional_inner_join` (envelope candidates, then
+ * the exact GEOS predicate); its `gqe_join_pred` range and outcome marks are labelled
+ * `spatial_inner_join`. Everything else is unchanged.
  */
 class conditional_inner_join_probe_task : public stateful_transform_task {
  public:
@@ -151,6 +158,15 @@ class conditional_inner_join_probe_task : public stateful_transform_task {
   std::vector<cudf::size_type> _projection_indices;
 
   std::vector<cudf::data_type> _output_data_types;
+
+  /** @brief S2: the spatial residual's kind and operands in logical combined coordinates. */
+  struct spatial_operands {
+    bool within;
+    cudf::size_type point;
+    cudf::size_type polygonal;
+  };
+  std::optional<spatial_operands> _spatial;
+
   detail::join_materialized_column_layout _probe_layout;
   expression_binding _probe_binding;  ///< Immutable mapping shared across probe batches.
 };

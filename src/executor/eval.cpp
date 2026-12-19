@@ -22,6 +22,7 @@
 #include <gqe/executor/decimal_avg.hpp>
 #include <gqe/executor/like.hpp>
 #include <gqe/executor/spatial_points.hpp>
+#include <gqe/executor/spatial_polygons.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
@@ -653,13 +654,20 @@ constexpr std::array<char const*, 2> date_add_days_dispatches{"minmax", "binary_
 /**
  * @brief Spatial S0/S1: each point function is one launch of `spatial_point_kernel` (it decodes
  * and checks every row, writes the values and the null mask and counts the NULL rows) and the
- * copies of its error flag and NULL count; `st_geomfromwkb` alone then copies its input.
+ * copies of its error flag and NULL count. Spatial S2: `st_geomfromwkb` alone is one launch of
+ * `geometry_check_kernel` (a 2D POINT, POLYGON or MULTIPOLYGON) and a copy of its input
+ * (`st_geometry_check`); `st_within` and `st_intersects` of two columns decode the points and the
+ * polygons (`decode_points_kernel`, `count_polygons_kernel`, Thrust scans,
+ * `write_polygons_kernel`), AND the null masks and run `predicate_kernel`
+ * (`st_point_in_polygon`).
  */
 [[nodiscard]] char const* spatial_point_dispatch(gqe::scalar_function_expression::function_kind kind)
 {
   using fn = gqe::scalar_function_expression::function_kind;
   switch (kind) {
-    case fn::st_geomfromwkb: return "st_point_check";
+    case fn::st_geomfromwkb: return "st_geometry_check";
+    case fn::st_within:
+    case fn::st_intersects: return "st_point_in_polygon";
     case fn::st_x: return "st_point_x";
     case fn::st_y: return "st_point_y";
     case fn::st_distance: return "st_point_distance";
@@ -1828,6 +1836,13 @@ expression_evaluator::evaluate(bool use_like_shift_and,
             case gqe::scalar_function_expression::function_kind::st_distance:
             case gqe::scalar_function_expression::function_kind::st_dwithin: {
               using kind = gqe::scalar_function_expression::function_kind;
+              if (scalar_func->fn_kind() == kind::st_geomfromwkb) {
+                // S2: a projected geometry may also be a POLYGON or MULTIPOLYGON.
+                utility::evidence_expr_dispatch(spatial_point_dispatch(kind::st_geomfromwkb));
+                append_result(spatial::spatial_geometry_check(
+                  table.column(col_ref->column_idx()), _stream, output_mr));
+                break;
+              }
               auto const* spatial_expr =
                 dynamic_cast<gqe::spatial_point_expression const*>(scalar_func);
               GQE_EXPECTS(spatial_expr != nullptr,
@@ -1851,6 +1866,25 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                                                             spatial_expr->limit(),
                                                             _stream,
                                                             output_mr));
+              break;
+            }
+            case gqe::scalar_function_expression::function_kind::st_within:
+            case gqe::scalar_function_expression::function_kind::st_intersects: {
+              auto const* polygon_ref =
+                dynamic_cast<gqe::column_reference_expression const*>(children[1]);
+              GQE_EXPECTS(polygon_ref != nullptr,
+                          "The polygonal geometry of " + scalar_func->to_string() +
+                            " must be a column reference but is " + children[1]->to_string(),
+                          std::logic_error);
+              utility::evidence_expr_dispatch(spatial_point_dispatch(scalar_func->fn_kind()));
+              append_result(spatial::spatial_point_polygon_predicate(
+                table.column(col_ref->column_idx()),
+                table.column(polygon_ref->column_idx()),
+                scalar_func->fn_kind() == gqe::scalar_function_expression::function_kind::st_within
+                  ? spatial::polygon_predicate::within
+                  : spatial::polygon_predicate::intersects,
+                _stream,
+                output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::character_length: {
@@ -2051,6 +2085,8 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::st_y:
             case gqe::scalar_function_expression::function_kind::st_distance:
             case gqe::scalar_function_expression::function_kind::st_dwithin:
+            case gqe::scalar_function_expression::function_kind::st_within:
+            case gqe::scalar_function_expression::function_kind::st_intersects:
               plan.push_back(spatial_point_dispatch(scalar_func->fn_kind()));
               break;
             default: plan.push_back("unsupported"); break;

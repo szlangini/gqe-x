@@ -297,6 +297,19 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
           return std::make_unique<spatial_point_expression>(
             fn_kind, deserialize_unary_argument(), parameter(0), parameter(1), parameter(2));
         }
+        case scalar_function_expression::function_kind::st_within:
+        case scalar_function_expression::function_kind::st_intersects: {
+          GQE_EXPECTS(msg.arguments_size() == 2 && msg.double_parameters_size() == 0,
+                      "Spatial predicate kind " + std::to_string(msg.function_kind()) +
+                        " expects 2 arguments and no double parameters, got " +
+                        std::to_string(msg.arguments_size()) + " and " +
+                        std::to_string(msg.double_parameters_size()),
+                      std::invalid_argument);
+          auto point     = deserialize_expression_shared(msg.arguments(0));
+          auto polygonal = deserialize_expression_shared(msg.arguments(1));
+          return std::make_unique<spatial_predicate_expression>(
+            fn_kind, std::move(point), std::move(polygonal));
+        }
         default:
           throw std::logic_error("Unknown scalar function kind: " +
                                  std::to_string(msg.function_kind()));

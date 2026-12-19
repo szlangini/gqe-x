@@ -899,6 +899,21 @@ target_link_libraries(spatial_points_test PUBLIC cudf::cudftestutil
                                                  cudf::cudftestutil_impl)
 add_test(NAME spatial_points COMMAND spatial_points_test)
 
+# Spatial S2: ST_Within and ST_Intersects (GEOS point location) against DuckDB 1.5.6 over the
+# Flight fixture's trip and zone tables. -ffp-contract=off as above.
+add_executable(spatial_polygons_test executor/spatial_polygons_test.cpp)
+target_include_directories(spatial_polygons_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_compile_options(spatial_polygons_test
+                       PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
+target_compile_definitions(spatial_polygons_test
+                           PRIVATE TEST_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resource/")
+target_link_libraries(spatial_polygons_test PUBLIC gqe)
+target_link_libraries(spatial_polygons_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(spatial_polygons_test PUBLIC cudf::cudftestutil
+                                                   cudf::cudftestutil_impl)
+add_test(NAME spatial_polygons COMMAND spatial_polygons_test)
+
 add_executable(like_expression_test executor/like_expression_test.cpp)
 target_include_directories(like_expression_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

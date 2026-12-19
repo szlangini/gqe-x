@@ -52,6 +52,17 @@
 //! `ST_Distance` and `ST_DWithin` between one geometry and one constant POINT; the distance of
 //! `ST_DWithin` a constant; no spatial function in a join condition. A query outside it fails at
 //! planning with GQE's reason. SQL cannot call the `gqe_st_*` functions.
+//!
+//! **Spatial S2 (SpatialBench q02, q04).** `ST_Within(a, b)` and `ST_Intersects(a, b)` of a 2D
+//! POINT `a` and a POLYGON or MULTIPOLYGON `b`, as DuckDB evaluates them with GEOS
+//! ([`crate::spatial_polygons`]); a value of another type fails loudly when it is evaluated. Both
+//! arguments are geometry columns (`ST_GeomFromWKB` of a BLOB column, through pass-through nodes,
+//! or a scalar subquery of one), never a constant. In a join condition such a predicate is only
+//! the whole condition of an inner join without equality keys whose two arguments come one from
+//! each side: GQE runs it as a spatial join. A filter whose conjunct is the predicate over a
+//! keyless LEFT join without a condition (a scalar subquery, q02), with one argument from each
+//! side, is that inner join: the predicate is NULL, so the filter false, for a row without a
+//! match. Elsewhere (a projection, a filter) it is a value of two columns of the same row.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -267,15 +278,19 @@ enum Kind {
     Y,
     Distance,
     DWithin,
+    Within,
+    Intersects,
 }
 
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 8] = [
     Kind::GeomFromWkb,
     Kind::GeomFromText,
     Kind::X,
     Kind::Y,
     Kind::Distance,
     Kind::DWithin,
+    Kind::Within,
+    Kind::Intersects,
 ];
 
 impl Kind {
@@ -288,6 +303,8 @@ impl Kind {
             Kind::Y => "st_y",
             Kind::Distance => "st_distance",
             Kind::DWithin => "st_dwithin",
+            Kind::Within => "st_within",
+            Kind::Intersects => "st_intersects",
         }
     }
 
@@ -300,6 +317,8 @@ impl Kind {
             Kind::Y => Some("gqe_st_y"),
             Kind::Distance => Some("gqe_st_distance"),
             Kind::DWithin => Some("gqe_st_dwithin"),
+            Kind::Within => Some("gqe_st_within"),
+            Kind::Intersects => Some("gqe_st_intersects"),
         }
     }
 
@@ -307,11 +326,11 @@ impl Kind {
         KINDS.into_iter().find(|k| k.written() == name)
     }
 
-    /// The number of geometry arguments of a consumer (`ST_X` ... `ST_DWithin`); 0 otherwise.
+    /// The number of geometry arguments of a consumer (`ST_X` ... `ST_Intersects`); 0 otherwise.
     fn geometries(self) -> usize {
         match self {
             Kind::X | Kind::Y => 1,
-            Kind::Distance | Kind::DWithin => 2,
+            Kind::Distance | Kind::DWithin | Kind::Within | Kind::Intersects => 2,
             Kind::GeomFromWkb | Kind::GeomFromText => 0,
         }
     }
@@ -340,7 +359,7 @@ impl SpatialFunction {
         let types = match kind {
             Kind::GeomFromWkb | Kind::GeomFromText => vec![DataType::Utf8],
             Kind::X | Kind::Y => vec![geometry],
-            Kind::Distance => vec![geometry.clone(), geometry],
+            Kind::Distance | Kind::Within | Kind::Intersects => vec![geometry.clone(), geometry],
             Kind::DWithin => vec![geometry.clone(), geometry, DataType::Float64],
         };
         let signature = match lowered {
@@ -371,6 +390,61 @@ fn geometry_at(array: &ArrayRef, row: usize) -> Result<Option<Point>> {
     }
     .or_else(|e| exec_err!("{e}"))?;
     wkb_point(&bytes).map(Some).or_else(|e| exec_err!("{e}"))
+}
+
+/// The reason of a value that `ST_Within` and `ST_Intersects` do not take.
+fn predicate_error<T>(reason: String) -> Result<T> {
+    exec_err!(
+        "GQE supports ST_Within and ST_Intersects only of a 2D POINT and a POLYGON or \
+         MULTIPOLYGON of closed rings of at least 3 finite points (the rule-L3 text of their WKB), \
+         not {reason}"
+    )
+}
+
+/// The WKB bytes of row `row` of a WKB (`Binary`) or L3 (string) array; None for NULL.
+fn wkb_at(array: &ArrayRef, row: usize) -> Result<Option<Vec<u8>>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    match array.data_type() {
+        DataType::Binary => Ok(array.as_binary::<i32>().value(row).to_vec()),
+        DataType::LargeBinary => Ok(array.as_binary::<i64>().value(row).to_vec()),
+        DataType::BinaryView => Ok(array.as_binary_view().value(row).to_vec()),
+        DataType::Utf8 => text_blob(array.as_string::<i32>().value(row).as_bytes()),
+        DataType::LargeUtf8 => text_blob(array.as_string::<i64>().value(row).as_bytes()),
+        DataType::Utf8View => text_blob(array.as_string_view().value(row).as_bytes()),
+        other => return exec_err!("a geometry of type {other}"),
+    }
+    .map(Some)
+    .or_else(predicate_error)
+}
+
+/// The point argument of `ST_Within` and `ST_Intersects` at `row`: None for NULL, Some(None)
+/// for POINT EMPTY, else its finite coordinates.
+#[allow(clippy::type_complexity)]
+fn predicate_point_at(array: &ArrayRef, row: usize) -> Result<Option<Option<(f64, f64)>>> {
+    let Some(bytes) = wkb_at(array, row)? else {
+        return Ok(None);
+    };
+    match wkb_point(&bytes) {
+        Ok(Point::Empty) => Ok(Some(None)),
+        Ok(Point::At(x, y)) if x.is_finite() && y.is_finite() => Ok(Some(Some((x, y)))),
+        Ok(Point::At(..)) => predicate_error("a POINT with a coordinate that is not finite".into()),
+        Err(e) => predicate_error(format!("a first argument that is not a 2D POINT: {e}")),
+    }
+}
+
+/// The polygonal argument of `ST_Within` and `ST_Intersects` at `row`; None for NULL.
+fn predicate_polygonal_at(
+    array: &ArrayRef,
+    row: usize,
+) -> Result<Option<crate::spatial_polygons::Polygonal>> {
+    let Some(bytes) = wkb_at(array, row)? else {
+        return Ok(None);
+    };
+    crate::spatial_polygons::wkb_polygonal(&bytes)
+        .map(Some)
+        .or_else(|e| predicate_error(format!("a second argument with {e}")))
 }
 
 /// The text of row `row` of a string array; None for NULL.
@@ -407,7 +481,7 @@ impl ScalarUDFImpl for SpatialFunction {
             Kind::GeomFromWkb | Kind::GeomFromText if self.lowered => DataType::Utf8,
             Kind::GeomFromWkb | Kind::GeomFromText => DataType::Binary,
             Kind::X | Kind::Y | Kind::Distance => DataType::Float64,
-            Kind::DWithin => DataType::Boolean,
+            Kind::DWithin | Kind::Within | Kind::Intersects => DataType::Boolean,
         })
     }
 
@@ -429,7 +503,16 @@ impl ScalarUDFImpl for SpatialFunction {
                         continue;
                     };
                     let bytes = text_blob(text.as_bytes()).or_else(|e| exec_err!("{e}"))?;
-                    wkb_point(&bytes).or_else(|e| exec_err!("{e}"))?;
+                    // S2: a POINT, a POLYGON or a MULTIPOLYGON (the consumers check the type).
+                    if let Err(e) = wkb_point(&bytes) {
+                        crate::spatial_polygons::wkb_polygonal(&bytes).or_else(|p| {
+                            exec_err!(
+                                "GQE supports ST_GeomFromWKB only of a 2D POINT, a POLYGON or a \
+                                 MULTIPOLYGON (ST_Within and ST_Intersects only of a 2D POINT and \
+                                 a POLYGON or MULTIPOLYGON), not a value with {p} ({e})"
+                            )
+                        })?;
+                    }
                     out_text.append_value(&text);
                     out_wkb.append_value(&bytes);
                 }
@@ -488,6 +571,26 @@ impl ScalarUDFImpl for SpatialFunction {
                         limits.is_valid(row).then(|| limits.value(row)),
                     ) {
                         (Some(a), Some(b), Some(limit)) => out.append_value(dwithin(a, b, limit)),
+                        _ => out.append_null(),
+                    }
+                }
+                Arc::new(out.finish())
+            }
+            Kind::Within | Kind::Intersects => {
+                let mut out = BooleanBuilder::new();
+                for row in 0..rows {
+                    match (
+                        predicate_point_at(&arrays[0], row)?,
+                        predicate_polygonal_at(&arrays[1], row)?,
+                    ) {
+                        (Some(point), Some(geometry)) => {
+                            let (within, intersects) =
+                                crate::spatial_polygons::predicates(point, &geometry);
+                            out.append_value(match self.kind {
+                                Kind::Within => within,
+                                _ => intersects,
+                            })
+                        }
                         _ => out.append_null(),
                     }
                 }
@@ -660,6 +763,21 @@ fn is_geometry_source(e: &Expr, scope: &LogicalPlan, depth: usize) -> bool {
     }
 }
 
+/// Whether `e` is a scalar subquery of one geometry column ([`is_geometry_source`]; q02).
+fn is_subquery_geometry(e: &Expr) -> bool {
+    match strip_alias(e) {
+        Expr::ScalarSubquery(subquery) => {
+            let plan = subquery.subquery.as_ref();
+            plan.schema().fields().len() == 1
+                && match origin(plan, 0, 0) {
+                    Origin::Computed(d, s) => is_geometry_source(d, s, 1),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 /// Every spatial call of `plan` and its subqueries with the node that holds it.
 fn for_each_call(
     plan: &LogicalPlan,
@@ -682,7 +800,10 @@ fn for_each_call(
 /// spatial call. [`crate::validate::gqe_plan`] calls it after the G-CF check.
 pub fn check_coerced(plan: &LogicalPlan) -> Result<()> {
     for_each_call(plan, |node, e, kind, args| {
-        if matches!(node, LogicalPlan::Join(_)) {
+        // S2: ST_Within and ST_Intersects (of ST_GeomFromWKB) may be a join condition;
+        // check_optimized decides which.
+        let predicate = matches!(kind, Kind::Within | Kind::Intersects);
+        if matches!(node, LogicalPlan::Join(_)) && !(predicate || kind == Kind::GeomFromWkb) {
             return plan_err!(
                 "GQE does not support the spatial function {} in a join condition: {e}",
                 kind.written()
@@ -708,7 +829,9 @@ pub fn check_coerced(plan: &LogicalPlan) -> Result<()> {
             },
             _ => {
                 for arg in &args[..kind.geometries().min(args.len())] {
-                    if !is_geometry_source(arg, scope, 0) {
+                    if !(is_geometry_source(arg, scope, 0)
+                        || (predicate && is_subquery_geometry(arg)))
+                    {
                         return plan_err!(
                             "GQE supports the geometry argument of {} only as ST_GeomFromWKB of a \
                              BLOB column or ST_GeomFromText of a POINT literal, not {arg}",
@@ -795,7 +918,15 @@ fn check_optimized(plan: &LogicalPlan) -> Result<()> {
         }
         let schema = expression_schema(node);
         let projection = matches!(node, LogicalPlan::Projection(_));
+        // S2: the spatial join's predicate (checked by spatial_join_predicate).
+        let spatial = match node {
+            LogicalPlan::Join(join) => spatial_join_predicate(join)?,
+            _ => None,
+        };
         node.apply_expressions(|expr| {
+            if spatial.is_some_and(|predicate| std::ptr::eq(predicate, expr)) {
+                return Ok(TreeNodeRecursion::Continue);
+            }
             check_position(
                 expr,
                 projection,
@@ -806,6 +937,72 @@ fn check_optimized(plan: &LogicalPlan) -> Result<()> {
         })
     })
     .map(|_| ())
+}
+
+/// The column of a geometry argument: a column, or `ST_GeomFromWKB` of a column.
+fn geometry_column(arg: &Expr) -> Option<&datafusion::common::Column> {
+    match strip_alias(arg) {
+        Expr::Column(c) => Some(c),
+        e => match spatial_call(e) {
+            Some((Kind::GeomFromWkb, [inner])) => match strip_alias(inner) {
+                Expr::Column(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+/// Whether the two geometry arguments `args` are columns one of each side of `join`.
+fn one_of_each_side(join: &datafusion::logical_expr::Join, args: &[Expr]) -> bool {
+    let [a, b] = args else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (geometry_column(a), geometry_column(b)) else {
+        return false;
+    };
+    let side = |c: &datafusion::common::Column| match (
+        join.left.schema().has_column(c),
+        join.right.schema().has_column(c),
+    ) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    };
+    matches!((side(a), side(b)), (Some(x), Some(y)) if x != y)
+}
+
+/// S2: the filter of `join` if it is a spatial join (an inner join without equality keys whose
+/// whole condition is `ST_Within` or `ST_Intersects` of a geometry column of each side); None if
+/// its filter is not a spatial predicate; an error if it is one in another form.
+fn spatial_join_predicate(join: &datafusion::logical_expr::Join) -> Result<Option<&Expr>> {
+    let Some(filter) = &join.filter else {
+        return Ok(None);
+    };
+    let Some((kind, args)) = spatial_call(strip_alias(filter)) else {
+        return Ok(None);
+    };
+    if !matches!(kind, Kind::Within | Kind::Intersects) {
+        return Ok(None);
+    }
+    if join.join_type != datafusion::logical_expr::JoinType::Inner
+        || !join.on.is_empty()
+        || !one_of_each_side(join, args)
+    {
+        return plan_err!(
+            "GQE supports {} in a join condition only as the whole condition of an inner join \
+             without equality keys, of a geometry column of each side, not {} join on [{}] with \
+             {filter}",
+            kind.written(),
+            join.join_type,
+            join.on
+                .iter()
+                .map(|(l, r)| format!("{l} = {r}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(Some(filter))
 }
 
 /// The S1 rules of [`check_optimized`] for `e`: `top` if `e` is a whole projection expression.
@@ -858,6 +1055,12 @@ fn check_position(e: &Expr, top: bool, schema: &DFSchema, join: bool) -> Result<
         match kind {
             Kind::X | Kind::Y if constants > 0 => {
                 return plan_err!("GQE does not support {e} of a constant geometry");
+            }
+            Kind::Within | Kind::Intersects if constants > 0 => {
+                return plan_err!(
+                    "GQE supports ST_Within and ST_Intersects only of two geometry columns, not \
+                     {e}"
+                );
             }
             Kind::Distance | Kind::DWithin if constants != 1 => {
                 return plan_err!(
@@ -928,6 +1131,49 @@ fn lower_call(e: Expr) -> Result<Transformed<Expr>> {
     )))
 }
 
+/// S2: a filter over a keyless LEFT join without a condition whose conjunct is `ST_Within` or
+/// `ST_Intersects` of a geometry column of each side (q02's scalar subquery) is an inner join on
+/// that conjunct, under a filter of the other conjuncts: a row of the left side without a match
+/// has NULL right columns, so the predicate is NULL and the filter drops the row.
+fn spatial_left_joins(plan: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::logical_expr::utils::{conjunction, split_conjunction};
+    use datafusion::logical_expr::{Filter, JoinType};
+    Ok(plan
+        .transform_up_with_subqueries(|node| {
+            let LogicalPlan::Filter(filter) = &node else {
+                return Ok(Transformed::no(node));
+            };
+            let LogicalPlan::Join(join) = filter.input.as_ref() else {
+                return Ok(Transformed::no(node));
+            };
+            if join.join_type != JoinType::Left || !join.on.is_empty() || join.filter.is_some() {
+                return Ok(Transformed::no(node));
+            }
+            let conjuncts = split_conjunction(&filter.predicate);
+            let Some(at) = conjuncts.iter().position(|c| {
+                matches!(spatial_call(c), Some((Kind::Within | Kind::Intersects, args))
+                    if one_of_each_side(join, args))
+            }) else {
+                return Ok(Transformed::no(node));
+            };
+            let mut inner = join.clone();
+            inner.join_type = JoinType::Inner;
+            inner.filter = Some(conjuncts[at].clone());
+            let inner = LogicalPlan::Join(inner).recompute_schema()?;
+            let rest = conjuncts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != at)
+                .map(|(_, c)| (*c).clone())
+                .collect::<Vec<_>>();
+            Ok(Transformed::yes(match conjunction(rest) {
+                Some(rest) => LogicalPlan::Filter(Filter::try_new(rest, Arc::new(inner))?),
+                None => inner,
+            }))
+        })?
+        .data)
+}
+
 /// The plan for GQE ([`crate::validate::gqe_plan`], after DataFusion's optimizer): a plan without
 /// spatial calls unchanged; otherwise checked ([`check_optimized`]) and lowered to the `gqe_st_*`
 /// functions over L3 strings, with the schemas above them recomputed (a geometry column becomes
@@ -941,6 +1187,7 @@ pub fn lower_spatial(plan: LogicalPlan) -> Result<LogicalPlan> {
     if !calls {
         return Ok(plan);
     }
+    let plan = spatial_left_joins(plan)?;
     check_optimized(&plan)?;
     let lowered = plan
         .transform_up_with_subqueries(|node| {

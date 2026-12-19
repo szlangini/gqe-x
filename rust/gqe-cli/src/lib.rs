@@ -32,6 +32,7 @@ pub mod regexp;
 pub mod semi_anti;
 pub mod server;
 pub mod spatial;
+pub mod spatial_polygons;
 pub mod sql_dialect;
 pub mod string_case;
 pub mod subqueries;

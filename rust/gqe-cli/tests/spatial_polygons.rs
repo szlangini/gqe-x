@@ -50,7 +50,10 @@ const Q04: &str = "SELECT z.z_zonekey, z.z_name, COUNT(*) AS trip_count FROM zon
     top_trips ON ST_Within(ST_GeomFromWKB(top_trips.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) \
     GROUP BY z.z_zonekey, z.z_name ORDER BY trip_count DESC, z.z_zonekey ASC";
 
-const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/resource/gqex_tpch_sf0.01");
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test/resource/gqex_tpch_sf0.01"
+);
 
 /// The fixture's spatial tables, with their planning schemas under the fixture's spatial manifest
 /// (or none). Strings are Utf8 and the other columns keep their types, as the server reports them.
@@ -62,12 +65,14 @@ async fn context(manifest: bool) -> SessionContext {
     )))
     .unwrap();
     let reader = SessionContext::new();
-    for table in ["trip", "zone", "gqex_spatial_badzone", "gqex_spatial_points"] {
+    for table in [
+        "trip",
+        "zone",
+        "gqex_spatial_badzone",
+        "gqex_spatial_points",
+    ] {
         let batches = reader
-            .read_parquet(
-                format!("{FIXTURE}/{table}/"),
-                ParquetReadOptions::default(),
-            )
+            .read_parquet(format!("{FIXTURE}/{table}/"), ParquetReadOptions::default())
             .await
             .unwrap()
             .collect()
@@ -175,16 +180,24 @@ async fn spatialbench_q02_is_a_spatial_join() {
     // the predicate; the subquery's geometry is projected (`gqe_st_geomfromwkb`).
     spatial_join_line(&logical, "gqe_st_intersects");
     assert!(!logical.contains("Left Join"), "{logical}");
-    assert!(logical.contains("gqe_st_geomfromwkb(z.z_boundary)"), "{logical}");
+    assert!(
+        logical.contains("gqe_st_geomfromwkb(z.z_boundary)"),
+        "{logical}"
+    );
     assert!(logical.contains("Limit: skip=0, fetch=1"), "{logical}");
     assert!(substrait.contains("\"gqe_st_intersects\""), "{substrait}");
-    assert!(!logical.contains("Binary") && !logical.contains(" st_"), "{logical}");
+    // Only lowered calls (the projected column keeps its written name).
+    assert!(
+        !logical.contains("Binary")
+            && !logical.contains("(st_")
+            && !logical.contains(" st_intersects("),
+        "{logical}"
+    );
     // DuckDB 1.5.6 (spatial_polygons_duckdb.py "Q02").
     assert_eq!(got, rows(&[&["504"]]));
 
     // No 'Nowhere' zone: the subquery is NULL, no trip intersects it.
-    let (_, _, got) =
-        plan_and_rows(&ctx, &Q02.replace("'Coconino County'", "'Nowhere'")).await;
+    let (_, _, got) = plan_and_rows(&ctx, &Q02.replace("'Coconino County'", "'Nowhere'")).await;
     assert_eq!(got, rows(&[&["0"]]));
 }
 
@@ -329,17 +342,16 @@ async fn refuses_spatial_predicates_outside_s2() {
             "in a join condition",
         ),
         (
-            "SELECT count(*) AS c FROM zone AS z JOIN zone AS y ON \
-             ST_Within(ST_GeomFromWKB(z.z_boundary), ST_GeomFromWKB(z.z_boundary)) AND \
-             y.z_zonekey = z.z_zonekey"
+            "SELECT count(*) AS c FROM trip AS t JOIN zone AS z ON ST_GeomFromWKB(t.t_pickuploc) = \
+             ST_GeomFromWKB(z.z_boundary)"
                 .to_string(),
             "in a join condition",
         ),
         (
-            "SELECT ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(t.t_pickuploc)) = \
-             ST_GeomFromWKB(t.t_pickuploc) AS c FROM trip AS t"
+            "SELECT count(*) AS c FROM trip AS t JOIN zone AS z ON ST_X(ST_GeomFromWKB(t.t_pickuploc)) \
+             < z.z_zonekey"
                 .to_string(),
-            "GQE supports a geometry only as the argument of",
+            "in a join condition",
         ),
         (
             "SELECT gqe_st_within(t_pickuploc, t_pickuploc) AS w FROM trip".to_string(),
@@ -383,6 +395,10 @@ async fn fails_loudly_on_other_geometries() {
         "SELECT COUNT(*) AS n FROM zone AS z JOIN zone AS y ON \
          ST_Intersects(ST_GeomFromWKB(z.z_boundary), ST_GeomFromWKB(y.z_boundary)) WHERE \
          z.z_zonekey = 2 AND y.z_zonekey = 2",
+        // A predicate of one side is a value below the join (a polygon as the point).
+        "SELECT COUNT(*) AS n FROM zone AS z JOIN zone AS y ON \
+         ST_Within(ST_GeomFromWKB(z.z_boundary), ST_GeomFromWKB(z.z_boundary)) AND y.z_zonekey = \
+         z.z_zonekey",
         "SELECT COUNT(*) AS n FROM gqex_spatial_points AS p JOIN zone AS z ON \
          ST_Within(ST_GeomFromWKB(p.g), ST_GeomFromWKB(z.z_boundary)) WHERE p.k = 42",
     ] {

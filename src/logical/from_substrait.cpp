@@ -910,7 +910,10 @@ name_to_fkind_map() noexcept
     {"gqe_st_x", gqe::scalar_function_expression::function_kind::st_x},
     {"gqe_st_y", gqe::scalar_function_expression::function_kind::st_y},
     {"gqe_st_distance", gqe::scalar_function_expression::function_kind::st_distance},
-    {"gqe_st_dwithin", gqe::scalar_function_expression::function_kind::st_dwithin}};
+    {"gqe_st_dwithin", gqe::scalar_function_expression::function_kind::st_dwithin},
+    // Spatial S2: ST_Within and ST_Intersects of a point and a polygonal geometry.
+    {"gqe_st_within", gqe::scalar_function_expression::function_kind::st_within},
+    {"gqe_st_intersects", gqe::scalar_function_expression::function_kind::st_intersects}};
   return map;
 }
 
@@ -1125,6 +1128,29 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
       case gqe::scalar_function_expression::function_kind::st_distance:
       case gqe::scalar_function_expression::function_kind::st_dwithin:
         return parse_spatial_point_function(function_name, fn_kind, parsed_arguments);
+      case gqe::scalar_function_expression::function_kind::st_within:
+      case gqe::scalar_function_expression::function_kind::st_intersects: {
+        // Spatial S2 (gqe-cli `spatial.rs`): two geometries; `gqe_st_geomfromwkb(x)` is evaluated
+        // as `x`, which the predicate checks itself. A constant geometry is not supported.
+        GQE_EXPECTS(
+          nargs == 2,
+          function_name + "() expects 2 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        auto const geometry = [&](std::shared_ptr<gqe::expression> const& argument) {
+          GQE_EXPECTS(
+            dynamic_cast<gqe::literal_expression<std::string> const*>(argument.get()) == nullptr,
+            function_name + "() supports only geometry columns, not a constant",
+            std::invalid_argument);
+          auto const* wrapped = dynamic_cast<gqe::spatial_point_expression const*>(argument.get());
+          if (wrapped != nullptr &&
+              wrapped->fn_kind() == gqe::scalar_function_expression::function_kind::st_geomfromwkb) {
+            return std::shared_ptr<gqe::expression>(wrapped->children()[0]->clone());
+          }
+          return argument;
+        };
+        return std::make_unique<gqe::spatial_predicate_expression>(
+          fn_kind, geometry(parsed_arguments[0]), geometry(parsed_arguments[1]));
+      }
       case gqe::scalar_function_expression::function_kind::str_concat: {
         GQE_EXPECTS(
           nargs >= 2,

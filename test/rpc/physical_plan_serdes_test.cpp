@@ -534,6 +534,56 @@ TEST(PhysicalPlanSerdesTest, SpatialPointFunctionsRejectWrongParameterCounts)
   EXPECT_THROW((void)deserialize_expression(w_msg), std::invalid_argument);
 }
 
+// Spatial S2: st_within and st_intersects keep their kind and both geometries (in order)
+// through the RPC plan, as a projection and as a broadcast join's condition.
+TEST(PhysicalPlanSerdesTest, RoundTripSpatialPredicates)
+{
+  using kind   = scalar_function_expression::function_kind;
+  auto const p = std::make_shared<column_reference_expression>(0);
+  auto const g = std::make_shared<column_reference_expression>(1);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<spatial_predicate_expression>(kind::st_within, p, g));
+  outputs.push_back(std::make_unique<spatial_predicate_expression>(kind::st_intersects, g, p));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(2, cudf::type_id::STRING),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::BOOL8),
+                                                    cudf::data_type(cudf::type_id::BOOL8)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* project = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(project, nullptr);
+  EXPECT_EQ(project->output_data_types(), expected_types);
+  auto const restored_outputs = project->output_expressions_unsafe();
+  auto const originals        = original->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 2u);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_NE(dynamic_cast<spatial_predicate_expression const*>(restored_outputs[i]), nullptr);
+    EXPECT_TRUE(*restored_outputs[i] == *originals[i]) << i;
+  }
+  EXPECT_FALSE(*restored_outputs[0] == *restored_outputs[1]);
+  EXPECT_EQ(restored_outputs[1]->to_string(), originals[1]->to_string());
+}
+
+// Spatial S2: a predicate message needs exactly two arguments and no double parameters.
+TEST(PhysicalPlanSerdesTest, SpatialPredicatesRejectWrongArguments)
+{
+  using kind   = scalar_function_expression::function_kind;
+  auto const p = std::make_shared<column_reference_expression>(0);
+  auto const g = std::make_shared<column_reference_expression>(1);
+  spatial_predicate_expression const w(kind::st_within, p, g);
+  auto msg = serialize_expression(&w);
+  EXPECT_EQ(msg.scalar_function().arguments_size(), 2);
+  EXPECT_EQ(msg.scalar_function().double_parameters_size(), 0);
+  auto extra = msg;
+  extra.mutable_scalar_function()->add_double_parameters(1.0);
+  EXPECT_THROW((void)deserialize_expression(extra), std::invalid_argument);
+  auto one = msg;
+  one.mutable_scalar_function()->mutable_arguments()->RemoveLast();
+  EXPECT_THROW((void)deserialize_expression(one), std::invalid_argument);
+}
+
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)
 {
   auto original = make_sort(true);

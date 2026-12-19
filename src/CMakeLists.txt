@@ -80,6 +80,7 @@ add_library(
   executor/like.cu
   executor/decimal_avg.cu
   executor/spatial_points.cu
+  executor/spatial_polygons.cu
   executor/filter.cpp
   executor/fetch.cpp
   executor/gen_ident_col.cu
@@ -286,8 +287,9 @@ add_library(
 
 # Spatial S0/S1: DuckDB computes the point distance without fused multiply-add,
 # so these kernels must not contract a multiply and an add (bit identity).
+# Spatial S2: GEOS's double-double orientation (spatial_polygons.hpp) likewise.
 set_source_files_properties(
-  executor/spatial_points.cu
+  executor/spatial_points.cu executor/spatial_polygons.cu
   PROPERTIES COMPILE_OPTIONS
              "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false;--compiler-options=-ffp-contract=off>")
 

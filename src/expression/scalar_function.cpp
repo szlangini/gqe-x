@@ -477,3 +477,29 @@ bool gqe::spatial_point_expression::operator==(const expression& other) const
   }
   return utility::compare_pointer_vectors(this->children(), other_spatial->children());
 }
+
+gqe::spatial_predicate_expression::spatial_predicate_expression(
+  function_kind fn_kind, std::shared_ptr<expression> point, std::shared_ptr<expression> polygonal)
+  : scalar_function_expression(fn_kind, {std::move(point), std::move(polygonal)})
+{
+  if (fn_kind != function_kind::st_within && fn_kind != function_kind::st_intersects) {
+    throw std::invalid_argument("spatial_predicate_expression: not a spatial predicate kind");
+  }
+  if (children()[0] == nullptr || children()[1] == nullptr) {
+    throw std::invalid_argument("spatial_predicate_expression: null geometry");
+  }
+}
+
+[[nodiscard]] std::string gqe::spatial_predicate_expression::to_string() const noexcept
+{
+  std::string const name = fn_kind() == function_kind::st_within ? "st_within" : "st_intersects";
+  return name + "(" + children()[0]->to_string() + ", " + children()[1]->to_string() + ")";
+}
+
+bool gqe::spatial_predicate_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_spatial = dynamic_cast<const spatial_predicate_expression*>(&other);
+  if (other_spatial == nullptr || other_spatial->fn_kind() != fn_kind()) { return false; }
+  return utility::compare_pointer_vectors(this->children(), other_spatial->children());
+}

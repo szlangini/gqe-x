@@ -238,6 +238,10 @@ class serialize_expression_visitor : public expression_visitor {
       case scalar_function_expression::function_kind::st_y:
         // No parameters besides the geometry.
         break;
+      case scalar_function_expression::function_kind::st_within:
+      case scalar_function_expression::function_kind::st_intersects:
+        // No parameters besides the point and the polygonal geometry.
+        break;
       case scalar_function_expression::function_kind::st_distance:
       case scalar_function_expression::function_kind::st_dwithin: {
         auto const* sp = static_cast<spatial_point_expression const*>(expr);

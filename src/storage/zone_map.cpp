@@ -409,6 +409,8 @@ void gqe::zone_map_expression_transformer::visit(const scalar_function_expressio
     case gqe::scalar_function_expression::function_kind::st_y:
     case gqe::scalar_function_expression::function_kind::st_distance:
     case gqe::scalar_function_expression::function_kind::st_dwithin:
+    case gqe::scalar_function_expression::function_kind::st_within:
+    case gqe::scalar_function_expression::function_kind::st_intersects:
       // Not used for pruning.
       _transformation_map.emplace(expression, std::nullopt);
       break;
