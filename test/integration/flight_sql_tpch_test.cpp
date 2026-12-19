@@ -7411,6 +7411,115 @@ TEST_F(QepFlightSqlTpchTest, RejectsExistsInExpressionsOutsideMarks)
   }
 }
 
+/**
+ * @brief F23b: `SELECT DISTINCT ON (k) ... ORDER BY k, o` (SNB bi-14a/b), which DataFusion plans as
+ * ordered `first_value` aggregates and gqe-cli as F19a's ordered `ROW_NUMBER() OVER (PARTITION BY
+ * k ORDER BY k, o) = 1`. Every case has unique (ON, ORDER BY) tuples: the latest order per
+ * customer (exact COUNT(*) at full fetch), a VARCHAR ON key, a NULL ON key, and bi-14's shape (a
+ * count as a DESC key in a CTE under an outer ORDER BY ... LIMIT). Expected rows from DuckDB 1.5.6
+ * over gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/f23b_distinct_on_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDistinctOn)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // d_latest_order
+    {"SELECT count(*) AS n, sum(x.o_orderkey) AS s, sum(x.o_custkey) AS c FROM (SELECT DISTINCT ON "
+     "(o_custkey) o_custkey, o_orderkey FROM orders ORDER BY o_custkey, o_orderdate DESC, "
+     "o_orderkey) AS x",
+     "Results (1 rows):\n"
+     "+------+----------+--------+\n"
+     "| n    | s        | c      |\n"
+     "+------+----------+--------+\n"
+     "| 1000 | 29889782 | 750000 |\n"
+     "+------+----------+--------+\n"},
+    // d_varchar_on
+    {"SELECT DISTINCT ON (c_mktsegment) c_mktsegment, c_custkey, c_nationkey FROM customer ORDER "
+     "BY c_mktsegment, c_nationkey DESC, c_custkey",
+     "Results (5 rows):\n"
+     "+--------------+-----------+-------------+\n"
+     "| c_mktsegment | c_custkey | c_nationkey |\n"
+     "+--------------+-----------+-------------+\n"
+     "| AUTOMOBILE   | 641       | 24          |\n"
+     "| BUILDING     | 386       | 24          |\n"
+     "| FURNITURE    | 117       | 24          |\n"
+     "| HOUSEHOLD    | 213       | 24          |\n"
+     "| MACHINERY    | 581       | 24          |\n"
+     "+--------------+-----------+-------------+\n"},
+    // d_null_on
+    {"SELECT DISTINCT ON (p) p, o_orderkey FROM (SELECT CASE WHEN o_orderpriority = '5-LOW' THEN "
+     "NULL ELSE o_orderpriority END AS p, o_orderkey FROM orders) AS o ORDER BY p, o_orderkey",
+     "Results (5 rows):\n"
+     "+-----------------+------------+\n"
+     "| p               | o_orderkey |\n"
+     "+-----------------+------------+\n"
+     "| 1-URGENT        | 2          |\n"
+     "| 2-HIGH          | 7          |\n"
+     "| 3-MEDIUM        | 33         |\n"
+     "| 4-NOT SPECIFIED | 6          |\n"
+     "|                 | 1          |\n"
+     "+-----------------+------------+\n"},
+    // d_bi14_shape
+    {"WITH s AS (SELECT o_custkey AS k, count(*) AS n FROM orders WHERE o_orderpriority = "
+     "'1-URGENT' GROUP BY o_custkey), c AS (SELECT c_custkey, c_nationkey, s.n FROM customer JOIN "
+     "s ON s.k = c_custkey), x AS (SELECT DISTINCT ON (c_nationkey) c_nationkey, c_custkey, n FROM "
+     "c ORDER BY c_nationkey, n DESC, c_custkey) SELECT x.c_nationkey, x.c_custkey, x.n FROM x "
+     "ORDER BY x.n DESC, x.c_custkey LIMIT 10",
+     "Results (10 rows):\n"
+     "+-------------+-----------+----+\n"
+     "| c_nationkey | c_custkey | n  |\n"
+     "+-------------+-----------+----+\n"
+     "| 6           | 712       | 10 |\n"
+     "| 4           | 4         | 9  |\n"
+     "| 18          | 7         | 9  |\n"
+     "| 5           | 10        | 9  |\n"
+     "| 15          | 244       | 9  |\n"
+     "| 11          | 391       | 9  |\n"
+     "| 9           | 598       | 9  |\n"
+     "| 19          | 1078      | 9  |\n"
+     "| 14          | 1156      | 9  |\n"
+     "| 1           | 1183      | 9  |\n"
+     "+-------------+-----------+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F23b: a DISTINCT ON whose winner DuckDB does not define fails instead of returning an
+ * arbitrary row: without ORDER BY it is refused while planning; with ties in (ON, ORDER BY), or a
+ * NULL in a DESC order key (whose placement differs between DataFusion's plan and DuckDB), the
+ * engine's ordered window raises.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsDistinctOnWithoutAUniqueOrder)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 3> cases{{
+    // d_no_order_by
+    {"SELECT count(*) AS n FROM (SELECT DISTINCT ON (o_custkey) o_custkey, o_orderkey FROM orders) "
+     "AS x",
+     "DISTINCT ON only with an ORDER BY"},
+    // d_ties: many orders per customer share an o_orderstatus
+    {"SELECT count(*) AS n, sum(x.o_orderkey) AS s FROM (SELECT DISTINCT ON (o_custkey) o_custkey, "
+     "o_orderkey FROM orders ORDER BY o_custkey, o_orderstatus) AS x",
+     "need unique (PARTITION BY, ORDER BY) values"},
+    // d_null_desc: customers without an urgent order have a NULL count
+    {"WITH s AS (SELECT o_custkey AS k, count(*) AS n FROM orders WHERE o_orderpriority = "
+     "'1-URGENT' GROUP BY o_custkey) SELECT count(*) AS n FROM (SELECT DISTINCT ON (c_nationkey) "
+     "c_nationkey, c_custkey FROM customer LEFT JOIN s ON s.k = c_custkey ORDER BY c_nationkey, "
+     "s.n DESC, c_custkey) AS x",
+     "a descending order key holds NULL"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
