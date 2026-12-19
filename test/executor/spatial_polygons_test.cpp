@@ -53,6 +53,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -474,9 +475,19 @@ TEST(SpatialPolygonsKernelTest, GeometryCheckAcceptsPointsAndPolygons)
     auto const checked = gqe::spatial::spatial_geometry_check(column);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(checked->view(), column);
   }
+  // gqex_spatial_badzone holds values the predicates refuse; k = 2 is a 2D POINT, which
+  // ST_GeomFromWKB accepts (only the polygon operand of the predicates refuses it).
   auto const bad = read_fixture("gqex_spatial_badzone", "k", "g");
-  for (auto const& g : bad.geometries) {
-    EXPECT_THROW(gqe::spatial::spatial_geometry_check(strings_column({g})), std::invalid_argument);
+  ASSERT_EQ(bad.keys.size(), 12u);
+  for (std::size_t i = 0; i < bad.keys.size(); ++i) {
+    auto const column = strings_column({bad.geometries[i]});
+    if (bad.keys[i] == 2) {
+      auto const checked = gqe::spatial::spatial_geometry_check(column);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(checked->view(), column);
+    } else {
+      EXPECT_THROW(std::ignore = gqe::spatial::spatial_geometry_check(column), std::invalid_argument)
+        << "k = " << bad.keys[i];
+    }
   }
 }
 
