@@ -12,8 +12,9 @@ DECIMAL (F22 manifest: o_totalprice), grouped by. DuckDB rounds the DOUBLE quoti
 even; gqe-cli computes it from the exact sum K of the cents (rounding K / (100 L) half to even).
 The script checks DuckDB's keys against that rounding of the exact sums and asserts that
 truncation and rounding half away from zero give other results: the q81 case lists segments
-whose keys truncation changes, and the L = 1 case has exact ties (K % 100 = 50) with even and odd
-quotients (full fetch).
+whose keys truncation changes, and the L = 1 case lists the 16 keys at sorted positions 516 to
+531 (ORDER BY seg LIMIT 16 OFFSET 516), among them exact ties (K % 100 = 50) with an even and an
+odd quotient (F36 r3: the keys are listed, no longer summed over a full fetch).
 """
 
 import decimal
