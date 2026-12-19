@@ -86,7 +86,22 @@ class scalar_function_expression : public expression {
     // F33 (gqe-cli `date_days.rs`): date_add_days(d, n): DuckDB's DATE + INTEGER, the DATE
     // (TIMESTAMP_DAYS) d + n days; fails ("Date out of range") if d or the result is outside
     // DuckDB's finite DATE range (days +-2147483646)
-    date_add_days
+    date_add_days,
+    // Spatial S0/S1 (gqe-cli `spatial.rs`): DuckDB spatial's point functions over a geometry
+    // carried as the STRING rule-L3 text of a 2D POINT's WKB (`spatial_point_expression`).
+    // st_geomfromwkb(g): g, checked; st_x(g), st_y(g): FLOAT64, NULL for POINT EMPTY
+    st_geomfromwkb,
+    st_x,
+    st_y,
+    // st_distance(g, c): FLOAT64 distance to the constant point c
+    st_distance,
+    // st_dwithin(g, c, r): BOOL8 st_distance(g, c) <= r for the constant point c and distance r
+    st_dwithin,
+    // Spatial S2 (gqe-cli `spatial.rs`): st_within(p, g), st_intersects(p, g): BOOL8 DuckDB
+    // ST_Within / ST_Intersects of a 2D POINT p and a POLYGON or MULTIPOLYGON g, both STRING
+    // rule-L3 texts (`spatial_predicate_expression`)
+    st_within,
+    st_intersects
   };
 
   /**
@@ -731,6 +746,124 @@ class regexp_replace_expression : public scalar_function_expression {
   std::string _pattern;
   std::string _replacement;
   std::int64_t _max_count;
+};
+
+/**
+ * @brief Spatial S0/S1 (experiment/design/SPATIAL-DESIGN.md, gqe-cli `spatial.rs`): DuckDB 1.5.6
+ * spatial's `ST_GeomFromWKB`, `ST_X`, `ST_Y`, `ST_Distance` and `ST_DWithin` over a geometry that
+ * GQE carries as the loader's rule-L3 text of its WKB (STRING). Only 2D POINT values are
+ * supported; any other value fails the evaluation (`gqe::spatial::spatial_point_function`).
+ *
+ * `st_distance` and `st_dwithin` take one constant point (both coordinates NaN: POINT EMPTY),
+ * which the Substrait parser decodes from the L3 string literal that gqe-cli sends, and
+ * `st_dwithin` a constant distance. The expression has one child: the geometry.
+ */
+class spatial_point_expression : public scalar_function_expression {
+ public:
+  /**
+   * @param fn_kind `st_geomfromwkb`, `st_x`, `st_y`, `st_distance` or `st_dwithin`
+   * @param geometry The geometry (STRING), not null
+   * @param constant_x The x coordinate of the constant point of `st_distance` and `st_dwithin`
+   * @param constant_y Its y coordinate
+   * @param limit The distance of `st_dwithin`
+   *
+   * The constant and the distance of the other kinds are 0.0.
+   *
+   * @throw std::invalid_argument for another kind or a null geometry
+   */
+  spatial_point_expression(function_kind fn_kind,
+                           std::shared_ptr<expression> geometry,
+                           double constant_x = 0.0,
+                           double constant_y = 0.0,
+                           double limit      = 0.0);
+
+  /** @brief Whether the kind has a constant point (`st_distance`, `st_dwithin`). */
+  [[nodiscard]] bool has_constant() const noexcept
+  {
+    return fn_kind() == function_kind::st_distance || fn_kind() == function_kind::st_dwithin;
+  }
+  [[nodiscard]] double constant_x() const noexcept { return _constant_x; }
+  [[nodiscard]] double constant_y() const noexcept { return _constant_y; }
+  [[nodiscard]] double limit() const noexcept { return _limit; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    switch (fn_kind()) {
+      case function_kind::st_geomfromwkb: return cudf::data_type(cudf::type_id::STRING);
+      case function_kind::st_dwithin: return cudf::data_type(cudf::type_id::BOOL8);
+      default: return cudf::data_type(cudf::type_id::FLOAT64);
+    }
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<spatial_point_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  double _constant_x;
+  double _constant_y;
+  double _limit;
+};
+
+/**
+ * @brief Spatial S2 (experiment/design/SPATIAL-DESIGN.md, gqe-cli `spatial.rs`): DuckDB 1.5.6
+ * spatial's `ST_Within(point, polygonal)` and `ST_Intersects(point, polygonal)` (GEOS 3.14.1
+ * semantics, `gqe/executor/spatial_polygons.hpp`) over two geometries that GQE carries as the
+ * loader's rule-L3 text of their WKB (STRING). The expression has two children: the point and the
+ * polygonal geometry; it is BOOL8, NULL if either is NULL. As a row value it is evaluated by
+ * `gqe::spatial::spatial_point_polygon_predicate`; as the whole condition of a keyless inner join
+ * the QEP conditional inner join evaluates it with `gqe::spatial::spatial_join`.
+ */
+class spatial_predicate_expression : public scalar_function_expression {
+ public:
+  /**
+   * @param fn_kind `st_within` or `st_intersects`
+   * @param point The point (STRING), not null
+   * @param polygonal The POLYGON or MULTIPOLYGON (STRING), not null
+   * @throw std::invalid_argument for another kind or a null argument
+   */
+  spatial_predicate_expression(function_kind fn_kind,
+                               std::shared_ptr<expression> point,
+                               std::shared_ptr<expression> polygonal);
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::BOOL8);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<spatial_predicate_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
 };
 
 }  // namespace gqe

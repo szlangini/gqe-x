@@ -427,7 +427,7 @@ TEST_F(QepOrderedWindowTaskTest, RunningSumWidensAndFailsOutsideBigint)
   auto wide_table  = gqe::qep::to_table_view(wide_result);
   ASSERT_TRUE(wide_table.has_value());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(wide_table->column(0),
-                                 int64_column_wrapper({2147483647, 4294967294, 2147483646}));
+                                 int64_column_wrapper({int64_t{2147483647}, int64_t{4294967294}, int64_t{2147483646}}));
 
   for (int64_t const sign : {int64_t{1}, int64_t{-1}}) {
     SCOPED_TRACE(sign);

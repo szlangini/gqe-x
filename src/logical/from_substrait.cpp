@@ -18,6 +18,7 @@
 #include <gqe/logical/from_substrait.hpp>
 
 #include <gqe/catalog.hpp>
+#include <gqe/executor/spatial_points.hpp>
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
@@ -902,8 +903,78 @@ name_to_fkind_map() noexcept
     {"gqe_decimal_avg", gqe::scalar_function_expression::function_kind::decimal_avg},
     {"gqe_decimal_range", gqe::scalar_function_expression::function_kind::decimal_range},
     // F33: DuckDB's DATE + INTEGER (gqe-cli `date_days.rs`; Prod-DS query_87).
-    {"gqe_date_add_days", gqe::scalar_function_expression::function_kind::date_add_days}};
+    {"gqe_date_add_days", gqe::scalar_function_expression::function_kind::date_add_days},
+    // Spatial S0/S1: DuckDB spatial's point functions over rule-L3 strings (gqe-cli
+    // `spatial.rs`). The written ST_* names stay unsupported.
+    {"gqe_st_geomfromwkb", gqe::scalar_function_expression::function_kind::st_geomfromwkb},
+    {"gqe_st_x", gqe::scalar_function_expression::function_kind::st_x},
+    {"gqe_st_y", gqe::scalar_function_expression::function_kind::st_y},
+    {"gqe_st_distance", gqe::scalar_function_expression::function_kind::st_distance},
+    {"gqe_st_dwithin", gqe::scalar_function_expression::function_kind::st_dwithin},
+    // Spatial S2: ST_Within and ST_Intersects of a point and a polygonal geometry.
+    {"gqe_st_within", gqe::scalar_function_expression::function_kind::st_within},
+    {"gqe_st_intersects", gqe::scalar_function_expression::function_kind::st_intersects}};
   return map;
+}
+
+/**
+ * @brief Spatial S0/S1 (gqe-cli `spatial.rs`): `gqe_st_geomfromwkb(g)`, `gqe_st_x(g)`,
+ * `gqe_st_y(g)`, `gqe_st_distance(g, c)` or `gqe_st_distance(c, g)` and `gqe_st_dwithin(g, c, r)`
+ * or `gqe_st_dwithin(c, g, r)`, where `c` is the STRING literal of a constant point (the rule-L3
+ * text of its WKB, decoded here on the host) and `r` a non-NULL DOUBLE literal. A geometry
+ * argument `gqe_st_geomfromwkb(x)` is evaluated as `x`: every consumer checks each value itself.
+ */
+std::unique_ptr<gqe::expression> parse_spatial_point_function(
+  std::string const& function_name,
+  gqe::scalar_function_expression::function_kind fn_kind,
+  std::vector<std::shared_ptr<gqe::expression>> const& arguments)
+{
+  using kind       = gqe::scalar_function_expression::function_kind;
+  auto const nargs = arguments.size();
+  std::size_t const expected =
+    fn_kind == kind::st_distance ? 2 : (fn_kind == kind::st_dwithin ? 3 : 1);
+  GQE_EXPECTS(nargs == expected,
+              function_name + "() expects " + std::to_string(expected) + " arguments. Got " +
+                std::to_string(nargs) + " arguments",
+              std::invalid_argument);
+  auto const geometry_of = [](std::shared_ptr<gqe::expression> const& argument) {
+    auto const* wrapped = dynamic_cast<gqe::spatial_point_expression const*>(argument.get());
+    if (wrapped != nullptr && wrapped->fn_kind() == kind::st_geomfromwkb) {
+      return std::shared_ptr<gqe::expression>(wrapped->children()[0]->clone());
+    }
+    return argument;
+  };
+  if (fn_kind == kind::st_geomfromwkb) {
+    return std::make_unique<gqe::spatial_point_expression>(fn_kind, arguments[0]);
+  }
+  if (fn_kind == kind::st_x || fn_kind == kind::st_y) {
+    return std::make_unique<gqe::spatial_point_expression>(fn_kind, geometry_of(arguments[0]));
+  }
+  auto const is_text_literal = [](std::shared_ptr<gqe::expression> const& argument) {
+    return dynamic_cast<gqe::literal_expression<std::string> const*>(argument.get()) != nullptr;
+  };
+  bool const first  = is_text_literal(arguments[0]);
+  bool const second = is_text_literal(arguments[1]);
+  GQE_EXPECTS(first != second,
+              function_name + "() supports only a geometry and a constant POINT",
+              std::invalid_argument);
+  auto const text = try_get_literal_value<std::string>(arguments[first ? 0 : 1]);
+  gqe::spatial::point constant{};
+  GQE_EXPECTS(gqe::spatial::decode_l3_point(
+                text.data(), static_cast<std::int64_t>(text.size()), constant) ==
+                gqe::spatial::decoded,
+              function_name + "() supports only the rule-L3 text of a 2D POINT as its constant",
+              std::invalid_argument);
+  double limit = 0.0;
+  if (fn_kind == kind::st_dwithin) {
+    auto const* distance = dynamic_cast<gqe::literal_expression<double> const*>(arguments[2].get());
+    GQE_EXPECTS(distance != nullptr && !distance->is_null(),
+                function_name + "() supports only a non-NULL DOUBLE literal distance",
+                std::invalid_argument);
+    limit = distance->value();
+  }
+  return std::make_unique<gqe::spatial_point_expression>(
+    fn_kind, geometry_of(arguments[first ? 1 : 0]), constant.x, constant.y, limit);
 }
 
 // Return whether `function_name` has a corresponding `function_kind` supported by GQE
@@ -1050,6 +1121,35 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
           try_get_literal_value<std::string>(parsed_arguments[1]),
           try_get_literal_value<std::string>(parsed_arguments[2]),
           try_get_literal_value<std::int64_t>(parsed_arguments[3]));
+      }
+      case gqe::scalar_function_expression::function_kind::st_geomfromwkb:
+      case gqe::scalar_function_expression::function_kind::st_x:
+      case gqe::scalar_function_expression::function_kind::st_y:
+      case gqe::scalar_function_expression::function_kind::st_distance:
+      case gqe::scalar_function_expression::function_kind::st_dwithin:
+        return parse_spatial_point_function(function_name, fn_kind, parsed_arguments);
+      case gqe::scalar_function_expression::function_kind::st_within:
+      case gqe::scalar_function_expression::function_kind::st_intersects: {
+        // Spatial S2 (gqe-cli `spatial.rs`): two geometries; `gqe_st_geomfromwkb(x)` is evaluated
+        // as `x`, which the predicate checks itself. A constant geometry is not supported.
+        GQE_EXPECTS(
+          nargs == 2,
+          function_name + "() expects 2 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        auto const geometry = [&](std::shared_ptr<gqe::expression> const& argument) {
+          GQE_EXPECTS(
+            dynamic_cast<gqe::literal_expression<std::string> const*>(argument.get()) == nullptr,
+            function_name + "() supports only geometry columns, not a constant",
+            std::invalid_argument);
+          auto const* wrapped = dynamic_cast<gqe::spatial_point_expression const*>(argument.get());
+          if (wrapped != nullptr &&
+              wrapped->fn_kind() == gqe::scalar_function_expression::function_kind::st_geomfromwkb) {
+            return std::shared_ptr<gqe::expression>(wrapped->children()[0]->clone());
+          }
+          return argument;
+        };
+        return std::make_unique<gqe::spatial_predicate_expression>(
+          fn_kind, geometry(parsed_arguments[0]), geometry(parsed_arguments[1]));
       }
       case gqe::scalar_function_expression::function_kind::str_concat: {
         GQE_EXPECTS(

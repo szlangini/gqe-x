@@ -6712,4 +6712,514 @@ INSTANTIATE_TEST_SUITE_P(
     return std::format("Q{}", std::get<1>(info.param));
   });
 
+/**
+ * @brief Sets GQEX_LOAD_MANIFEST to the fixture's spatial manifest (the TPC-H tables and the
+ * spatial tables, whose geometries are DuckDB BLOBs loaded as their VARCHAR by rule L3: the S1
+ * point and line tables, and S2's `trip`, `zone` and `gqex_spatial_badzone`,
+ * spatial_polygons_duckdb.py) and creates and loads the spatial tables. On any exit it stops the
+ * server and restores the manifest.
+ *
+ * The server keeps the parquet staging table `__pq_<table>_<n>` of every COPY, also after a DROP
+ * TABLE, and gqe-cli refuses a staging table whose target is not in its load manifest (l2.rs
+ * `server_table`). Under the default manifest every later gqe-cli call would fail, so the test
+ * ends this server session: the fixture's TearDown skips the backend restore of a stopped server,
+ * and the next test starts a fresh server that loads the TPC-H fixture again.
+ */
+class scoped_spatial_tables {
+ public:
+  scoped_spatial_tables()
+  {
+    if (auto const* previous = std::getenv("GQEX_LOAD_MANIFEST")) { _previous = previous; }
+    auto const manifest =
+      std::filesystem::path(g_config.data_path) / "load_manifest_spatial.json";
+    setenv("GQEX_LOAD_MANIFEST", manifest.c_str(), 1);
+    constexpr std::array<std::pair<char const*, char const*>, 5> tables{{
+      {"gqex_spatial_points", "k BIGINT NOT NULL, g VARCHAR"},
+      {"gqex_spatial_line", "k BIGINT NOT NULL, g VARCHAR"},
+      {"gqex_spatial_badzone", "k BIGINT NOT NULL, g VARCHAR"},
+      {"trip", "t_tripkey BIGINT NOT NULL, t_tip DOUBLE, t_pickuploc VARCHAR"},
+      {"zone", "z_zonekey BIGINT NOT NULL, z_name VARCHAR, z_boundary VARCHAR"},
+    }};
+    for (auto const& [table, columns] : tables) {
+      auto [create_code, create_output] =
+        run_sql(g_config.client_bin,
+                g_server.port(),
+                std::format("CREATE OR REPLACE TABLE {}({})", table, columns));
+      EXPECT_EQ(create_code, 0) << "CREATE TABLE " << table << " failed:\n" << create_output;
+      auto [copy_code, copy_output] =
+        run_sql(g_config.client_bin,
+                g_server.port(),
+                std::format("COPY {} FROM '{}/{}' (FORMAT parquet)", table, g_config.data_path, table));
+      EXPECT_EQ(copy_code, 0) << "COPY " << table << " failed:\n" << copy_output;
+    }
+  }
+  ~scoped_spatial_tables()
+  {
+    g_server.stop();
+    if (_previous.has_value()) {
+      setenv("GQEX_LOAD_MANIFEST", _previous->c_str(), 1);
+    } else {
+      unsetenv("GQEX_LOAD_MANIFEST");
+    }
+  }
+  scoped_spatial_tables(scoped_spatial_tables const&)            = delete;
+  scoped_spatial_tables& operator=(scoped_spatial_tables const&) = delete;
+
+ private:
+  std::optional<std::string> _previous;
+};
+
+/**
+ * Spatial S0/S1 (experiment/design/SPATIAL-DESIGN.md): DuckDB spatial's ST_GeomFromWKB, ST_X,
+ * ST_Y, ST_Distance and ST_DWithin of 2D POINT values, carried as the rule-L3 text of their WKB
+ * and decoded on the GPU. gqe-cli lowers the calls to `gqe_st_*` with the constant point as its
+ * L3 text. The fixture (spatial_points_duckdb.py) has points of both byte orders in 3 files,
+ * POINT EMPTY of both orders and another NaN payload, a NULL, a point with the L3 escapes \x22,
+ * \x27 and \x5C, and 32 seeded points around SpatialBench q01's center; the expected tables are
+ * DuckDB 1.5.6's (spatial 04270fe). The first case is q01's shape.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPointFunctions)
+{
+  scoped_spatial_tables const tables;
+  constexpr std::array<exact_case, 7> cases{{
+    // q01 shape: ST_X, ST_Y, ST_Distance, ST_DWithin filter, ORDER BY distance
+    {"SELECT k, ST_X(ST_GeomFromWKB(g)) AS lon, ST_Y(ST_GeomFromWKB(g)) AS lat, "
+     "ST_Distance(ST_GeomFromWKB(g), ST_GeomFromText('POINT (-111.7610 34.8697)')) AS d FROM "
+     "gqex_spatial_points WHERE ST_DWithin(ST_GeomFromWKB(g), ST_GeomFromText('POINT (-111.7610 "
+     "34.8697)'), 0.45) ORDER BY d, k",
+     "Results (23 rows):\n"
+     "+----+---------------------+--------------------+----------------------+\n"
+     "| k  | lon                 | lat                | d                    |\n"
+     "+----+---------------------+--------------------+----------------------+\n"
+     "| 1  | -111.761            | 34.8697            | 0.0                  |\n"
+     "| 2  | -111.75             | 34.87              | 0.011004090148663014 |\n"
+     "| 25 | -111.7678008058048  | 34.82206623103789  | 0.048116804810073716 |\n"
+     "| 40 | -111.75105666187838 | 34.80703516045329  | 0.06344881471245975  |\n"
+     "| 30 | -111.84860943067922 | 34.86391415852552  | 0.08780027508786839  |\n"
+     "| 26 | -111.87290993508759 | 34.87922237155699  | 0.11231433181646605  |\n"
+     "| 22 | -111.8736622458444  | 34.800803526857486 | 0.13205872046246128  |\n"
+     "| 7  | -111.6609998607569  | 34.96969999473251  | 0.14142145097240147  |\n"
+     "| 37 | -111.7466728002058  | 35.03895343219417  | 0.16985874414774346  |\n"
+     "| 19 | -111.61525877233329 | 34.9705702624258   | 0.17724366077140255  |\n"
+     "| 11 | -111.56018605374054 | 34.73142930304925  | 0.2438135079267436   |\n"
+     "| 20 | -111.59796044268502 | 35.05186650260726  | 0.24447194506041664  |\n"
+     "| 3  | -111.9              | 34.6               | 0.3034124091068177   |\n"
+     "| 28 | -111.44229537815835 | 34.92028618629112  | 0.3226942798171469   |\n"
+     "| 16 | -111.97857718210211 | 34.60653097326237  | 0.3414641515672313   |\n"
+     "| 14 | -111.95918524538482 | 34.54577676901343  | 0.37974155824853045  |\n"
+     "| 36 | -111.68971929850929 | 34.486471443191725 | 0.3898013149777228   |\n"
+     "| 32 | -112.03179559100589 | 35.15630792758029  | 0.3943023665413391   |\n"
+     "| 18 | -112.08636037579592 | 34.64308057041298  | 0.3965044009899682   |\n"
+     "| 31 | -112.13739987919398 | 34.71643856261338  | 0.4064061235353857   |\n"
+     "| 10 | -111.33157493238653 | 34.83565286072975  | 0.43077267367756394  |\n"
+     "| 12 | -111.41107428283905 | 35.14138505977722  | 0.4430132946501171   |\n"
+     "| 17 | -111.58905958933623 | 34.45819312472795  | 0.4459836468026529   |\n"
+     "+----+---------------------+--------------------+----------------------+\n"},
+    // every row (NULL, POINT EMPTY of both orders, NaN payloads), the constant first
+    {"SELECT k, ST_X(ST_GeomFromWKB(g)) AS x, ST_Y(ST_GeomFromWKB(g)) AS y, "
+     "ST_Distance(ST_GeomFromText('POINT (0 0)'), ST_GeomFromWKB(g)) AS d0, "
+     "ST_DWithin(ST_GeomFromText('POINT (-111.7610 34.8697)'), ST_GeomFromWKB(g), 0.45) AS w FROM "
+     "gqex_spatial_points WHERE k <= 41 ORDER BY k",
+     "Results (41 rows):\n"
+     "+----+---------------------+--------------------+--------------------+-------+\n"
+     "| k  | x                   | y                  | d0                 | w     |\n"
+     "+----+---------------------+--------------------+--------------------+-------+\n"
+     "| 1  | -111.761            | 34.8697            | 117.07440838667519 | true  |\n"
+     "| 2  | -111.75             | 34.87              | 117.06399702726709 | true  |\n"
+     "| 3  | -111.9              | 34.6               | 117.12715312855512 | true  |\n"
+     "| 4  | -112.3              | 34.8697            | 117.58905552001853 | false |\n"
+     "| 5  |                     |                    | 0.0                | false |\n"
+     "| 6  |                     |                    |                    |       |\n"
+     "| 7  | -111.6609998607569  | 34.96969999473251  | 117.00879799239691 | true  |\n"
+     "| 8  |                     |                    | 0.0                | false |\n"
+     "| 9  |                     |                    | 0.0                | false |\n"
+     "| 10 | -111.33157493238653 | 34.83565286072975  | 116.65437105894861 | true  |\n"
+     "| 11 | -111.56018605374054 | 34.73142930304925  | 116.84154780632578 | true  |\n"
+     "| 12 | -111.41107428283905 | 35.14138505977722  | 116.8218490556275  | true  |\n"
+     "| 13 | -111.21738810794909 | 35.235155977634534 | 116.66543461678103 | false |\n"
+     "| 14 | -111.95918524538482 | 34.54577676901343  | 117.16769970168784 | true  |\n"
+     "| 15 | -111.95883338270102 | 35.3519419312417   | 117.40758140224716 | false |\n"
+     "| 16 | -111.97857718210211 | 34.60653097326237  | 117.20415408052467 | true  |\n"
+     "| 17 | -111.58905958933623 | 34.45819312472795  | 116.78820699648351 | true  |\n"
+     "| 18 | -112.08636037579592 | 34.64308057041298  | 117.3179236677027  | true  |\n"
+     "| 19 | -111.61525877233329 | 34.9705702624258   | 116.96540845606526 | true  |\n"
+     "| 20 | -111.59796044268502 | 35.05186650260726  | 116.97323676928707 | true  |\n"
+     "| 21 | -111.53705531426245 | 34.4521442060309   | 116.73673350137047 | false |\n"
+     "| 22 | -111.8736622458444  | 34.800803526857486 | 117.16147929422966 | true  |\n"
+     "| 23 | -111.5787437159147  | 35.433158248837955 | 117.06974311370539 | false |\n"
+     "| 24 | -111.27816349356367 | 35.17252124896956  | 116.70448115436484 | false |\n"
+     "| 25 | -111.7678008058048  | 34.82206623103789  | 117.06672282747496 | true  |\n"
+     "| 26 | -111.87290993508759 | 34.87922237155699  | 117.18407797388151 | true  |\n"
+     "| 27 | -111.53380186483368 | 34.42023236480131  | 116.72421066116014 | false |\n"
+     "| 28 | -111.44229537815835 | 34.92028618629112  | 116.78532265008805 | true  |\n"
+     "| 29 | -111.26819504832986 | 35.2648166778995   | 116.72282777862708 | false |\n"
+     "| 30 | -111.84860943067922 | 34.86391415852552  | 117.15632267201656 | true  |\n"
+     "| 31 | -112.13739987919398 | 34.71643856261338  | 117.38836210688845 | true  |\n"
+     "| 32 | -112.03179559100589 | 35.15630792758029  | 117.41843641627908 | true  |\n"
+     "| 33 | -111.24948853800187 | 35.05823119802646  | 116.64273777094434 | false |\n"
+     "| 34 | -111.20833826891895 | 34.78732341429068  | 116.52232563275057 | false |\n"
+     "| 35 | -111.41947712842497 | 34.46120977207585  | 116.6270760266527  | false |\n"
+     "| 36 | -111.68971929850929 | 34.486471443191725 | 116.89272907063928 | true  |\n"
+     "| 37 | -111.7466728002058  | 35.03895343219417  | 117.11125966165562 | true  |\n"
+     "| 38 | -112.21859149148635 | 35.13121830503902  | 117.58917797114411 | false |\n"
+     "| 39 | -112.11363054480455 | 35.447316269144686 | 117.58392060405922 | false |\n"
+     "| 40 | -111.75105666187838 | 34.80703516045329  | 117.04626590245151 | true  |\n"
+     "| 41 | -112.28411512873261 | 34.453610573603136 | 117.45115491897036 | false |\n"
+     "+----+---------------------+--------------------+--------------------+-------+\n"},
+    // POINT EMPTY constant: distance 0.0, never within
+    {"SELECT k, ST_Distance(ST_GeomFromWKB(g), ST_GeomFromText('POINT EMPTY')) AS d, "
+     "ST_DWithin(ST_GeomFromWKB(g), ST_GeomFromText('POINT EMPTY'), 1.5) AS w FROM "
+     "gqex_spatial_points WHERE k <= 9 ORDER BY k",
+     "Results (9 rows):\n"
+     "+---+-----+-------+\n"
+     "| k | d   | w     |\n"
+     "+---+-----+-------+\n"
+     "| 1 | 0.0 | false |\n"
+     "| 2 | 0.0 | false |\n"
+     "| 3 | 0.0 | false |\n"
+     "| 4 | 0.0 | false |\n"
+     "| 5 | 0.0 | false |\n"
+     "| 6 |     |       |\n"
+     "| 7 | 0.0 | false |\n"
+     "| 8 | 0.0 | false |\n"
+     "| 9 | 0.0 | false |\n"
+     "+---+-----+-------+\n"},
+    // COUNT(*) under the q01 filter
+    {"SELECT count(*) AS c FROM gqex_spatial_points WHERE ST_DWithin(ST_GeomFromWKB(g), "
+     "ST_GeomFromText('POINT (-111.7610 34.8697)'), 0.45)",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 23 |\n"
+     "+----+\n"},
+    // empty input (gqe-cli prints an empty result without columns)
+    {"SELECT k, ST_X(ST_GeomFromWKB(g)) AS x, ST_Distance(ST_GeomFromWKB(g), "
+     "ST_GeomFromText('POINT (-111.7610 34.8697)')) AS d FROM gqex_spatial_points WHERE k < 0 "
+     "ORDER BY k",
+     "Results (0 rows):\n"
+     "++\n"
+     "++\n"
+     "++\n"},
+    // a projected geometry (ST_GeomFromWKB alone) under a CTE
+    {"WITH p AS (SELECT k, ST_GeomFromWKB(g) AS geom FROM gqex_spatial_points WHERE k > 1) SELECT "
+     "k, ST_X(geom) AS x, ST_Distance(geom, ST_GeomFromText('POINT (-111.7610 34.8697)')) AS d "
+     "FROM p WHERE k <= 12 ORDER BY k",
+     "Results (11 rows):\n"
+     "+----+---------------------+----------------------+\n"
+     "| k  | x                   | d                    |\n"
+     "+----+---------------------+----------------------+\n"
+     "| 2  | -111.75             | 0.011004090148663014 |\n"
+     "| 3  | -111.9              | 0.3034124091068177   |\n"
+     "| 4  | -112.3              | 0.5390000000000015   |\n"
+     "| 5  |                     | 0.0                  |\n"
+     "| 6  |                     |                      |\n"
+     "| 7  | -111.6609998607569  | 0.14142145097240147  |\n"
+     "| 8  |                     | 0.0                  |\n"
+     "| 9  |                     | 0.0                  |\n"
+     "| 10 | -111.33157493238653 | 0.43077267367756394  |\n"
+     "| 11 | -111.56018605374054 | 0.2438135079267436   |\n"
+     "| 12 | -111.41107428283905 | 0.4430132946501171   |\n"
+     "+----+---------------------+----------------------+\n"},
+    // the geometry string through a join
+    {"SELECT n_name, ST_Y(ST_GeomFromWKB(g)) AS y FROM gqex_spatial_points JOIN nation ON "
+     "n_nationkey = k WHERE k BETWEEN 1 AND 4 ORDER BY n_name",
+     "Results (4 rows):\n"
+     "+-----------+---------+\n"
+     "| n_name    | y       |\n"
+     "+-----------+---------+\n"
+     "| ARGENTINA | 34.8697 |\n"
+     "| BRAZIL    | 34.87   |\n"
+     "| CANADA    | 34.6    |\n"
+     "| EGYPT     | 34.8697 |\n"
+     "+-----------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * Spatial S0/S1: gqe-cli refuses the spatial calls outside the point scope before execution, and
+ * the GPU fails loudly on a geometry that is not a 2D POINT (DuckDB fails on ST_X of the
+ * fixture's LINESTRING and returns 0.0 for its ST_Distance; GQE fails on both).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsSpatialOutsideTheScope)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::array<rejected_case, 8> cases{{
+    {"SELECT ST_GeomFromWKB(g) AS geom FROM gqex_spatial_points", "GQE does not output geometry"},
+    {"SELECT ST_Distance(ST_GeomFromWKB(g), ST_GeomFromWKB(g)) AS d FROM gqex_spatial_points",
+     "only between a geometry and a constant POINT"},
+    {"SELECT ST_Distance(ST_GeomFromWKB(g), ST_GeomFromText('LINESTRING (0 0, 1 1)')) AS d FROM "
+     "gqex_spatial_points",
+     "GQE does not support the constant expression"},
+    {"SELECT ST_DWithin(ST_GeomFromWKB(g), ST_GeomFromText('POINT (0 0)'), CAST(k AS DOUBLE)) AS "
+     "w FROM gqex_spatial_points",
+     "GQE supports ST_DWithin only with a constant non-NULL distance"},
+    {"SELECT count(*) AS c FROM gqex_spatial_points GROUP BY ST_GeomFromWKB(g)",
+     "GQE passes a geometry only through projections, filters, sorts, limits and joins"},
+    {"SELECT gqe_st_x(g) AS x FROM gqex_spatial_points",
+     "GQE plans gqe_st_x only for the spatial functions"},
+    // the GPU decoder: DuckDB "ST_X only supports POINT geometries"
+    {"SELECT ST_X(ST_GeomFromWKB(g)) AS x FROM gqex_spatial_line", "only 2D POINT geometries"},
+    // DuckDB returns 0.0; GQE fails loudly rather than compute a non-point distance
+    {"SELECT ST_Distance(ST_GeomFromWKB(g), ST_GeomFromText('POINT (0 0)')) AS d FROM "
+     "gqex_spatial_line",
+     "only 2D POINT geometries"},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * Spatial S2 (experiment/design/SPATIAL-DESIGN.md): DuckDB spatial's ST_Within and ST_Intersects
+ * of a 2D point and a POLYGON or MULTIPOLYGON, evaluated as GEOS 3.14.1 does for DuckDB 1.5.6
+ * (SimplePointInAreaLocator, RayCrossingCounter, the orientation filter and double-double
+ * arithmetic) on the GPU. A predicate that joins two inputs runs as a spatial join (the smaller
+ * input built); as a value it is evaluated row by row. The fixture (spatial_polygons_duckdb.py):
+ * `zone` has a 24-vertex 'Coconino County' polygon with a hole (big endian, like SpatialBench's
+ * zones), a rectangle, a MULTIPOLYGON with a hole, an empty part and parts that share an edge, an
+ * L shape, a diamond, a dyadic triangle, a 3-point ring, a hole that touches its shell, POLYGON
+ * EMPTY, MULTIPOLYGON EMPTY and a NULL boundary; `trip` has 64 designed points (vertices, edges,
+ * horizontal edges and their lines, rays through vertices, holes and their boundaries, POINT
+ * EMPTY of both orders, NULL, and 16 points next to edges where only the double-double
+ * orientation gives DuckDB's answer) and 1,100 seeded ones. The expected tables are DuckDB's. The
+ * first two cases are SpatialBench q02 and q04 verbatim. q02's scalar subquery has LIMIT 1
+ * without ORDER BY: GQE runs it as written (one 'Coconino County' row here, as in SpatialBench's
+ * data); its answer is checked against the legal answers of that LIMIT (Jan Q7).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPolygonPredicates)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 7> cases{{
+    // SpatialBench q02 (verbatim): ST_Intersects with a scalar subquery, LIMIT 1 without ORDER BY
+    // (one 'Coconino County' row)
+    {"SELECT COUNT(*) AS trip_count_in_coconino_county FROM trip AS t WHERE "
+     "ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), (SELECT ST_GeomFromWKB(z.z_boundary) FROM zone "
+     "AS z WHERE z.z_name = 'Coconino County' LIMIT 1))",
+     "Results (1 rows):\n"
+     "+-------------------------------+\n"
+     "| trip_count_in_coconino_county |\n"
+     "+-------------------------------+\n"
+     "| 504                           |\n"
+     "+-------------------------------+\n"},
+    // SpatialBench q04 (verbatim): the top 1,000 trips by tip within the zones
+    {"SELECT z.z_zonekey, z.z_name, COUNT(*) AS trip_count FROM zone AS z JOIN (SELECT "
+     "t.t_pickuploc FROM trip AS t ORDER BY t.t_tip DESC, t.t_tripkey ASC LIMIT 1000) AS top_trips "
+     "ON ST_Within(ST_GeomFromWKB(top_trips.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) GROUP BY "
+     "z.z_zonekey, z.z_name ORDER BY trip_count DESC, z.z_zonekey ASC",
+     "Results (9 rows):\n"
+     "+-----------+------------------+------------+\n"
+     "| z_zonekey | z_name           | trip_count |\n"
+     "+-----------+------------------+------------+\n"
+     "| 434037    | Coconino County  | 430        |\n"
+     "| 2         | Rectangle        | 232        |\n"
+     "| 7         | Triangle         | 6          |\n"
+     "| 13        | Square rectangle | 4          |\n"
+     "| 4         | Multi            | 3          |\n"
+     "| 6         | Diamond          | 2          |\n"
+     "| 3         | Square with hole | 1          |\n"
+     "| 5         | L shape          | 1          |\n"
+     "| 9         | Touching hole    | 1          |\n"
+     "+-----------+------------------+------------+\n"},
+    // q02's shape without a matching zone: the subquery is empty, so no trip intersects NULL
+    {"SELECT COUNT(*) AS trip_count_in_coconino_county FROM trip AS t WHERE "
+     "ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), (SELECT ST_GeomFromWKB(z.z_boundary) FROM zone "
+     "AS z WHERE z.z_name = 'Nowhere' LIMIT 1))",
+     "Results (1 rows):\n"
+     "+-------------------------------+\n"
+     "| trip_count_in_coconino_county |\n"
+     "+-------------------------------+\n"
+     "| 0                             |\n"
+     "+-------------------------------+\n"},
+    // ST_Within join, zones built (the smaller input), per zone the count and the sum of the trip
+    // keys
+    {"SELECT z.z_zonekey, COUNT(*) AS n, SUM(t.t_tripkey) AS keys FROM trip AS t JOIN zone AS z ON "
+     "ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) GROUP BY z.z_zonekey "
+     "ORDER BY z.z_zonekey",
+     "Results (9 rows):\n"
+     "+-----------+-----+--------+\n"
+     "| z_zonekey | n   | keys   |\n"
+     "+-----------+-----+--------+\n"
+     "| 2         | 270 | 158730 |\n"
+     "| 3         | 1   | 21     |\n"
+     "| 4         | 3   | 79     |\n"
+     "| 5         | 1   | 33     |\n"
+     "| 6         | 2   | 73     |\n"
+     "| 7         | 6   | 335    |\n"
+     "| 9         | 1   | 48     |\n"
+     "| 13        | 4   | 99     |\n"
+     "| 434037    | 498 | 298553 |\n"
+     "+-----------+-----+--------+\n"},
+    // ST_Intersects join, zones built
+    {"SELECT z.z_zonekey, COUNT(*) AS n, SUM(t.t_tripkey) AS keys FROM trip AS t JOIN zone AS z ON "
+     "ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) GROUP BY "
+     "z.z_zonekey ORDER BY z.z_zonekey",
+     "Results (10 rows):\n"
+     "+-----------+-----+--------+\n"
+     "| z_zonekey | n   | keys   |\n"
+     "+-----------+-----+--------+\n"
+     "| 2         | 272 | 158769 |\n"
+     "| 3         | 7   | 172    |\n"
+     "| 4         | 9   | 230    |\n"
+     "| 5         | 2   | 65     |\n"
+     "| 6         | 4   | 150    |\n"
+     "| 7         | 8   | 416    |\n"
+     "| 8         | 1   | 44     |\n"
+     "| 9         | 2   | 94     |\n"
+     "| 13        | 8   | 197    |\n"
+     "| 434037    | 504 | 298598 |\n"
+     "+-----------+-----+--------+\n"},
+    // ST_Intersects join, the 8 points built (the smaller input), the pairs
+    {"SELECT t.t_tripkey, z.z_zonekey FROM zone AS z JOIN (SELECT t_tripkey, t_pickuploc FROM trip "
+     "ORDER BY t_tripkey LIMIT 8) AS t ON ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromWKB(z.z_boundary)) ORDER BY t.t_tripkey, z.z_zonekey",
+     "Results (8 rows):\n"
+     "+-----------+-----------+\n"
+     "| t_tripkey | z_zonekey |\n"
+     "+-----------+-----------+\n"
+     "| 1         | 2         |\n"
+     "| 1         | 434037    |\n"
+     "| 2         | 2         |\n"
+     "| 2         | 434037    |\n"
+     "| 3         | 434037    |\n"
+     "| 4         | 434037    |\n"
+     "| 5         | 434037    |\n"
+     "| 8         | 434037    |\n"
+     "+-----------+-----------+\n"},
+    // ST_Within and ST_Intersects as values over every designed (trip, zone) pair, grouped: NULL
+    // for a NULL point or boundary
+    {"SELECT z.z_zonekey, ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) "
+     "AS w, ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) AS i, "
+     "COUNT(*) AS n, SUM(t.t_tripkey) AS keys FROM trip AS t CROSS JOIN zone AS z WHERE "
+     "t.t_tripkey <= 64 GROUP BY z.z_zonekey, w, i ORDER BY z.z_zonekey, w, i",
+     "Results (44 rows):\n"
+     "+-----------+-------+-------+----+------+\n"
+     "| z_zonekey | w     | i     | n  | keys |\n"
+     "+-----------+-------+-------+----+------+\n"
+     "| 2         | false | false | 50 | 1685 |\n"
+     "| 2         | false | true  | 2  | 39   |\n"
+     "| 2         | true  | true  | 11 | 338  |\n"
+     "| 2         |       |       | 1  | 18   |\n"
+     "| 3         | false | false | 56 | 1890 |\n"
+     "| 3         | false | true  | 6  | 151  |\n"
+     "| 3         | true  | true  | 1  | 21   |\n"
+     "| 3         |       |       | 1  | 18   |\n"
+     "| 4         | false | false | 54 | 1832 |\n"
+     "| 4         | false | true  | 6  | 151  |\n"
+     "| 4         | true  | true  | 3  | 79   |\n"
+     "| 4         |       |       | 1  | 18   |\n"
+     "| 5         | false | false | 61 | 1997 |\n"
+     "| 5         | false | true  | 1  | 32   |\n"
+     "| 5         | true  | true  | 1  | 33   |\n"
+     "| 5         |       |       | 1  | 18   |\n"
+     "| 6         | false | false | 59 | 1912 |\n"
+     "| 6         | false | true  | 2  | 77   |\n"
+     "| 6         | true  | true  | 2  | 73   |\n"
+     "| 6         |       |       | 1  | 18   |\n"
+     "| 7         | false | false | 55 | 1646 |\n"
+     "| 7         | false | true  | 2  | 81   |\n"
+     "| 7         | true  | true  | 6  | 335  |\n"
+     "| 7         |       |       | 1  | 18   |\n"
+     "| 8         | false | false | 62 | 2018 |\n"
+     "| 8         | false | true  | 1  | 44   |\n"
+     "| 8         |       |       | 1  | 18   |\n"
+     "| 9         | false | false | 61 | 1968 |\n"
+     "| 9         | false | true  | 1  | 46   |\n"
+     "| 9         | true  | true  | 1  | 48   |\n"
+     "| 9         |       |       | 1  | 18   |\n"
+     "| 10        | false | false | 63 | 2062 |\n"
+     "| 10        |       |       | 1  | 18   |\n"
+     "| 11        | false | false | 63 | 2062 |\n"
+     "| 11        |       |       | 1  | 18   |\n"
+     "| 12        |       |       | 64 | 2080 |\n"
+     "| 13        | false | false | 55 | 1865 |\n"
+     "| 13        | false | true  | 4  | 98   |\n"
+     "| 13        | true  | true  | 4  | 99   |\n"
+     "| 13        |       |       | 1  | 18   |\n"
+     "| 434037    | false | false | 46 | 1682 |\n"
+     "| 434037    | false | true  | 6  | 45   |\n"
+     "| 434037    | true  | true  | 11 | 335  |\n"
+     "| 434037    |       |       | 1  | 18   |\n"
+     "+-----------+-------+-------+----+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * Spatial S2: gqe-cli refuses the spatial predicates outside the S2 scope before execution (a
+ * constant geometry argument, a spatial predicate in a join condition that is not the whole
+ * condition of an inner join without equality keys), and the GPU fails loudly on a geometry that
+ * is not a 2D POINT (the first argument) and a POLYGON or MULTIPOLYGON of closed rings of at least
+ * 3 finite points (the second). DuckDB fails on some of these values (an unclosed ring, a ring of
+ * 2 points, trailing or missing bytes) and returns a value for the others (LINESTRING 0, POINT 1,
+ * POLYGON Z 2, NaN coordinate 0, infinite coordinate 29, empty ring 0, a LINESTRING part 0,
+ * GEOMETRYCOLLECTION 4; a polygon as the point 1; a point with one NaN coordinate 0).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsSpatialPolygonsOutsideTheScope)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string sql;
+    std::string error;
+  };
+  std::string const within =
+    "ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary))";
+  std::vector<rejected_case> cases{
+    {"SELECT count(*) AS c FROM trip AS t WHERE ST_Within(ST_GeomFromText('POINT (1 1)'), "
+     "ST_GeomFromWKB(t.t_pickuploc))",
+     "GQE supports ST_Within and ST_Intersects only of two geometry columns"},
+    {"SELECT count(*) AS c FROM zone AS z LEFT JOIN trip AS t ON " + within, "in a join condition"},
+    {"SELECT count(*) AS c FROM zone AS z JOIN trip AS t ON " + within +
+       " AND z.z_zonekey = t.t_tripkey",
+     "in a join condition"},
+    {"SELECT count(*) AS c FROM zone AS z JOIN trip AS t ON " + within +
+       " OR z.z_zonekey = t.t_tripkey",
+     "in a join condition"},
+    {"SELECT gqe_st_within(t_pickuploc, t_pickuploc) AS w FROM trip",
+     "GQE plans gqe_st_within only for the spatial functions"},
+    {"SELECT COUNT(*) AS n FROM zone AS z JOIN zone AS y ON "
+     "ST_Intersects(ST_GeomFromWKB(z.z_boundary), ST_GeomFromWKB(y.z_boundary)) WHERE "
+     "z.z_zonekey = 2 AND y.z_zonekey = 2",
+     "only of a 2D POINT and a POLYGON or MULTIPOLYGON"},
+    {"SELECT COUNT(*) AS n FROM gqex_spatial_points AS p JOIN zone AS z ON "
+     "ST_Within(ST_GeomFromWKB(p.g), ST_GeomFromWKB(z.z_boundary)) WHERE p.k = 42",
+     "only of a 2D POINT and a POLYGON or MULTIPOLYGON"},
+    {"SELECT k, ST_Within(ST_GeomFromWKB(g), ST_GeomFromWKB(g)) AS w FROM gqex_spatial_badzone "
+     "WHERE k = 3",
+     "only of a 2D POINT and a POLYGON or MULTIPOLYGON"},
+    // Codex review-spatial-r1 F2: DuckDB 1.5.6 fails ("More than one row returned by a subquery
+    // used as an expression"); without a proof of at most one row GQE refuses.
+    {"SELECT COUNT(*) AS n FROM trip AS t WHERE ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), "
+     "(SELECT ST_GeomFromWKB(z.z_boundary) FROM zone AS z WHERE z.z_zonekey < 5 LIMIT 2))",
+     "GQE supports a scalar subquery of a geometry only when it returns at most one row"},
+    // F4: DuckDB returns the 21-byte BLOB; GQE holds its L3 text.
+    {"SELECT t_pickuploc FROM trip WHERE t_tripkey = 1",
+     "only as the argument of ST_GeomFromWKB"},
+    {"SELECT octet_length(p) AS n FROM (SELECT t_pickuploc AS p FROM trip) AS x",
+     "only as the argument of ST_GeomFromWKB"},
+  };
+  for (int k = 1; k <= 12; ++k) {
+    cases.push_back({std::format("SELECT COUNT(*) AS n FROM trip AS t JOIN gqex_spatial_badzone AS "
+                                 "b ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
+                                 "ST_GeomFromWKB(b.g)) WHERE b.k = {}",
+                                 k),
+                     "only of a 2D POINT and a POLYGON or MULTIPOLYGON"});
+  }
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 }  // namespace gqe_test

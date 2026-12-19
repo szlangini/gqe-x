@@ -19,7 +19,10 @@
 
 #include <gqe/utility/helpers.hpp>
 
+#include <bit>
 #include <bitset>
+#include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -403,4 +406,100 @@ bool gqe::regexp_replace_expression::operator==(const expression& other) const
     return false;
   }
   return utility::compare_pointer_vectors(this->children(), other_regexp->children());
+}
+
+gqe::spatial_point_expression::spatial_point_expression(function_kind fn_kind,
+                                                        std::shared_ptr<expression> geometry,
+                                                        double constant_x,
+                                                        double constant_y,
+                                                        double limit)
+  : scalar_function_expression(fn_kind, {std::move(geometry)}),
+    _constant_x(constant_x),
+    _constant_y(constant_y),
+    _limit(limit)
+{
+  if (fn_kind != function_kind::st_geomfromwkb && fn_kind != function_kind::st_x &&
+      fn_kind != function_kind::st_y && fn_kind != function_kind::st_distance &&
+      fn_kind != function_kind::st_dwithin) {
+    throw std::invalid_argument("spatial_point_expression: not a spatial function kind");
+  }
+  if (children()[0] == nullptr) {
+    throw std::invalid_argument("spatial_point_expression: null geometry");
+  }
+  if (!has_constant()) {
+    _constant_x = 0.0;
+    _constant_y = 0.0;
+  }
+  if (fn_kind != function_kind::st_dwithin) { _limit = 0.0; }
+}
+
+namespace {
+
+/** @brief `value` with 17 significant digits (round trip), "nan" for NaN. */
+std::string spatial_number(double value)
+{
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.17g", value);
+  return text;
+}
+
+}  // namespace
+
+[[nodiscard]] std::string gqe::spatial_point_expression::to_string() const noexcept
+{
+  auto const* geometry = children()[0];
+  switch (fn_kind()) {
+    case function_kind::st_geomfromwkb: return "st_geomfromwkb(" + geometry->to_string() + ")";
+    case function_kind::st_x: return "st_x(" + geometry->to_string() + ")";
+    case function_kind::st_y: return "st_y(" + geometry->to_string() + ")";
+    default: break;
+  }
+  std::string const point = "POINT (" + spatial_number(_constant_x) + " " +
+                            spatial_number(_constant_y) + ")";
+  if (fn_kind() == function_kind::st_distance) {
+    return "st_distance(" + geometry->to_string() + ", " + point + ")";
+  }
+  return "st_dwithin(" + geometry->to_string() + ", " + point + ", " + spatial_number(_limit) +
+         ")";
+}
+
+bool gqe::spatial_point_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_spatial = dynamic_cast<const spatial_point_expression*>(&other);
+  // The constants bit for bit (NaN coordinates of POINT EMPTY are equal to themselves).
+  auto const bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+  if (other_spatial == nullptr || other_spatial->fn_kind() != fn_kind() ||
+      bits(other_spatial->constant_x()) != bits(_constant_x) ||
+      bits(other_spatial->constant_y()) != bits(_constant_y) ||
+      bits(other_spatial->limit()) != bits(_limit)) {
+    return false;
+  }
+  return utility::compare_pointer_vectors(this->children(), other_spatial->children());
+}
+
+gqe::spatial_predicate_expression::spatial_predicate_expression(
+  function_kind fn_kind, std::shared_ptr<expression> point, std::shared_ptr<expression> polygonal)
+  : scalar_function_expression(fn_kind, {std::move(point), std::move(polygonal)})
+{
+  if (fn_kind != function_kind::st_within && fn_kind != function_kind::st_intersects) {
+    throw std::invalid_argument("spatial_predicate_expression: not a spatial predicate kind");
+  }
+  if (children()[0] == nullptr || children()[1] == nullptr) {
+    throw std::invalid_argument("spatial_predicate_expression: null geometry");
+  }
+}
+
+[[nodiscard]] std::string gqe::spatial_predicate_expression::to_string() const noexcept
+{
+  std::string const name = fn_kind() == function_kind::st_within ? "st_within" : "st_intersects";
+  return name + "(" + children()[0]->to_string() + ", " + children()[1]->to_string() + ")";
+}
+
+bool gqe::spatial_predicate_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_spatial = dynamic_cast<const spatial_predicate_expression*>(&other);
+  if (other_spatial == nullptr || other_spatial->fn_kind() != fn_kind()) { return false; }
+  return utility::compare_pointer_vectors(this->children(), other_spatial->children());
 }

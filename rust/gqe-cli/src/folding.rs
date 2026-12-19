@@ -28,8 +28,9 @@
 //!   fits DuckDB's type and DataFusion's type at every node, integer comparisons, `/` of two
 //!   exact non-zero DOUBLEs (query_14), `||` of strings, DATE ± whole days or an INTEGER day count,
 //!   EXTRACT of a year, quarter, month or day from a DATE, the byte-equal
-//!   `regexp_replace(<integer text>, '[^0-9-]', '', 'g')` of query_24/60/94, and the Boolean
-//!   CASE of GQE's own rewrites. No DOUBLE or DECIMAL arithmetic or comparison beyond that (DuckDB
+//!   `regexp_replace(<integer text>, '[^0-9-]', '', 'g')` of query_24/60/94, the
+//!   `ST_GeomFromText` of a POINT literal of the grammar of [`crate::spatial`] (SpatialBench q01),
+//!   and the Boolean CASE of GQE's own rewrites. No DOUBLE or DECIMAL arithmetic or comparison beyond that (DuckDB
 //!   computes DECIMAL literals exactly in its own widths and keeps signed zeros), no month or
 //!   TIMESTAMP arithmetic, no negation, TRY_CAST or other function. An interval's count must be a
 //!   written integer ([`check_written_intervals`], on the SQL text: DataFusion reads
@@ -1100,6 +1101,12 @@ fn function(e: &Expr, name: &str, args: &[Expr]) -> Result<K, String> {
                 false => Err(format!("the function {e}")),
             }
         }
+        // Spatial S1 (crate::spatial): ST_GeomFromText of a POINT literal of its grammar, whose
+        // WKB DataFusion computes as DuckDB does (correctly rounded coordinates).
+        ("st_geomfromtext", [text]) => match constant(text)? {
+            K::Str(text) if crate::spatial::wkt_point(&text).is_some() => Ok(K::Other),
+            _ => Err(format!("the function {e}")),
+        },
         _ => Err(format!("the function {e}")),
     }
 }

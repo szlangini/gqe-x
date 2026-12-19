@@ -24,6 +24,9 @@
 #include "semi_anti_join.hpp"
 
 #include <gqe/executor/eval.hpp>
+#include <gqe/executor/spatial_polygons.hpp>
+#include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/scalar_function.hpp>
 #include <gqe/qep/column_materialization.hpp>
 #include <gqe/qep/indirect_gather.hpp>
 #include <gqe/qep/shapes/logical_table.hpp>
@@ -40,7 +43,9 @@
 #include <cstddef>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace gqe::qep {
@@ -182,7 +187,29 @@ conditional_inner_join_probe_task::conditional_inner_join_probe_task(
       _left_column_count <= std::numeric_limits<cudf::size_type>::max() - _right_column_count,
     "conditional inner widths must be positive and fit cudf::size_type",
     std::invalid_argument);
-  GQE_EXPECTS(_residual != nullptr && gqe::detail::is_join_predicate_supported(*_residual),
+  // S2: st_within / st_intersects of a column of each input is a spatial join.
+  if (auto const* spatial = dynamic_cast<spatial_predicate_expression const*>(_residual.get());
+      spatial != nullptr) {
+    auto const* point =
+      dynamic_cast<column_reference_expression const*>(spatial->children()[0]);
+    auto const* polygonal =
+      dynamic_cast<column_reference_expression const*>(spatial->children()[1]);
+    auto const total = _left_column_count + _right_column_count;
+    GQE_EXPECTS(point != nullptr && polygonal != nullptr && point->column_idx() >= 0 &&
+                  point->column_idx() < total && polygonal->column_idx() >= 0 &&
+                  polygonal->column_idx() < total &&
+                  (point->column_idx() < _left_column_count) !=
+                    (polygonal->column_idx() < _left_column_count),
+                "a spatial join predicate must be of a column of each input, not " +
+                  _residual->to_string(),
+                std::invalid_argument);
+    _spatial = spatial_operands{
+      spatial->fn_kind() == scalar_function_expression::function_kind::st_within,
+      point->column_idx(),
+      polygonal->column_idx()};
+  }
+  GQE_EXPECTS(_residual != nullptr &&
+                (_spatial.has_value() || gqe::detail::is_join_predicate_supported(*_residual)),
               "conditional inner requires a supported predicate",
               std::invalid_argument);
 
@@ -258,12 +285,15 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   GQE_EXPECTS(logical->num_columns() == probe_width, "conditional inner probe width differs");
   GQE_EXPECTS(accumulator.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
+  // Opt-in evidence: the join's label in its predicate range and outcome marks.
+  char const* const join_label =
+    _spatial.has_value() ? "spatial_inner_join" : "conditional_inner_join";
   if (build.columns.empty()) {
     utility::evidence_op_inventory(0, "empty_build");
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
-                                "conditional_inner_join",
+                                join_label,
                                 "skipped_empty");
     if (_output_data_types.empty()) {
       // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
@@ -288,7 +318,7 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
-                                "conditional_inner_join",
+                                join_label,
                                 "skipped_empty");
     if (_output_data_types.empty()) {
       // Opt-in evidence: a count-only probe against an empty build is a host-derived zero.
@@ -329,19 +359,41 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   expression_input const right_input(right, right_binding, right.num_rows());
   // Opt-in evidence: the range spans predicate construction and the predicate-evaluating join.
   gqe::utility::evidence_range evidence_predicate{
-    "gqe_join_pred", gqe::utility::evidence_current_task_label(), "conditional_inner_join"};
+    "gqe_join_pred", gqe::utility::evidence_current_task_label(), join_label};
   if (left.num_rows() == 0 || right.num_rows() == 0) {
     // Opt-in evidence: a side without rows after compaction evaluates no predicate row.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
-                                "conditional_inner_join",
+                                join_label,
                                 "skipped_empty");
   }
-  auto const predicate = gqe::detail::make_join_predicate(
-    *_residual, _left_column_count, left_input, right_input, stream, mr);
-
-  auto [left_matches, right_matches] =
-    cudf::conditional_inner_join(left, right, predicate.root(), {}, stream, mr);
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_matches;
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_matches;
+  // Owns the AST and its literals through the rest of the call, as before S2.
+  std::optional<gqe::detail::join_predicate> predicate;
+  if (_spatial.has_value()) {
+    // S2: the operand columns through each side's binding (logical combined coordinates).
+    auto const column_of = [&](cudf::size_type logical_index) {
+      bool const is_left  = logical_index < _left_column_count;
+      auto const local    = is_left ? logical_index : logical_index - _left_column_count;
+      auto const& binding = is_left ? left_binding : right_binding;
+      return (is_left ? left : right).column(binding.physical_column_index(local));
+    };
+    auto pairs = spatial::spatial_join(column_of(_spatial->point),
+                                       column_of(_spatial->polygonal),
+                                       _spatial->within ? spatial::polygon_predicate::within
+                                                        : spatial::polygon_predicate::intersects,
+                                       stream,
+                                       mr);
+    bool const point_is_left = _spatial->point < _left_column_count;
+    left_matches  = point_is_left ? std::move(pairs.points) : std::move(pairs.polygons);
+    right_matches = point_is_left ? std::move(pairs.polygons) : std::move(pairs.points);
+  } else {
+    predicate.emplace(gqe::detail::make_join_predicate(
+      *_residual, _left_column_count, left_input, right_input, stream, mr));
+    std::tie(left_matches, right_matches) =
+      cudf::conditional_inner_join(left, right, predicate->root(), {}, stream, mr);
+  }
   evidence_predicate.close();
   GQE_EXPECTS(left_matches != nullptr && right_matches != nullptr,
               "conditional inner returned null positions");
