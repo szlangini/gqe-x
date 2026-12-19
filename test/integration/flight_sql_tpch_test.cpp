@@ -7416,12 +7416,13 @@ TEST_F(QepFlightSqlTpchTest, RejectsExistsInExpressionsOutsideMarks)
  * ordered `first_value` aggregates and gqe-cli as F19a's ordered `ROW_NUMBER() OVER (PARTITION BY
  * k ORDER BY k, o) = 1`. Every case has unique (ON, ORDER BY) tuples: the latest order per
  * customer (exact COUNT(*) at full fetch), a VARCHAR ON key, a NULL ON key, and bi-14's shape (a
- * count as a DESC key in a CTE under an outer ORDER BY ... LIMIT). Expected rows from DuckDB 1.5.6
- * over gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/f23b_distinct_on_duckdb.py).
+ * count as a DESC key in a CTE under an outer ORDER BY ... LIMIT), and bi-14's keys through
+ * CASE WHEN <boolean literal column of a UNION ALL> and CASE WHEN EXISTS. Expected rows from
+ * DuckDB 1.5.6 over gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/f23b_distinct_on_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesDistinctOn)
 {
-  constexpr std::array<exact_case, 4> cases{{
+  constexpr std::array<exact_case, 5> cases{{
     // d_latest_order
     {"SELECT count(*) AS n, sum(x.o_orderkey) AS s, sum(x.o_custkey) AS c FROM (SELECT DISTINCT ON "
      "(o_custkey) o_custkey, o_orderkey FROM orders ORDER BY o_custkey, o_orderdate DESC, "
@@ -7479,6 +7480,20 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDistinctOn)
      "| 14          | 1156      | 9  |\n"
      "| 1           | 1183      | 9  |\n"
      "+-------------+-----------+----+\n"},
+    // d_flipped_exists
+    {"WITH p AS (SELECT o_custkey AS a, o_orderkey AS b, false AS f FROM orders WHERE o_orderkey < "
+     "200 UNION ALL SELECT o_orderkey AS a, o_custkey AS b, true AS f FROM orders WHERE o_orderkey "
+     "< 200), s AS (SELECT CASE WHEN f THEN b ELSE a END AS c, CASE WHEN f THEN a ELSE b END AS o, "
+     "sum(CASE WHEN EXISTS (SELECT 1 FROM orders AS q WHERE q.o_custkey = a AND q.o_orderpriority "
+     "= '1-URGENT') THEN (CASE WHEN f THEN 1 ELSE 4 END) ELSE 0 END) AS score FROM p GROUP BY 1, "
+     "2), x AS (SELECT DISTINCT ON (c) c, o, score FROM s ORDER BY c, score DESC, o) SELECT "
+     "count(*) AS n, sum(x.o) AS so, sum(x.score) AS ss, sum(x.c) AS sc FROM x",
+     "Results (1 rows):\n"
+     "+----+------+-----+-------+\n"
+     "| n  | so   | ss  | sc    |\n"
+     "+----+------+-----+-------+\n"
+     "| 52 | 5086 | 232 | 36203 |\n"
+     "+----+------+-----+-------+\n"},
   }};
   expect_exact_results(cases);
 }

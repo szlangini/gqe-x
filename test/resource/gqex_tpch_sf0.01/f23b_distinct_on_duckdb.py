@@ -42,6 +42,17 @@ CASES = [
      "ORDER BY c_nationkey, n DESC, c_custkey) SELECT x.c_nationkey, x.c_custkey, x.n FROM x ORDER "
      "BY x.n DESC, x.c_custkey LIMIT 10",
      None),
+    # bi-14's Flipped and EXISTS: ROW_NUMBER keys through CASE WHEN <boolean literal column of a
+    # UNION ALL> and CASE WHEN EXISTS (...)
+    ("d_flipped_exists",
+     "WITH p AS (SELECT o_custkey AS a, o_orderkey AS b, false AS f FROM orders WHERE o_orderkey < "
+     "200 UNION ALL SELECT o_orderkey AS a, o_custkey AS b, true AS f FROM orders WHERE o_orderkey "
+     "< 200), s AS (SELECT CASE WHEN f THEN b ELSE a END AS c, CASE WHEN f THEN a ELSE b END AS o, "
+     "sum(CASE WHEN EXISTS (SELECT 1 FROM orders AS q WHERE q.o_custkey = a AND q.o_orderpriority "
+     "= '1-URGENT') THEN (CASE WHEN f THEN 1 ELSE 4 END) ELSE 0 END) AS score FROM p GROUP "
+     "BY 1, 2), x AS (SELECT DISTINCT ON (c) c, o, score FROM s ORDER BY c, score DESC, o) SELECT "
+     "count(*) AS n, sum(x.o) AS so, sum(x.score) AS ss, sum(x.c) AS sc FROM x",
+     None),
 ]
 
 def text(v):
