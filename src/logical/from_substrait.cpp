@@ -900,7 +900,9 @@ name_to_fkind_map() noexcept
     {"gqe_regexp_replace", gqe::scalar_function_expression::function_kind::regexp_replace},
     // F22a: exact DOUBLE ranking keys (gqe-cli `rank.rs`).
     {"gqe_decimal_avg", gqe::scalar_function_expression::function_kind::decimal_avg},
-    {"gqe_decimal_range", gqe::scalar_function_expression::function_kind::decimal_range}};
+    {"gqe_decimal_range", gqe::scalar_function_expression::function_kind::decimal_range},
+    // F33: DuckDB's DATE + INTEGER (gqe-cli `date_days.rs`; Prod-DS query_87).
+    {"gqe_date_add_days", gqe::scalar_function_expression::function_kind::date_add_days}};
   return map;
 }
 
@@ -1026,6 +1028,16 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         parsed_arguments.pop_back();
         return std::make_unique<gqe::decimal_function_expression>(
           fn_kind, std::move(parsed_arguments), parameter);
+      }
+      case gqe::scalar_function_expression::function_kind::date_add_days: {
+        // The day count is a literal (INT32 or INT64) second argument; the constructor checks
+        // its range and `data_type` the DATE input.
+        GQE_EXPECTS(
+          nargs == 2,
+          "gqe_date_add_days() expects 2 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        return std::make_unique<gqe::date_add_days_expression>(
+          parsed_arguments[0], try_get_literal_value<std::int64_t>(parsed_arguments[1]));
       }
       case gqe::scalar_function_expression::function_kind::regexp_replace: {
         GQE_EXPECTS(

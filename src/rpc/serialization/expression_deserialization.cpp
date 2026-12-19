@@ -256,6 +256,10 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         case scalar_function_expression::function_kind::octet_length:
         case scalar_function_expression::function_kind::character_length:
           return std::make_unique<string_length_expression>(fn_kind, deserialize_unary_argument());
+        case scalar_function_expression::function_kind::date_add_days:
+          // The constructor checks the range of the day count.
+          return std::make_unique<date_add_days_expression>(deserialize_unary_argument(),
+                                                            msg.int64_parameter());
         case scalar_function_expression::function_kind::regexp_replace:
           // The constructor checks the grammar.
           return std::make_unique<regexp_replace_expression>(

@@ -302,6 +302,18 @@ impl<'a> Tracer<'a> {
                     return Ok(TreeNodeRecursion::Jump);
                 }
             }
+            // F33: DATE ± a constant INTEGER day count (its Duration-to-Interval coercion cast
+            // included) shifts DATEs one-to-one: trace only the DATE operand.
+            if let Some(date) = crate::date_days::constant_shift_operand(e)
+                .filter(|d| d.get_type(schema).is_ok_and(|t| t == DataType::Date32))
+            {
+                let checked = self.expr(date, plan, depth + 1);
+                if checked.is_err() {
+                    result = checked;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                return Ok(TreeNodeRecursion::Jump);
+            }
             let checked = match e {
                 Expr::Alias(_) | Expr::Literal(..) => Ok(()),
                 Expr::Column(column) => match schema.index_of_column(column) {

@@ -17,6 +17,7 @@
 
 pub mod client;
 pub mod data_bounds;
+pub mod date_days;
 pub mod decimal;
 pub mod distinct;
 pub mod flight_ext;

@@ -739,6 +739,128 @@ TEST_P(EvalExpressionsTest, DecimalRangeChecksTheCastPrecision)
   }
 }
 
+// F33: `date_add_days(d, n)` is DuckDB's DATE + INTEGER: d + n days, NULLs stay NULL, also when
+// nested over a shifted DATE and in a comparison; DuckDB's last finite days (+-2147483646) are
+// reached exactly, and one day beyond, an infinity (+-2147483647) or a value whose shift leaves the
+// range fails with "Date out of range" (std::overflow_error). An all-NULL and an empty input pass.
+TEST_P(EvalExpressionsTest, DateAddDaysShiftsWithinDuckDBsRange)
+{
+  using days     = cuda::std::chrono::days;
+  auto const day = [](std::int32_t d) { return cudf::timestamp_D{days{d}}; };
+  constexpr std::int32_t last = 2'147'483'646;
+  auto plus_five  = gqe::date_add_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0), 5);
+  auto minus_five = gqe::date_add_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0), -5);
+  auto twice      = gqe::date_add_days_expression(
+    std::make_shared<gqe::date_add_days_expression>(
+      std::make_shared<gqe::column_reference_expression>(0), 106'751),
+    -106'751);
+  auto later      = gqe::greater_expression(
+    std::make_shared<gqe::date_add_days_expression>(
+      std::make_shared<gqe::column_reference_expression>(0), 30),
+    std::make_shared<gqe::column_reference_expression>(1));
+  std::vector<gqe::expression const*> const expressions{&plus_five, &minus_five, &twice, &later};
+  // 1995-01-31, NULL, 1969-12-28, 1996-02-27
+  auto dates = column_wrapper<cudf::timestamp_D>({day(9161), day(0), day(-4), day(9553)},
+                                                 {true, false, true, true});
+  auto bound = column_wrapper<cudf::timestamp_D>{day(9191), day(0), day(26), day(9583)};
+  auto table = cudf::table_view{{dates, bound}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<cudf::timestamp_D>({day(9166), day(0), day(1), day(9558)},
+                                      {true, false, true, true}),
+    evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<cudf::timestamp_D>({day(9156), day(0), day(-9), day(9548)},
+                                      {true, false, true, true}),
+    evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dates, evaluated.evaluated_result[2]);
+  // d + 30 > bound with d + 30 = 1995-03-02, NULL, 1970-01-27, 1996-03-27: equal bounds (the
+  // first evaluation) are false; here the bounds are one day earlier (true), equal (false) and one
+  // day later (false).
+  auto bound_early = column_wrapper<cudf::timestamp_D>{day(9190), day(0), day(26), day(9584)};
+  auto early_table = cudf::table_view{{dates, bound_early}};
+  auto compared    = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(early_table), {&later});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::fixed_width_column_wrapper<bool>({true, false, false, false},
+                                                 {true, false, true, true}),
+    compared.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::fixed_width_column_wrapper<bool>({false, false, false, false},
+                                                 {true, false, true, true}),
+    evaluated.evaluated_result[3]);
+
+  // The range ends are reached exactly.
+  auto ends       = column_wrapper<cudf::timestamp_D>{day(last - 5), day(-last + 5)};
+  auto ends_table = cudf::table_view{{ends}};
+  auto shift_up   = gqe::date_add_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0), 5);
+  auto shift_down = gqe::date_add_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0), -5);
+  auto up_and_down = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(ends_table), {&shift_up});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<cudf::timestamp_D>{day(last), day(-last + 10)},
+                                 up_and_down.evaluated_result[0]);
+  auto down = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(ends_table), {&shift_down});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<cudf::timestamp_D>{day(last - 10), day(-last)},
+                                 down.evaluated_result[0]);
+  // One day beyond, and DuckDB's infinities.
+  auto six_up   = gqe::date_add_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0), 6);
+  auto six_down = gqe::date_add_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0), -6);
+  for (auto const* shift : {&six_up, &six_down}) {
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(ends_table), {shift}),
+                 std::overflow_error)
+      << shift->to_string();
+  }
+  for (auto const infinity : {last + 1, -last - 1}) {
+    auto value       = column_wrapper<cudf::timestamp_D>{day(0), day(infinity)};
+    auto value_table = cudf::table_view{{value}};
+    auto zero        = gqe::date_add_days_expression(
+      std::make_shared<gqe::column_reference_expression>(0), 0);
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   optimization_params, gqe::expression_input(value_table), {&zero}),
+                 std::overflow_error)
+      << infinity;
+  }
+  // NULL rows are not checked; an all-NULL and an empty input pass.
+  auto nulls       = column_wrapper<cudf::timestamp_D>({day(last), day(last)}, {false, false});
+  auto nulls_table = cudf::table_view{{nulls}};
+  auto all_null    = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(nulls_table), {&plus_five});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<cudf::timestamp_D>({day(0), day(0)}, {false, false}),
+    all_null.evaluated_result[0]);
+  auto empty       = column_wrapper<cudf::timestamp_D>{};
+  auto empty_table = cudf::table_view{{empty}};
+  auto none        = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(empty_table), {&plus_five});
+  EXPECT_EQ(none.evaluated_result[0].size(), 0);
+}
+
+// F33: the day count is at most 106751 days (gqe-cli's bound); the input must be a DATE.
+TEST(EvalExpressionsTest, DateAddDaysRejectsInvalidArguments)
+{
+  auto column = [] { return std::make_shared<gqe::column_reference_expression>(0); };
+  EXPECT_THROW(gqe::date_add_days_expression(column(), 106'752), std::invalid_argument);
+  EXPECT_THROW(gqe::date_add_days_expression(column(), -106'752), std::invalid_argument);
+  EXPECT_THROW(gqe::date_add_days_expression(nullptr, 5), std::invalid_argument);
+  auto const shift = gqe::date_add_days_expression(column(), -106'751);
+  EXPECT_EQ(shift.data_type({cudf::data_type(cudf::type_id::TIMESTAMP_DAYS)}),
+            cudf::data_type(cudf::type_id::TIMESTAMP_DAYS));
+  EXPECT_THROW(std::ignore = shift.data_type({cudf::data_type(cudf::type_id::INT32)}),
+               std::invalid_argument);
+  EXPECT_THROW(std::ignore = shift.data_type({cudf::data_type(cudf::type_id::TIMESTAMP_SECONDS)}),
+               std::invalid_argument);
+  EXPECT_EQ(shift.to_string(), "date_add_days(" + column()->to_string() + ", -106751)");
+}
+
 // The F22a kinds check their arity and parameter when constructed: decimal_avg (sum, count) with
 // a scale in [0, 15], decimal_range (k) with a limit >= 1.
 TEST(EvalExpressionsTest, DecimalAverageAndRangeRejectInvalidParameters)

@@ -112,6 +112,14 @@ bool gqe::decimal_function_expression::operator==(const expression& other) const
   return utility::compare_pointer_vectors(this->children(), other_decimal->children());
 }
 
+bool gqe::date_add_days_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_shift = dynamic_cast<const date_add_days_expression*>(&other);
+  if (other_shift == nullptr || this->days() != other_shift->days()) { return false; }
+  return utility::compare_pointer_vectors(this->children(), other_shift->children());
+}
+
 bool gqe::substr_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }

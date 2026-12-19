@@ -422,6 +422,35 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripDecimalAverageAndRange)
   }
 }
 
+// F33: date_add_days keeps its input and day count through the RPC plan (proto field
+// `int64_parameter`); its type is the DATE's.
+TEST(PhysicalPlanSerdesTest, Project_RoundTripDateAddDays)
+{
+  auto const date = std::make_shared<column_reference_expression>(0);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<date_add_days_expression>(date, 5));
+  outputs.push_back(std::make_unique<date_add_days_expression>(date, -106751));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(1, cudf::type_id::TIMESTAMP_DAYS),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{
+    cudf::data_type(cudf::type_id::TIMESTAMP_DAYS), cudf::data_type(cudf::type_id::TIMESTAMP_DAYS)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 2u);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]) << i;
+  }
+  auto const* second = dynamic_cast<date_add_days_expression const*>(restored_outputs[1]);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second->days(), -106751);
+}
+
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)
 {
   auto original = make_sort(true);

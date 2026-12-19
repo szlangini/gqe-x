@@ -216,6 +216,11 @@ class serialize_expression_visitor : public expression_visitor {
         msg->set_int64_parameter(df->parameter());
         break;
       }
+      case scalar_function_expression::function_kind::date_add_days: {
+        auto const* shift = static_cast<date_add_days_expression const*>(expr);
+        msg->set_int64_parameter(shift->days());
+        break;
+      }
       case scalar_function_expression::function_kind::regexp_replace: {
         auto const* rr = static_cast<regexp_replace_expression const*>(expr);
         msg->set_pattern(rr->pattern());

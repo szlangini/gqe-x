@@ -258,6 +258,14 @@ TEST_F(ExpressionEqualTest, DecimalAverageAndRange)
   EXPECT_FALSE(*range_a == *range_b);      // different limit
   EXPECT_FALSE(*range_a == *unscale);
   EXPECT_EQ(*average_2, *average_2->clone());
+  // F33: date_add_days compares its day count and input.
+  auto shift_5  = std::make_unique<gqe::date_add_days_expression>(col_0, 5);
+  auto shift_6  = std::make_unique<gqe::date_add_days_expression>(col_0, 6);
+  auto shift_1  = std::make_unique<gqe::date_add_days_expression>(col_1, 5);
+  EXPECT_FALSE(*shift_5 == *shift_6);
+  EXPECT_FALSE(*shift_5 == *shift_1);
+  EXPECT_FALSE(*shift_5 == *range_a);
+  EXPECT_EQ(*shift_5, *shift_5->clone());
   EXPECT_EQ(*range_a, *range_a->clone());
 }
 

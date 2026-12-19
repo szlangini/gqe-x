@@ -209,6 +209,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     }
     // F21a: regexp_replace of the closed grammar for GQE (crate::regexp); SQL cannot call it.
     ctx.register_udf(crate::regexp::regexp_replace_udf());
+    // F33: DATE ± INTEGER days (crate::date_days); SQL cannot call it.
+    ctx.register_udf(crate::date_days::date_add_days_udf());
     // The written plan is checked before type coercion, where every cast is explicit. DataFusion
     // only appends analyzer rules, so the state is rebuilt with the check first.
     {

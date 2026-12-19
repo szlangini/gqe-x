@@ -643,6 +643,11 @@ constexpr std::array<char const*, 2> decimal_checked_sum_dispatches{"minmax", "c
  */
 constexpr std::array<char const*, 1> decimal_avg_dispatches{"decimal_avg"};
 constexpr std::array<char const*, 2> decimal_range_dispatches{"minmax", "cast_copy"};
+/**
+ * @brief F33: `date_add_days` is a `minmax` range check and the compiled `binary_operation` of the
+ * DATE column and a duration_D scalar.
+ */
+constexpr std::array<char const*, 2> date_add_days_dispatches{"minmax", "binary_operation"};
 
 /** @brief The non-NULL minimum and maximum of an INT64 or FLOAT64 column, or nullopt if none. */
 template <typename T>
@@ -809,6 +814,54 @@ std::unique_ptr<cudf::column> decimal_range(cudf::column_view const& input,
   // A same-type cast copies the column.
   utility::evidence_expr_dispatch(decimal_range_dispatches[1]);
   return cudf::cast(input, int64, stream, mr);
+}
+
+/**
+ * @brief F33 `date_add_days(d, n)`: DuckDB's DATE + INTEGER, the TIMESTAMP_DAYS d + n days.
+ * DuckDB's finite DATE range is the days +-2147483646 (its infinities are +-2147483647); DuckDB
+ * fails with "Date out of range" if a result leaves it. The non-NULL minimum and maximum of the
+ * input and their shifts must lie in it (an infinity input fails too: DuckDB would keep it). NULL
+ * rows stay NULL; an all-NULL or empty input is returned shifted without a check.
+ *
+ * @throws std::logic_error If `input` is not TIMESTAMP_DAYS or |days| > 106751.
+ * @throws std::overflow_error "Date out of range" if a value or a result is outside the range.
+ */
+std::unique_ptr<cudf::column> date_add_days(cudf::column_view const& input,
+                                            std::int64_t days,
+                                            cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(input.type().id() == cudf::type_id::TIMESTAMP_DAYS,
+              "date_add_days() is supported for DATE only, not for " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::logic_error);
+  GQE_EXPECTS(days >= -gqe::date_add_days_expression::max_days &&
+                days <= gqe::date_add_days_expression::max_days,
+              "date_add_days() needs at most 106751 days, not " + std::to_string(days),
+              std::logic_error);
+  constexpr std::int64_t last_day = 2'147'483'646;
+  utility::evidence_expr_dispatch(date_add_days_dispatches[0]);
+  auto const [minimum, maximum] = cudf::minmax(input, stream, mr);
+  if (minimum->is_valid(stream) && maximum->is_valid(stream)) {
+    auto const day = [&](cudf::scalar const& value) -> std::int64_t {
+      return static_cast<cudf::timestamp_scalar<cudf::timestamp_D> const&>(value)
+        .value(stream)
+        .time_since_epoch()
+        .count();
+    };
+    auto const low  = day(*minimum);
+    auto const high = day(*maximum);
+    auto const outside = [&](std::int64_t d) { return d < -last_day || d > last_day; };
+    if (outside(low) || outside(high) || outside(low + days) || outside(high + days)) {
+      throw std::overflow_error("Date out of range: date_add_days() of the days [" +
+                                std::to_string(low) + ", " + std::to_string(high) + "] and " +
+                                std::to_string(days) + " days");
+    }
+  }
+  utility::evidence_expr_dispatch(date_add_days_dispatches[1]);
+  cudf::duration_scalar<cudf::duration_D> const shift(
+    static_cast<cudf::duration_D::rep>(days), true, stream, mr);
+  return cudf::binary_operation(input, shift, cudf::binary_operator::ADD, input.type(), stream, mr);
 }
 
 /** @brief The nanoseconds of one tick of a timestamp type, or nullopt for another type. */
@@ -1661,6 +1714,12 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                   : decimal_range(input, decimal_expr->parameter(), _stream, output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::date_add_days: {
+              auto const* shift = dynamic_cast<gqe::date_add_days_expression*>(scalar_func);
+              append_result(date_add_days(
+                table.column(col_ref->column_idx()), shift->days(), _stream, output_mr));
+              break;
+            }
             case gqe::scalar_function_expression::function_kind::decimal_checked_sum: {
               auto const decimal_expr =
                 dynamic_cast<gqe::decimal_function_expression*>(scalar_func);
@@ -1898,6 +1957,10 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::decimal_range:
               plan.insert(
                 plan.end(), decimal_range_dispatches.begin(), decimal_range_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::date_add_days:
+              plan.insert(
+                plan.end(), date_add_days_dispatches.begin(), date_add_days_dispatches.end());
               break;
             // The INT32 count is always cast to INT64 (BIGINT): a mandatory `cast`.
             case gqe::scalar_function_expression::function_kind::octet_length:

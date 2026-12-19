@@ -82,7 +82,11 @@ class scalar_function_expression : public expression {
     decimal_avg,
     // F22a: decimal_range(k, limit): the INT64 k; fails if |k| >= limit (the precision of a
     // DuckDB CAST to DECIMAL(p, t) of a value of scale s: limit = 10^(p - t + s))
-    decimal_range
+    decimal_range,
+    // F33 (gqe-cli `date_days.rs`): date_add_days(d, n): DuckDB's DATE + INTEGER, the DATE
+    // (TIMESTAMP_DAYS) d + n days; fails ("Date out of range") if d or the result is outside
+    // DuckDB's finite DATE range (days +-2147483646)
+    date_add_days
   };
 
   /**
@@ -593,6 +597,80 @@ class decimal_function_expression : public scalar_function_expression {
   }
 
   std::int64_t _parameter;
+};
+
+/**
+ * @brief F33: `date_add_days(d, n)`, DuckDB 1.5.6's DATE + INTEGER (experiment/design/
+ * F33-Q87-DATE-DAYS.md): the DATE (TIMESTAMP_DAYS) d plus the constant n days, |n| <= 106751, a
+ * DATE. DuckDB fails with "Date out of range" if the result leaves its finite range (days
+ * +-2147483646); so does GQE, which also refuses DuckDB's infinities (+-2147483647) as inputs.
+ *
+ * gqe-cli lowers DataFusion's DATE ± INTEGER (an interval literal of n * 86400 seconds, which
+ * GQE does not parse) to `gqe_date_add_days(d, n)` (Prod-DS query_87).
+ */
+class date_add_days_expression : public scalar_function_expression {
+ public:
+  /// The largest |n|: gqe-cli's bound (DataFusion's interval of n days in 64-bit nanoseconds).
+  static constexpr std::int64_t max_days = 106'751;
+
+  /**
+   * @throw std::invalid_argument if `input` is null or |days| > max_days
+   */
+  date_add_days_expression(std::shared_ptr<expression> input, std::int64_t days)
+    : scalar_function_expression(function_kind::date_add_days, {checked_input(std::move(input))}),
+      _days(days)
+  {
+    if (days < -max_days || days > max_days) {
+      throw std::invalid_argument("date_add_days_expression: " + std::to_string(days) +
+                                  " days is outside [-106751, 106751]");
+    }
+  }
+
+  /** @brief The number of days n. */
+  [[nodiscard]] std::int64_t days() const noexcept { return _days; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   *
+   * @throw std::invalid_argument if the input is not a DATE (TIMESTAMP_DAYS)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    auto const input = children()[0]->data_type(column_types);
+    if (input.id() != cudf::type_id::TIMESTAMP_DAYS) {
+      throw std::invalid_argument(
+        "date_add_days_expression: the input must be a DATE (TIMESTAMP_DAYS)");
+    }
+    return input;
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    return "date_add_days(" + children()[0]->to_string() + ", " + std::to_string(_days) + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<date_add_days_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
+  {
+    if (input == nullptr) { throw std::invalid_argument("date_add_days_expression: null input"); }
+    return input;
+  }
+
+  std::int64_t _days;
 };
 
 /**

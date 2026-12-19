@@ -586,6 +586,17 @@ fn check_typed_expr(e: &Expr, schema: &DFSchema, compared: &Compared) -> Result<
                     Operator::Minus => column(left, &lt) && exact_interval_micros(right).is_some(),
                     _ => false,
                 };
+                let date_plus_days = date_plus_days || {
+                    let integer = |x: &Expr| crate::date_days::integer_days(x).is_some();
+                    match op {
+                        Operator::Plus => {
+                            (lt == DataType::Date32 && integer(right))
+                                || (rt == DataType::Date32 && integer(left))
+                        }
+                        Operator::Minus => lt == DataType::Date32 && integer(right),
+                        _ => false,
+                    }
+                };
                 if !date_plus_days && !timestamp_shift {
                     return plan_err!(
                         "GQE does not support temporal arithmetic ({e}) in a query on timestamp \
@@ -599,7 +610,25 @@ fn check_typed_expr(e: &Expr, schema: &DFSchema, compared: &Compared) -> Result<
                          comparison with a date or timestamp"
                     );
                 }
-                if !compared.contains(&(e as *const Expr)) {
+                // F33 (crate::date_days): DATE ± a constant INTEGER day count is a DATE in DuckDB
+                // too, wherever it stands (G-CF checks the count).
+                let integer_days = |x: &Expr| {
+                    crate::date_days::integer_days(x).is_some_and(|count| {
+                        !count.exists(|n| {
+                            Ok(matches!(n, Expr::Column(_) | Expr::OuterReferenceColumn(..)))
+                        })
+                        .unwrap_or(true)
+                    })
+                };
+                let date_plus_integer = match op {
+                    Operator::Plus => {
+                        (lt == DataType::Date32 && integer_days(right))
+                            || (rt == DataType::Date32 && integer_days(left))
+                    }
+                    Operator::Minus => lt == DataType::Date32 && integer_days(right),
+                    _ => false,
+                };
+                if !date_plus_integer && !compared.contains(&(e as *const Expr)) {
                     return plan_err!(
                         "GQE supports DATE ± INTERVAL ({e}) only as an operand of a comparison \
                          with a date or timestamp: DuckDB returns a TIMESTAMP, DataFusion a DATE"

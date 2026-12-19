@@ -91,7 +91,8 @@ message ScalarFunctionExpr {
   int32 length = 8;              // substr: length
   int64 int64_parameter = 9;     // decimal_scale/decimal_unscale/decimal_avg: scale;
                                  // decimal_checked_sum/decimal_range: limit;
-                                 // regexp_replace: max_count
+                                 // regexp_replace: max_count;
+                                 // date_add_days: the number of days
 
   repeated Expression arguments = 10;
 

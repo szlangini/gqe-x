@@ -150,6 +150,29 @@ fn check_binary(
                              the time of day, DataFusion a DATE without it"
                         );
                     }
+                    // F33 (crate::date_days): over a column (or with a column's count), only DATE ±
+                    // a constant INTEGER day count; its count is a constant of the grammar
+                    // ([`check_constant`], |n| <= MAX_DAYS).
+                    if !is_constant(e) {
+                        match crate::date_days::integer_days(interval) {
+                            Some(count) if is_constant(count) => {}
+                            Some(_) => {
+                                return plan_err!(
+                                    "GQE does not support DATE ± {interval} ({e}) with a day count \
+                                     that is not a constant: GQE adds only a constant INTEGER \
+                                     number of days to a DATE column"
+                                );
+                            }
+                            None => {
+                                return plan_err!(
+                                    "GQE does not support DATE ± {interval} over a column ({e}): \
+                                     DuckDB's DATE ± INTERVAL is a TIMESTAMP (a month ends at the \
+                                     month's last day), DataFusion's a DATE; GQE adds only a \
+                                     constant INTEGER number of days to a DATE column"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -333,8 +356,8 @@ enum K {
 
 /// Refuses the maximal constant `e` if a rule R1, R2, R3 or R5 refuses any node of it (their
 /// reasons first) or if it is neither a plain literal nor in the reviewed grammar ([`constant`]).
-/// A DATE + INTEGER day count beside a column stays an interval literal in the Substrait plan,
-/// whose seconds GQE's plan holds in 32 bits: n * 86400 must fit.
+/// A DATE + INTEGER day count beside a column becomes `gqe_date_add_days` (F33, crate::date_days)
+/// for |n| <= 106751, whose n days DataFusion's interval holds in 64-bit nanoseconds.
 fn check_constant(e: &Expr, schema: &DFSchema) -> Result<()> {
     e.apply(|x| {
         check_expr(x, schema)?;
@@ -344,10 +367,11 @@ fn check_constant(e: &Expr, schema: &DFSchema) -> Result<()> {
         return Ok(());
     }
     match constant(e) {
-        Ok(K::Days(n)) if !fits(n * 86_400, 32) => plan_err!(
-            "GQE does not support DATE + {n} over a column: DataFusion converts the INTEGER day \
-             count to {n} * 86400 seconds, which overflow the 32-bit seconds of GQE's interval \
-             literal (DuckDB adds {n} days)"
+        Ok(K::Days(n)) if n.unsigned_abs() > crate::date_days::MAX_DAYS as u128 => plan_err!(
+            "GQE does not support DATE ± {n} days over a column: GQE adds at most {} days to a \
+             DATE column (DataFusion holds the day count as 64-bit nanoseconds; DuckDB adds {n} \
+             days)",
+            crate::date_days::MAX_DAYS
         ),
         Ok(_) => Ok(()),
         Err(detail) => plan_err!(

@@ -234,6 +234,11 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
       add_key_value_pair("replacement", regexp_expression->replacement());
       add_key_value_pair("max_count", std::to_string(regexp_expression->max_count()));
     } break;
+    case gqe::scalar_function_expression::function_kind::date_add_days: {
+      const auto shift = dynamic_cast<const gqe::date_add_days_expression*>(expression);
+      add_expression_type_key_value_pair("date_add_days_expression");
+      add_key_value_pair("days", std::to_string(shift->days()));
+    } break;
     case gqe::scalar_function_expression::function_kind::decimal_scale:
     case gqe::scalar_function_expression::function_kind::decimal_unscale:
     case gqe::scalar_function_expression::function_kind::decimal_checked_sum:
