@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -87,8 +88,8 @@ bool dispatch(gqe::detail::like_pattern const& p, std::string const& s)
 }  // namespace
 
 /**
- * Every case and string that the shift-and kernel evaluates (like_impl falls back to cuDF for a
- * '_' in the UTF-8 variant; the ASCII variant reads '_' as one byte, so over ASCII strings only):
+ * Every case and string that the shift-and kernel evaluates (F40 r3: the UTF-8 variant refuses a
+ * '_'; the ASCII variant reads '_' as one byte, so over ASCII strings only):
  * DuckDB's result, among them '0-500' LIKE '>10000%' (false).
  */
 TEST(LikeMatchTest, MatchesDuckDbCases)
@@ -155,4 +156,70 @@ TEST(LikeMatchTest, SplitsAtUnescapedWildcards)
   ASSERT_EQ(middles.middle_patterns.size(), 2u);
   EXPECT_EQ(middles.middle_patterns[1], "bc");
   EXPECT_EQ(middles.max_mid_pattern_len, 2u);
+}
+
+namespace {
+
+std::string segments(std::string const& first, int n, char a, char b)
+{
+  std::string p = "%" + first + "%";
+  for (int i = 1; i < n; ++i) {
+    p += (i % 2 == 1) ? a : b;
+    p += '%';
+  }
+  return p;
+}
+
+}  // namespace
+
+/**
+ * F40 r3 (Codex review-f40-r2): the kernel's limits (check_shift_and, which like_impl calls before
+ * any allocation; GQE has no other LIKE). Masks and lengths fit a block's default 48 KiB: 23
+ * middle segments of 64-bit masks (47,288 bytes) and 186 of 8-bit masks (49,104) do, 24 (49,344)
+ * and 187 (49,368) do not, nor Codex's ClickBench q20 shapes (122 and 121 segments, the longest
+ * 37 bytes: 250,832 and 248,776). A middle segment of 64 bytes fits, 65 does not; a long prefix
+ * or suffix needs no mask. '_' is refused by the UTF-8 variant only.
+ */
+TEST(LikeMatchTest, ChecksTheKernelLimits)
+{
+  using gqe::detail::check_shift_and;
+  using gqe::detail::EncodingTag;
+  using gqe::detail::parse_like_pattern;
+  auto const utf8  = EncodingTag::utf8Bytewise;
+  auto const wide  = std::string("http://example.com/a/b/c/d/e/f/g/");
+  auto const wide37 = std::string("http://sp-mamrostova.ru/search.phtml?");
+  ASSERT_EQ(wide.size(), 33u);
+  ASSERT_EQ(wide37.size(), 37u);
+  EXPECT_EQ(gqe::detail::shift_and_shared_memory(23, 8), 47288u);
+  EXPECT_EQ(gqe::detail::shift_and_shared_memory(24, 8), 49344u);
+  EXPECT_EQ(gqe::detail::shift_and_shared_memory(186, 1), 49104u);
+  EXPECT_EQ(gqe::detail::shift_and_shared_memory(187, 1), 49368u);
+  EXPECT_EQ(gqe::detail::shift_and_shared_memory(122, 8), 250832u);
+  EXPECT_EQ(gqe::detail::shift_and_shared_memory(121, 8), 248776u);
+
+  EXPECT_EQ(check_shift_and(parse_like_pattern(segments(wide, 23, '=', '&'), 0), utf8), 8u);
+  EXPECT_THROW(check_shift_and(parse_like_pattern(segments(wide, 24, '=', '&'), 0), utf8),
+               std::invalid_argument);
+  EXPECT_EQ(check_shift_and(parse_like_pattern(segments("a", 186, 'b', 'a'), 0), utf8), 1u);
+  EXPECT_THROW(check_shift_and(parse_like_pattern(segments("a", 187, 'b', 'a'), 0), utf8),
+               std::invalid_argument);
+  EXPECT_THROW(check_shift_and(parse_like_pattern(segments(wide37, 122, 'n', '='), 0), utf8),
+               std::invalid_argument);
+  EXPECT_THROW(check_shift_and(parse_like_pattern(segments(wide37, 121, 'n', '='), 0), utf8),
+               std::invalid_argument);
+  EXPECT_EQ(check_shift_and(parse_like_pattern("%" + std::string(64, 'x') + "%", 0), utf8), 8u);
+  EXPECT_THROW(check_shift_and(parse_like_pattern("%" + std::string(65, 'x') + "%", 0), utf8),
+               std::invalid_argument);
+  EXPECT_EQ(check_shift_and(
+              parse_like_pattern(std::string(300, 'x') + "%" + std::string(300, 'y'), 0), utf8),
+            1u);
+  // The corpus: ClickBench q20-q23 and Prod-DS q13, q64, q65.
+  for (std::string const p : {"%google%", "%Google%", "%.google.%", ">10000%", "maxi%", "univ%"}) {
+    SCOPED_TRACE(p);
+    EXPECT_NO_THROW(check_shift_and(parse_like_pattern(p, 0), utf8));
+  }
+  EXPECT_THROW(check_shift_and(parse_like_pattern("a_b", 0), utf8), std::invalid_argument);
+  EXPECT_THROW(check_shift_and(parse_like_pattern("%a_%", 0), utf8), std::invalid_argument);
+  EXPECT_EQ(check_shift_and(parse_like_pattern("a_b", 0), EncodingTag::ascii), 1u);
+  EXPECT_EQ(check_shift_and(parse_like_pattern("%a!_b%", '!'), utf8), 1u);
 }

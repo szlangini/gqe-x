@@ -19,7 +19,7 @@
 // kernel and the host test like_match_test.cpp (F40, Prod-DS query_13).
 //
 // SQL LIKE (DuckDB 1.5.6): the whole string must match; an unescaped '%' matches any sequence,
-// an unescaped '_' one character (here: one byte; like.cu falls back to cuDF for '_' over UTF-8);
+// an unescaped '_' one character (here: one byte; F40 r3: the UTF-8 path refuses '_');
 // the escape character makes the next character literal. A pattern without an unescaped '%'
 // matches strings of exactly its length; the empty pattern matches only ''.
 
@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -131,6 +132,59 @@ inline like_pattern parse_like_pattern(std::string const& pattern, char const es
     out.middle_wildcard_flags.push_back(flags[i]);
   }
   return out;
+}
+
+/**
+ * @brief F40 r3 (Codex review-f40-r2): the shift-and kernel's dynamic shared memory per block may
+ * not exceed the default limit of every CUDA device (48 KiB), so the kernel needs no opt-in.
+ */
+constexpr std::size_t shift_and_shared_memory_limit = 48 * 1024;
+
+/** @brief The kernel's dynamic shared memory: 256 masks and one length per middle segment. */
+constexpr std::size_t shift_and_shared_memory(std::size_t num_middle_patterns,
+                                              std::size_t mask_bytes) noexcept
+{
+  return num_middle_patterns * mask_bytes * num_chars + sizeof(std::size_t) * num_middle_patterns;
+}
+
+/** @brief The mask width in bytes for the longest middle segment, 0 above 64 bytes. */
+constexpr std::size_t shift_and_mask_bytes(std::size_t max_mid_pattern_len) noexcept
+{
+  return max_mid_pattern_len <= 8    ? 1
+         : max_mid_pattern_len <= 16 ? 2
+         : max_mid_pattern_len <= 32 ? 4
+         : max_mid_pattern_len <= 64 ? 8
+                                     : 0;
+}
+
+/**
+ * @brief F40 r3 (Codex review-f40-r2): the mask width of the shift-and kernel for `parsed`, or
+ * `std::invalid_argument` if the kernel cannot match it. GQE has no other LIKE implementation
+ * (cuDF's LIKE answers long multi-segment patterns and an escaped escape before '%' wrongly):
+ * an unescaped '_' on the UTF-8 path (one character in DuckDB, the kernel compares bytes), a
+ * middle segment longer than 64 bytes, or masks above `shift_and_shared_memory_limit`. gqe-cli
+ * refuses the same patterns when planning (folding::check_like).
+ */
+inline std::size_t check_shift_and(like_pattern const& parsed, EncodingTag encoding)
+{
+  if (encoding == EncodingTag::utf8Bytewise && parsed.has_single_wildcard) {
+    throw std::invalid_argument(
+      "GQE does not support '_' in a LIKE pattern: DuckDB matches one UTF-8 character, GQE's "
+      "LIKE kernel compares bytes");
+  }
+  auto const bytes = shift_and_mask_bytes(parsed.max_mid_pattern_len);
+  if (bytes == 0) {
+    throw std::invalid_argument(
+      "GQE does not support a LIKE pattern with a segment between two '%' longer than 64 bytes");
+  }
+  auto const needed = shift_and_shared_memory(parsed.middle_patterns.size(), bytes);
+  if (needed > shift_and_shared_memory_limit) {
+    throw std::invalid_argument("GQE does not support a LIKE pattern whose " +
+                                std::to_string(parsed.middle_patterns.size()) +
+                                " segments between '%' need " + std::to_string(needed) +
+                                " bytes of shared memory (at most 49152)");
+  }
+  return bytes;
 }
 
 /**

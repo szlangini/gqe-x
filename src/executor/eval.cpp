@@ -1662,14 +1662,12 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               if (use_like_shift_and) {
                 // if filter_use_like_shift_and is true,
                 // we use the like_shift_and kernel for better performance. F40: the bytewise
-                // UTF-8 variant: it falls back to cuDF's character-aware LIKE for '_', which
-                // matches one character (DuckDB), not one byte, and for masks that do not fit
-                // the shared memory; F40 r2: the dispatch names the implementation that runs.
-                utility::evidence_expr_dispatch(
-                  gqe::like_utf8_bytewise_uses_shift_and(like_expr->pattern(),
-                                                         like_expr->escape_character())
-                    ? "like_shift_and"
-                    : "like_cudf");
+                // UTF-8 variant. F40 r3 (Codex review-f40-r2): it is the only LIKE on this path
+                // (no cuDF fallback); a '_' (one character in DuckDB, not one byte) and masks
+                // above 48 KiB of shared memory fail loudly before the dispatch mark.
+                gqe::check_like_utf8_bytewise(like_expr->pattern(),
+                                              like_expr->escape_character());
+                utility::evidence_expr_dispatch("like_shift_and");
                 append_result(gqe::like_utf8_bytewise(table.column(col_ref->column_idx()),
                                                       like_expr->pattern(),
                                                       escape_char,
@@ -1939,17 +1937,9 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
           auto const scalar_func = dynamic_cast<gqe::scalar_function_expression*>(expression);
           switch (scalar_func->fn_kind()) {
             case gqe::scalar_function_expression::function_kind::like: {
-              // F40 r2: the implementation that runs (like_cudf: cuDF's LIKE).
-              auto const like_expr = dynamic_cast<gqe::like_expression const*>(scalar_func);
-              if (!use_like_shift_and) {
-                plan.push_back("like");
-              } else if (like_expr != nullptr && gqe::like_utf8_bytewise_uses_shift_and(
-                                                   like_expr->pattern(),
-                                                   like_expr->escape_character())) {
-                plan.push_back("like_shift_and");
-              } else {
-                plan.push_back("like_cudf");
-              }
+              // F40 r3 (Codex review-f40-r2): the implementation that runs. The shift-and path
+              // has no cuDF fallback; a pattern beyond its kernel fails at the dispatch.
+              plan.push_back(use_like_shift_and ? "like_shift_and" : "like");
               break;
             }
             case gqe::scalar_function_expression::function_kind::substr:

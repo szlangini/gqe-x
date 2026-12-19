@@ -37,13 +37,13 @@ namespace gqe {
 void check_like_escape(std::string const& pattern, std::string_view escape_character);
 
 /**
- * @brief F40 r2: whether `like_utf8_bytewise` runs GQE's shift-and kernel (true) or cuDF's LIKE
- * (false: a '_', a middle segment longer than 64 bytes, masks above the current device's shared
- * memory per block, or an escape that `check_like_escape` refuses). The evidence plan and dispatch
- * marks name the implementation from it.
+ * @brief F40 r3 (Codex review-f40-r2): throws `std::invalid_argument` unless `like_utf8_bytewise`
+ * matches `pattern` with GQE's shift-and kernel, its only LIKE implementation: the escapes of
+ * `check_like_escape`, an unescaped '_' (one UTF-8 character in DuckDB), a segment between two '%'
+ * longer than 64 bytes, and masks above a block's default shared memory (48 KiB). The evaluator
+ * calls it before any plan or dispatch mark; gqe-cli refuses the same patterns when planning.
  */
-bool like_utf8_bytewise_uses_shift_and(std::string const& pattern,
-                                       std::string_view escape_character) noexcept;
+void check_like_utf8_bytewise(std::string const& pattern, std::string_view escape_character);
 
 /**
  * @brief Implements SQL LIKE pattern matching using a Shift-And style algorithm on a
@@ -66,8 +66,9 @@ bool like_utf8_bytewise_uses_shift_and(std::string const& pattern,
  * handle multiple wildcard segments, making it suitable for large-scale string matching.
  * However, the Shift-And bitmask algorithm has a limitation which requires the max
  * length of strings in the middle of multi-char wildcard should be at most 64 chars
- * due to the current max supported Shift-And state is uint64_t, so when the max length
- * of middle patterns is greater than 64, it will fall back to use cudf::like()
+ * due to the current max supported Shift-And state is uint64_t. F40 r3 (Codex review-f40-r2):
+ * there is no cuDF fallback; a middle segment longer than 64 bytes, or masks above a block's
+ * default shared memory (48 KiB), throw `std::invalid_argument`.
  *
  * @param input The column of strings to evaluate.
  * @param pattern The LIKE pattern string (may include wildcards).
@@ -91,19 +92,11 @@ std::unique_ptr<cudf::column> like(
  * cudf::strings_column_view with bytewise comparison (optimized for patterns without '_').
  *
  * This function provides efficient bytewise pattern matching for UTF-8 strings:
- * - Patterns with an unescaped '_' wildcard fall back to `cudf::strings::like()`
  * - Literal UTF-8 characters in patterns are matched byte-by-byte (works correctly)
  * - The `%` wildcard matches any sequence of bytes
- * - Maximum pattern length of 64 bytes
- *
- * **Wildcard Handling**:
- * - Patterns WITHOUT `_` wildcards: Fast bytewise matching using 256-entry lookup table
- * - Patterns WITH `_` wildcards: Automatically falls back to `cudf::strings::like()` for
- *   correct UTF-8 character-aware matching
- *
- * **Performance**: For patterns without `_`, this is the fastest option. For patterns
- * with `_`, it transparently uses `cudf::strings::like()`, which ensures correct UTF-8
- * character matching.
+ * - F40 r3 (Codex review-f40-r2): no cuDF fallback. An unescaped '_' (one UTF-8 character in
+ *   DuckDB), a segment between two '%' longer than 64 bytes and masks above a block's default
+ *   shared memory (48 KiB) throw `std::invalid_argument` (`check_like_utf8_bytewise`).
  *
  * @param input The column of strings to evaluate.
  * @param pattern The LIKE pattern string (anchored like `like()`).
