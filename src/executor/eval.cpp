@@ -1174,7 +1174,13 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
   }
   cudf::numeric_scalar<int64_t> const null_part(0, false, stream, temporary_mr);
   utility::evidence_expr_dispatch("copy_if_else");
-  return cudf::copy_if_else(part->view(), null_part, finite->view(), stream, mr);
+  auto result = cudf::copy_if_else(part->view(), null_part, finite->view(), stream, mr);
+  // copy_if_else always allocates a mask (its NULL scalar). cuDF's date parts keep the input's
+  // mask: without one and without an infinite DATE, the part has none either (build-091).
+  if (!input.nullable() && result->null_count() == 0) {
+    result->set_null_mask(rmm::device_buffer{0, stream, mr}, 0);
+  }
+  return result;
 }
 
 /**
