@@ -44,6 +44,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -314,8 +315,8 @@ TEST(SpatialPointsDecoderTest, FailsOnEverythingButA2DPoint)
     decode(text, &status);
     return status;
   };
-  auto shorter = good;
-  shorter.pop_back();
+  // A copy without the last byte (pop_back on a copy trips GCC 14's -Warray-bounds).
+  std::remove_cvref_t<decltype(good)> const shorter(good.begin(), good.end() - 1);
   auto longer = good;
   longer.push_back(0);  // DuckDB fails on a trailing byte as well
   auto order_two = good;
