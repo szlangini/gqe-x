@@ -54,8 +54,9 @@ std::string datetime_component_str(cudf::datetime::datetime_component component)
 {
   auto child_exprs = children();
   assert(child_exprs.size() == 1);
-  return "date_part(" + child_exprs[0]->to_string() + ", " + datetime_component_str(_component) +
-         ")";
+  // F38b: DuckDB's DOW, the weekday from Sunday = 0.
+  return "date_part(" + child_exprs[0]->to_string() + ", " +
+         (_sunday_zero ? std::string{"DOW"} : datetime_component_str(_component)) + ")";
 }
 
 [[nodiscard]] std::string gqe::like_expression::to_string() const noexcept
@@ -73,7 +74,8 @@ bool gqe::datepart_expression::operator==(const expression& other) const
   auto other_datepart_expr = dynamic_cast<const datepart_expression&>(other);
   // Compare attributes
   if (this->fn_kind() != other_datepart_expr.fn_kind() ||
-      this->component() != other_datepart_expr.component()) {
+      this->component() != other_datepart_expr.component() ||
+      this->sunday_zero() != other_datepart_expr.sunday_zero()) {
     return false;
   }
   // Recuresively compare children

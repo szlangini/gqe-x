@@ -1743,8 +1743,23 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               auto const dp_expr = dynamic_cast<gqe::datepart_expression*>(scalar_func);
 
               utility::evidence_expr_dispatch("extract_datetime_component");
-              append_result(cudf::datetime::extract_datetime_component(
-                table.column(col_ref->column_idx()), dp_expr->component(), _stream, output_mr));
+              if (!dp_expr->sunday_zero()) {
+                append_result(cudf::datetime::extract_datetime_component(
+                  table.column(col_ref->column_idx()), dp_expr->component(), _stream, output_mr));
+                break;
+              }
+              // F38b: DuckDB's DOW is cuDF's ISO weekday (Monday = 1 to Sunday = 7) modulo 7,
+              // Sunday = 0. NULLs stay NULL.
+              auto const iso = cudf::datetime::extract_datetime_component(
+                table.column(col_ref->column_idx()), dp_expr->component(), _stream, _temporary_mr);
+              cudf::numeric_scalar<int16_t> const days_per_week(7, true, _stream, _temporary_mr);
+              utility::evidence_expr_dispatch("binary_operation");
+              append_result(cudf::binary_operation(iso->view(),
+                                                   days_per_week,
+                                                   cudf::binary_operator::MOD,
+                                                   iso->type(),
+                                                   _stream,
+                                                   output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::round: {
@@ -2102,6 +2117,10 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               break;
             case gqe::scalar_function_expression::function_kind::datepart:
               plan.push_back("extract_datetime_component");
+              // F38b: DOW is the ISO weekday modulo 7.
+              if (dynamic_cast<gqe::datepart_expression const*>(scalar_func)->sunday_zero()) {
+                plan.push_back("binary_operation");
+              }
               break;
             case gqe::scalar_function_expression::function_kind::round:
               plan.insert(plan.end(), round_dispatches.begin(), round_dispatches.end());

@@ -103,6 +103,8 @@ message ScalarFunctionExpr {
   // coordinates NaN is POINT EMPTY. st_polygon_dwithin: the distance, the ring count k, the k ring
   // ends (exclusive vertex indices), the x of every vertex, then the y of every vertex.
   repeated double double_parameters = 12;
+
+  bool sunday_zero = 13;         // datepart: F38b, DuckDB's DOW (WEEKDAY with Sunday = 0)
 }
 
 message InPredicateExpr {

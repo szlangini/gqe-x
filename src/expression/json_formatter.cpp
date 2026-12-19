@@ -207,6 +207,7 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
       add_expression_type_key_value_pair("datepart_expression");
       add_key_value_pair("component",
                          std::to_string(static_cast<uint8_t>(datepart_expression->component())));
+      add_key_value_pair("sunday_zero", std::to_string(datepart_expression->sunday_zero()));
     } break;
     case gqe::scalar_function_expression::function_kind::round: {
       const auto round_expression = dynamic_cast<const gqe::round_expression*>(expression);

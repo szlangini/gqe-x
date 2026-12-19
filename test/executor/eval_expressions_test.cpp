@@ -2988,6 +2988,62 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepart)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
 }
 
+// F38b: DuckDB's DOW (Sunday = 0 to Saturday = 6) is cuDF's ISO weekday modulo 7, for days and
+// microseconds before and after 1970; NULLs stay NULL. ISODOW keeps Sunday = 7.
+TEST_P(EvalExpressionsTest, ScalarFunctionDatepartDayOfWeek)
+{
+  using days_t   = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  using micros_t = cuda::std::chrono::duration<int64_t, cuda::std::micro>;
+  // 1970-01-01 (Thursday), 1970-01-03 (Saturday), 1970-01-04 (Sunday), 1970-01-05 (Monday),
+  // 1969-12-28 (Sunday), NULL
+  auto dates = column_wrapper<cudf::timestamp_D>(
+    {cudf::timestamp_D{days_t{0}},
+     cudf::timestamp_D{days_t{2}},
+     cudf::timestamp_D{days_t{3}},
+     cudf::timestamp_D{days_t{4}},
+     cudf::timestamp_D{days_t{-4}},
+     cudf::timestamp_D{days_t{0}}},
+    {true, true, true, true, true, false});
+  // -1 us (1969-12-31 23:59:59.999999, Wednesday), 1970-01-04 00:00:00 (Sunday), one microsecond
+  // before it (Saturday), 2024-06-02 23:59:59.999999 (Sunday)
+  constexpr int64_t day = 86'400'000'000;
+  auto stamps           = column_wrapper<cudf::timestamp_us>(
+    {cudf::timestamp_us{micros_t{-1}},
+     cudf::timestamp_us{micros_t{3 * day}},
+     cudf::timestamp_us{micros_t{3 * day - 1}},
+     cudf::timestamp_us{micros_t{19876 * day + day - 1}}});
+  auto table = cudf::table_view{{dates, stamps}};
+
+  auto const weekday = cudf::datetime::datetime_component::WEEKDAY;
+  auto dow_d = gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(0),
+                                        weekday,
+                                        true);
+  auto iso_d = gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(0),
+                                        weekday);
+  auto dow_us = gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(1),
+                                         weekday,
+                                         true);
+  std::vector<gqe::expression const*> expressions = {&dow_d, &iso_d, &dow_us};
+
+  auto evaluated =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int16_t>({4, 6, 0, 1, 0, 0}, {true, true, true, true, true, false}),
+    evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int16_t>({4, 6, 7, 1, 7, 0}, {true, true, true, true, true, false}),
+    evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int16_t>{3, 0, 6, 0},
+                                 evaluated.evaluated_result[2]);
+  EXPECT_EQ(dow_d.to_string(), "date_part(" + dow_d.children()[0]->to_string() + ", DOW)");
+  EXPECT_THROW(std::ignore = gqe::datepart_expression(
+                 std::make_shared<gqe::column_reference_expression>(0),
+                 cudf::datetime::datetime_component::DAY,
+                 true),
+               std::invalid_argument);
+}
+
 TEST_P(EvalExpressionsTest, LogicalOperators)
 {
   // [true, false, null]

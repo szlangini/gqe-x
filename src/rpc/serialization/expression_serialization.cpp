@@ -187,6 +187,7 @@ class serialize_expression_visitor : public expression_visitor {
       case scalar_function_expression::function_kind::datepart: {
         auto const* dp = static_cast<datepart_expression const*>(expr);
         msg->set_datetime_component(static_cast<int32_t>(dp->component()));
+        msg->set_sunday_zero(dp->sunday_zero());
         break;
       }
       case scalar_function_expression::function_kind::like: {

@@ -159,17 +159,31 @@ class datepart_expression : public scalar_function_expression {
    *
    * @param input Expression to extract date part from
    * @param component Type of date part to extract
+   * @param sunday_zero F38b: DuckDB's DOW, the weekday from Sunday = 0 to Saturday = 6; only with
+   * `WEEKDAY`, which cuDF numbers from Monday = 1 to Sunday = 7 (ISODOW)
    */
   datepart_expression(std::shared_ptr<expression> input,
-                      cudf::datetime::datetime_component component)
-    : scalar_function_expression(function_kind::datepart, {std::move(input)}), _component(component)
+                      cudf::datetime::datetime_component component,
+                      bool sunday_zero = false)
+    : scalar_function_expression(function_kind::datepart, {std::move(input)}),
+      _component(component),
+      _sunday_zero(sunday_zero)
   {
+    if (sunday_zero && component != cudf::datetime::datetime_component::WEEKDAY) {
+      throw std::invalid_argument("datepart: Sunday = 0 numbers only the WEEKDAY component");
+    }
   }
 
   /**
    * @brief Returns the component type of the input timestamp to extract
    */
   [[nodiscard]] cudf::datetime::datetime_component component() const noexcept { return _component; }
+
+  /**
+   * @brief Whether the weekday is DuckDB's DOW (Sunday = 0) rather than cuDF's ISO weekday
+   * (Sunday = 7)
+   */
+  [[nodiscard]] bool sunday_zero() const noexcept { return _sunday_zero; }
 
   /**
    * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
@@ -201,6 +215,7 @@ class datepart_expression : public scalar_function_expression {
 
  private:
   cudf::datetime::datetime_component _component;
+  bool _sunday_zero;
 };
 
 class like_expression : public scalar_function_expression {

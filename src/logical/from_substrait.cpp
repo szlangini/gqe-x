@@ -801,23 +801,36 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_literal_expression
 }
 
 namespace {
-// Helper function to translate datetime component string into
-// gqe::date_part_expression::datetime_component
-cudf::datetime::datetime_component datetime_component_from_str(std::string s)
+/**
+ * @brief The datepart expression of `input` for the datetime component string `s`, with DuckDB
+ * 1.5.6's numbering.
+ *
+ * F38b: cuDF's WEEKDAY is ISODOW (Monday = 1 to Sunday = 7); DuckDB's DOW and its alias WEEKDAY
+ * number from Sunday = 0 to Saturday = 6. DuckDB's MILLISECOND counts the seconds in (12.345 s is
+ * 12345), cuDF's only the fraction, and DuckDB has no NANOSECOND part: both are refused.
+ */
+std::unique_ptr<gqe::datepart_expression> datepart_from_str(std::shared_ptr<gqe::expression> input,
+                                                            std::string s)
 {
+  using component = cudf::datetime::datetime_component;
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-  if (s == "year") return cudf::datetime::datetime_component::YEAR;
-  if (s == "month") return cudf::datetime::datetime_component::MONTH;
-  if (s == "day") return cudf::datetime::datetime_component::DAY;
-  if (s == "weekday") return cudf::datetime::datetime_component::WEEKDAY;
-  if (s == "hour") return cudf::datetime::datetime_component::HOUR;
-  if (s == "minute") return cudf::datetime::datetime_component::MINUTE;
-  if (s == "second") return cudf::datetime::datetime_component::SECOND;
-  if (s == "millisecond") return cudf::datetime::datetime_component::MILLISECOND;
-  if (s == "nanosecond")
-    return cudf::datetime::datetime_component::NANOSECOND;
-  else
-    throw std::invalid_argument("Unsupported datetime component string: " + s);
+  auto const part = [&](component c, bool sunday_zero = false) {
+    return std::make_unique<gqe::datepart_expression>(std::move(input), c, sunday_zero);
+  };
+  if (s == "year") return part(component::YEAR);
+  if (s == "month") return part(component::MONTH);
+  if (s == "day") return part(component::DAY);
+  if (s == "dow" || s == "weekday") return part(component::WEEKDAY, true);
+  if (s == "isodow") return part(component::WEEKDAY);
+  if (s == "hour") return part(component::HOUR);
+  if (s == "minute") return part(component::MINUTE);
+  if (s == "second") return part(component::SECOND);
+  if (s == "millisecond" || s == "nanosecond") {
+    throw std::invalid_argument("GQE does not extract " + s +
+                                ": DuckDB's MILLISECOND counts the seconds in (12.345 s is 12345), "
+                                "cuDF's only the fraction, and DuckDB has no NANOSECOND");
+  }
+  throw std::invalid_argument("Unsupported datetime component string: " + s);
 }
 
 /**
@@ -1069,9 +1082,7 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
                     "datepart() expects 2 arguments. Got " + std::to_string(nargs) + " arguments",
                     std::invalid_argument);
         auto component_str = try_get_literal_value<std::string>(parsed_arguments[0]);
-        auto input         = parsed_arguments[1];
-        return std::make_unique<gqe::datepart_expression>(
-          std::move(input), datetime_component_from_str(component_str));
+        return datepart_from_str(parsed_arguments[1], component_str);
       }
       case gqe::scalar_function_expression::function_kind::like: {
         GQE_EXPECTS(
