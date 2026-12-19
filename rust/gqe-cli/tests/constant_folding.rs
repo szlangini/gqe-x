@@ -1,0 +1,291 @@
+// Copyright 2026 NVIDIA Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! G-CF (experiment/design/G-CF-CONSTANT-FOLDING.md): DataFusion's optimizer folds column-free
+//! expressions with DataFusion's semantics before GQE sees the plan. Before G-CF, gqe-cli sent
+//! GQE `x > 0` for `x > 1/10` (DuckDB 1.5.6: 0.1), `x > -11` for `x > 10 ^ (-1)` (0.1),
+//! `i > 0` for `i > CAST(150/100.0 AS INTEGER) - 1` (1), `d < 2000-01-02` for
+//! `d < DATE '2000-01-01' + INTERVAL '36 hours'` (a TIMESTAMP 2000-01-02 12:00) and
+//! `i > -9223372036854775808` for `i > 9223372036854775807 + 1` (an overflow error). Each such
+//! form is refused, in the batch client's session (`0.1` a DOUBLE) and in gqe-cli's own client
+//! session (`0.1` a DECIMAL); the constants that both engines evaluate alike (the forms of the
+//! campaign's queries) still plan.
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::datasource::MemTable;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use gqe_cli::functions::register_gqe_functions;
+use gqe_cli::validate::{gqe_plan, plan_sql};
+
+/// An empty table `u(i INT, b BIGINT, x DOUBLE, m DECIMAL(7,2), dt DATE, ts TIMESTAMP, s VARCHAR)`,
+/// in the batch client's session or (`decimal`) gqe-cli's client session.
+fn context(decimal: bool) -> SessionContext {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i", DataType::Int32, true),
+        Field::new("b", DataType::Int64, true),
+        Field::new("x", DataType::Float64, true),
+        Field::new("m", DataType::Decimal128(7, 2), true),
+        Field::new("dt", DataType::Date32, true),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        Field::new("s", DataType::Utf8, true),
+    ]));
+    let ctx = match decimal {
+        false => SessionContext::new(),
+        true => SessionContext::new_with_config(
+            SessionConfig::new().set_bool("datafusion.sql_parser.parse_float_as_decimal", true),
+        ),
+    };
+    register_gqe_functions(&ctx);
+    ctx.register_table(
+        "u",
+        Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()),
+    )
+    .unwrap();
+    ctx
+}
+
+async fn outcome(sql: &str, decimal: bool) -> Result<String, String> {
+    let ctx = context(decimal);
+    plan_sql(&ctx, sql)
+        .await
+        .and_then(gqe_plan)
+        .map(|plan| plan.display_indent().to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// Each statement must fail at planning with `reason` in its message, in the listed sessions.
+async fn assert_refused(cases: &[(&str, &str)], sessions: &[bool]) {
+    for &decimal in sessions {
+        for (sql, reason) in cases {
+            match outcome(sql, decimal).await {
+                Ok(plan) => panic!("planned (decimal literals: {decimal}): {sql}\n{plan}"),
+                Err(error) => assert!(
+                    error.contains(reason),
+                    "refused for another reason (decimal literals: {decimal}): {sql}\n{error}"
+                ),
+            }
+        }
+    }
+}
+
+const BOTH: &[bool] = &[false, true];
+const BATCH: &[bool] = &[false];
+
+#[tokio::test]
+async fn integer_divisions_are_refused() {
+    let reason = "integer division";
+    assert_refused(
+        &[
+            ("SELECT i FROM u WHERE x > 1/10", reason),
+            ("SELECT i, 1/10 AS r FROM u", reason),
+            ("SELECT i FROM u WHERE x < 2 * 3 / 4", reason),
+            ("SELECT CAST(1/2 AS DOUBLE) AS h FROM u", reason),
+            ("SELECT i / 2 AS h FROM u", reason),
+            ("SELECT b / i AS h FROM u", reason),
+            (
+                "WITH c AS (SELECT i / 2 AS h FROM u) SELECT h FROM c",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE x > (SELECT max(x) FROM u WHERE i > 7/2)",
+                reason,
+            ),
+            (
+                "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND a.x > b.i / 2",
+                reason,
+            ),
+            (
+                "SELECT i, sum(x) FROM u GROUP BY i HAVING sum(x) > 1/10",
+                reason,
+            ),
+            (
+                "SELECT i, sum(x) OVER (PARTITION BY i / 2) AS w FROM u",
+                reason,
+            ),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bitwise_xor_and_shifts_are_refused() {
+    let reason = "bitwise operator";
+    assert_refused(
+        &[
+            ("SELECT i FROM u WHERE x > 10 ^ (-1)", reason),
+            ("SELECT 2 ^ 3 AS p FROM u", reason),
+            ("SELECT i ^ 2 AS p FROM u", reason),
+            ("SELECT i << 2 AS p FROM u", reason),
+            ("SELECT i >> 1 AS p FROM u", reason),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rounding_casts_to_integers_are_refused() {
+    let reason = "DuckDB rounds to an integer";
+    // 100.0 is a DOUBLE in the batch session; in the DECIMAL session the written-cast rule
+    // refuses the same statement first.
+    assert_refused(
+        &[(
+            "SELECT i FROM u WHERE i > CAST(150/100.0 AS INTEGER) - 1",
+            reason,
+        )],
+        BATCH,
+    )
+    .await;
+    assert_refused(
+        &[
+            ("SELECT CAST(x AS INTEGER) AS k FROM u", reason),
+            ("SELECT TRY_CAST(x AS BIGINT) AS k FROM u", reason),
+            ("SELECT CAST(x / 50.0 AS INT) AS segment FROM u", reason),
+            (
+                "SELECT CAST(CAST(x AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS segment FROM u",
+                reason,
+            ),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn overflowing_constant_integers_are_refused() {
+    let reason = "overflows";
+    assert_refused(
+        &[
+            ("SELECT i FROM u WHERE b > 9223372036854775807 + 1", reason),
+            ("SELECT i FROM u WHERE b > 2147483647 + 1", reason),
+            ("SELECT 100000 * 100000 AS p FROM u", reason),
+            (
+                "SELECT i FROM u WHERE b > CAST(2147483647 AS INTEGER) + 1",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE b < -2147483647 - 2", reason),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sub_day_date_arithmetic_is_refused() {
+    assert_refused(
+        &[
+            (
+                "SELECT i FROM u WHERE dt < DATE '2000-01-01' + INTERVAL '36 hours'",
+                "time of day",
+            ),
+            (
+                "SELECT i FROM u WHERE dt < dt + INTERVAL '36 hours'",
+                "time of day",
+            ),
+            (
+                "SELECT i FROM u WHERE dt > DATE '2000-01-01' - INTERVAL '1 second'",
+                "time of day",
+            ),
+            (
+                "SELECT i FROM u WHERE dt < CAST('2000-01-01' AS DATE) + '15 hour'::INTERVAL",
+                "time of day",
+            ),
+            ("SELECT dt - DATE '2000-01-01' AS n FROM u", "DATE - DATE"),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unaligned_string_literal_casts_are_refused() {
+    let reason = "spellings that DuckDB and DataFusion read alike";
+    assert_refused(
+        &[
+            (
+                "SELECT i FROM u WHERE dt = CAST('2000-01-01 12:00:00' AS DATE)",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE dt = CAST('20000101' AS DATE)",
+                reason,
+            ),
+            (
+                "SELECT CAST('2000-01-01 00:00:00.1234567' AS TIMESTAMP) AS t FROM u",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE i = CAST('+0x1F' AS INTEGER)", reason),
+            ("SELECT i FROM u WHERE x = CAST('1e3' AS DOUBLE)", reason),
+            ("SELECT CAST(' 12' AS BIGINT) AS k FROM u", reason),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fractional_double_constant_arithmetic_is_refused() {
+    let reason = "fractional DOUBLE literal";
+    assert_refused(
+        &[
+            ("SELECT 0.1 + 0.2 AS t FROM u", reason),
+            ("SELECT x * (0.1 * 3) AS t FROM u", reason),
+            ("SELECT 1 - 0.9 AS d FROM u", reason),
+        ],
+        BATCH,
+    )
+    .await;
+}
+
+/// The constants of the campaign's queries (G-CF §3), which DuckDB 1.5.6 and DataFusion evaluate
+/// alike, and controls next to each refused form.
+#[tokio::test]
+async fn aligned_constants_still_plan() {
+    // A DOUBLE threshold (the batch session; gqe-cli's own session reads 0.1 as a DECIMAL,
+    // which an existing rule refuses to compare with a DOUBLE).
+    if let Err(error) = outcome("SELECT i FROM u WHERE x > 0.1", false).await {
+        panic!("refused: SELECT i FROM u WHERE x > 0.1\n{error}");
+    }
+    let both = [
+        "SELECT i FROM u WHERE i > 1200 + 11",
+        "SELECT i FROM u WHERE b < 31428 + 50000",
+        "SELECT i FROM u WHERE b > 3000000000 * 4",
+        "SELECT i FROM u WHERE x > CAST(7 AS DOUBLE) / 2",
+        "SELECT i FROM u WHERE x > CAST(2.0 AS DOUBLE) / CAST(3.0 AS DOUBLE)",
+        "SELECT CAST(x AS DOUBLE) / CAST(i AS DOUBLE) AS r FROM u",
+        "SELECT i % 3 AS r, i & 3 AS a, i | 4 AS o FROM u",
+        "SELECT CAST(i AS BIGINT) AS k FROM u",
+        "SELECT i FROM u WHERE dt BETWEEN CAST('1999-5-01' AS DATE) AND \
+         (CAST('1999-5-01' AS DATE) + INTERVAL '60 days')",
+        "SELECT i FROM u WHERE dt BETWEEN '2002-2-01' AND (CAST('2002-2-01' AS DATE) + \
+         INTERVAL '60 days')",
+        "SELECT i FROM u WHERE dt < '2010-06-08 00:00:00'::date + INTERVAL '100 days'",
+        "SELECT i FROM u WHERE dt >= CAST('2013-07-01' AS DATE) AND dt <= CAST('2013-07-31' AS DATE)",
+        "SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL '1 month'",
+        "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 5",
+        "SELECT i FROM u WHERE ts >= TIMESTAMP '2022-06-18 00:00:00'",
+        "SELECT i FROM u WHERE ts < TIMESTAMP '2022-07-01 12:00:00'",
+        "SELECT i FROM u WHERE b = CAST('-12' AS BIGINT)",
+    ];
+    for &decimal in BOTH {
+        for sql in both {
+            if let Err(error) = outcome(sql, decimal).await {
+                panic!("refused (decimal literals: {decimal}): {sql}\n{error}");
+            }
+        }
+    }
+}

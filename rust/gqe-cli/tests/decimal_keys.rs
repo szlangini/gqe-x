@@ -556,7 +556,8 @@ fn bare_and_cast_keys_are_not_lowered() {
 }
 
 /// With the physical types (no DECIMAL in the plan) F16 never applies: what the base plans is
-/// planned unchanged (query_81's and query_95's shapes plan on the base there).
+/// planned unchanged (query_95's shape plans on the base there). query_81's shape, which planned
+/// there before G-CF, is refused for its cast of a DOUBLE to INT (DuckDB rounds, GQE truncates).
 #[test]
 fn physical_types_are_not_lowered() {
     for manifest in [true, false] {
@@ -566,9 +567,13 @@ fn physical_types_are_not_lowered() {
                 assert!(!lowered(&plan), "physical, manifest {manifest}: {sql}");
             }
         }
-        for sql in [Q95, REFUSED_KEYS[3].1] {
-            plan(&ctx, sql).unwrap_or_else(|e| panic!("physical, manifest {manifest}: {sql}: {e}"));
-        }
+        plan(&ctx, Q95).unwrap_or_else(|e| panic!("physical, manifest {manifest}: {Q95}: {e}"));
+        let q81 = REFUSED_KEYS[3].1;
+        let error = plan(&ctx, q81).expect_err(q81).to_string();
+        assert!(
+            error.contains("DuckDB rounds to an integer, DataFusion and GQE truncate"),
+            "physical, manifest {manifest}: {q81}: {error}"
+        );
     }
 }
 

@@ -3934,7 +3934,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsFullJoinsWithWidenedCasts)
  * plan, so they also see a division that the optimizer extracts as a common expression
  * (`n / 2 + n / 2`) or folds (`1 / 2`), and trace operands through projections and CTEs. Also
  * refused: `*`, FULL residuals that are no equality (also DOUBLE comparisons), DOUBLE keys (NaN
- * matches NaN in DuckDB) and CASE keys with an integer predicate.
+ * matches NaN in DuckDB) and CASE keys with an integer predicate. G-CF: gqe-cli now refuses every
+ * integer division and every cast of a DOUBLE to an integer before the policies decide
+ * (crate::folding, R1 and R3), so those cases fail with its reasons.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
 {
@@ -3944,52 +3946,55 @@ TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
   };
   constexpr std::string_view sort_message = "GQE does not support a computed sort key over";
   constexpr std::string_view full_message = "GQE does not support a FULL OUTER join condition over";
+  constexpr std::string_view division_message = "GQE does not support the integer division";
+  constexpr std::string_view cast_message =
+    "DuckDB rounds to an integer, DataFusion and GQE truncate";
   constexpr std::array<rejected_case, 16> cases{{
     // sort_int_div
     {"SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2, n_nationkey DESC LIMIT 1",
-     sort_message},
+     division_message},
     // sort_double_to_bigint
     {"SELECT n_nationkey FROM nation WHERE n_nationkey IN (2, 3) ORDER BY CAST(CAST(n_nationkey "
      "AS DOUBLE) / 2 AS BIGINT), n_nationkey DESC LIMIT 1",
-     sort_message},
+     cast_message},
     // sort_repeated_int_div: DataFusion extracts the common `n_nationkey / 2` into a projection
     {"SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2 + n_nationkey / 2, n_nationkey DESC "
      "LIMIT 1",
-     sort_message},
+     division_message},
     // sort_repeated_double_to_bigint
     {"SELECT n_nationkey FROM nation WHERE n_nationkey IN (2, 3) ORDER BY CAST(CAST(n_nationkey "
      "AS DOUBLE) / 2 AS BIGINT) + CAST(CAST(n_nationkey AS DOUBLE) / 2 AS BIGINT), n_nationkey "
      "DESC LIMIT 1",
-     sort_message},
+     cast_message},
     // sort_projected_int_div
     {"SELECT n_nationkey FROM (SELECT n_nationkey / 2 AS h, n_nationkey FROM nation) AS t ORDER BY "
      "h * 2, n_nationkey DESC LIMIT 1",
-     sort_message},
+     division_message},
     // sort_cte_int_div
     {"WITH t AS (SELECT n_nationkey / 2 AS h, n_nationkey FROM nation) SELECT n_nationkey FROM t "
      "ORDER BY h * 2, n_nationkey DESC LIMIT 1",
-     sort_message},
+     division_message},
     // full_int_div
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
      "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
      "r_regionkey = 1) AS b ON a.rk = b.rk AND a.id / 2 > b.rk ORDER BY a.id",
-     full_message},
+     division_message},
     // full_double_to_bigint
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
      "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
      "r_regionkey = 1) AS b ON a.rk = b.rk AND CAST(CAST(a.id AS DOUBLE) / 2 AS BIGINT) > b.rk "
      "ORDER BY a.id",
-     full_message},
+     cast_message},
     // full_constant_int_div: DataFusion folds `1 / 2` to 0
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
      "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
      "r_regionkey = 1) AS b ON a.rk = b.rk AND a.id * (1 / 2) > b.rk ORDER BY a.id",
-     full_message},
+     division_message},
     // full_projected_int_div
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk, n_nationkey / 2 AS h "
      "FROM nation WHERE n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM "
      "region WHERE r_regionkey = 1) AS b ON a.rk = b.rk AND a.h > b.rk ORDER BY a.id",
-     full_message},
+     division_message},
     // full_residual: a non-equality residual
     {"SELECT n.n_name, r.r_name FROM (SELECT n_name, n_regionkey, n_nationkey FROM nation "
      "WHERE n_nationkey < 12) AS n FULL JOIN region AS r ON n.n_regionkey = r.r_regionkey AND "
@@ -4379,6 +4384,9 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
 // fractional BIGINT cast (truncated: (41, 714)), (92, 1090) for the overflowing TRY_CAST, and
 // (27, 463) for the integer division, plain or inside a CASE (truncated: (26, 460)). QEP refuses
 // these split joins; an explicit DOUBLE division (inner_case_residual, Prod-DS query_50) runs.
+// G-CF: gqe-cli now refuses every integer division and every cast of a DOUBLE to an integer
+// before it plans (crate::folding, R1 and R3), so these statements fail there; QEP's refusal of
+// such split joins stays as the second line.
 TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
@@ -4387,11 +4395,8 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
     std::string_view message;
   };
   constexpr std::string_view cast_message =
-    "GQE does not support an inner join residual that needs a filter after the join and contains "
-    "a cast to an integer type that can change its value";
-  constexpr std::string_view division_message =
-    "GQE does not support an inner join residual that needs a filter after the join and contains "
-    "a division of operands that are not DOUBLE";
+    "DuckDB rounds to an integer, DataFusion and GQE truncate";
+  constexpr std::string_view division_message = "GQE does not support the integer division";
   constexpr std::array<refused_case, 4> refused{{
     // fractional_bigint_cast_non_ast (DuckDB 1.5.6: 46 / 764)
     {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
@@ -4417,6 +4422,35 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
      division_message},
   }};
   for (auto const& [sql, message] : refused) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * G-CF: DataFusion's optimizer folds column-free expressions on the client with DataFusion's
+ * semantics, so before G-CF GQE received `> 0` for `> 1/10` (DuckDB 1.5.6: 0.1), `> -11` for
+ * `> 10 ^ (-1)` (`^` is XOR in DataFusion, a power in DuckDB: 0.1), `< 1995-01-02` for
+ * `< DATE '1995-01-01' + INTERVAL '36 hours'` (DuckDB: the TIMESTAMP 1995-01-02 12:00, which keeps
+ * the orders of 1995-01-02) and a truncating cast of a DOUBLE to INTEGER (DuckDB rounds 1.5 to 2).
+ * gqe-cli refuses each form before it plans (crate::folding).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
+{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+    {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 1/10 ORDER BY n_nationkey",
+     "GQE does not support the integer division"},
+    {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 10 ^ (-1) ORDER BY "
+     "n_nationkey",
+     "GQE does not support the bitwise operator"},
+    {"SELECT count(*) AS c FROM orders WHERE o_orderdate < DATE '1995-01-01' + INTERVAL '36 hours'",
+     "DuckDB returns a TIMESTAMP with the time of day, DataFusion a DATE without it"},
+    {"SELECT CAST(CAST(n_nationkey AS DOUBLE) / 2 AS INTEGER) AS h FROM nation ORDER BY h",
+     "DuckDB rounds to an integer, DataFusion and GQE truncate"},
+  }};
+  for (auto const& [sql, message] : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;

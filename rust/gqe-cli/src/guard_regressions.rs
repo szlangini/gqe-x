@@ -350,6 +350,13 @@ const NULLIF: &str = "GQE supports nullif only";
 const ORDERED: &str = "GQE supports ordered windows only";
 const LN: &str = "GQE supports ln only";
 const STDDEV: &str = "GQE supports STDDEV only";
+// G-CF (crate::folding): an integer division, a rounding cast to an integer, DATE ± a sub-day
+// interval and constant arithmetic with a fractional DOUBLE literal are refused in every query,
+// before any policy decides (the cases that used them to reach a policy now stop there).
+const GCF_DIVISION: &str = "GQE does not support the integer division";
+const GCF_CAST: &str = "DuckDB rounds to an integer, DataFusion and GQE truncate";
+const GCF_DATE: &str = "DataFusion a DATE without it";
+const GCF_FRACTION: &str = "with a fractional DOUBLE literal";
 
 /// The reasons of the policies.
 const REASONS: [&str; 11] = [
@@ -476,24 +483,24 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r2 #2",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2, n_nationkey DESC LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_DIVISION),
     ),
     (
         "F9 r2 #3",
         "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND \
          CAST(CAST(a.id AS DOUBLE) / 2 AS BIGINT) > b.rk",
-        Fails(FULL),
+        Fails(GCF_CAST),
     ),
     (
         "F9 r2 #3",
         "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id / 2 > b.rk",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     (
         "F9 r3 #1",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2 + n_nationkey / 2, n_nationkey \
          DESC LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_DIVISION),
     ),
     (
         "F9 r3 #1",
@@ -504,25 +511,25 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r3 #2",
         "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id * (1 / 2) > b.rk",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     (
         "F9 r3 #2",
         "SELECT a.id, b.rk FROM (SELECT id, rk, id / 2 AS h FROM t) AS a FULL JOIN t AS b ON a.rk \
          = b.rk AND a.h = b.rk",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     // P1 (Codex F9 r4 #1): simplified to the base's bare-column sort.
     (
         "F9 r4 #1 P1",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey / 1 LIMIT 3",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     (
         "F9 r4 #1 P1",
         "SELECT n_nationkey FROM nation ORDER BY CASE WHEN false THEN n_nationkey / 2 ELSE \
          n_nationkey END LIMIT 3",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     // P1 (Codex F9 r4 #2): the FULL join becomes the base's INNER equijoin.
     (
@@ -530,22 +537,26 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 1 = \
          b.n_nationkey WHERE a.n_nationkey IS NOT NULL AND b.n_nationkey IS NOT NULL ORDER BY \
          a.n_nationkey LIMIT 3",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     // Codex framework r1 #1: an optimized bare column proves nothing.
     (
         "framework r1 #1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 1 = b.n_nationkey",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     (
         "guard",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 2 = b.n_nationkey",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     // Computed keys and FULL conditions in the grammar plan.
     ("F9 r3", "SELECT id FROM t ORDER BY id + rk DESC, id", Plans),
-    ("F9 r3", "SELECT id / 2 AS h FROM t ORDER BY h", Plans),
+    (
+        "F9 r3",
+        "SELECT id / 2 AS h FROM t ORDER BY h",
+        Fails(GCF_DIVISION),
+    ),
     (
         "F9 r3",
         "SELECT a.id FROM t AS a FULL JOIN t AS b ON a.id = b.rk",
@@ -572,38 +583,38 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r1 #1",
         "SELECT a.n_nationkey,b.n_nationkey FROM nation a FULL JOIN nation b ON CASE WHEN 1/2>0 \
          THEN a.n_nationkey ELSE a.n_regionkey END=b.n_nationkey",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     (
         "framework r1 #1",
         "SELECT a.h, b.n_nationkey FROM (SELECT n_nationkey + (1/2) AS h FROM nation) a FULL JOIN \
          nation b ON a.h = b.n_nationkey",
-        Fails(FULL),
+        Fails(GCF_DIVISION),
     ),
     // Codex framework r1 #2: the key folds to a literal key.
     (
         "framework r1 #2",
         "SELECT n_nationkey FROM nation ORDER BY CASE WHEN 1/2>0 THEN n_nationkey ELSE 0 END, \
          n_nationkey DESC LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_DIVISION),
     ),
     // Codex framework r1 #3: a folded inner round inside another candidate.
     (
         "framework r1 #3",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey/2+round(1,0), n_nationkey DESC LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_DIVISION),
     ),
     (
         "framework r1 #3",
         "SELECT round(CAST(n_nationkey/2 AS DOUBLE)+round(1,0),0) FROM nation",
-        Fails(ROUND),
+        Fails(GCF_DIVISION),
     ),
     // Codex framework r1 #5 (P1): the FULL join becomes INNER.
     (
         "framework r1 #5 P1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey/1=b.n_nationkey \
          WHERE a.n_nationkey=7 AND b.n_nationkey IS NOT NULL",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     (
         "framework q56",
@@ -615,20 +626,20 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r2 #1 P1",
         "SELECT userid FROM hits ORDER BY userid/1, CAST(eventtime AS TIMESTAMP) LIMIT 3",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     // #2: a sub-day interval on a DATE.
     (
         "framework r2 #2",
         "SELECT ROUND(CASE WHEN DATE '2010-01-01' + INTERVAL '1 hour' > DATE '2010-01-01' THEN x \
          ELSE y END,2) FROM t",
-        Fails(ROUND),
+        Fails(GCF_DATE),
     ),
     (
         "framework r2 #2",
         "SELECT id FROM t ORDER BY CASE WHEN DATE '2010-01-01' + INTERVAL '1 hour' > DATE \
          '2010-01-01' THEN id ELSE rk END + id LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_DATE),
     ),
     (
         "framework r2 #2",
@@ -724,13 +735,13 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r3 #2",
         "SELECT id FROM (SELECT id, SUM(rk) OVER (PARTITION BY grp) s FROM (SELECT id,rk,id/2 grp \
          FROM t)) ORDER BY s+id,id LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_DIVISION),
     ),
     (
         "framework r3 #2",
         "SELECT ROUND(CAST(c AS DOUBLE),0) FROM (SELECT id/2 AS g, COUNT(*) AS c FROM t GROUP BY \
          id/2) q",
-        Fails(ROUND),
+        Fails(GCF_DIVISION),
     ),
     (
         "framework r3 #2",
@@ -878,14 +889,14 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r4 #1 class B",
         "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),0) FROM (SELECT DISTINCT d_year/2 AS g FROM \
          date_dim) q",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     // #2: an aggregate output, key or value, is decided by every GROUP BY key of its node.
     (
         "framework r4 #2",
         "SELECT ROUND(CAST(COUNT(d_year) AS DOUBLE),0) FROM (SELECT d_year FROM date_dim GROUP BY \
          d_year,d_week_seq/2) q",
-        Fails(ROUND),
+        Fails(GCF_DIVISION),
     ),
     // #3: typed_nulls_decide_the_class (with the physical FLOAT64 types; with the server's
     // types the base rejects the DOUBLE-to-DECIMAL cast first).
@@ -1005,7 +1016,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F13 r3 #3",
         "SELECT ROUND(CAST(CASE WHEN c_custkey / 2 > 0 THEN c_acctbal ELSE NULL END AS DOUBLE),0) \
          FROM customer",
-        Fails(ROUND),
+        Fails(GCF_DIVISION),
     ),
     // F13 r2 #1, #2: query_84's form over the synthetic manifest.
     (
@@ -1116,7 +1127,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F4'a r5 #3",
         "SELECT MAX(1000000000000.1 - 1000000000000.0) OVER (PARTITION BY n_regionkey) FROM nation",
-        Fails(WINDOW_ARG),
+        Fails(GCF_FRACTION),
     ),
     (
         "F4'a r6 #1",
@@ -1147,7 +1158,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F4'a r6 #3 P1",
         "SELECT n_regionkey FROM (SELECT n_regionkey, MAX(CASE WHEN n_nationkey > 3 THEN \
          n_nationkey / 2 ELSE 0 END) OVER (PARTITION BY n_regionkey) AS unused FROM nation) s",
-        Plans,
+        Fails(GCF_DIVISION),
     ),
     // P1: ordered windows (Prod-DS query_46) are not new.
     (
@@ -1995,7 +2006,9 @@ fn tracing_is_memoized_and_bounded() {
                     Err(e) => panic!("{accepted}: {e}"),
                 }
             }
-            let bottom = sql.replacen("SELECT id AS c", "SELECT id / 2 AS c", 1);
+            // G-CF refuses an integer division anywhere; a product leaves the policy's grammar
+            // too (integer + and - only).
+            let bottom = sql.replacen("SELECT id AS c", "SELECT id * 2 AS c", 1);
             let error = plan(
                 &ctx,
                 &format!("SELECT c FROM ({bottom}) ORDER BY c + rk"),
@@ -2260,7 +2273,10 @@ fn upper_of_a_column_equal_to_an_ascii_literal() {
     ];
     for sql in rewritten {
         let plan = plan(&ctx, sql, &Policy::ALL).unwrap();
-        assert!(!plan.contains("upper") && !plan.contains("lower"), "{sql}\n{plan}");
+        assert!(
+            !plan.contains("upper") && !plan.contains("lower"),
+            "{sql}\n{plan}"
+        );
     }
     let united = plan(&ctx, rewritten[0], &Policy::ALL).unwrap();
     assert!(united.contains("\"UNITED STATES\""), "{united}");
@@ -2268,13 +2284,31 @@ fn upper_of_a_column_equal_to_an_ascii_literal() {
     assert!(lowered.contains("\"united states\""), "{lowered}");
     let kept = [
         // No equality, a non-ASCII literal, a disjunction, a projection, another column.
-        ("SELECT n_name FROM nation WHERE n_name <> upper(n_name)", "upper"),
-        ("SELECT n_name FROM nation WHERE n_name = 'Straße' AND upper(n_name) <> 'X'", "upper"),
-        ("SELECT n_name FROM nation WHERE n_name = 'France' OR upper(n_name) = 'FRANCE'", "upper"),
-        ("SELECT upper(n_name) AS u FROM nation WHERE n_name = 'France'", "upper"),
-        ("SELECT c_name FROM customer, nation WHERE c_nationkey = n_nationkey AND n_name = \
-          'France' AND upper(c_name) <> 'X'", "upper"),
-        ("SELECT n_name FROM nation WHERE n_name = 'France' AND lower(n_name || 'X') <> 'x'", "lower"),
+        (
+            "SELECT n_name FROM nation WHERE n_name <> upper(n_name)",
+            "upper",
+        ),
+        (
+            "SELECT n_name FROM nation WHERE n_name = 'Straße' AND upper(n_name) <> 'X'",
+            "upper",
+        ),
+        (
+            "SELECT n_name FROM nation WHERE n_name = 'France' OR upper(n_name) = 'FRANCE'",
+            "upper",
+        ),
+        (
+            "SELECT upper(n_name) AS u FROM nation WHERE n_name = 'France'",
+            "upper",
+        ),
+        (
+            "SELECT c_name FROM customer, nation WHERE c_nationkey = n_nationkey AND n_name = \
+          'France' AND upper(c_name) <> 'X'",
+            "upper",
+        ),
+        (
+            "SELECT n_name FROM nation WHERE n_name = 'France' AND lower(n_name || 'X') <> 'x'",
+            "lower",
+        ),
     ];
     for (sql, function) in kept {
         let plan = plan(&ctx, sql, &Policy::ALL).unwrap();
