@@ -323,6 +323,14 @@ pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
     ("SELECT interval(k) FROM c", Err("GQE does not support the interval INTERVAL (k): it accepts only INTERVAL '<n> <unit>' and INTERVAL '<n>' <unit> with an integer n")),
     // DuckDB: ['1 day, 0:00:00', '2 days, 0:00:00', '3 days, 0:00:00', '4 days, 0:00:00', '5 days, 0:00:00']
     ("SELECT interval (k) DAY FROM c", Err("GQE does not support the interval INTERVAL (k) DAY: it accepts only INTERVAL '<n> <unit>' and INTERVAL '<n>' <unit> with an integer n")),
+    // DuckDB: ['1', '2', '3', '4', '5']
+    ("SELECT k FROM c ORDER BY n DESC, k", Ok((&["Int64"], &["1", "2", "3", "4", "5"]))),
+    // DuckDB: ['b|2']
+    ("SELECT s AS interval, k FROM d ORDER BY interval DESC, k LIMIT 1", Ok((&["Utf8", "Int64"], &["b|2"]))),
+    // DuckDB: ['b|2', 'a|1', 'a|3', 'NULL|4']
+    ("SELECT s AS interval, k FROM d ORDER BY interval DESC, k", Ok((&["Utf8", "Int64"], &["b|2", "a|1", "a|3", "NULL|4"]))),
+    // DuckDB: ['b|1', 'a|2', 'NULL|1']
+    ("SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC", Ok((&["Utf8", "Int64"], &["b|1", "a|2", "NULL|1"]))),
     // DuckDB: ['NULL|4']
     ("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k LIMIT 1", Ok((&["Utf8", "Int64"], &["NULL|4"]))),
     // DuckDB: ['b|2']
@@ -338,14 +346,6 @@ pub(crate) const CASES: &[(&str, Result<(&[&str], &[&str]), &str>)] = &[
 /// Known class B divergences: (SQL, DuckDB's rows, DuckDB's rows of the query that GQE
 /// answers instead).
 pub(crate) const DIVERGENCES: &[(&str, &[&str], &[&str])] = &[
-    // GQE answers SELECT k FROM c ORDER BY n DESC NULLS FIRST, k
-    ("SELECT k FROM c ORDER BY n DESC, k", &["1", "2", "3", "4", "5"], &["5", "1", "2", "3", "4"]),
-    // GQE answers SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k LIMIT 1
-    ("SELECT s AS interval, k FROM d ORDER BY interval DESC, k LIMIT 1", &["b|2"], &["NULL|4"]),
-    // GQE answers SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k
-    ("SELECT s AS interval, k FROM d ORDER BY interval DESC, k", &["b|2", "a|1", "a|3", "NULL|4"], &["NULL|4", "b|2", "a|1", "a|3"]),
-    // GQE answers SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC NULLS FIRST
-    ("SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC", &["b|1", "a|2", "NULL|1"], &["NULL|1", "b|1", "a|2"]),
     // GQE answers SELECT k AS n, s AS "isnull" FROM d ORDER BY n LIMIT 1
     ("SELECT k AS n, s ISNULL FROM d ORDER BY n LIMIT 1", &["1|false"], &["1|a"]),
     // GQE answers SELECT k AS n, s AS "notnull" FROM d ORDER BY n DESC NULLS LAST LIMIT 1

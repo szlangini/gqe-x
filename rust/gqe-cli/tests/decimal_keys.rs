@@ -266,9 +266,9 @@ fn execute_ordered(ctx: &SessionContext, sql: &str) -> datafusion::common::Resul
 }
 
 /// The lowered plans keep the ORDER BY: query_3's shapes in DuckDB's order (ASC, NULLs last).
-/// query_95 sorts DESC; DataFusion plans it as DESC NULLS FIRST (KNOWN-GQE-LIMITS B-11), which
-/// GQE's Substrait consumer maps to NULLs last, DuckDB's order. DataFusion's own execution shows
-/// the NULL group first; the engine's mapping is a GPU check.
+/// query_95 sorts DESC; since review-gcf-f32 r2 gqe-cli plans it as DESC NULLS LAST, DuckDB's
+/// order (KNOWN-GQE-LIMITS B-11), and GQE's Substrait consumer translates the placement into
+/// cuDF's null order (a GPU check).
 #[test]
 fn lowered_plans_keep_their_order() {
     let ctx = data_context(1);
@@ -278,7 +278,7 @@ fn lowered_plans_keep_their_order() {
             &["1|0.2|1", "2|-0.5|1", "2|0.01|1", "2|NULL|1", "3|-0.2|1"],
         ),
         (Q3_SUMS, &["2|-0.49|0.6|-1.09|3", "3|-0.2|-0.49|0.29|1"]),
-        (Q95, &["NULL|1", "0.3|2"]),
+        (Q95, &["0.3|2", "NULL|1"]),
     ];
     for (sql, rows) in expected {
         assert_eq!(

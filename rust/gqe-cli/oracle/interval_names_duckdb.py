@@ -241,16 +241,13 @@ reject("SELECT k FROM c WHERE DATE '2016-01-01' + INTERVAL (1) DAY = DATE '2016-
 reject("SELECT interval(k) FROM c", "GQE does not support the interval INTERVAL (k): " + F2)
 reject("SELECT interval (k) DAY FROM c", "GQE does not support the interval INTERVAL (k) DAY: " + F2)
 # --- Class B, pre-existing (KNOWN-GQE-LIMITS): GQE's result is DuckDB's for the second query.
-# B-11: DuckDB sorts NULLs last for DESC too, DataFusion first.
-diverge("SELECT k FROM c ORDER BY n DESC, k", "SELECT k FROM c ORDER BY n DESC NULLS FIRST, k")
-# B-11 through the alias interval with NULL keys (Codex F5a r4), with explicit NULLS controls
-# (ok cases, which agree).
-diverge("SELECT s AS interval, k FROM d ORDER BY interval DESC, k LIMIT 1",
-        "SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k LIMIT 1")
-diverge("SELECT s AS interval, k FROM d ORDER BY interval DESC, k",
-        "SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k")
-diverge("SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC",
-        "SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC NULLS FIRST")
+# B-11 (fixed in review-gcf-f32 r2): DuckDB sorts NULLs last for DESC too; DataFusion sorted them
+# first until register_gqe_functions set its default null ordering to nulls_last.
+ok("SELECT k FROM c ORDER BY n DESC, k")
+# B-11 through the alias interval with NULL keys (Codex F5a r4), with explicit NULLS controls.
+ok("SELECT s AS interval, k FROM d ORDER BY interval DESC, k LIMIT 1")
+ok("SELECT s AS interval, k FROM d ORDER BY interval DESC, k")
+ok("SELECT s AS interval, count(*) AS m FROM d GROUP BY interval ORDER BY interval DESC")
 ok("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS FIRST, k LIMIT 1")
 ok("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS LAST, k LIMIT 1")
 ok("SELECT s AS interval, k FROM d ORDER BY interval DESC NULLS LAST, k")

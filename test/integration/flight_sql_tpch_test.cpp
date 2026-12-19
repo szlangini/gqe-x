@@ -4082,10 +4082,10 @@ TEST_F(QepFlightSqlTpchTest, ExecutesFullOuterJoins)
  * F9: ORDER BY over computed keys (SNB bi-8: "concatenate_sort_relation keys must be bare column
  * references"), with ties, NULLs, ASC null orders, plain DESC and LIMIT, and the bi-8 shape with
  * its FULL join. gqe-cli accepts them only under the guard framework's SortKey policy: grammar keys
- * (+ and - of integers, one-branch CASE, coalesce, abs). A written DESC NULLS FIRST/LAST keeps the
- * base engine's inverted NULL placement (KNOWN-GQE-LIMITS B-11, not changed here), so the cases
- * use plain DESC, whose NULLs come last as in DuckDB. The expected tables come from the DuckDB
- * oracle over the same SQL.
+ * (+ and - of integers, one-branch CASE, coalesce, abs). The cases use plain DESC, whose NULLs
+ * come last as in DuckDB (written DESC NULLS FIRST/LAST: KeepsWrittenNullPlacement, fixed in
+ * review-gcf-f32 r2, KNOWN-GQE-LIMITS B-11). The expected tables come from the DuckDB oracle over
+ * the same SQL.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesComputedSortKeys)
 {

@@ -1630,6 +1630,18 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_sort_relati
   expression_input_scope const scope(*this, {input_relation.get()});
   parse_sorts(
     sort_relation.sorts(), expressions, column_orders, null_precedences, subquery_relations);
+  // `parse_sorts` gives the SQL placement of NULLs (BEFORE: NULLS FIRST in the output). The sort
+  // relation holds cuDF's null order (as the physical sort, merge sort and top-k pass it to cuDF),
+  // which says whether a NULL compares below (BEFORE) or above (AFTER) every value; DESCENDING
+  // reverses that comparison, so a descending key with NULLS FIRST is AFTER (Codex
+  // review-gcf-f32 r1: DESC NULLS LAST sorted NULLs first). plan_window translates its
+  // placements the same way.
+  for (std::size_t i = 0; i < null_precedences.size(); ++i) {
+    bool const nulls_first = null_precedences[i] == cudf::null_order::BEFORE;
+    bool const descending  = column_orders[i] == cudf::order::DESCENDING;
+    null_precedences[i] =
+      nulls_first != descending ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+  }
 
   return std::make_unique<gqe::logical::sort_relation>(std::move(input_relation),
                                                        std::move(subquery_relations),

@@ -232,6 +232,12 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
             }
         }
         *state = builder.build();
+        // DuckDB sorts NULLs last in both directions unless the query says otherwise
+        // (`default_null_order`); DataFusion's default puts them first in descending order. The
+        // engine translates the Substrait placement into cuDF's null order (review-gcf-f32 r2),
+        // so client and engine must come from the same commit.
+        state.config_mut().options_mut().sql_parser.default_null_ordering =
+            "nulls_last".to_string();
     }
     // Prod-DS query_92: upper/lower of a column that the same WHERE fixes to an ASCII literal.
     ctx.add_analyzer_rule(Arc::new(crate::string_case::StringCaseOfEquals));
