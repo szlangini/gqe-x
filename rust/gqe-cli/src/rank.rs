@@ -1059,6 +1059,10 @@ enum Low {
     /// F31: the count of the values of a lowered SUM (BIGINT), a hidden column after the
     /// aggregate's outputs for the window AVG of the SUM ([`Lowering::f31_window`]).
     Count,
+    /// F31: a projected F31 value ([`f31_operand`]), DuckDB's DOUBLE (DataFusion's common
+    /// subexpressions project `S - A` or `CAST(ABS(S - A) AS DOUBLE)` below their uses): read
+    /// above only as an F31 value ([`f31_value`]), a sort key or an output (Codex F31 r1 m5).
+    Value,
 }
 
 /// Whether `e` refers to an input column that is lowered.
@@ -1740,8 +1744,11 @@ impl Lowering {
                     Arc::new(LogicalPlan::Projection(below)),
                 )?);
                 let mut above: Vec<Expr> = (0..inputs).map(|i| column_at(&window, i)).collect();
+                // The window's own fields follow its original input's (without the hidden counts
+                // of F31 that `input` may carry; Codex F31 r1 M2).
+                let original = w.input.schema().fields().len();
                 for j in 0..width {
-                    let (qualifier, field) = w.schema.qualified_field(inputs + j);
+                    let (qualifier, field) = w.schema.qualified_field(original + j);
                     above.push(
                         column_at(&window, inputs + extra + j)
                             .alias_qualified(qualifier.cloned(), field.name()),
@@ -1762,7 +1769,7 @@ impl Lowering {
                         continue;
                     }
                     // F31: `S - A` (or its abs, or a ratio) in DOUBLE.
-                    match f31_value(&s.expr, &input, &lows) {
+                    match f31_value(&s.expr, &input, &lows, &HashSet::new()) {
                         Some((value, _)) => keys.push(value),
                         None => {
                             return refuse(
@@ -1872,6 +1879,13 @@ impl Lowering {
                 out.push(None);
                 continue;
             }
+            // F31: `S - A`, its abs, their DOUBLE casts or a guarded ratio, in DOUBLE (before the
+            // cast chains, which would refuse `CAST(S - A AS DOUBLE)`; Codex F31 r1 m5).
+            if let Some(value) = f31_operand(e, &input, lows) {
+                exprs.push(named(value));
+                out.push(Some(Low::Value));
+                continue;
+            }
             // The cast chain of a lowered SUM, alone or in a quotient of two.
             let admitted = match strip_alias(e) {
                 Expr::BinaryExpr(BinaryExpr {
@@ -1882,13 +1896,8 @@ impl Lowering {
                 e => cast_chain(e).is_some(),
             };
             if !admitted {
-                // F31: `S - A` (or its abs, or a ratio) in DOUBLE, or a condition over it and over
-                // comparisons of an AVG with a literal.
-                let value = match f31_value(e, &input, lows) {
-                    Some((value, _)) => value,
-                    None => lower_condition(strip_alias(e), &input, lows)?,
-                };
-                exprs.push(named(value));
+                // F31: a condition over F31 operands and comparisons of an AVG with a literal.
+                exprs.push(named(lower_condition(strip_alias(e), &input, lows)?));
                 out.push(None);
                 continue;
             }
@@ -1999,7 +2008,9 @@ impl Lowering {
                     match low {
                         Low::Avg => (call(AVG, vec![checked, n, lit(i64::from(s))]), Some(low)),
                         Low::Sum { .. } => (checked, Some(low)),
-                        Low::Count => return refuse("a count as an aggregate output"),
+                        Low::Count | Low::Value => {
+                            return refuse("a count or an F31 value as an aggregate output");
+                        }
                     }
                 }
             };
@@ -2120,17 +2131,23 @@ fn uses_lowered_outside_comparisons(
     outside
 }
 
-/// F31: the lowering of `e` over `input` if it is `S - A`, `abs(..)` of it, `CAST(.. AS DOUBLE)` of
-/// either, or one of these divided by A or `CAST(A AS DOUBLE)` (S a lowered SUM column, A a
-/// lowered AVG column): (the DOUBLE value as DuckDB computes it, whether `e` was DOUBLE). DuckDB
-/// computes DECIMAL minus DOUBLE in DOUBLE: RN(K / 10^s) (exact below 2^53 units, else the range
-/// check fails loudly) minus the AVG, one IEEE subtraction; ABS, a DOUBLE cast of a DOUBLE and the
-/// division by A are exact or one IEEE operation each, as in DuckDB.
-fn f31_value(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Expr, bool)> {
+/// F31: the lowering of `e` over `input` if it is `S - A` or a projected F31 value
+/// ([`Low::Value`]), `abs(..)` of it, `CAST(.. AS DOUBLE)` of either, or one of these divided by A
+/// or `CAST(A AS DOUBLE)` (S a lowered SUM column, A a lowered AVG column in `nonzero`, proven
+/// nonzero where `e` is evaluated, [`guarded_f31`]): (the DOUBLE value as DuckDB computes it,
+/// whether `e` was DOUBLE). DuckDB computes DECIMAL minus DOUBLE in DOUBLE: RN(K / 10^s) (exact
+/// below 2^53 units, else the range check fails loudly) minus the AVG, one IEEE subtraction; ABS, a
+/// DOUBLE cast of a DOUBLE and the division by A are exact or one IEEE operation each, as in
+/// DuckDB. A division by an A that may be 0 is refused (Codex F31 r1 M4): 0 / 0 is NaN, which
+/// DuckDB compares and sorts above every number, the GPU as IEEE does.
+fn f31_value(
+    e: &Expr,
+    input: &LogicalPlan,
+    lows: &[Option<Low>],
+    nonzero: &HashSet<usize>,
+) -> Option<(Expr, bool)> {
     let avg = |e: &Expr| match lowered_column(e, input, lows) {
-        Some((index, Low::Avg)) if matches!(strip_alias(e), Expr::Column(_)) => {
-            Some(column_at(input, index))
-        }
+        Some((index, Low::Avg)) if matches!(strip_alias(e), Expr::Column(_)) => Some(index),
         _ => None,
     };
     let double_cast = |e: &Expr| match strip_alias(e) {
@@ -2138,6 +2155,11 @@ fn f31_value(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Exp
         _ => None,
     };
     match strip_alias(e) {
+        // A projected F31 value (DOUBLE).
+        Expr::Column(_) => match lowered_column(e, input, lows)? {
+            (index, Low::Value) => Some((column_at(input, index), true)),
+            _ => None,
+        },
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::Minus,
@@ -2150,10 +2172,10 @@ fn f31_value(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Exp
                 return None;
             }
             let k = call(RANGE, vec![column_at(input, k), lit(1i64 << 53)]);
-            Some((unscale(k, s) - avg(right)?, false))
+            Some((unscale(k, s) - column_at(input, avg(right)?), false))
         }
         Expr::ScalarFunction(f) if f.name() == "abs" && f.args.len() == 1 => {
-            let (inner, double) = f31_value(&f.args[0], input, lows)?;
+            let (inner, double) = f31_value(&f.args[0], input, lows, nonzero)?;
             let abs =
                 Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
                     f.func.clone(),
@@ -2162,7 +2184,7 @@ fn f31_value(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Exp
             Some((abs, double))
         }
         Expr::Cast(_) => {
-            let (inner, _) = f31_value(&double_cast(e)?, input, lows)?;
+            let (inner, _) = f31_value(&double_cast(e)?, input, lows, nonzero)?;
             Some((inner, true))
         }
         Expr::BinaryExpr(BinaryExpr {
@@ -2170,13 +2192,19 @@ fn f31_value(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Exp
             op: Operator::Divide,
             right,
         }) => {
-            let (dividend, left_double) = f31_value(left, input, lows)?;
+            let (dividend, left_double) = f31_value(left, input, lows, nonzero)?;
             let (divisor, right_double) = match double_cast(right) {
                 Some(a) => (avg(&a)?, true),
                 None => (avg(right)?, false),
             };
+            if !nonzero.contains(&divisor) {
+                return None;
+            }
             // DataFusion divides in DOUBLE if an operand is DOUBLE (its analyzer casts the other).
-            Some((dividend / divisor, left_double && right_double))
+            Some((
+                dividend / column_at(input, divisor),
+                left_double && right_double,
+            ))
         }
         _ => None,
     }
@@ -2190,10 +2218,116 @@ fn f31_average(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(u
     }
 }
 
-/// `condition` over `input` with each F31 value lowered ([`f31_value`]: a DOUBLE one anywhere, a
-/// DECIMAL one only compared with a literal, which is compared in DOUBLE) and each comparison of a
-/// lowered AVG with a literal compared in DOUBLE ([`compare_averages`]). Any other use of a
-/// lowered column is refused.
+/// F31: `e` over `input` as an F31 operand, its DOUBLE value as DuckDB computes it: an F31 value
+/// without a ratio ([`f31_value`]), or a guarded one ([`guarded_f31`]).
+fn f31_operand(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<Expr> {
+    match f31_value(e, input, lows, &HashSet::new()) {
+        Some((value, _)) => Some(value),
+        None => guarded_f31(e, input, lows),
+    }
+}
+
+/// F31: `CASE WHEN g THEN v ELSE NULL END` (or without ELSE) over `input`, v an F31 value
+/// ([`f31_value`]) whose ratios divide by AVGs that `g` proves nonzero ([`nonzero_averages`]),
+/// and g a condition whose lowered values are AVGs compared with literals ([`compare_averages`]),
+/// lowered: Prod-DS's `CASE WHEN avg <> 0 (avg > 0) THEN |sum - avg| / avg ELSE NULL END`.
+fn guarded_f31(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<Expr> {
+    let Expr::Case(case) = strip_alias(e) else {
+        return None;
+    };
+    let [(when, then)] = case.when_then_expr.as_slice() else {
+        return None;
+    };
+    if case.expr.is_some()
+        || case
+            .else_expr
+            .as_deref()
+            .is_some_and(|other| !matches!(strip_alias(other), Expr::Literal(v, _) if v.is_null()))
+    {
+        return None;
+    }
+    let nonzero = nonzero_averages(when, input, lows);
+    let (value, _) = f31_value(then, input, lows, &nonzero)?;
+    let when = compare_averages(when, input, lows).ok()?;
+    if uses_lowered_outside_comparisons(&when, input, lows) {
+        return None;
+    }
+    Some(Expr::Case(Case::new(
+        None,
+        vec![(Box::new(when), Box::new(value))],
+        Some(Box::new(lit(ScalarValue::Float64(None)))),
+    )))
+}
+
+/// F31: the lowered AVG columns of `input` that the CASE condition `guard` proves nonzero where it
+/// is true (NULL and false take the ELSE NULL branch): a conjunct `A <> 0`, `A = c` with c != 0,
+/// `A > c` with c >= 0, `A >= c` with c > 0, `A < c` with c <= 0 or `A <= c` with c < 0 (or the
+/// mirrored forms; c a literal, compared in DOUBLE as DuckDB compares the AVG), or a column that
+/// the projection `input` computes as such a conjunct over the AVG's column (DataFusion's common
+/// subexpression `__common_expr_<n>` of Prod-DS query_42 and query_70).
+fn nonzero_averages(guard: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> HashSet<usize> {
+    // The column that `conjunct` proves nonzero, if it is such a comparison.
+    fn proven(conjunct: &Expr) -> Option<&Expr> {
+        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = strip_alias(conjunct) else {
+            return None;
+        };
+        let constant = |e: &Expr| match double_literal(e) {
+            Some(Expr::Literal(ScalarValue::Float64(Some(x)), _)) => Some(x),
+            _ => None,
+        };
+        let (column, op, c) = match (constant(left), constant(right)) {
+            (None, Some(c)) => (left.as_ref(), *op, c),
+            (Some(c), None) => (right.as_ref(), op.swap()?, c),
+            _ => return None,
+        };
+        let nonzero = match op {
+            Operator::NotEq => c == 0.0,
+            Operator::Eq => c != 0.0,
+            Operator::Gt => c >= 0.0,
+            Operator::GtEq => c > 0.0,
+            Operator::Lt => c <= 0.0,
+            Operator::LtEq => c < 0.0,
+            _ => false,
+        };
+        (nonzero && matches!(strip_alias(column), Expr::Column(_))).then_some(column)
+    }
+    let mut out = HashSet::new();
+    for conjunct in datafusion::logical_expr::utils::split_conjunction(guard) {
+        if let Some(column) = proven(conjunct) {
+            if let Some((index, Low::Avg)) = lowered_column(column, input, lows) {
+                out.insert(index);
+            }
+            continue;
+        }
+        // A common subexpression: the projection below computes the comparison over the column
+        // that it passes on as the AVG.
+        let (Expr::Column(c), LogicalPlan::Projection(p)) = (strip_alias(conjunct), input) else {
+            continue;
+        };
+        let Ok(at) = input.schema().index_of_column(c) else {
+            continue;
+        };
+        for computed in datafusion::logical_expr::utils::split_conjunction(strip_alias(&p.expr[at]))
+        {
+            let Some(Expr::Column(source)) = proven(computed).map(strip_alias) else {
+                continue;
+            };
+            for (index, low) in lows.iter().enumerate() {
+                if *low == Some(Low::Avg)
+                    && matches!(strip_alias(&p.expr[index]), Expr::Column(a) if a == source)
+                {
+                    out.insert(index);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `condition` over `input` with each comparison of an F31 operand ([`f31_operand`]) with a
+/// literal compared in DOUBLE, and each comparison of a lowered AVG with a literal compared in
+/// DOUBLE ([`compare_averages`]). Any other use of a lowered column is refused (Codex F31 r1 m5:
+/// `2 * CAST(S - A AS DOUBLE) > 0.1` too).
 fn lower_condition(condition: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Result<Expr> {
     let lower = |placeholders: bool| -> Result<Expr> {
         let lowered = condition.clone().transform_down(|e| {
@@ -2208,9 +2342,12 @@ fn lower_condition(condition: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) 
                         | Operator::GtEq
                 )
             {
-                let pair = match (f31_value(left, input, lows), f31_value(right, input, lows)) {
-                    (Some((l, _)), None) => double_literal(right).map(|r| (l, r)),
-                    (None, Some((r, _))) => double_literal(left).map(|l| (l, r)),
+                let pair = match (
+                    f31_operand(left, input, lows),
+                    f31_operand(right, input, lows),
+                ) {
+                    (Some(l), None) => double_literal(right).map(|r| (l, r)),
+                    (None, Some(r)) => double_literal(left).map(|l| (l, r)),
                     _ => None,
                 };
                 if let Some((l, r)) = pair {
@@ -2221,27 +2358,163 @@ fn lower_condition(condition: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) 
                     return Ok(Transformed::new(compared, true, TreeNodeRecursion::Jump));
                 }
             }
-            match f31_value(&e, input, lows) {
-                Some((value, true)) => {
-                    let value = match placeholders {
-                        true => lit(0f64),
-                        false => value,
-                    };
-                    Ok(Transformed::new(value, true, TreeNodeRecursion::Jump))
-                }
-                _ => Ok(Transformed::no(e)),
-            }
+            Ok(Transformed::no(e))
         })?;
         compare_averages(&lowered.data, input, lows)
     };
     let residual = lower(true)?;
     if uses_lowered_outside_comparisons(&residual, input, lows) {
         return refuse(
-            "a condition on a lowered value other than a comparison of an AVG with a literal or \
-             S - A in DOUBLE",
+            "a condition on a lowered value other than a comparison of an AVG or of S - A (or a \
+             guarded ratio) with a literal",
         );
     }
     lower(false)
+}
+
+/// Codex F31 r1 M3: the optimizer folds constant expressions before the lowering, which then
+/// compares an AVG's value with the folded literal (`1/10`: DuckDB's 0.1, DataFusion's integer
+/// division 0). In the coerced plan (as written, before the optimizer), every comparison (also
+/// BETWEEN and IN) of a value that reads an AVG (an AVG aggregate or window function, or a column
+/// that carries one) with a constant must compare with a literal (under casts or a negation).
+pub fn check_written_constants(coerced: &LogicalPlan) -> Result<()> {
+    avg_lineage(coerced).map(|_| ())
+}
+
+/// Whether `e` calls AVG (an aggregate or a window function).
+fn calls_avg(e: &Expr) -> bool {
+    e.exists(|x| {
+        Ok(match x {
+            Expr::AggregateFunction(f) => f.func.name() == "avg",
+            Expr::WindowFunction(w) => w.fun.name() == "avg",
+            _ => false,
+        })
+    })
+    .unwrap_or(true)
+}
+
+/// Whether `e` is a constant that the optimizer may fold, and not a literal (under casts or a
+/// negation).
+fn folded_constant(e: &Expr) -> bool {
+    let mut x = e;
+    loop {
+        x = match x {
+            Expr::Alias(a) => &a.expr,
+            Expr::Cast(c) => &c.expr,
+            Expr::TryCast(c) => &c.expr,
+            Expr::Negative(n) => n,
+            Expr::Literal(..) => return false,
+            _ => break,
+        };
+    }
+    let opaque = e
+        .exists(|x| {
+            Ok(matches!(
+                x,
+                Expr::Column(_)
+                    | Expr::OuterReferenceColumn(..)
+                    | Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+                    | Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::Placeholder(_)
+            ))
+        })
+        .unwrap_or(true);
+    !opaque && !e.is_volatile()
+}
+
+/// The fields of `plan` that read an AVG ([`check_written_constants`]), checking its comparisons.
+fn avg_lineage(plan: &LogicalPlan) -> Result<Vec<bool>> {
+    let inputs = plan.inputs();
+    let flags: Vec<Vec<bool>> = inputs
+        .iter()
+        .map(|i| avg_lineage(i))
+        .collect::<Result<_>>()?;
+    let reads = |e: &Expr| {
+        calls_avg(e)
+            || e.column_refs().iter().any(|c| {
+                inputs.iter().zip(&flags).any(|(i, f)| {
+                    i.schema()
+                        .index_of_column(c)
+                        .is_ok_and(|k| f.get(k).copied().unwrap_or(false))
+                })
+            })
+    };
+    let mut failure: Option<String> = None;
+    for expr in plan.expressions() {
+        let _ = expr.apply(|e| {
+            let folded = match e {
+                Expr::BinaryExpr(BinaryExpr { left, op, right })
+                    if matches!(
+                        op,
+                        Operator::Eq
+                            | Operator::NotEq
+                            | Operator::Lt
+                            | Operator::LtEq
+                            | Operator::Gt
+                            | Operator::GtEq
+                            | Operator::IsDistinctFrom
+                            | Operator::IsNotDistinctFrom
+                    ) =>
+                {
+                    (reads(left) && folded_constant(right))
+                        || (reads(right) && folded_constant(left))
+                }
+                Expr::Between(b) => {
+                    reads(&b.expr) && (folded_constant(&b.low) || folded_constant(&b.high))
+                }
+                Expr::InList(l) => reads(&l.expr) && l.list.iter().any(folded_constant),
+                _ => false,
+            };
+            if folded {
+                failure = Some(format!("{e}"));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            // The comparisons inside a subquery.
+            let subquery = match e {
+                Expr::ScalarSubquery(s) => Some(&s.subquery),
+                Expr::Exists(x) => Some(&x.subquery.subquery),
+                Expr::InSubquery(x) => Some(&x.subquery.subquery),
+                _ => None,
+            };
+            if let Some(subquery) = subquery
+                && let Err(error) = avg_lineage(subquery)
+            {
+                failure = Some(error.to_string());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if let Some(comparison) = failure {
+            return refuse(format!(
+                "a comparison of an AVG's value with a computed constant: {comparison}"
+            ));
+        }
+    }
+    let width = plan.schema().fields().len();
+    let any = flags.iter().flatten().any(|f| *f);
+    let out = match plan {
+        LogicalPlan::Projection(p) => p.expr.iter().map(reads).collect(),
+        LogicalPlan::Window(w) => {
+            let mut out = flags[0].clone();
+            out.extend(w.window_expr.iter().map(reads));
+            out
+        }
+        LogicalPlan::Aggregate(a) => a.group_expr.iter().chain(&a.aggr_expr).map(reads).collect(),
+        LogicalPlan::Union(_) => (0..width)
+            .map(|k| flags.iter().any(|f| f.get(k).copied().unwrap_or(true)))
+            .collect(),
+        _ => match flags.as_slice() {
+            [only] => only.clone(),
+            _ => flags.concat(),
+        },
+    };
+    Ok(match out.len() == width {
+        true => out,
+        false => vec![any; width],
+    })
 }
 
 impl Lowering {

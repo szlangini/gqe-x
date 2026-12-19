@@ -320,10 +320,21 @@ fn plan_for_gqe(
                     None => return Ok(None),
                 }
             }
-            Attempt::Rank(mode) => match lower_ranks(plan, mode)? {
-                Some(plan) => plan,
-                None => return Ok(None),
-            },
+            Attempt::Rank(mode) => {
+                let coerced = || {
+                    let query = match &written {
+                        LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
+                        query => query.clone(),
+                    };
+                    state
+                        .analyzer()
+                        .execute_and_check(query, state.config_options(), |_, _| {})
+                };
+                match lower_ranks(plan, mode, coerced)? {
+                    Some(plan) => plan,
+                    None => return Ok(None),
+                }
+            }
             Attempt::Base => plan,
         };
         check_plan(&plan, Pass::Optimized)?;
@@ -366,7 +377,7 @@ fn plan_for_gqe(
                 None => return Ok(None),
             }
         }
-        Attempt::Rank(mode) => match lower_ranks(plan, mode)? {
+        Attempt::Rank(mode) => match lower_ranks(plan, mode, || Ok(coerced.clone()))? {
             Some(plan) => plan,
             None => return Ok(None),
         },
@@ -378,13 +389,25 @@ fn plan_for_gqe(
 }
 
 /// F22a ([`crate::rank`]): if the guard admitted or a planning rule deferred a key, the optimized
-/// `plan` is lowered (None if the lowering fails: the base planning follows). Otherwise F22a
-/// declines.
-fn lower_ranks(plan: LogicalPlan, mode: &crate::rank::Mode) -> Result<Option<LogicalPlan>> {
+/// `plan` is lowered (None if the lowering fails: the base planning follows), and the comparisons
+/// of AVGs in the `coerced` plan must have literal constants
+/// ([`crate::rank::check_written_constants`], None otherwise). Otherwise F22a declines.
+fn lower_ranks(
+    plan: LogicalPlan,
+    mode: &crate::rank::Mode,
+    coerced: impl FnOnce() -> Result<LogicalPlan>,
+) -> Result<Option<LogicalPlan>> {
     if !mode.happened() {
         return Ok(None);
     }
-    Ok(crate::rank::lower_ranks(plan).ok())
+    let Ok(lowered) = crate::rank::lower_ranks(plan) else {
+        return Ok(None);
+    };
+    // Codex F31 r1 M3: the comparisons of AVGs as written (before the optimizer folds them).
+    match coerced().and_then(|coerced| crate::rank::check_written_constants(&coerced)) {
+        Ok(()) => Ok(Some(lowered)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// F16 ([`crate::decimal`]): if a planning rule deferred a key, the statement must pass

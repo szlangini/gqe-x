@@ -488,9 +488,15 @@ fn computed_rank_key_next_to_window_avg() {
     );
     assert_ne!(q42, QUERY_42);
     assert_ne!(q70, QUERY_70);
+    // The RANK key lowers every copy's SUM: psum and nsum print as their DOUBLE (DuckDB's DECIMAL
+    // 150.00 and 300.00, the same values).
+    let q42_rows = [
+        "b|2|173.33333333333334|70.0|150.0|300.0",
+        "a|2|1725.3466666666666|3581.41|544.42|1050.21",
+    ];
     let q70_rows = ["a|y|971.28|192.3|1910.08|1050.21"];
     for (name, sql, expected) in [
-        ("query_42", &q42, &QUERY_42_ROWS[..]),
+        ("query_42", &q42, &q42_rows[..]),
         ("query_70", &q70, &q70_rows[..]),
     ] {
         let rows = execute(&ctx, sql, "gqe_decimal_avg").unwrap_or_else(|e| panic!("{name}: {e}"));
