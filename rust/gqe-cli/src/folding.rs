@@ -60,8 +60,8 @@ use datafusion::logical_expr::{
 /// lowering divides microseconds).
 ///
 /// F33 r1 (Codex review-f33-r1): `written` tells whether the statement casts a constant to BIGINT
-/// (then a day count with a cast to Int64 is refused), and DATE ± INTEGER days merged with a DATE
-/// ± INTERVAL (CASE, COALESCE, GREATEST, LEAST, UNION) is refused ([`check_merges`]).
+/// (then a day count with a cast to Int64 is refused). F33 r2 (Codex review-f33-r2): a constant
+/// DATE ± INTERVAL is admitted only as a comparison operand ([`check_interval_constants`]).
 pub fn check(plan: &LogicalPlan, written: crate::date_days::WrittenCounts) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let inputs = node.inputs();
@@ -86,137 +86,94 @@ pub fn check(plan: &LogicalPlan, written: crate::date_days::WrittenCounts) -> Re
             })
         })
     })?;
-    check_merges(plan)
+    check_interval_constants(plan)
 }
 
-/// F33 r1 (Codex review-f33-r1): DuckDB's DATE ± INTERVAL is a TIMESTAMP, and a CASE, COALESCE
-/// (NVL, IFNULL, NVL2), GREATEST, LEAST, array or UNION that merges it with a DATE is a TIMESTAMP;
-/// DataFusion folds a constant DATE ± INTERVAL of whole days to a DATE, and the merged value stays
-/// a DATE. Refuses such a merge of DATE ± INTEGER days over a column (F33) with a constant DATE ±
-/// INTERVAL, before the folding. Comparisons (also IN, BETWEEN and NULLIF, whose type is its first
-/// argument's) compare the TIMESTAMP at midnight alike and are not merges.
-fn check_merges(plan: &LogicalPlan) -> Result<()> {
+/// F33 r2 (Codex review-f33-r2; the local rule R5b): DuckDB 1.5.6 types DATE ± INTERVAL as a
+/// TIMESTAMP, and DataFusion folds a constant DATE ± INTERVAL of whole days to a DATE. Any value
+/// computed from it (a CASE, COALESCE, GREATEST, LEAST, UNION, CTE column, GROUP BY key, MAX, a
+/// cast, a day shift) has DuckDB's TIMESTAMP type or is rejected by DuckDB (`+(TIMESTAMP,
+/// INTEGER_LITERAL)`), and tracing that type through the plan does not converge (casts, aggregates
+/// and projections lose it; r1's merge check missed them). Only a comparison (=, <>, <, <=, >, >=,
+/// BETWEEN, IN list) compares the TIMESTAMP at midnight as the DATE: a constant DATE ± INTERVAL is
+/// admitted only as a direct operand of one (under casts, such as DataFusion's coercion), and
+/// refused anywhere else, on the analyzed plan before the folding. An explicit CAST to DATE outside
+/// a comparison is refused too (fail closed). DATE ± INTEGER days (a DATE in DuckDB) is not
+/// concerned.
+fn check_interval_constants(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Union(union) = node {
-            for i in 0..union.schema.fields().len() {
-                let mut members = vec![];
-                union_members(node, i, &mut members);
-                check_merged(&members, "a UNION")?;
-            }
-        }
         node.apply_expressions(|expr| {
-            expr.apply(|e| {
-                let members: Vec<&Expr> = match e {
-                    Expr::Case(case) => case
-                        .when_then_expr
-                        .iter()
-                        .map(|(_, then)| then.as_ref())
-                        .chain(case.else_expr.as_deref())
-                        .collect(),
-                    Expr::ScalarFunction(f) if merging_function(f.name()).is_some() => {
-                        f.args.iter().skip(merging_function(f.name()).unwrap()).collect()
-                    }
-                    _ => vec![],
-                };
-                if members.len() > 1 {
-                    check_merged(&members, &e.to_string())?;
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
+            check_interval_operands(expr, false)?;
+            Ok(TreeNodeRecursion::Continue)
         })
     })?;
     Ok(())
 }
 
-/// The number of leading arguments that a function merging the types of the others skips, or
-/// None for a function that merges none.
-fn merging_function(name: &str) -> Option<usize> {
-    match name {
-        "coalesce" | "nvl" | "ifnull" | "greatest" | "least" | "make_array" => Some(0),
-        "nvl2" => Some(1),
-        _ => None,
-    }
+/// Whether `e` is a constant DATE ± INTERVAL (INTERVAL + DATE), the interval not an INTEGER day
+/// count of F33's coercion.
+fn is_date_interval_constant(e: &Expr) -> bool {
+    let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right }) = e else {
+        return false;
+    };
+    let ty = |y: &Expr| y.get_type(&DFSchema::empty()).ok();
+    let date = |y: &Expr| matches!(ty(y), Some(DataType::Date32 | DataType::Date64));
+    let interval = |y: &Expr| {
+        matches!(ty(y), Some(DataType::Interval(_))) && crate::date_days::integer_days(y).is_none()
+    };
+    is_constant(e) && ((date(left) && interval(right)) || (interval(left) && date(right)))
 }
 
-/// The values of output column `i` of the UNION `plan` (its inputs' projections).
-fn union_members<'a>(plan: &'a LogicalPlan, i: usize, out: &mut Vec<&'a Expr>) {
-    match plan {
-        LogicalPlan::Union(union) => {
-            for input in &union.inputs {
-                union_members(input, i, out);
-            }
+/// Refuses a constant DATE ± INTERVAL in `e` that is not a direct comparison operand; `operand`:
+/// `e` is one (or a cast of one).
+fn check_interval_operands(e: &Expr, operand: bool) -> Result<()> {
+    if is_date_interval_constant(e) {
+        if operand {
+            return Ok(());
         }
-        LogicalPlan::Projection(projection) => out.extend(projection.expr.get(i)),
-        LogicalPlan::SubqueryAlias(alias) => union_members(&alias.input, i, out),
-        LogicalPlan::Sort(sort) => union_members(&sort.input, i, out),
-        LogicalPlan::Limit(limit) => union_members(&limit.input, i, out),
-        LogicalPlan::Distinct(distinct) => union_members(distinct.input(), i, out),
-        _ => {}
+        return plan_err!(
+            "GQE does not support the constant {e} outside a comparison: DuckDB 1.5.6 types DATE ± \
+             INTERVAL as TIMESTAMP, DataFusion folds it to a DATE (admitted only as an operand of \
+             =, <>, <, <=, >, >=, BETWEEN or IN)"
+        );
     }
-}
-
-/// The values that `e` takes: itself, or those of a CASE's results or a merging function's
-/// arguments.
-fn merged_values<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match strip_alias(e) {
-        Expr::Case(case) => {
-            for (_, then) in &case.when_then_expr {
-                merged_values(then, out);
-            }
-            if let Some(other) = &case.else_expr {
-                merged_values(other, out);
-            }
+    match e {
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) =>
+        {
+            check_interval_operands(left, true)?;
+            check_interval_operands(right, true)
         }
-        Expr::ScalarFunction(f) if merging_function(f.name()).is_some() => {
-            for arg in f.args.iter().skip(merging_function(f.name()).unwrap()) {
-                merged_values(arg, out);
-            }
+        Expr::Between(between) => {
+            check_interval_operands(&between.expr, true)?;
+            check_interval_operands(&between.low, true)?;
+            check_interval_operands(&between.high, true)
         }
-        x => out.push(x),
-    }
-}
-
-/// Refuses the merge of `members` in `context` if one takes a DATE ± INTEGER days over a column and
-/// another a constant DATE ± INTERVAL.
-fn check_merged(members: &[&Expr], context: &str) -> Result<()> {
-    let mut values = vec![];
-    for member in members {
-        merged_values(member, &mut values);
-    }
-    let shift = values.iter().find(|x| {
-        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = x else {
-            return false;
-        };
-        let days = match op {
-            Operator::Plus => {
-                crate::date_days::integer_days(right).is_some()
-                    || crate::date_days::integer_days(left).is_some()
+        Expr::InList(in_list) => {
+            check_interval_operands(&in_list.expr, true)?;
+            for item in &in_list.list {
+                check_interval_operands(item, true)?;
             }
-            Operator::Minus => crate::date_days::integer_days(right).is_some(),
-            _ => false,
-        };
-        days && !is_constant(x)
-    });
-    let interval = values.iter().find(|x| {
-        let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right }) = x
-        else {
-            return false;
-        };
-        let ty = |y: &Expr| y.get_type(&DFSchema::empty()).ok();
-        let date = |y: &Expr| matches!(ty(y), Some(DataType::Date32 | DataType::Date64));
-        let interval = |y: &Expr| {
-            matches!(ty(y), Some(DataType::Interval(_)))
-                && crate::date_days::integer_days(y).is_none()
-        };
-        is_constant(x) && ((date(left) && interval(right)) || (interval(left) && date(right)))
-    });
-    match (shift, interval) {
-        (Some(shift), Some(other)) => plan_err!(
-            "GQE does not support DATE ± INTEGER days ({shift}) merged with DATE ± INTERVAL \
-             ({other}) in {context}: DuckDB's DATE ± INTERVAL is a TIMESTAMP, so DuckDB's merged \
-             value is a TIMESTAMP; DataFusion folds the constant to a DATE"
-        ),
-        _ => Ok(()),
+            Ok(())
+        }
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+            check_interval_operands(expr, operand)
+        }
+        _ => {
+            e.apply_children(|child| {
+                check_interval_operands(child, false)?;
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(())
+        }
     }
 }
 
