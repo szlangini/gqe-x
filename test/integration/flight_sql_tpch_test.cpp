@@ -1917,6 +1917,93 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSumMinusWindowAvg)
   expect_exact_results(cases);
 }
 
+/**
+ * F32 (experiment/design/F32-Q10-EXACT-SUMS.md): Prod-DS query_10's plan shape on TPC-H tables, the
+ * fixture's F22 manifest. The final sort orders by COALESCE(S1, 0) + COALESCE(S2, 0) (or minus) of
+ * two DECIMAL SUMs reached through LEFT joins (NULL-extended sums included) and by a bare DECIMAL
+ * SUM. The trigger is this plan shape, never a query's identity or text. gqe-cli lowers the sums to
+ * the checked exact sums K of the cents (`gqe_decimal_checked_sum`), the sum of two to INT64
+ * `coalesce(K1, 0) +/- coalesce(K2, 0)`, sorts by these integers (DuckDB's DECIMAL order, ties
+ * included) and outputs RN(K / 100) (`gqe_decimal_unscale`). The script checks every printed value
+ * against the exact cents and counts the values that FLOAT64 sums of the stored DOUBLEs would
+ * change (at least one per case). The expected tables come from
+ * test/resource/gqex_tpch_sf0.01/f32_exact_sort_sums_duckdb.py (DuckDB 1.5.6 over the
+ * DECIMAL(15,2) columns).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExactSortSums)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 2> cases{{
+    // f32_nation_channels: FLOAT64 sums change 8 printed values
+    {"WITH cb AS (SELECT c_nationkey AS cn, SUM(c_acctbal) AS c_bal FROM customer WHERE "
+     "c_mktsegment = 'BUILDING' AND c_nationkey NOT IN (4, 10) GROUP BY c_nationkey), sb AS "
+     "(SELECT s_nationkey AS sn, SUM(s_acctbal) AS s_bal FROM supplier GROUP BY s_nationkey) "
+     "SELECT n_nationkey, n_name, c_bal, s_bal, COALESCE(c_bal, 0) + COALESCE(s_bal, 0) AS total "
+     "FROM nation LEFT JOIN cb ON cn = n_nationkey LEFT JOIN sb ON sn = n_nationkey ORDER BY total "
+     "DESC, c_bal DESC NULLS LAST, n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+----------------+-----------+----------+-----------+\n"
+     "| n_nationkey | n_name         | c_bal     | s_bal    | total     |\n"
+     "+-------------+----------------+-----------+----------+-----------+\n"
+     "| 15          | MOROCCO        | 127428.48 | 13830.9  | 141259.38 |\n"
+     "| 24          | UNITED STATES  | 60504.2   | 41537.32 | 102041.52 |\n"
+     "| 16          | MOZAMBIQUE     | 75951.27  | 24660.04 | 100611.31 |\n"
+     "| 1           | ARGENTINA      | 82514.15  | 11560.46 | 94074.61  |\n"
+     "| 5           | ETHIOPIA       | 80738.13  | 10818.81 | 91556.94  |\n"
+     "| 17          | PERU           | 74077.84  | 13138.88 | 87216.72  |\n"
+     "| 7           | GERMANY        | 50694.6   | 35862.54 | 86557.14  |\n"
+     "| 22          | RUSSIA         | 64170.16  | 17481.83 | 81651.99  |\n"
+     "| 9           | INDONESIA      | 57901.4   | 22265.93 | 80167.33  |\n"
+     "| 20          | SAUDI ARABIA   | 74270.16  | 4170.51  | 78440.67  |\n"
+     "| 23          | UNITED KINGDOM | 61802.89  | 12832.8  | 74635.69  |\n"
+     "| 21          | VIETNAM        | 50045.38  | 18546.29 | 68591.67  |\n"
+     "| 0           | ALGERIA        | 56685.62  | 11296.19 | 67981.81  |\n"
+     "| 3           | CANADA         | 51065.07  | 15893.91 | 66958.98  |\n"
+     "| 12          | JAPAN          | 52704.42  | 14110.66 | 66815.08  |\n"
+     "| 11          | IRAQ           | 59266.78  | 2802.29  | 62069.07  |\n"
+     "| 19          | ROMANIA        | 45327.12  | 15649.74 | 60976.86  |\n"
+     "| 18          | CHINA          | 38851.78  | 21960.06 | 60811.84  |\n"
+     "| 14          | KENYA          | 44189.56  | 15585.31 | 59774.87  |\n"
+     "| 13          | JORDAN         | 55714.87  | 2371.51  | 58086.38  |\n"
+     "| 2           | BRAZIL         | 43284.16  | 11836.64 | 55120.8   |\n"
+     "| 6           | FRANCE         | 35688.72  | 15710.14 | 51398.86  |\n"
+     "| 8           | INDIA          | 20468.18  | 18469.28 | 38937.46  |\n"
+     "| 4           | EGYPT          |           | 22998.28 | 22998.28  |\n"
+     "| 10          | IRAN           |           | 5539.68  | 5539.68   |\n"
+     "+-------------+----------------+-----------+----------+-----------+\n"},
+    // f32_customer_orders: FLOAT64 sums change 5 printed values
+    {"WITH o AS (SELECT o_custkey AS ok, SUM(o_totalprice) AS spent FROM orders GROUP BY "
+     "o_custkey), c AS (SELECT c_custkey AS ck, SUM(c_acctbal) AS bal FROM customer WHERE "
+     "c_nationkey = 1 AND c_custkey < 400 GROUP BY c_custkey) SELECT ck, bal, spent, "
+     "COALESCE(spent, 0) - COALESCE(bal, 0) AS net FROM c LEFT JOIN o ON ok = ck ORDER BY net "
+     "DESC, spent DESC NULLS LAST, ck",
+     "Results (18 rows):\n"
+     "+-----+---------+------------+------------+\n"
+     "| ck  | bal     | spent      | net        |\n"
+     "+-----+---------+------------+------------+\n"
+     "| 229 | 7568.07 | 2498639.98 | 2491071.91 |\n"
+     "| 106 | 3288.42 | 1850889.89 | 1847601.47 |\n"
+     "| 14  | 5266.3  | 1787359.08 | 1782092.78 |\n"
+     "| 347 | 7348.92 | 1493451.85 | 1486102.93 |\n"
+     "| 59  | 3458.6  | 1454536.43 | 1451077.83 |\n"
+     "| 260 | 9196.11 | 1423735.74 | 1414539.63 |\n"
+     "| 197 | 9860.22 | 1354449.3  | 1344589.08 |\n"
+     "| 310 | 3186.57 | 1290641.85 | 1287455.28 |\n"
+     "| 254 | 1915.35 | 960341.16  | 958425.81  |\n"
+     "| 263 | 1162.03 | 912026.08  | 910864.05  |\n"
+     "| 203 | 7960.63 | 825918.8   | 817958.17  |\n"
+     "| 198 | 3824.76 |            | -3824.76   |\n"
+     "| 144 | 6417.31 |            | -6417.31   |\n"
+     "| 141 | 6706.14 |            | -6706.14   |\n"
+     "| 177 | 7457.5  |            | -7457.5    |\n"
+     "| 3   | 7498.12 |            | -7498.12   |\n"
+     "| 222 | 8893.76 |            | -8893.76   |\n"
+     "| 30  | 9321.01 |            | -9321.01   |\n"
+     "+-----+---------+------------+------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 namespace {
 
 /** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */
