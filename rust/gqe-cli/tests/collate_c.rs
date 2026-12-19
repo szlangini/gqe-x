@@ -95,7 +95,7 @@ async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
 }
 
 /// DuckDB's rows, and the plan of the same statement without the collation.
-const ADMITTED: [(&str, &[&str]); 4] = [
+const ADMITTED: [(&str, &[&str]); 6] = [
     (
         "SELECT s FROM t ORDER BY s COLLATE \"C\"",
         &["", "A", "B", "Z", "a", "a b", "ab", "e", "é", "NULL"],
@@ -113,6 +113,19 @@ const ADMITTED: [(&str, &[&str]); 4] = [
         "SELECT s, row_number() OVER (ORDER BY s COLLATE \"c\") AS r FROM (SELECT DISTINCT s \
          FROM t WHERE s IS NOT NULL) AS u ORDER BY r",
         &["|1", "A|2", "B|3", "Z|4", "a|5", "a b|6", "ab|7", "e|8", "é|9"],
+    ),
+    // A subquery's select item names a computed value as the collated column (the Flight cases
+    // c_desc and c_ranks): the name is that subquery's output column, a VARCHAR.
+    (
+        "SELECT s FROM (SELECT i, CASE WHEN i % 3 = 0 THEN upper(s) ELSE s END AS s FROM t) AS x \
+         ORDER BY s COLLATE \"C\" DESC, i LIMIT 5",
+        &["É", "e", "ab", "a", "Z"],
+    ),
+    (
+        "SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM (SELECT DISTINCT v AS s \
+         FROM (SELECT s AS v FROM t WHERE i < 5 UNION ALL SELECT s AS v FROM t WHERE i >= 8) AS a) \
+         AS u ORDER BY r",
+        &["A|1", "B|2", "Z|3", "a|4", "a b|5", "ab|6", "é|7"],
     ),
 ];
 
