@@ -552,7 +552,10 @@ fn other_shapes_keep_the_base_plan() {
         match plan(ctx, sql) {
             Ok(planned) => {
                 let text = planned.display_indent().to_string();
-                assert!(!text.contains("gqe_decimal_checked_sum"), "{name}: lowered\n{text}");
+                assert!(
+                    !text.contains("gqe_decimal_checked_sum"),
+                    "{name}: lowered\n{text}"
+                );
                 let base = optimized(ctx, sql).unwrap().display_indent().to_string();
                 assert_eq!(text, base, "{name}: not the base plan");
             }

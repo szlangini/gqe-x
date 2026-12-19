@@ -67,6 +67,20 @@
 //! the base's refusal byte for byte. Every RANK or ROW_NUMBER order key of type DOUBLE or DECIMAL
 //! in the final plan must be such a lowered value ([`check_lowered_keys`]).
 //!
+//! F32 (experiment/design/F32-Q10-EXACT-SUMS.md, Prod-DS query_10) sorts by exact DECIMAL sums
+//! ([`lower_sort_sums`]). Its trigger is a semantic plan shape, never a query's identity or text:
+//! a key of the statement's final Sort is `COALESCE(S1, 0) + COALESCE(S2, 0)` or
+//! `COALESCE(S1, 0) - COALESCE(S2, 0)` (also as `CASE WHEN S IS NOT NULL THEN S ELSE 0 END`),
+//! read directly or as a projected column, S1 and S2 SUMs of stored DECIMALs of equal scale
+//! reached through projections, aliases, filters and INNER or LEFT joins, and every other DECIMAL
+//! key of that Sort is such a SUM itself. Then the lineage of these keys is lowered: each SUM is
+//! its checked exact sum K (|K| <= 2^62 - 1, NULL for no value or a NULL-extended row, as
+//! DuckDB's), the difference or sum of two is the INT64 `coalesce(K1, 0) +/- coalesce(K2, 0)`
+//! ([`Low::Total`], |value| < 2^63, DuckDB's DECIMAL(38, s) value), the Sort orders by these
+//! integers (DuckDB's DECIMAL order, ties included) and a root output is
+//! `gqe_decimal_unscale(K, s)`. Any other consumer of these values fails the lowering, and the
+//! base plan stays byte for byte.
+//!
 //! NaN, infinities and -0.0 order differently in DuckDB; the GPU's ordered window refuses them in
 //! every FLOAT64 order key. `gqe_decimal_avg` and the unscale never produce them (a zero sum is
 //! +0.0); a quotient can (0 / 0, 0 / negative) and then fails loudly on the GPU.
@@ -81,9 +95,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::expr::{AggregateFunction, Case, WindowFunction};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, ExprSchemable, Filter, LogicalPlan,
-    Operator, Projection, ScalarFunctionArgs, ScalarUDFImpl, Signature, SubqueryAlias, Volatility,
-    Window, lit,
+    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, ExprSchemable, Filter, JoinType,
+    LogicalPlan, Operator, Projection, ScalarFunctionArgs, ScalarUDFImpl, Signature, SubqueryAlias,
+    Volatility, Window, lit,
 };
 
 use crate::decimal::{
@@ -1063,6 +1077,9 @@ enum Low {
     /// subexpressions project `S - A` or `CAST(ABS(S - A) AS DOUBLE)` below their uses): read
     /// above only as an F31 value ([`f31_value`]), a sort key or an output (Codex F31 r1 m5).
     Value,
+    /// F32: `coalesce(K1, 0) +/- coalesce(K2, 0)` of two lowered SUMs of scale `scale` (BIGINT,
+    /// |value| < 2^63), read above only as a sort key or an output.
+    Total { scale: u32 },
 }
 
 /// Whether `e` refers to an input column that is lowered.
@@ -1239,25 +1256,42 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
         required: marks.required,
         sources: marks.sources,
         counts: std::collections::HashMap::new(),
+        sort_sums: false,
     };
     if lowering.required.is_empty() {
         return refuse("no RANK over an exact value in the optimized plan");
     }
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    let lowered = lowered_root(&plan, lowered, &lows)?;
+    check_lowered_keys(&lowered)?;
+    check_lowered_sorts(&lowered)?;
+    Ok(lowered)
+}
+
+/// The root of the lowered plan `lowered` of `plan` whose output columns are lowered as `lows`:
+/// the lowered SUMs (and F32's sums of two) as DuckDB's values.
+fn lowered_root(
+    plan: &LogicalPlan,
+    lowered: LogicalPlan,
+    lows: &[Option<Low>],
+) -> Result<LogicalPlan> {
     // F31: the hidden counts end at the window AVGs that read them.
     if lows.len() != plan.schema().fields().len() || lows.contains(&Some(Low::Count)) {
         return refuse("a count of a lowered SUM outside its window AVG");
     }
     // F28 (Prod-DS query_11): a SUM ranked by its K is also an output. A DOUBLE output (a stored
     // DECIMAL's SUM) is K / 10^s (`gqe_decimal_unscale` fails loudly above 2^53), DuckDB's DECIMAL
-    // rounded once; an integer output is K itself.
-    let lowered = match lows.iter().any(|l| matches!(l, Some(Low::Sum { .. }))) {
+    // rounded once; an integer output is K itself. F32: so is a sum of two.
+    let exact = |l: &Option<Low>| matches!(l, Some(Low::Sum { .. } | Low::Total { .. }));
+    Ok(match lows.iter().any(exact) {
         false => lowered,
         true => {
             let mut exprs = vec![];
             for (i, (qualifier, field)) in plan.schema().iter().enumerate() {
                 let value = match lows[i] {
-                    Some(Low::Sum { scale }) if !field.data_type().is_integer() => {
+                    Some(Low::Sum { scale } | Low::Total { scale })
+                        if !field.data_type().is_integer() =>
+                    {
                         unscale(column_at(&lowered, i), scale)
                     }
                     _ => column_at(&lowered, i),
@@ -1266,10 +1300,7 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
             }
             LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(lowered))?)
         }
-    };
-    check_lowered_keys(&lowered)?;
-    check_lowered_sorts(&lowered)?;
-    Ok(lowered)
+    })
 }
 
 /// F31: every computed sort key of type DOUBLE or DECIMAL in `plan` is a lowered F31 value (the
@@ -1597,6 +1628,8 @@ struct Lowering {
     /// F31: per source (aggregate address, output index), (the name of its hidden count column,
     /// the limit of the checked sum of its values).
     counts: std::collections::HashMap<(usize, usize), (String, i64)>,
+    /// F32 ([`lower_sort_sums`]): sums of two lowered SUMs and sort keys over lowered SUMs.
+    sort_sums: bool,
 }
 
 impl Lowering {
@@ -1768,6 +1801,20 @@ impl Lowering {
                         keys.push(s.expr.clone());
                         continue;
                     }
+                    // F32: a lowered SUM or sum of two (as a column or computed here) orders by
+                    // its exact integer.
+                    if self.sort_sums {
+                        if let Some((_, Low::Sum { .. } | Low::Total { .. })) =
+                            lowered_column(&s.expr, &input, &lows)
+                        {
+                            keys.push(s.expr.clone());
+                            continue;
+                        }
+                        if let Some((value, _)) = exact_total(&s.expr, &input, &lows) {
+                            keys.push(value);
+                            continue;
+                        }
+                    }
                     // F31: `S - A` (or its abs, or a ratio) in DOUBLE.
                     match f31_value(&s.expr, &input, &lows, &HashSet::new()) {
                         Some((value, _)) => keys.push(value),
@@ -1878,6 +1925,14 @@ impl Lowering {
                 exprs.push(e.clone());
                 out.push(None);
                 continue;
+            }
+            // F32: the sum or difference of two lowered SUMs with the default 0.
+            if self.sort_sums {
+                if let Some((value, scale)) = exact_total(e, &input, lows) {
+                    exprs.push(named(value));
+                    out.push(Some(Low::Total { scale }));
+                    continue;
+                }
             }
             // F31: `S - A`, its abs, their DOUBLE casts or a guarded ratio, in DOUBLE (before the
             // cast chains, which would refuse `CAST(S - A AS DOUBLE)`; Codex F31 r1 m5).
@@ -2008,7 +2063,7 @@ impl Lowering {
                     match low {
                         Low::Avg => (call(AVG, vec![checked, n, lit(i64::from(s))]), Some(low)),
                         Low::Sum { .. } => (checked, Some(low)),
-                        Low::Count | Low::Value => {
+                        Low::Count | Low::Value | Low::Total { .. } => {
                             return refuse("a count or an F31 value as an aggregate output");
                         }
                     }
@@ -2068,6 +2123,228 @@ impl Lowering {
             }
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// F32: a final sort over exact DECIMAL sums (module documentation). The trigger is a plan shape.
+
+/// The statement's final Sort: below the root's projections, aliases and limits.
+fn final_sort(plan: &LogicalPlan) -> Option<&datafusion::logical_expr::Sort> {
+    match plan {
+        LogicalPlan::Sort(sort) => Some(sort),
+        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Limit(_) => {
+            final_sort(plan.inputs()[0])
+        }
+        _ => None,
+    }
+}
+
+/// The scale s of output column `index` of `plan` if it is a plain SUM of a stored DECIMAL of
+/// scale s (F22a's summands: a stored DECIMAL under value-preserving casts, or its COALESCE with
+/// an integer literal) of an aggregate without grouping sets, of type DECIMAL(p, s), reached
+/// through bare columns of projections, aliases, filters, sorts, limits and INNER or LEFT joins.
+fn decimal_sum_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => {
+            let i = bare_column(p.expr.get(index)?, &p.input)?;
+            decimal_sum_at(&p.input, i, depth + 1)
+        }
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => decimal_sum_at(plan.inputs()[0], index, depth + 1),
+        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::Inner | JoinType::Left) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return None;
+            }
+            match index < left {
+                true => decimal_sum_at(&j.left, index, depth + 1),
+                false => decimal_sum_at(&j.right, index - left, depth + 1),
+            }
+        }
+        LogicalPlan::Aggregate(a) => {
+            if a.group_expr
+                .iter()
+                .any(|g| matches!(g, Expr::GroupingSet(_)))
+            {
+                return None;
+            }
+            let j = index.checked_sub(a.group_expr.len())?;
+            let Expr::AggregateFunction(f) = strip_alias(a.aggr_expr.get(j)?) else {
+                return None;
+            };
+            if !is_plain_sum(f) {
+                return None;
+            }
+            let (Input::Decimal(s), _) = summand_parts(&f.params.args[0], &a.input, 0, false)?
+            else {
+                return None;
+            };
+            match plan.schema().field(index).data_type() {
+                DataType::Decimal128(_, t) if i64::from(*t) == i64::from(s.scale) => Some(s.scale),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The scale s if `e` over `input` is `COALESCE(S1, 0) + COALESCE(S2, 0)` or `COALESCE(S1, 0) -
+/// COALESCE(S2, 0)` (or the `CASE WHEN S IS NOT NULL THEN S ELSE 0 END` form), S1 and S2 columns
+/// that are SUMs of stored DECIMALs of scale s ([`decimal_sum_at`]), of type DECIMAL(p, s).
+fn total_expr(e: &Expr, input: &LogicalPlan) -> Option<u32> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = strip_alias(e) else {
+        return None;
+    };
+    if !matches!(op, Operator::Plus | Operator::Minus) {
+        return None;
+    }
+    let side = |e: &Expr| -> Option<u32> {
+        let (value, default) = defaulted(e, input)?;
+        if integer_literal(default) != Some(0) {
+            return None;
+        }
+        decimal_sum_at(input, bare_column(value, input)?, 0)
+    };
+    let (l, r) = (side(left)?, side(right)?);
+    match e.get_type(input.schema()).ok()? {
+        DataType::Decimal128(_, t) if l == r && i64::from(t) == i64::from(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// [`total_expr`] of output column `index` of `plan`, computed in a projection and read through
+/// bare columns of projections, aliases, filters, sorts, limits and INNER or LEFT joins.
+fn total_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => {
+            let e = p.expr.get(index)?;
+            match bare_column(e, &p.input) {
+                Some(i) => total_at(&p.input, i, depth + 1),
+                None => total_expr(e, &p.input),
+            }
+        }
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => total_at(plan.inputs()[0], index, depth + 1),
+        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::Inner | JoinType::Left) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return None;
+            }
+            match index < left {
+                true => total_at(&j.left, index, depth + 1),
+                false => total_at(&j.right, index - left, depth + 1),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The F32 trigger on the optimized `plan`: a key of its final Sort is a sum of two
+/// ([`total_expr`], [`total_at`]) and every DECIMAL key of that Sort is one or a bare SUM of a
+/// stored DECIMAL ([`decimal_sum_at`]). The lineage of these DECIMAL keys, or None.
+fn sort_sum_marks(plan: &LogicalPlan) -> Option<Marks> {
+    let sort = final_sort(plan)?;
+    let input = sort.input.as_ref();
+    let mut marks = Marks::default();
+    let mut total = false;
+    for key in &sort.expr {
+        if !key.expr.get_type(input.schema()).ok()?.is_decimal() {
+            continue;
+        }
+        let (is_total, is_sum) = match bare_column(&key.expr, input) {
+            Some(i) => (
+                total_at(input, i, 0).is_some(),
+                decimal_sum_at(input, i, 0).is_some(),
+            ),
+            None => (total_expr(&key.expr, input).is_some(), false),
+        };
+        if !is_total && !is_sum {
+            return None;
+        }
+        total |= is_total;
+        for c in key.expr.column_refs() {
+            if let Ok(i) = input.schema().index_of_column(c) {
+                mark(input, i, &mut marks, 0);
+            }
+        }
+    }
+    total.then_some(marks)
+}
+
+/// F32: the lowering of `e` over `input` if it is `COALESCE(K1, 0) +/- COALESCE(K2, 0)` (or the
+/// `CASE` form) of two lowered SUMs of equal scale: the INT64 value and the scale. |K| <= 2^62 - 1
+/// (`gqe_decimal_checked_sum`), so the value is exact.
+fn exact_total(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Expr, u32)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = strip_alias(e) else {
+        return None;
+    };
+    if !matches!(op, Operator::Plus | Operator::Minus) {
+        return None;
+    }
+    let side = |e: &Expr| -> Option<(Expr, u32)> {
+        let (value, default) = defaulted(e, input)?;
+        if integer_literal(default) != Some(0) || !matches!(strip_alias(value), Expr::Column(_)) {
+            return None;
+        }
+        let (index, Low::Sum { scale }) = lowered_column(value, input, lows)? else {
+            return None;
+        };
+        let k = column_at(input, index);
+        let value = datafusion::logical_expr::when(k.clone().is_not_null(), k)
+            .otherwise(lit(0i64))
+            .ok()?;
+        Some((value, scale))
+    };
+    let ((l, ls), (r, rs)) = (side(left)?, side(right)?);
+    (ls == rs).then(|| {
+        (
+            Expr::BinaryExpr(BinaryExpr::new(Box::new(l), *op, Box::new(r))),
+            ls,
+        )
+    })
+}
+
+/// F32: lowers the sums of the final sort of the optimized `plan` if it has the trigger's shape
+/// ([`sort_sum_marks`]); an error leaves the base plan.
+pub fn lower_sort_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let Some(marks) = sort_sum_marks(&plan) else {
+        return refuse("no final sort over a sum of two DECIMAL sums");
+    };
+    let mut lowering = Lowering {
+        names: 0,
+        required: marks.required,
+        sources: marks.sources,
+        counts: std::collections::HashMap::new(),
+        sort_sums: true,
+    };
+    let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    let lowered = lowered_root(&plan, lowered, &lows)?;
+    check_lowered_keys(&lowered)?;
+    check_lowered_sorts(&lowered)?;
+    // Every DECIMAL key of the final Sort orders by its exact integer.
+    let Some(sort) = final_sort(&lowered) else {
+        return refuse("no final sort after the lowering");
+    };
+    for key in &sort.expr {
+        if key
+            .expr
+            .get_type(sort.input.schema())
+            .map_or(true, |t| t.is_decimal())
+        {
+            return refuse(format!("the sort key {} is not lowered", key.expr));
+        }
+    }
+    Ok(lowered)
 }
 
 /// Whether every reference of `column` in `value` is the K of a `gqe_decimal_range` call.

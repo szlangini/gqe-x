@@ -266,8 +266,20 @@ enum Attempt<'a> {
     Decimal(&'a crate::decimal::Deferral),
     /// F22a: with the exact DOUBLE ranking keys.
     Rank(&'a crate::rank::Mode),
-    /// As before F16 and F22a.
+    /// As before F16 and F22a; F32 ([`lower_sort_sums`]) on its own trigger.
     Base,
+}
+
+impl Attempt<'_> {
+    /// Whether the attempt planned the base's plan: the base planning, or the F16 attempt in which
+    /// no rule deferred a key (its plan is the base's, [`lower_decimal_keys`]). F32 starts from it.
+    fn is_base(&self) -> bool {
+        match self {
+            Attempt::Base => true,
+            Attempt::Decimal(deferral) => !deferral.happened(),
+            Attempt::Rank(_) => false,
+        }
+    }
 }
 
 /// `df` with its own copy of the session's alias generator (`__common_expr_<n>`, ...) at the same
@@ -332,6 +344,9 @@ fn plan_for_gqe(
         };
         check_plan(&plan, Pass::Optimized)?;
         crate::semi_anti::check_sources(&written, &plan)?;
+        if attempt.is_base() {
+            return Ok(Some(lower_sort_sums(plan, &written)));
+        }
         return Ok(Some(plan));
     }
     let (state, written) = df.into_parts();
@@ -380,7 +395,23 @@ fn plan_for_gqe(
     };
     check_plan(&plan, Pass::Optimized)?;
     crate::semi_anti::check_sources(&query, &plan)?;
+    if attempt.is_base() {
+        return Ok(Some(lower_sort_sums(plan, &query)));
+    }
     Ok(Some(plan))
+}
+
+/// F32 ([`crate::rank::lower_sort_sums`]): the base `plan`, checked, with the sums of its final
+/// sort exact if it has the trigger's plan shape and the lowered plan passes the same checks;
+/// otherwise the base `plan` itself, byte for byte. The base plan is planned without F16 and
+/// F22a, so the lowering starts from the plan that the base would send.
+fn lower_sort_sums(plan: LogicalPlan, written: &LogicalPlan) -> LogicalPlan {
+    let lowered = crate::rank::lower_sort_sums(plan.clone()).and_then(|lowered| {
+        check_plan(&lowered, Pass::Optimized)?;
+        crate::semi_anti::check_sources(written, &lowered)?;
+        Ok(lowered)
+    });
+    lowered.unwrap_or(plan)
 }
 
 /// F22a ([`crate::rank`]): if the guard admitted or a planning rule deferred a key, the optimized
