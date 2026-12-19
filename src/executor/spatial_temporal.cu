@@ -169,13 +169,19 @@ __global__ void interval_avg_kernel(int64_input p,
   if (failed != 0) { atomicOr(error, failed); }
 }
 
-/** @brief One thread per row: Interval::GetMicro of the encoding (NULL rows keep the mask). */
-__global__ void interval_micros_kernel(std::int64_t const* encoded,
+/**
+ * @brief One thread per row: Interval::GetMicro of the encoding; 0 for a NULL row, whose data is
+ * not read (it may be uninitialized; the output keeps the input's mask).
+ */
+__global__ void interval_micros_kernel(int64_input encoded,
                                        cudf::size_type size,
                                        std::int64_t* output)
 {
   auto const row = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (row < size) { output[row] = interval_folded_micros(encoded[row]); }
+  if (row >= size) { return; }
+  output[row] = row_valid(encoded.mask, encoded.offset, row)
+                  ? interval_folded_micros(encoded.data[row])
+                  : 0;
 }
 
 int64_input input_of(cudf::column_view const& column)
@@ -304,7 +310,7 @@ std::unique_ptr<cudf::column> interval_micros(cudf::column_view const& encoded,
   detail::interval_micros_kernel<<<detail::blocks_of(size),
                                    detail::interval_block_size,
                                    0,
-                                   stream.get()>>>(encoded.data<std::int64_t>(),
+                                   stream.get()>>>(detail::input_of(encoded),
                                                    size,
                                                    output->mutable_view().data<std::int64_t>());
   CUDF_CHECK_CUDA(stream.get());

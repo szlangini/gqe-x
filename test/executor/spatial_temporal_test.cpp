@@ -32,6 +32,8 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <gtest/gtest.h>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/utilities/bit.hpp>
 
@@ -461,6 +463,41 @@ TEST(SpatialTemporalTest, EncodingFoldsAtItsLimits)
   ASSERT_EQ(got.size(), expected.size());
   for (std::size_t i = 0; i < got.size(); ++i) {
     EXPECT_EQ(got[i], expected[i]) << encoded[i];
+  }
+}
+
+/**
+ * The data of a NULL row is not read (build-090 compute-sanitizer initcheck): cuDF leaves the data
+ * of an ALL_NULL column uninitialized, so a kernel that reads it is reported by initcheck (the
+ * values are discarded either way). With a slice (offset 5) the valid rows keep their values.
+ */
+TEST(SpatialTemporalTest, MicrosOfNullRowsReadNoData)
+{
+  auto const nulls = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT64}, 100, cudf::mask_state::ALL_NULL);
+  auto const all_null = durations(gqe::temporal::interval_micros(nulls->view())->view());
+  ASSERT_EQ(all_null.size(), 100U);
+  for (auto const& v : all_null) {
+    EXPECT_FALSE(v.has_value());
+  }
+  std::vector<std::int64_t> values;
+  std::vector<bool> valid;
+  for (std::int64_t i = 0; i < 70; ++i) {
+    values.push_back(i * 1'000'003);  // micros only: folded to themselves
+    valid.push_back(i % 3 != 0);
+  }
+  cudf::test::fixed_width_column_wrapper<std::int64_t> const column(
+    values.begin(), values.end(), valid.begin());
+  auto const sliced = cudf::slice(column, {5, 70})[0];
+  auto const got    = durations(gqe::temporal::interval_micros(sliced)->view());
+  ASSERT_EQ(got.size(), 65U);
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    auto const row = i + 5;
+    if (valid[row]) {
+      EXPECT_EQ(got[i], values[row]) << row;
+    } else {
+      EXPECT_FALSE(got[i].has_value()) << row;
+    }
   }
 }
 
