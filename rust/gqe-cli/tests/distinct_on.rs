@@ -297,3 +297,67 @@ fn distinct_on_outside_the_row_number_shape_is_refused() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// F23b (bi-14a/b): a CASE predicate that is a truth value both engines compute alike: a column
+/// of boolean literals through a UNION (bi-14's `Flipped`), EXISTS and NOT EXISTS (F25b's marks),
+/// and a boolean literal from the NULL side of a LEFT JOIN (NULL: the ELSE branch in both). The
+/// CASE is in the lineage of the ROW_NUMBER keys, so the guard traces it.
+#[test]
+fn distinct_on_keys_through_boolean_case_predicates() {
+    let ctx = context();
+    let cases: [(&str, &str, &[&str]); 4] = [
+        (
+            "bool_union",
+            "WITH p AS (SELECT k AS a, v AS b, false AS f FROM l UNION ALL SELECT v AS a, k AS b, \
+             true AS f FROM l), s AS (SELECT CASE WHEN f THEN b ELSE a END AS a1, CASE WHEN f THEN \
+             a ELSE b END AS b1, sum(CASE WHEN f THEN 1 ELSE 10 END) AS n FROM p GROUP BY 1, 2) \
+             SELECT DISTINCT ON (a1) a1, b1, n FROM s ORDER BY a1, n DESC, b1",
+            &["0|60|11", "1|10|11", "2|20|11", "3|40|11", "4|-1|11", "NULL|30|11"],
+        ),
+        (
+            "exists",
+            "WITH s AS (SELECT k, v, CASE WHEN EXISTS (SELECT 1 FROM r WHERE r.k = l.k) THEN 1 \
+             ELSE 0 END AS e FROM l) SELECT DISTINCT ON (e) e, k, v FROM s ORDER BY e, v DESC",
+            &["0|0|60", "1|1|50"],
+        ),
+        (
+            "not_exists",
+            "WITH s AS (SELECT k, v, CASE WHEN NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.w \
+             > 1) THEN 1 ELSE 0 END AS e FROM l) SELECT DISTINCT ON (e) e, k, v FROM s ORDER BY e, v",
+            &["0|1|10", "1|4|-1"],
+        ),
+        (
+            "outer_null",
+            "WITH s AS (SELECT l.k, l.v, CASE WHEN x.hit THEN 1 ELSE 0 END AS e FROM l LEFT JOIN \
+             (SELECT k, true AS hit FROM r GROUP BY k) AS x ON x.k = l.k) SELECT DISTINCT ON (e) e, \
+             k, v FROM s ORDER BY e, v",
+            &["0|4|-1", "1|1|10"],
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, sql, expected) in cases {
+        if let Err(e) = plan(&ctx, sql) {
+            wrong.push(format!("{name}: {e}"));
+            continue;
+        }
+        match execute(&ctx, sql) {
+            Ok(rows) if rows == expected => {}
+            Ok(rows) => wrong.push(format!("{name}: {rows:?} != {expected:?}")),
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A boolean column computed by an expression outside the truth grammar (here a DOUBLE
+/// comparison) stays refused as a CASE predicate of a ROW_NUMBER key.
+#[test]
+fn distinct_on_keys_through_other_boolean_columns_are_refused() {
+    let ctx = context();
+    let sql = "WITH s AS (SELECT k, v, x > 30.0 AS f FROM l) SELECT DISTINCT ON (k) k, v FROM s \
+               ORDER BY k, CASE WHEN f THEN v ELSE 0 END";
+    match plan(&ctx, sql) {
+        Ok(p) => panic!("planned:\n{}", p.display_indent()),
+        Err(e) => assert!(e.to_string().contains("whose predicate holds"), "{e}"),
+    }
+}
