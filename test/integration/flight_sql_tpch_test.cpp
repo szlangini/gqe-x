@@ -1674,24 +1674,24 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksOverRollups)
  * the checked SUM of its integers K and the window AVG to the AVG of the exact sum of the K over
  * the partition's non-NULL sums: the difference is RN(K / 100) minus DuckDB's x87 quotient, bit for
  * bit. The script checks that this exact form reproduces DuckDB's bits in every row, and counts the
- * keys that FLOAT64 sums and a FLOAT64 mean would change (31, 31, 31 and 5, at least one asserted):
- * the expected tables check the exact arithmetic and IEEE rounding of the build (no fast math). The
- * third case filters the ratio between two boundaries 1 ulp from the FLOAT64 ratios of two groups
- * (> and <=), which DuckDB keeps and FLOAT64 sums and means drop, and outputs the ratio. The fourth
- * case holds NULL group sums (nations without customers) and an all-NULL partition (region 4): a
- * NULL AVG and NULL keys, sorted last. The query_42 shape outputs the neighbours' segments instead
- * of their sums: those SUMs are outside the F31 lineage and stay FLOAT64. The thresholds are
- * written `CAST(.. AS DOUBLE)`: gqe-cli's client parses `0.1` as a DECIMAL, and DataFusion would
- * compare the DOUBLE ratio as `CAST(.. AS DECIMAL(30,15))`, which GQE refuses; DuckDB compares with
- * the DOUBLE of the literal either way (the campaign's batch client, which plans Prod-DS, parses
- * `0.1` as a DOUBLE: the same plan as the written cast). The expected tables come from
- * test/resource/gqex_tpch_sf0.01/f31_sum_minus_window_avg_duckdb.py (DuckDB 1.5.6 over the
- * DECIMAL(15,2) columns).
+ * keys that FLOAT64 sums and a FLOAT64 mean would change (31, 31 and 5; at least one asserted): the
+ * expected tables check the exact arithmetic and IEEE rounding of the build (no fast math). The
+ * ratios of the two forms differ by a few ulps, below the 15 significant digits of a threshold
+ * literal that GQE accepts, so no filter boundary is tested here (gqe-cli's window_avg.rs tests two
+ * on its own rows). The third case holds NULL group sums (nations without customers) and an
+ * all-NULL partition (region 4): a NULL AVG and NULL keys, sorted last. The query_42 shape outputs
+ * the neighbours' segments instead of their sums: those SUMs are outside the F31 lineage and stay
+ * FLOAT64. The thresholds are written `CAST(.. AS DOUBLE)`: gqe-cli's client parses `0.1` as a
+ * DECIMAL, and DataFusion would compare the DOUBLE ratio as `CAST(.. AS DECIMAL(30,15))`, which GQE
+ * refuses; DuckDB compares with the DOUBLE of the literal either way (the campaign's batch client,
+ * which plans Prod-DS, parses `0.1` as a DOUBLE: the same plan as the written cast). The expected
+ * tables come from test/resource/gqex_tpch_sf0.01/f31_sum_minus_window_avg_duckdb.py (DuckDB 1.5.6
+ * over the DECIMAL(15,2) columns).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesSumMinusWindowAvg)
 {
   scoped_f22_manifest const manifest;
-  constexpr std::array<exact_case, 4> cases{{
+  constexpr std::array<exact_case, 3> cases{{
     // f31_query56_shape (31 keys differ in FLOAT64)
     {"SELECT c_nationkey, c_mktsegment, sum_sales, avg_monthly_sales, sum_sales - "
      "avg_monthly_sales AS d FROM (SELECT c_nationkey, c_mktsegment, SUM(c_acctbal) AS sum_sales, "
@@ -1877,26 +1877,6 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSumMinusWindowAvg)
      "| 5           | BUILDING     | 40352.194         | 80738.13  | AUTOMOBILE | FURNITURE |\n"
      "| 15          | BUILDING     | 78976.366         | 127428.48 | AUTOMOBILE | FURNITURE |\n"
      "+-------------+--------------+-------------------+-----------+------------+-----------+\n"},
-    // f31_ratio_boundary (31 keys, 2 filter outcomes differ in FLOAT64)
-    {"SELECT c_nationkey, c_mktsegment, sum_sales - avg_monthly_sales AS d, CASE WHEN "
-     "(avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) AS DOUBLE) / "
-     "CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END AS r FROM (SELECT c_nationkey, "
-     "c_mktsegment, SUM(c_acctbal) AS sum_sales, AVG(SUM(c_acctbal)) OVER (PARTITION BY "
-     "c_nationkey) AS avg_monthly_sales FROM customer GROUP BY c_nationkey, c_mktsegment) AS tmp1 "
-     "WHERE CASE WHEN (avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) AS "
-     "DOUBLE) / CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END > CAST(0.14202547753710712 AS "
-     "DOUBLE) AND CASE WHEN (avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) "
-     "AS DOUBLE) / CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END <= CAST(0.14794827341986988 AS "
-     "DOUBLE) ORDER BY sum_sales - avg_monthly_sales, c_nationkey, c_mktsegment",
-     "Results (4 rows):\n"
-     "+-------------+--------------+--------------------+---------------------+\n"
-     "| c_nationkey | c_mktsegment | d                  | r                   |\n"
-     "+-------------+--------------+--------------------+---------------------+\n"
-     "| 1           | FURNITURE    | -8468.657999999996 | 0.14794827341986988 |\n"
-     "| 7           | FURNITURE    | -7011.371999999996 | 0.14369587916594484 |\n"
-     "| 0           | BUILDING     | 7049.582000000002  | 0.14202547753710726 |\n"
-     "| 12          | HOUSEHOLD    | 9601.254           | 0.14438623832383699 |\n"
-     "+-------------+--------------+--------------------+---------------------+\n"},
     // f31_null_partition (5 keys differ in FLOAT64)
     {"SELECT n_regionkey, n_nationkey, sum_sales - avg_monthly_sales AS d, avg_monthly_sales FROM "
      "(SELECT n_regionkey, n_nationkey, SUM(c_acctbal) AS sum_sales, AVG(SUM(c_acctbal)) OVER "

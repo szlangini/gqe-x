@@ -22,7 +22,11 @@
 //! rounds 1 ulp apart (-778.98 in partitions a/x and a/y), a NULL group sum (b/x, m = 2) that the
 //! AVG skips, a NULL partition key (b/NULL), an all-NULL partition (c/z: NULL AVG and key, sorted
 //! last), tied keys across partitions (b/x, d/w, e/w), a ratio |sum - avg| / avg that is 0.1 in
-//! Q but 0.10000000000000009 in DOUBLE (f/v, kept) and one exactly RN(0.1) (g/u, filtered out).
+//! Q but 0.10000000000000009 in DOUBLE (f/v, kept) and one exactly RN(0.1) (g/u, filtered out),
+//! and two partitions whose ratios are 0.1 in Q but 1 ulp on either side of RN(0.1) in DuckDB
+//! (Codex F31 r1 m7): i/x/2 is kept (0.10000000000000009) and j/x/2 dropped (0.09999999999999998),
+//! where FLOAT64 sums and means (9.24 + 7.5600000000000005, 8.8 + 7.199999999999999) would drop
+//! i/x/2 and keep j/x/2.
 //! The tables have Prod-DS's manifest types, planned as the campaign's batch client plans them
 //! (server types); DataFusion executes the serialized plans that GQE would receive, and the rows
 //! must be DuckDB 1.5.6's (`$SP/f31/rs/oracle.py`).
@@ -173,7 +177,7 @@ fn plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<LogicalPl
 // The rows.
 
 /// (g1, g2, m, price in cents).
-const SALES: [(&str, Option<&str>, i32, Option<i128>); 23] = [
+const SALES: [(&str, Option<&str>, i32, Option<i128>); 30] = [
     ("a", Some("x"), 1, Some(30000)),
     ("a", Some("x"), 1, Some(5212)),
     ("a", Some("x"), 2, Some(191008)),
@@ -197,6 +201,13 @@ const SALES: [(&str, Option<&str>, i32, Option<i128>); 23] = [
     ("g", Some("u"), 1, Some(100)),
     ("g", Some("u"), 2, Some(900)),
     ("h", Some("t"), 1, None),
+    ("i", Some("x"), 1, Some(53)),
+    ("i", Some("x"), 1, Some(871)),
+    ("i", Some("x"), 2, Some(312)),
+    ("i", Some("x"), 2, Some(444)),
+    ("j", Some("x"), 1, Some(880)),
+    ("j", Some("x"), 2, Some(668)),
+    ("j", Some("x"), 2, Some(52)),
 ];
 
 enum Value {
@@ -354,14 +365,16 @@ const QUERY_70: &str = "WITH v1 AS (SELECT g1, g2, m, SUM(price) AS sum_sales, A
 
 /// DuckDB 1.5.6's rows (`$SP/f31/rs/oracle.py`, `oracle70.py`); the lowered SUM prints as its DOUBLE, the
 /// other copies' SUMs as DataFusion's DECIMAL.
-const QUERY_56_ROWS: [&str; 13] = [
+const QUERY_56_ROWS: [&str; 15] = [
     "a|y|1|192.3|971.28|-778.98",
     "a|x|1|352.12|1131.1|-778.9799999999999",
     "b|x|1|100.0|200.0|-100.0",
     "d|w|1|100.0|200.0|-100.0",
     "e|w|1|0.0|100.0|-100.0",
     "b|NULL|1|50.0|60.0|-10.0",
+    "i|x|2|7.56|8.4|-0.8400000000000007",
     "f|v|1|1.1|1.0|0.10000000000000009",
+    "j|x|1|8.8|8.0|0.8000000000000007",
     "b|NULL|2|70.0|60.0|10.0",
     "b|x|3|300.0|200.0|100.0",
     "d|w|2|300.0|200.0|100.0",
@@ -370,7 +383,7 @@ const QUERY_56_ROWS: [&str; 13] = [
     "a|x|2|1910.08|1131.1|778.98",
 ];
 
-const ALL_ROWS_ROWS: [&str; 21] = [
+const ALL_ROWS_ROWS: [&str; 25] = [
     "a|y|1|-778.98|971.28",
     "a|x|1|-778.9799999999999|1131.1",
     "e|w|1|-100.0|100.0",
@@ -378,8 +391,12 @@ const ALL_ROWS_ROWS: [&str; 21] = [
     "d|w|1|-100.0|200.0",
     "b|NULL|1|-10.0|60.0",
     "g|u|2|-1.0|10.0",
+    "i|x|2|-0.8400000000000007|8.4",
+    "j|x|2|-0.7999999999999998|8.0",
     "f|v|2|-0.09999999999999998|1.0",
     "f|v|1|0.10000000000000009|1.0",
+    "j|x|1|0.8000000000000007|8.0",
+    "i|x|1|0.8399999999999999|8.4",
     "g|u|1|1.0|10.0",
     "b|NULL|2|10.0|60.0",
     "a|y|3|78.93000000000006|971.28",
@@ -569,8 +586,12 @@ fn projected_values() {
         "e|w|1|-100.0|100.0|1.0",
         "b|NULL|1|-10.0|10.0|0.16666666666666666",
         "g|u|2|-1.0|1.0|0.1",
+        "i|x|2|-0.8400000000000007|0.8400000000000007|0.10000000000000009",
+        "j|x|2|-0.7999999999999998|0.7999999999999998|0.09999999999999998",
         "f|v|2|-0.09999999999999998|0.09999999999999998|0.09999999999999998",
         "f|v|1|0.10000000000000009|0.10000000000000009|0.10000000000000009",
+        "j|x|1|0.8000000000000007|0.8000000000000007|0.10000000000000009",
+        "i|x|1|0.8399999999999999|0.8399999999999999|0.09999999999999998",
         "g|u|1|1.0|1.0|0.1",
         "b|NULL|2|10.0|10.0|0.16666666666666666",
         "a|y|3|78.93000000000006|78.93000000000006|0.08126389918458124",

@@ -59,21 +59,6 @@ CASES = [
      "NULL END > CAST(0.1 AS DOUBLE) ORDER BY sum_sales - avg_monthly_sales, avg_monthly_sales, "
      "c_nationkey, "
      "c_mktsegment"),
-    # The ratio at two filter boundaries (Codex F31 r1 m7): the lower bound is the FLOAT64 ratio
-    # of nation 0's BUILDING group, the upper DuckDB's ratio of nation 1's FURNITURE group, so
-    # DuckDB keeps both groups and FLOAT64 sums and means drop both (> and <=, a ratio 1 ulp above
-    # resp. below the FLOAT64 one); the ratio is an output.
-    ("f31_ratio_boundary",
-     "SELECT c_nationkey, c_mktsegment, sum_sales - avg_monthly_sales AS d, CASE WHEN "
-     "(avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) AS DOUBLE) / "
-     "CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END AS r FROM (SELECT c_nationkey, "
-     "c_mktsegment, SUM(c_acctbal) AS sum_sales, AVG(SUM(c_acctbal)) OVER (PARTITION BY "
-     "c_nationkey) AS avg_monthly_sales FROM customer GROUP BY c_nationkey, c_mktsegment) AS tmp1 "
-     "WHERE CASE WHEN (avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) AS "
-     "DOUBLE) / CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END > CAST(0.14202547753710712 AS "
-     "DOUBLE) AND CASE WHEN (avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) "
-     "AS DOUBLE) / CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END <= CAST(0.14794827341986988 AS "
-     "DOUBLE) ORDER BY sum_sales - avg_monthly_sales, c_nationkey, c_mktsegment"),
     # NULL group sums and an all-NULL partition: region 4's nations join no customer, so their
     # sums and their partition's AVG are NULL (sorted last); the other regions' AVG skips the NULL
     # sums of nations without customers.
@@ -135,7 +120,6 @@ def bits(x):
 FILTERS = {
     "f31_query56_shape": lambda r: r > 0.1,
     "f31_query42_shape": lambda r: r > 0.1,
-    "f31_ratio_boundary": lambda r: 0.14202547753710712 < r <= 0.14794827341986988,
     "f31_null_partition": None,
 }
 
@@ -146,7 +130,6 @@ def check(con, name):
     partition, groups, source, join = {
         "f31_query56_shape": ("c_nationkey", "c_nationkey, c_mktsegment", "c_acctbal", "customer"),
         "f31_query42_shape": ("c_nationkey", "c_nationkey, c_mktsegment", "c_acctbal", "customer"),
-        "f31_ratio_boundary": ("c_nationkey", "c_nationkey, c_mktsegment", "c_acctbal", "customer"),
         "f31_null_partition": (
             "n_regionkey", "n_regionkey, n_nationkey", "c_acctbal",
             "nation LEFT JOIN customer ON c_nationkey = n_nationkey AND c_nationkey NOT IN "
@@ -203,10 +186,11 @@ def main():
         table = pretty(columns, result.fetchall())
         exact_mismatch, key_differs, filter_differs = check(con, name)
         assert exact_mismatch == 0, (name, exact_mismatch)
-        # Each case must tell the exact form from FLOAT64 sums and means (Codex F31 r1 m7): in its
-        # keys, and in its filter outcome for the boundary case.
+        # Each case must tell the exact form from FLOAT64 sums and means in its keys (Codex F31 r1
+        # m7). A filter boundary is not expressible here: the ratios of the two forms differ by a
+        # few ulps, and GQE refuses a threshold literal of more than 15 significant digits
+        # (validate.rs, FLOAT64_EXACT_DIGITS); gqe-cli's window_avg.rs tests one on its own rows.
         assert key_differs > 0, (name, key_differs)
-        assert name != "f31_ratio_boundary" or filter_differs > 0, (name, filter_differs)
         print(f"    // {name}: FLOAT64 sums and mean differ in {key_differs} keys and "
               f"{filter_differs} filter outcomes of the exact form")
         print(cpp_string(sql, "    {", "     ") + ",")
