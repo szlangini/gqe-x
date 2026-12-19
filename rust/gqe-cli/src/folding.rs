@@ -397,23 +397,73 @@ fn check_binary(
     Ok(())
 }
 
+/// R3: whether a cast of `inner` (over `schema`) to an integer rounds in DuckDB, where DataFusion
+/// and GQE truncate: from a floating-point value (not an integral literal) or a DECIMAL with a
+/// scale, or from a value of unknown type.
+fn rounds(inner: &Expr, schema: &DFSchema) -> bool {
+    match &inner.get_type(schema).ok() {
+        Some(DataType::Float16 | DataType::Float32 | DataType::Float64) => {
+            !integral_float_literal(inner)
+        }
+        Some(
+            DataType::Decimal32(_, s)
+            | DataType::Decimal64(_, s)
+            | DataType::Decimal128(_, s)
+            | DataType::Decimal256(_, s),
+        ) => *s > 0,
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// F36 r2 (Codex F36 r1 major 1): whether `plan` (subqueries included) still has a cast to an
+/// integer that [`rounds`], by type: after the optimizer, whose common subexpression
+/// elimination can move query_81's quotient into a column (`CAST(<DOUBLE column> AS INT)`),
+/// where `decimal::segment_operands` no longer sees it. The F16 attempt, the only planning in
+/// which [`check_cast`] lets query_81's casts through, declines such a plan.
+pub(crate) fn has_rounding_cast(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        // The columns that the expressions of `node` reference: its inputs' and its own.
+        let mut schema = node.schema().as_ref().clone();
+        for input in node.inputs() {
+            schema.merge(input.schema());
+        }
+        if let LogicalPlan::TableScan(scan) = node {
+            if let Ok(source) =
+                DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())
+            {
+                schema.merge(&source);
+            }
+        }
+        let _ = node.apply_expressions(|e| {
+            e.apply(|x| {
+                if let Expr::Cast(datafusion::logical_expr::Cast { expr, data_type })
+                | Expr::TryCast(datafusion::logical_expr::TryCast { expr, data_type }) = x
+                {
+                    found |= data_type.is_integer() && rounds(expr, &schema);
+                }
+                Ok(if found {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })
+        });
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
 fn check_cast(e: &Expr, inner: &Expr, to: &DataType, schema: &DFSchema) -> Result<()> {
     let from = inner.get_type(schema).ok();
     // R3.
     if to.is_integer() {
-        let rounds = match &from {
-            Some(DataType::Float16 | DataType::Float32 | DataType::Float64) => {
-                !integral_float_literal(inner)
-            }
-            Some(
-                DataType::Decimal32(_, s)
-                | DataType::Decimal64(_, s)
-                | DataType::Decimal128(_, s)
-                | DataType::Decimal256(_, s),
-            ) => *s > 0,
-            Some(_) => false,
-            None => true,
-        };
+        let rounds = rounds(inner, schema);
         // F36: query_81's INT key of a SUM, which only the F16 attempt may lower exactly
         // (`decimal::segment_key`); a cast that it does not lower is refused there
         // (`validate::lower_decimal_keys`) and here by every other planning.

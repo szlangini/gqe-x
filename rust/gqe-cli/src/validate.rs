@@ -579,28 +579,10 @@ fn lower_decimal_keys(
     deferral: &crate::decimal::Deferral,
 ) -> Result<Option<LogicalPlan>> {
     // F36: G-CF let query_81's DOUBLE-to-INT casts through in this attempt only; each must be
-    // lowered to its exact key, or the base planning refuses it.
-    let segments = |plan: &LogicalPlan| {
-        let mut found = false;
-        let _ = plan.apply_with_subqueries(|node| {
-            let _ = node.apply_expressions(|e| {
-                e.apply(|e| {
-                    found |= crate::decimal::segment_operands(e).is_some();
-                    Ok(if found {
-                        TreeNodeRecursion::Stop
-                    } else {
-                        TreeNodeRecursion::Continue
-                    })
-                })
-            });
-            Ok(if found {
-                TreeNodeRecursion::Stop
-            } else {
-                TreeNodeRecursion::Continue
-            })
-        });
-        found
-    };
+    // lowered to its exact key over a proven checked SUM, or the base planning refuses it. Any
+    // rounding cast that survives is found by its type (Codex F36 r1: after common subexpression
+    // elimination the cast reads a DOUBLE column).
+    let segments = crate::folding::has_rounding_cast;
     if !deferral.happened() {
         // No rule deferred a key: the plan is the base's.
         return Ok((!segments(&plan)).then_some(plan));

@@ -544,15 +544,17 @@ fn segment_divisor(l: i64, scale: u32) -> Option<i64> {
 /// F36: DuckDB's `CAST(CAST(S AS DOUBLE) / CAST(L AS DOUBLE) AS INT)` from the checked sum K of
 /// S (|K| < [`SEGMENT_SUM_LIMIT`], checked), D = L * 10^s ([`SEGMENT_DIVISOR_LIMIT`]): the
 /// quotient K / D rounded half to even in INT64
-/// (q = K / D and r = K % D truncate; |r| < D <= 2^20), then `gqe_decimal_range(n, 2^31)` (fails
-/// loudly for |n| >= 2^31: DuckDB fails below -2^31 and wraps from 2^31 - 0.5 on) and the cast of
-/// the INT64 n to INT32. A NULL K gives NULL.
+/// (q = K / D and r = K - q * D truncate; |r| < D <= 2^20), then `gqe_decimal_range(n, 2^31)`
+/// (fails loudly for |n| >= 2^31: DuckDB fails below -2^31 and wraps from 2^31 - 0.5 on) and the
+/// cast of the INT64 n to INT32. A NULL K gives NULL. The remainders are written `x - (x / d) *
+/// d` (as in `timestamps::rem`): GQE's Substrait consumer has no `modulus` (Codex F36 r1).
 fn segment_key(k: Expr, d: i64) -> Expr {
     use datafusion::logical_expr::when;
+    let rem = |x: Expr, d: i64| x.clone() - (x / lit(d)) * lit(d);
     let k = call(crate::rank::RANGE, vec![k, lit(SEGMENT_SUM_LIMIT)]);
     let q = k.clone() / lit(d);
-    let r2 = (k % lit(d)) * lit(2i64);
-    let odd = (q.clone() % lit(2i64)).not_eq(lit(0i64));
+    let r2 = rem(k, d) * lit(2i64);
+    let odd = rem(q.clone(), 2).not_eq(lit(0i64));
     let up = r2.clone().gt(lit(d)).or(r2.clone().eq(lit(d)).and(odd.clone()));
     let down = r2.clone().lt(lit(-d)).or(r2.eq(lit(-d)).and(odd));
     let adjust = when(up, lit(1i64))
@@ -888,6 +890,72 @@ enum Kind {
     },
     /// The difference of two checked SUMs, |K| <= 2^63 - 2.
     Diff,
+    /// F36: the INT32 [`segment_key`] (scale 0, not a K): passed through, grouped and sorted as
+    /// it is, multiplied only by an INT32 literal ([`checked_product`]); any other use is refused
+    /// (DuckDB computes INT32 arithmetic in INT32 and fails on an overflow, Codex F36 r1).
+    Segment,
+}
+
+/// F36: a [`Kind::Segment`] key.
+const SEGMENT: Low = Low {
+    scale: 0,
+    kind: Kind::Segment,
+};
+
+/// F36: `seg * c` (either order; `seg` a bare column of a [`Kind::Segment`] key of `input`,
+/// maybe cast to INT64; `c` an integer literal within INT32) as DuckDB 1.5.6 computes it: an
+/// INT32 product that fails on an overflow. In INT64, p = seg * c has |p| < 2^62 (|seg| < 2^31
+/// by `segment_key`, |c| <= 2^31); -2^31 <= p < 2^31 exactly when |2p + 1| < 2^32, so
+/// `(gqe_decimal_range(2p + 1, 2^32) - 1) / 2` is p or fails loudly. In the type of `e`.
+/// Also the exact `CAST(seg AS BIGINT)` (the optimizer's form of `seg * 1`).
+fn checked_product(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<Expr> {
+    let segment = |x: &Expr| {
+        let x = match strip_alias(x) {
+            Expr::Cast(c) if c.data_type == DataType::Int64 => c.expr.as_ref(),
+            x => x,
+        };
+        let index = bare_column(x, input)?;
+        matches!(lows.get(index).copied().flatten(), Some(SEGMENT)).then(|| column_at(input, index))
+    };
+    if let Expr::Cast(cast) = strip_alias(e)
+        && cast.data_type == DataType::Int64
+        && segment(&cast.expr).is_some()
+    {
+        return Some(strip_alias(e).clone());
+    }
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Multiply,
+        right,
+    }) = strip_alias(e)
+    else {
+        return None;
+    };
+    let int32 = |x: &Expr| match strip_alias(x) {
+        Expr::Literal(v, _) if v.data_type().is_integer() && !v.is_null() => {
+            match v.cast_to(&DataType::Int64).ok()? {
+                ScalarValue::Int64(Some(c)) if i32::try_from(c).is_ok() => Some(c),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let (seg, c) = match (segment(left), int32(right), segment(right), int32(left)) {
+        (Some(seg), Some(c), ..) | (.., Some(seg), Some(c)) => (seg, c),
+        _ => return None,
+    };
+    let to = e.get_type(input.schema()).ok()?;
+    let p = Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(seg), DataType::Int64))
+        * lit(c);
+    let checked = call(
+        crate::rank::RANGE,
+        vec![p * lit(2i64) + lit(1i64), lit(1i64 << 32)],
+    );
+    let product = (checked - lit(1i64)) / lit(2i64);
+    Some(match to {
+        DataType::Int64 => product,
+        to => Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(product), to)),
+    })
 }
 
 fn refuse<T>(why: impl std::fmt::Display) -> Result<T> {
@@ -1019,8 +1087,9 @@ pub fn lower_decimal_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
         .map(|(i, (qualifier, field))| {
             let column = Expr::Column(Column::from(lowered.schema().qualified_field(i)));
             let value = match lows[i] {
+                // F36: the INT32 key is its value.
+                Some(SEGMENT) | None => column,
                 Some(low) => unscale(column, low.scale),
-                None => column,
             };
             value.alias_qualified(qualifier.cloned(), field.name())
         })
@@ -1454,9 +1523,15 @@ impl Lowering {
                 counts.push((index, i));
                 continue;
             }
-            // F36: query_81's INT key of a checked SUM, an exact INT32 (not lowered above).
+            // F36: query_81's INT key of a checked SUM, an exact INT32, and its product by an INT32
+            // literal (`segment * 50`), checked like DuckDB's INT32 product.
             if let Some(key) = self.segment(e, &input, lows) {
                 exprs.push(named(key));
+                out.push(Some(SEGMENT));
+                continue;
+            }
+            if let Some(product) = checked_product(e, &input, lows) {
+                exprs.push(named(product));
                 out.push(None);
                 continue;
             }
@@ -1583,7 +1658,7 @@ impl Lowering {
             if let Some(lowered) = self.segment(key, &input, lows) {
                 let (qualifier, field) = a.schema.qualified_field(i);
                 group_expr.push(lowered.alias_qualified(qualifier.cloned(), field.name()));
-                out.push(None);
+                out.push(Some(SEGMENT));
                 continue;
             }
             if uses_lowered(key, &input, lows) {
@@ -1615,8 +1690,17 @@ impl Lowering {
                 Some(f) => {
                     let argument = &f.params.args[0];
                     let required = self.required.contains(&(node, a.group_expr.len() + j));
-                    let lowered: Option<(Expr, Expr, u128, u32, bool)> =
-                        if let Some(index) = bare_column(argument, &input) {
+                    // F36: DataFusion sums an INT32 key as `sum(CAST(seg AS BIGINT))`.
+                    let widened_segment = matches!(
+                        strip_alias(argument),
+                        Expr::Cast(c) if c.data_type == DataType::Int64
+                            && bare_column(&c.expr, &input).is_some_and(|i| {
+                                matches!(lows.get(i).copied().flatten(), Some(SEGMENT))
+                            })
+                    );
+                    let lowered: Option<(Expr, Expr, u128, u32, bool)> = if widened_segment {
+                        None
+                    } else if let Some(index) = bare_column(argument, &input) {
                             match lows.get(index).copied().flatten() {
                                 Some(Low {
                                     scale,
@@ -1657,6 +1741,12 @@ impl Lowering {
                                 }) => {
                                     return refuse("a SUM of a difference of sums");
                                 }
+                                // F36: the SUM of INT32 keys, an INT64 sum as on the base (DuckDB
+                                // sums in HUGEINT; fewer than 2^32 keys cannot wrap).
+                                Some(Low {
+                                    kind: Kind::Segment,
+                                    ..
+                                }) => None,
                                 None => source(argument, &input, 0).filter(|_| required).map(|s| {
                                     let c = Expr::Column(source_column(argument).unwrap().clone());
                                     (
@@ -1714,7 +1804,16 @@ impl Lowering {
                     }
                 }
                 None => {
-                    if argument_lowered {
+                    // F36: COUNT, MIN and MAX of an INT32 key (its value), as on the base.
+                    let of_segment = function.is_some_and(|f| {
+                        matches!(f.func.name(), "count" | "min" | "max")
+                            && f.params.args.len() == 1
+                            && f.params.filter.is_none()
+                            && bare_column(&f.params.args[0], &input).is_some_and(|i| {
+                                matches!(lows.get(i).copied().flatten(), Some(SEGMENT))
+                            })
+                    });
+                    if argument_lowered && !of_segment {
                         return refuse("an aggregate other than SUM over a lowered value");
                     }
                     aggr_expr.push(e.clone());
