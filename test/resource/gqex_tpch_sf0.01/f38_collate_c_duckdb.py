@@ -28,7 +28,7 @@ CASES = [
     # a query ORDER BY item, descending
     ("c_desc", "SELECT s_suppkey, s_address FROM supplier WHERE s_suppkey <= 12 ORDER BY s_address "
      "COLLATE \"C\" DESC LIMIT 6"),
-    # through a join, over several partitions of customer
+    # a sort after a join (customer is one parquet file of one row group: one input partition)
     ("c_join", "SELECT c_custkey, c_address FROM customer JOIN nation ON c_nationkey = n_nationkey "
      "WHERE c_custkey <= 40 ORDER BY c_address COLLATE \"C\" LIMIT 8"),
     # empty input

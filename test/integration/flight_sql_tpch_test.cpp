@@ -4778,8 +4778,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
  * binary default and as GQE sorts strings, so gqe-cli plans the ORDER BY item `<column> COLLATE
  * "C"` as `<column>` when the column is a plain VARCHAR table column (F38 r2). The keys mix upper
  * and lower case, which NOCASE orders differently; the cases cover a window over a DISTINCT
- * derived table (uc08's shape), a descending query ORDER BY, a join over several partitions and
- * empty input (f38_collate_c_duckdb.py, DuckDB 1.5.6).
+ * derived table (uc08's shape), a descending query ORDER BY, a sort after a join (customer is one
+ * parquet file of one row group, so one input partition) and empty input
+ * (f38_collate_c_duckdb.py, DuckDB 1.5.6).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesCollateC)
 {

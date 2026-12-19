@@ -135,7 +135,7 @@ async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
 }
 
 /// DuckDB's rows, and the plan of the same statement without the collation.
-const ADMITTED: [(&str, &[&str]); 8] = [
+const ADMITTED: [(&str, &[&str]); 9] = [
     (
         "SELECT s FROM t ORDER BY s COLLATE \"C\"",
         &["", "A", "B", "Z", "a", "a b", "ab", "e", "é", "NULL"],
@@ -172,6 +172,11 @@ const ADMITTED: [(&str, &[&str]); 8] = [
     ),
     // Empty input.
     ("SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM t WHERE i < 0", &[]),
+    // F38 r3 control: a derived table whose other names differ from s also ignoring case.
+    (
+        "SELECT i FROM (SELECT i AS \"S2\", s, i FROM t) AS d ORDER BY s COLLATE \"C\"",
+        &["6", "10", "2", "4", "1", "9", "8", "5", "3", "7"],
+    ),
 ];
 
 #[tokio::test]
@@ -190,7 +195,7 @@ async fn collate_c_orders_bytes_like_duckdb() {
 /// Refused, with the reason: Codex review-f38-r1's counterexamples (majors 1-5, minors 7-9), other
 /// collations (NOCASE and en_US order 'a' < 'A' < 'B'), non-VARCHAR, computed or unloaded values,
 /// and every position other than a query's or an inline window's ORDER BY item.
-const REFUSED: [(&str, &str); 32] = [
+const REFUSED: [(&str, &str); 37] = [
     // Major 1: a quoted alias that DuckDB binds ignoring case, in a query and in a window's input.
     (
         "SELECT p_product_id, name AS \"Department\" FROM product WHERE p_product_id IN (1251, \
@@ -200,7 +205,36 @@ const REFUSED: [(&str, &str); 32] = [
     (
         "SELECT p_product_id, row_number() OVER (ORDER BY department COLLATE \"C\") AS r FROM \
          (SELECT name AS \"Department\", department, p_product_id FROM product) AS d",
-        "columns of its input ignoring case",
+        "ignoring case",
+    ),
+    // F38 r3 (Codex review-f38-r2 major): the same alias behind an intervening projection, which
+    // DuckDB binds (1507 first; with the alias "ProductName" 1251 first) ...
+    (
+        "SELECT p_product_id FROM (SELECT name AS \"Department\", department, p_product_id FROM \
+         product WHERE p_product_id IN (1251, 1507)) d ORDER BY department COLLATE \"C\" LIMIT 1",
+        "ignoring case",
+    ),
+    // ... and behind a DISTINCT projection, which reverses ROW_NUMBER's ranks.
+    (
+        "SELECT department, row_number() OVER (ORDER BY department COLLATE \"C\") AS r FROM \
+         (SELECT DISTINCT department FROM (SELECT name AS \"Department\", department FROM \
+         product) AS x) AS d",
+        "ignoring case",
+    ),
+    // An INTEGER alias that DuckDB binds (and refuses: "collations are only supported for type
+    // varchar"), in a derived table, a grouped query and a CTE.
+    (
+        "SELECT i FROM (SELECT i AS \"S\", s, i FROM t) AS d ORDER BY s COLLATE \"C\"",
+        "ignoring case",
+    ),
+    (
+        "SELECT s, count(*) AS n FROM (SELECT i AS \"S\", s FROM t) AS d GROUP BY s ORDER BY s \
+         COLLATE \"C\"",
+        "ignoring case",
+    ),
+    (
+        "WITH c AS (SELECT i AS \"S\", s FROM t) SELECT s FROM c ORDER BY s COLLATE \"C\"",
+        "ignoring case",
     ),
     // Major 2: a UNION that coerces a DATE and a VARCHAR literal.
     (
