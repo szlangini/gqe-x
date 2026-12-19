@@ -42,18 +42,32 @@
 //! `strlen` as an alias of it, so the plan carries the Substrait function
 //! `octet_length`. It and `character_length` (`length`, `char_length`) return
 //! BIGINT as in DuckDB, not DataFusion's INT32 ([`BigintLength`]).
+//!
+//! # `date_part` and `EXTRACT`
+//!
+//! F38b r2 (Codex review-f38b-r1): DuckDB 1.5.6 returns every date part as BIGINT (EPOCH as
+//! DOUBLE); DataFusion types `date_part` INT32 before type coercion, so a CASE with an INTEGER
+//! branch was planned in INT32. DataFusion's ISODOW counts from Monday = 0 (DuckDB: Monday = 1 to
+//! Sunday = 7), and it has no WEEKDAY (DuckDB's alias of DOW); its optimizer folds a part of a
+//! value that only it makes constant. [`DuckDbDatePart`] replaces `date_part` (and `datepart`):
+//! Int64 at planning, and DuckDB's DOW, WEEKDAY and ISODOW wherever DataFusion evaluates it (the
+//! optimizer's folding, gqe-server). [`DuckDbExtract`] plans SQL `EXTRACT` with it; DataFusion's
+//! own planner builds its `date_part` directly.
 
 use std::any::Any;
 use std::sync::Arc;
 
+use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::Result;
+use datafusion::common::{Result, ScalarValue, internal_err};
 use datafusion::functions_aggregate::min_max::Min;
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, GroupsAccumulator, ReversedUDAF,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, GroupsAccumulator,
+    ReturnFieldArgs, ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
@@ -188,6 +202,123 @@ pub fn character_length_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(BigintLength::new(inner, &[]))
 }
 
+/// DataFusion's `date_part` with DuckDB 1.5.6's types and day-of-week numbering (see the module
+/// documentation): an INT32 part is BIGINT (Int64), and DOW and WEEKDAY are Sunday = 0 to
+/// Saturday = 6, ISODOW Monday = 1 to Sunday = 7. Name, aliases and signature are DataFusion's.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct DuckDbDatePart {
+    inner: ScalarUDF,
+}
+
+impl DuckDbDatePart {
+    pub fn new() -> Self {
+        Self { inner: datafusion::functions::datetime::date_part().as_ref().clone() }
+    }
+}
+
+impl Default for DuckDbDatePart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The lower-case part of a `date_part` part argument, without DataFusion's optional quotes.
+fn date_part_name(part: &str) -> String {
+    let unquoted = part
+        .strip_prefix(['\'', '"'])
+        .and_then(|s| s.strip_suffix(['\'', '"']))
+        .unwrap_or(part);
+    unquoted.to_ascii_lowercase()
+}
+
+impl ScalarUDFImpl for DuckDbDatePart {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn aliases(&self) -> &[String] {
+        self.inner.aliases()
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args should be called instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let field = self.inner.return_field_from_args(args)?;
+        Ok(match field.data_type() {
+            DataType::Int32 => Arc::new(field.as_ref().clone().with_data_type(DataType::Int64)),
+            _ => field,
+        })
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let part = match args.args.first() {
+            Some(ColumnarValue::Scalar(part)) => part.try_as_str().flatten().map(date_part_name),
+            _ => None,
+        };
+        // DuckDB's DOW (and its alias WEEKDAY) is DataFusion's DOW; its ISODOW is DOW with
+        // Sunday = 7.
+        let iso = match part.as_deref() {
+            Some("dow" | "weekday") => Some(false),
+            Some("isodow") => Some(true),
+            _ => None,
+        };
+        if iso.is_some() {
+            args.args[0] = ColumnarValue::Scalar(ScalarValue::Utf8(Some("dow".to_string())));
+        }
+        let value = self.inner.invoke_with_args(args)?;
+        let value = match value.data_type() {
+            DataType::Int32 => value.cast_to(&DataType::Int64, None)?,
+            _ => value,
+        };
+        if iso != Some(true) {
+            return Ok(value);
+        }
+        let sunday_seven = |v: i64| if v == 0 { 7 } else { v };
+        Ok(match value {
+            ColumnarValue::Scalar(ScalarValue::Int64(v)) => {
+                ColumnarValue::Scalar(ScalarValue::Int64(v.map(sunday_seven)))
+            }
+            ColumnarValue::Array(array) => {
+                let Some(days) = array.as_any().downcast_ref::<Int64Array>() else {
+                    return internal_err!("date_part('dow') returned {}", array.data_type());
+                };
+                let iso: Int64Array = days.unary(sunday_seven);
+                ColumnarValue::Array(Arc::new(iso))
+            }
+            other => return internal_err!("date_part('dow') returned {}", other.data_type()),
+        })
+    }
+}
+
+/// Returns [`DuckDbDatePart`] as a DataFusion UDF.
+pub fn date_part_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(DuckDbDatePart::new())
+}
+
+/// Plans SQL `EXTRACT(<part> FROM <value>)` as [`DuckDbDatePart`] (DataFusion's planners call its
+/// own `date_part`); placed before DataFusion's planners by [`register_gqe_functions`].
+#[derive(Debug, Default)]
+pub struct DuckDbExtract;
+
+impl ExprPlanner for DuckDbExtract {
+    fn plan_extract(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        Ok(PlannerResult::Planned(Expr::ScalarFunction(ScalarFunction::new_udf(
+            Arc::new(date_part_udf()),
+            args,
+        ))))
+    }
+}
+
 /// Registers the GQE planning extensions with a planning context.
 ///
 /// These are the functions that DataFusion lacks, the optimizer rule
@@ -203,6 +334,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udf(crate::timestamps::time_bucket_udf());
     ctx.register_udf(strlen_udf());
     ctx.register_udf(character_length_udf());
+    // F38b r2: date_part with DuckDB's BIGINT and day-of-week numbering (EXTRACT below).
+    ctx.register_udf(date_part_udf());
     // F16: the exact DECIMAL key functions (crate::decimal); SQL cannot call them.
     for udf in crate::decimal::decimal_udfs() {
         ctx.register_udf(udf);
@@ -226,6 +359,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         let state = ctx.state_ref();
         let mut state = state.write();
         let mut builder = SessionStateBuilder::new_from_existing(state.clone());
+        // F38b r2: EXTRACT plans GQE's date_part, before DataFusion's planners.
+        builder.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(DuckDbExtract));
         if let Some(analyzer) = builder.analyzer() {
             analyzer.rules.insert(0, Arc::new(RejectUnsupportedModifiers::written()));
             // GROUPING() becomes a literal per grouping set before DataFusion's analyzer resolves it.

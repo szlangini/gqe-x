@@ -5025,6 +5025,172 @@ TEST_F(QepFlightSqlTpchTest, RejectsOtherCollations)
 }
 
 /**
+ * F38b (MLFE uc08: `EXTRACT(DOW FROM date)`, "Unsupported datetime component string: dow").
+ * DuckDB 1.5.6 numbers the days of the week from Sunday = 0 to Saturday = 6 for DOW and its alias
+ * WEEKDAY, and from Monday = 1 to Sunday = 7 for ISODOW, for a DATE and a TIMESTAMP alike, as
+ * BIGINT. Before F38b GQE rejected DOW and ISODOW and computed WEEKDAY as ISODOW. The cases cover
+ * all seven days over every partition of orders with exact counts, a TIMESTAMP, uc08's
+ * weekday_number (also with an INTEGER THEN branch, F38b r2: DataFusion typed the part INT32), an
+ * ISODOW that DataFusion's optimizer folds (F38b r2: DataFusion counts it from Monday = 0), Codex's
+ * G-CF r2 counterexample `2147483647::INTEGER + EXTRACT(MONTH ...)` (F38b r2: DuckDB's BIGINT
+ * 2147483648; refused before, when DataFusion's INT32 EXTRACT wrapped), a filter and an empty
+ * input (f38b_extract_dow_duckdb.py, DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
+{
+  constexpr std::array<exact_case, 10> cases{{
+    // e_dow
+    {"SELECT EXTRACT(DOW FROM o_orderdate) AS d, count(*) AS n, min(o_orderdate) AS f FROM orders "
+     "GROUP BY d ORDER BY d",
+     "Results (7 rows):\n"
+     "+---+------+------------+\n"
+     "| d | n    | f          |\n"
+     "+---+------+------------+\n"
+     "| 0 | 2115 | 1992-01-05 |\n"
+     "| 1 | 2226 | 1992-01-06 |\n"
+     "| 2 | 2067 | 1992-01-07 |\n"
+     "| 3 | 2145 | 1992-01-01 |\n"
+     "| 4 | 2165 | 1992-01-02 |\n"
+     "| 5 | 2084 | 1992-01-03 |\n"
+     "| 6 | 2198 | 1992-01-04 |\n"
+     "+---+------+------------+\n"},
+    // e_dow_ts
+    {"SELECT EXTRACT(DOW FROM CAST(o_orderdate AS TIMESTAMP)) AS d, count(*) AS n FROM orders "
+     "GROUP BY d ORDER BY d",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| d | n    |\n"
+     "+---+------+\n"
+     "| 0 | 2115 |\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "+---+------+\n"},
+    // e_uc08
+    {"SELECT CASE WHEN EXTRACT(DOW FROM o_orderdate) = 0 THEN 7 ELSE EXTRACT(DOW FROM o_orderdate) "
+     "END AS w, count(*) AS n FROM orders GROUP BY w ORDER BY w",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| w | n    |\n"
+     "+---+------+\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "| 7 | 2115 |\n"
+     "+---+------+\n"},
+    // e_uc08_int
+    {"SELECT CASE WHEN EXTRACT(DOW FROM o_orderdate) = 0 THEN 7::INTEGER ELSE EXTRACT(DOW FROM "
+     "o_orderdate) END AS w, count(*) AS n FROM orders GROUP BY w ORDER BY w",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| w | n    |\n"
+     "+---+------+\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "| 7 | 2115 |\n"
+     "+---+------+\n"},
+    // e_isodow_folded
+    {"SELECT EXTRACT(ISODOW FROM CASE WHEN TRUE THEN DATE '2024-06-02' ELSE o_orderdate END) AS i, "
+     "count(*) AS n FROM orders GROUP BY i",
+     "Results (1 rows):\n"
+     "+---+-------+\n"
+     "| i | n     |\n"
+     "+---+-------+\n"
+     "| 7 | 15000 |\n"
+     "+---+-------+\n"},
+    // e_gcf_sum
+    {"SELECT count(*) AS c FROM orders WHERE o_orderkey < 2147483647::INTEGER + EXTRACT(MONTH FROM "
+     "DATE '2000-01-01')",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| c     |\n"
+     "+-------+\n"
+     "| 15000 |\n"
+     "+-------+\n"},
+    // e_weekday
+    {"SELECT EXTRACT(WEEKDAY FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP BY d ORDER BY "
+     "d",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| d | n    |\n"
+     "+---+------+\n"
+     "| 0 | 2115 |\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "+---+------+\n"},
+    // e_isodow
+    {"SELECT EXTRACT(ISODOW FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP BY d ORDER BY "
+     "d",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| d | n    |\n"
+     "+---+------+\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "| 7 | 2115 |\n"
+     "+---+------+\n"},
+    // e_sunday
+    {"SELECT o_orderkey, o_orderdate FROM orders WHERE EXTRACT(DOW FROM o_orderdate) = 0 ORDER BY "
+     "o_orderkey LIMIT 5",
+     "Results (5 rows):\n"
+     "+------------+-------------+\n"
+     "| o_orderkey | o_orderdate |\n"
+     "+------------+-------------+\n"
+     "| 2          | 1996-12-01  |\n"
+     "| 32         | 1995-07-16  |\n"
+     "| 96         | 1994-04-17  |\n"
+     "| 98         | 1994-09-25  |\n"
+     "| 99         | 1994-03-13  |\n"
+     "+------------+-------------+\n"},
+    // e_empty
+    {"SELECT EXTRACT(DOW FROM o_orderdate) AS d, count(*) AS n FROM orders WHERE o_orderkey < 0 "
+     "GROUP BY d",
+     "Results (0 rows):\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F38b: DuckDB's EXTRACT(MILLISECOND) counts the seconds in (12.345 s is 12345 milliseconds),
+ * cuDF's component only the fraction, and DuckDB 1.5.6 has no NANOSECOND part (it rejects the
+ * query), so GQE refuses both.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsExtractOfSubsecondParts)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  for (auto const* sql :
+       {"SELECT EXTRACT(MILLISECOND FROM CAST(o_orderdate AS TIMESTAMP)) AS m FROM orders LIMIT 1",
+        "SELECT EXTRACT(NANOSECOND FROM CAST(o_orderdate AS TIMESTAMP)) AS m FROM orders LIMIT 1"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("counts the seconds in"), std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
  * F17: `nullif` (Prod-DS query_40: "SubstraitParser cannot parse binary scalar function
  * \"nullif\""), DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`, in query_40's shape
  * only: an integer COUNT cast to DECIMAL, compared with a zero, read at once as DOUBLE. A NULLIF of
@@ -5952,18 +6118,16 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
  * the orders of 1995-01-02) and a truncating cast of a DOUBLE to INTEGER (DuckDB rounds 1.5 to 2).
  * gqe-cli refuses each form before it plans (crate::folding). G-CF r3 (Codex review-gcf-f32 r2):
  * the reviewed grammar of constants holds only the campaign's forms; Codex's counterexamples are
- * refused: `2147483647::INTEGER + EXTRACT(...)` (DuckDB 2147483648, DataFusion's Int32 wraps), a
- * character class the regex engines read differently (DuckDB keeps 30, DataFusion folds 3), a
+ * refused (`2147483647::INTEGER + EXTRACT(...)`, DuckDB 2147483648, was refused while DataFusion's
+ * INT32 EXTRACT wrapped; since F38b r2 EXTRACT is BIGINT and ExecutesExtractDayOfWeek checks
+ * DuckDB's result): a character class the regex engines read differently (DuckDB keeps 30, DataFusion folds 3), a
  * fractional timestamp cast to TIMESTAMP(3) (DuckDB rounds to midnight), signed zeros (DuckDB:
  * `-0.0 < 0.0` is false) and a DECIMAL(18, 18) sum that overflows in DuckDB.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
 {
   constexpr std::string_view grammar = "outside the reviewed grammar of constant expressions";
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 9> cases{{
-    {"SELECT count(*) AS c FROM orders WHERE o_orderkey < 2147483647::INTEGER + EXTRACT(MONTH FROM "
-     "DATE '2000-01-01')",
-     grammar},
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
     {"SELECT count(*) AS c FROM orders WHERE o_orderkey > CAST(regexp_replace(CAST(30 AS TEXT), "
      "'[^0-9--0-]', '', 'g') AS BIGINT)",
      grammar},
@@ -7402,6 +7566,102 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPointFunctions)
      "+-----------+---------+\n"},
   }};
   expect_exact_results(cases);
+}
+
+/**
+ * F38b: EXTRACT(DOW | WEEKDAY | ISODOW) of a TIMESTAMP column (Int64 microseconds, rule L2) as
+ * DuckDB 1.5.6 computes it, Sunday = 0 (ISODOW Sunday = 7), for every Int64 including values
+ * before 1970, -1 and 0. The cases cover all seven days and NULLs (f38b_extract_dow_duckdb.py).
+ * A DATE part in the same query (DOW of gqex_temporal.d) stays refused by the timestamp lowering,
+ * a scope limit older than F38b.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 3> cases{{
+    // t_rows
+    {"SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(WEEKDAY FROM a) AS wd, EXTRACT(ISODOW FROM a) "
+     "AS iso FROM gqex_temporal ORDER BY k",
+     "Results (29 rows):\n"
+     "+----+-----+----+-----+\n"
+     "| k  | dow | wd | iso |\n"
+     "+----+-----+----+-----+\n"
+     "| 1  | 5   | 5  | 5   |\n"
+     "| 2  | 5   | 5  | 5   |\n"
+     "| 3  | 5   | 5  | 5   |\n"
+     "| 4  | 2   | 2  | 2   |\n"
+     "| 5  | 2   | 2  | 2   |\n"
+     "| 6  | 1   | 1  | 1   |\n"
+     "| 7  | 2   | 2  | 2   |\n"
+     "| 8  | 6   | 6  | 6   |\n"
+     "| 9  | 1   | 1  | 1   |\n"
+     "| 10 | 3   | 3  | 3   |\n"
+     "| 11 | 3   | 3  | 3   |\n"
+     "| 12 | 2   | 2  | 2   |\n"
+     "| 13 |     |    |     |\n"
+     "| 14 | 2   | 2  | 2   |\n"
+     "| 15 |     |    |     |\n"
+     "| 16 | 2   | 2  | 2   |\n"
+     "| 17 | 4   | 4  | 4   |\n"
+     "| 18 | 5   | 5  | 5   |\n"
+     "| 19 | 6   | 6  | 6   |\n"
+     "| 20 | 4   | 4  | 4   |\n"
+     "| 21 | 6   | 6  | 6   |\n"
+     "| 22 | 0   | 0  | 7   |\n"
+     "| 23 | 2   | 2  | 2   |\n"
+     "| 24 | 3   | 3  | 3   |\n"
+     "| 25 | 4   | 4  | 4   |\n"
+     "| 26 | 3   | 3  | 3   |\n"
+     "| 27 | 4   | 4  | 4   |\n"
+     "| 28 | 2   | 2  | 2   |\n"
+     "| 29 | 2   | 2  | 2   |\n"
+     "+----+-----+----+-----+\n"},
+    // t_trip
+    {"SELECT EXTRACT(DOW FROM t_pickuptime) AS d, count(*) AS n FROM trip GROUP BY d ORDER BY d "
+     "NULLS LAST",
+     "Results (8 rows):\n"
+     "+---+-----+\n"
+     "| d | n   |\n"
+     "+---+-----+\n"
+     "| 0 | 175 |\n"
+     "| 1 | 181 |\n"
+     "| 2 | 157 |\n"
+     "| 3 | 142 |\n"
+     "| 4 | 163 |\n"
+     "| 5 | 169 |\n"
+     "| 6 | 163 |\n"
+     "|   | 14  |\n"
+     "+---+-----+\n"},
+    // t_uc08
+    {"SELECT CASE WHEN EXTRACT(DOW FROM t_pickuptime) = 0 THEN 7 ELSE EXTRACT(DOW FROM "
+     "t_pickuptime) END AS w, count(*) AS n FROM trip GROUP BY w ORDER BY w NULLS LAST",
+     "Results (8 rows):\n"
+     "+---+-----+\n"
+     "| w | n   |\n"
+     "+---+-----+\n"
+     "| 1 | 181 |\n"
+     "| 2 | 157 |\n"
+     "| 3 | 142 |\n"
+     "| 4 | 163 |\n"
+     "| 5 | 169 |\n"
+     "| 6 | 163 |\n"
+     "| 7 | 175 |\n"
+     "|   | 14  |\n"
+     "+---+-----+\n"},
+  }};
+  expect_exact_results(cases);
+
+  // A DATE part beside timestamp columns stays refused by the timestamp lowering (a scope limit
+  // older than F38b, also for YEAR of a DATE): loudly, before execution.
+  auto const* mixed =
+    "SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(DOW FROM d) AS ddow FROM gqex_temporal ORDER BY k";
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), mixed);
+  EXPECT_NE(exit_code, 0) << mixed << "\nOutput:\n" << output;
+  EXPECT_EQ(output.find("Results ("), std::string::npos) << mixed << "\nOutput:\n" << output;
+  EXPECT_NE(output.find("GQE supports date_part only of a timestamp, not Date32"), std::string::npos)
+    << mixed << "\nOutput:\n"
+    << output;
 }
 
 /**

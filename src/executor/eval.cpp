@@ -1051,6 +1051,133 @@ void check_abs_range(cudf::column_view const& input,
 }
 
 /**
+ * @brief F38b r2 (Codex review-f38b-r1): the date part `component` of `input` as DuckDB 1.5.6
+ * computes it, BIGINT (INT64) for every part.
+ *
+ * A DATE (`TIMESTAMP_DAYS`): DuckDB's infinity and -infinity are the days +-2147483647, and every
+ * part of them is NULL. The day of the week is GQE's own exact INT64 arithmetic for every day
+ * (1970-01-01 was a Thursday): DOW (`sunday_zero`) is `(days + 4) mod 7`, ISODOW is
+ * `(days + 3) mod 7 + 1` (floored modulo); cuDF's weekday overflows next to the largest days.
+ * cuDF's year, month and day are INT16 and exact only for the years -32767 to 32767 (the days
+ * -12687428 to 11248737): a finite DATE beyond them fails loudly for YEAR, MONTH and DAY. One AST
+ * `compute_column` marks the finite days, one more and an `ANY` reduction check the range
+ * (YEAR, MONTH, DAY), one AST `compute_column` (weekday) or `extract_datetime_component` and
+ * `cast` compute the part, and `copy_if_else` makes the infinite days NULL.
+ *
+ * Another input (a TIMESTAMP that is not a loader rule L2 column; gqe-cli lowers the parts of
+ * those to Int64 arithmetic): cuDF's component, DOW as its ISO weekday modulo 7, cast to INT64.
+ * Each dispatch takes its expression dispatch mark.
+ *
+ * @throws std::domain_error If YEAR, MONTH or DAY is asked of a finite DATE beyond the years
+ * -32767 to 32767.
+ */
+std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& input,
+                                                   cudf::datetime::datetime_component component,
+                                                   bool sunday_zero,
+                                                   cuda::stream_ref stream,
+                                                   rmm::device_async_resource_ref mr,
+                                                   rmm::device_async_resource_ref temporary_mr)
+{
+  using component_t = cudf::datetime::datetime_component;
+  using cudf::ast::ast_operator;
+  auto const int64 = cudf::data_type{cudf::type_id::INT64};
+  if (input.type().id() != cudf::type_id::TIMESTAMP_DAYS) {
+    utility::evidence_expr_dispatch("extract_datetime_component");
+    auto const part =
+      cudf::datetime::extract_datetime_component(input, component, stream, temporary_mr);
+    if (sunday_zero) {
+      cudf::numeric_scalar<int64_t> const days_per_week(7, true, stream, temporary_mr);
+      utility::evidence_expr_dispatch("binary_operation");
+      return cudf::binary_operation(
+        part->view(), days_per_week, cudf::binary_operator::MOD, int64, stream, mr);
+    }
+    utility::evidence_expr_dispatch("cast");
+    return cudf::cast(part->view(), int64, stream, mr);
+  }
+  auto const days = cudf::bit_cast(input, cudf::data_type{cudf::type_id::INT32});
+  auto const days_table = cudf::table_view({days});
+  constexpr int32_t infinity = std::numeric_limits<int32_t>::max();
+  cudf::numeric_scalar<int32_t> plus_infinity(infinity, true, stream, temporary_mr);
+  cudf::numeric_scalar<int32_t> minus_infinity(-infinity, true, stream, temporary_mr);
+  cudf::ast::tree finite_tree;
+  {
+    auto const& day  = finite_tree.push(cudf::ast::column_reference(0));
+    auto const& plus = finite_tree.push(cudf::ast::literal(plus_infinity));
+    auto const& minus = finite_tree.push(cudf::ast::literal(minus_infinity));
+    auto const& not_plus =
+      finite_tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, day, plus));
+    auto const& not_minus =
+      finite_tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, day, minus));
+    finite_tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, not_plus, not_minus));
+  }
+  utility::evidence_expr_dispatch("compute_column");
+  auto const finite = cudf::compute_column(days_table, finite_tree.back(), stream, temporary_mr);
+
+  std::unique_ptr<cudf::column> part;
+  if (component == component_t::WEEKDAY) {
+    cudf::numeric_scalar<int64_t> shift(sunday_zero ? 4 : 3, true, stream, temporary_mr);
+    cudf::numeric_scalar<int64_t> days_per_week(7, true, stream, temporary_mr);
+    cudf::numeric_scalar<int64_t> one(1, true, stream, temporary_mr);
+    cudf::ast::tree tree;
+    auto const& day     = tree.push(cudf::ast::column_reference(0));
+    auto const& wide    = tree.push(cudf::ast::operation(ast_operator::CAST_TO_INT64, day));
+    auto const& shifted = tree.push(cudf::ast::operation(
+      ast_operator::ADD, wide, tree.push(cudf::ast::literal(shift))));
+    auto const& weekday = tree.push(cudf::ast::operation(
+      ast_operator::PYMOD, shifted, tree.push(cudf::ast::literal(days_per_week))));
+    if (!sunday_zero) {
+      tree.push(
+        cudf::ast::operation(ast_operator::ADD, weekday, tree.push(cudf::ast::literal(one))));
+    }
+    utility::evidence_expr_dispatch("compute_column");
+    part = cudf::compute_column(days_table, tree.back(), stream, temporary_mr);
+  } else {
+    if (component == component_t::YEAR || component == component_t::MONTH ||
+        component == component_t::DAY) {
+      // The days of -32767-01-01 and 32767-12-31 (DuckDB 1.5.6).
+      cudf::numeric_scalar<int32_t> first(-12'687'428, true, stream, temporary_mr);
+      cudf::numeric_scalar<int32_t> last(11'248'737, true, stream, temporary_mr);
+      cudf::ast::tree tree;
+      auto const& day   = tree.push(cudf::ast::column_reference(0));
+      auto const& plus  = tree.push(cudf::ast::literal(plus_infinity));
+      auto const& minus = tree.push(cudf::ast::literal(minus_infinity));
+      auto const& below = tree.push(cudf::ast::operation(
+        ast_operator::LESS, day, tree.push(cudf::ast::literal(first))));
+      auto const& above = tree.push(cudf::ast::operation(
+        ast_operator::GREATER, day, tree.push(cudf::ast::literal(last))));
+      auto const& outside = tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, below, above));
+      auto const& not_plus = tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, day, plus));
+      auto const& not_minus = tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, day, minus));
+      auto const& finite_day =
+        tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, not_plus, not_minus));
+      tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, finite_day, outside));
+      utility::evidence_expr_dispatch("compute_column");
+      auto const violations = cudf::compute_column(days_table, tree.back(), stream, temporary_mr);
+      utility::evidence_expr_dispatch("reduce");
+      auto const any = cudf::reduce(violations->view(),
+                                    *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
+                                    cudf::data_type(cudf::type_id::BOOL8),
+                                    stream,
+                                    temporary_mr);
+      if (any->is_valid(stream) &&
+          static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream)) {
+        throw std::domain_error(
+          "GQE extracts YEAR, MONTH and DAY of a DATE only for the years -32767 to 32767 (cuDF's "
+          "INT16 calendar); DuckDB's DATEs reach the years -5877641 to 5881580");
+      }
+    }
+    utility::evidence_expr_dispatch("extract_datetime_component");
+    auto const component_part =
+      cudf::datetime::extract_datetime_component(input, component, stream, temporary_mr);
+    utility::evidence_expr_dispatch("cast");
+    part = cudf::cast(component_part->view(), int64, stream, temporary_mr);
+  }
+  cudf::numeric_scalar<int64_t> const null_part(0, false, stream, temporary_mr);
+  utility::evidence_expr_dispatch("copy_if_else");
+  return cudf::copy_if_else(part->view(), null_part, finite->view(), stream, mr);
+}
+
+/**
  * @brief Throws if a valid value of `input` is outside the domain of the domain-checked unary
  * operator `op` (F19a, `gqe::is_domain_checked_unary`).
  *
@@ -1741,10 +1868,13 @@ expression_evaluator::evaluate(bool use_like_shift_and,
             }
             case gqe::scalar_function_expression::function_kind::datepart: {
               auto const dp_expr = dynamic_cast<gqe::datepart_expression*>(scalar_func);
-
-              utility::evidence_expr_dispatch("extract_datetime_component");
-              append_result(cudf::datetime::extract_datetime_component(
-                table.column(col_ref->column_idx()), dp_expr->component(), _stream, output_mr));
+              // F38b r2: DuckDB's BIGINT parts, NULL for the infinite DATEs.
+              append_result(datepart_like_duckdb(table.column(col_ref->column_idx()),
+                                                 dp_expr->component(),
+                                                 dp_expr->sunday_zero(),
+                                                 _stream,
+                                                 output_mr,
+                                                 _temporary_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::round: {
@@ -2100,9 +2230,34 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::substr:
               plan.push_back("slice_strings");
               break;
-            case gqe::scalar_function_expression::function_kind::datepart:
-              plan.push_back("extract_datetime_component");
+            case gqe::scalar_function_expression::function_kind::datepart: {
+              // F38b r2: the dispatches of datepart_like_duckdb.
+              using component_t = cudf::datetime::datetime_component;
+              auto const* datepart = dynamic_cast<gqe::datepart_expression const*>(scalar_func);
+              auto const component = datepart->component();
+              bool const date      = context->child_contexts.size() == 1 &&
+                                context->child_contexts[0]->data_type().id() ==
+                                  cudf::type_id::TIMESTAMP_DAYS;
+              if (!date) {
+                plan.push_back("extract_datetime_component");
+                plan.push_back(datepart->sunday_zero() ? "binary_operation" : "cast");
+                break;
+              }
+              plan.push_back("compute_column");
+              if (component == component_t::WEEKDAY) {
+                plan.push_back("compute_column");
+              } else {
+                if (component == component_t::YEAR || component == component_t::MONTH ||
+                    component == component_t::DAY) {
+                  plan.push_back("compute_column");
+                  plan.push_back("reduce");
+                }
+                plan.push_back("extract_datetime_component");
+                plan.push_back("cast");
+              }
+              plan.push_back("copy_if_else");
               break;
+            }
             case gqe::scalar_function_expression::function_kind::round:
               plan.insert(plan.end(), round_dispatches.begin(), round_dispatches.end());
               break;

@@ -27,7 +27,8 @@
 //!   microseconds;
 //! - `time_bucket(width, t)` (DuckDB, sub-day widths) is `t - pmod(t - origin, width)`, origin
 //!   2000-01-03 00:00:00 UTC, with `pmod` built from GQE's truncating Int64 division (GQE has no
-//!   modulus); `date_trunc` (second to day) and `date_part` (minute, hour; F20a: year, month) of
+//!   modulus); `date_trunc` (second to day) and `date_part` (minute, hour; F20a: year, month;
+//!   F38b: dow, weekday, isodow) of
 //!   a timestamp without time zone are integer arithmetic as well. DuckDB truncates and extracts a
 //!   TIMESTAMP WITH TIME ZONE in its session time zone, so neither is lowered for one.
 //! - F26 (SNB bi-16, bi-17): `CAST(t AS DATE) <op> DATE 'd'` conjuncts become ranges of
@@ -810,7 +811,11 @@ fn check_typed_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Resu
                 return Ok(());
             }
             let allowed: &[&str] =
-                if trunc { &["second", "minute", "hour", "day"] } else { &["minute", "hour", "year", "month"] };
+                if trunc {
+                    &["second", "minute", "hour", "day"]
+                } else {
+                    &["minute", "hour", "year", "month", "dow", "weekday", "isodow"]
+                };
             if !allowed.contains(&unit.to_ascii_lowercase().as_str()) {
                 return plan_err!(
                     "GQE supports {name} only with the units {allowed:?}, not '{unit}'"
@@ -1774,12 +1779,29 @@ fn lower_scalar_function(
                 let t = lower_expr(&Expr::Column(column.clone()), schema, input)?;
                 return Ok(civil_part(t, unit == "year"));
             }
+            if matches!(unit.as_str(), "dow" | "weekday" | "isodow") {
+                // F38b (MLFE uc08, uc03): DuckDB's day of the week, Sunday = 0 (DOW, WEEKDAY) or
+                // Monday = 1 to Sunday = 7 (ISODOW), BIGINT. 1970-01-04 (3 days) was a Sunday,
+                // 1970-01-05 a Monday: the remainder of the week counted from that day, in
+                // [0, 7 days) for every Int64, so no bound is needed.
+                let Some(column) = column_of(t) else {
+                    return plan_err!("GQE supports {name} only of a column, not of {t}");
+                };
+                let t = lower_expr(&Expr::Column(column.clone()), schema, input)?;
+                let week = 7 * MICROS_PER_DAY;
+                return Ok(if unit == "isodow" {
+                    binary(div(pmod_shifted(t, week, 4 * MICROS_PER_DAY), MICROS_PER_DAY), Operator::Plus, lit(1i64))
+                } else {
+                    div(pmod_shifted(t, week, 3 * MICROS_PER_DAY), MICROS_PER_DAY)
+                });
+            }
             let (period, unit_micros) = match unit.as_str() {
                 "minute" => (3600 * MICROS_PER_SECOND, 60 * MICROS_PER_SECOND),
                 "hour" => (MICROS_PER_DAY, 3600 * MICROS_PER_SECOND),
                 other => {
                     return plan_err!(
-                        "GQE supports date_part only of minute, hour, year or month, not '{other}'"
+                        "GQE supports date_part only of minute, hour, year, month, dow, weekday \
+                         or isodow, not '{other}'"
                     );
                 }
             };

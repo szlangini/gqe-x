@@ -236,7 +236,8 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         case scalar_function_expression::function_kind::datepart:
           return std::make_unique<datepart_expression>(
             deserialize_unary_argument(),
-            static_cast<cudf::datetime::datetime_component>(msg.datetime_component()));
+            static_cast<cudf::datetime::datetime_component>(msg.datetime_component()),
+            msg.sunday_zero());
         case scalar_function_expression::function_kind::like:
           return std::make_unique<like_expression>(
             deserialize_unary_argument(), msg.pattern(), msg.escape_character(), msg.ignore_case());
