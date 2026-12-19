@@ -658,7 +658,7 @@ constexpr std::array<char const*, 2> date_add_days_dispatches{"minmax", "binary_
  * `geometry_check_kernel` (a 2D POINT, POLYGON or MULTIPOLYGON) and a copy of its input
  * (`st_geometry_check`); `st_within` and `st_intersects` of two columns decode the points and the
  * polygons (`decode_points_kernel`, `count_polygons_kernel`, Thrust scans,
- * `write_polygons_kernel`), AND the null masks and run `predicate_kernel`
+ * `write_polygons_kernel`, `polygon_flags_kernel`), AND the null masks and run `predicate_kernel`
  * (`st_point_in_polygon`).
  */
 [[nodiscard]] char const* spatial_point_dispatch(gqe::scalar_function_expression::function_kind kind)

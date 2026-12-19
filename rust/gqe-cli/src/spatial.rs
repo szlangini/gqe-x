@@ -665,24 +665,29 @@ enum Origin<'a> {
     Scan(&'a Field),
     /// The expression of a projection, over the plan that its columns refer to.
     Computed(&'a Expr, &'a LogicalPlan),
-    /// Another node (an aggregate, a union, a window function, ...).
+    /// A value that a node computes (an aggregate, a window function, a join mark) or the output
+    /// of a node that reads all its input columns (a union, a DISTINCT; the L3 guard checks those
+    /// inputs), or of a relation without a scan.
     Other,
+    /// Not traced: deeper than [`MAX_DEPTH`], a column that does not resolve, or another node.
+    /// Never a geometry source; the L3 guard treats it as an L3 column (Codex review-spatial-r2).
+    Unknown,
 }
 
 fn origin(plan: &LogicalPlan, index: usize, depth: usize) -> Origin<'_> {
     if depth > MAX_DEPTH {
-        return Origin::Other;
+        return Origin::Unknown;
     }
     match plan {
         LogicalPlan::Projection(p) => match p.expr.get(index) {
             Some(e) => match strip_alias(e) {
                 Expr::Column(c) => match p.input.schema().index_of_column(c) {
                     Ok(i) => origin(&p.input, i, depth + 1),
-                    Err(_) => Origin::Other,
+                    Err(_) => Origin::Unknown,
                 },
                 _ => Origin::Computed(e, &p.input),
             },
-            None => Origin::Other,
+            None => Origin::Unknown,
         },
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
@@ -690,40 +695,48 @@ fn origin(plan: &LogicalPlan, index: usize, depth: usize) -> Origin<'_> {
         | LogicalPlan::SubqueryAlias(_) => origin(plan.inputs()[0], index, depth + 1),
         LogicalPlan::Window(w) => match index < w.input.schema().fields().len() {
             true => origin(&w.input, index, depth + 1),
-            false => Origin::Other,
+            false => match index < w.schema.fields().len() {
+                true => Origin::Other,
+                false => Origin::Unknown,
+            },
         },
         LogicalPlan::Join(j) => {
             use datafusion::logical_expr::JoinType;
             let left = j.left.schema().fields().len();
+            let right = j.right.schema().fields().len();
             // Semi, anti and mark joins output one side (and the mark).
-            match j.join_type {
-                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+            let (side, side_len) = match j.join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (&j.left, left),
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                    (&j.right, right)
+                }
+                _ => {
+                    if j.schema.fields().len() != left + right {
+                        return Origin::Unknown;
+                    }
                     return match index < left {
                         true => origin(&j.left, index, depth + 1),
-                        false => Origin::Other,
+                        false => origin(&j.right, index - left, depth + 1),
                     };
                 }
-                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-                    return match index < j.right.schema().fields().len() {
-                        true => origin(&j.right, index, depth + 1),
-                        false => Origin::Other,
-                    };
-                }
-                _ => {}
-            }
-            if j.schema.fields().len() != left + j.right.schema().fields().len() {
-                return Origin::Other;
-            }
-            match index < left {
-                true => origin(&j.left, index, depth + 1),
-                false => origin(&j.right, index - left, depth + 1),
+            };
+            match (index < side_len, index < j.schema.fields().len()) {
+                (true, _) => origin(side, index, depth + 1),
+                // The mark.
+                (false, true) => Origin::Other,
+                (false, false) => Origin::Unknown,
             }
         }
         LogicalPlan::TableScan(scan) => match index < scan.projected_schema.fields().len() {
             true => Origin::Scan(scan.projected_schema.field(index)),
-            false => Origin::Other,
+            false => Origin::Unknown,
         },
-        _ => Origin::Other,
+        LogicalPlan::Aggregate(_)
+        | LogicalPlan::Union(_)
+        | LogicalPlan::Distinct(_)
+        | LogicalPlan::Values(_)
+        | LogicalPlan::EmptyRelation(_) => Origin::Other,
+        _ => Origin::Unknown,
     }
 }
 
@@ -753,6 +766,16 @@ fn is_l3_output(plan: &LogicalPlan, index: usize) -> bool {
         return false;
     };
     is_l3_field(field)
+}
+
+/// For the L3 guard ([`check_l3_uses`]): whether output column `index` of `plan` may be an L3
+/// column, that is, it is one or its origin is not traced (fail closed).
+fn may_be_l3_output(plan: &LogicalPlan, index: usize) -> bool {
+    match origin(plan, index, 0) {
+        Origin::Scan(field) => is_l3_field(field),
+        Origin::Unknown => true,
+        Origin::Computed(..) | Origin::Other => false,
+    }
 }
 
 fn is_l3_field(field: &Field) -> bool {
@@ -801,8 +824,26 @@ fn refuse_l3<T>(what: impl std::fmt::Display) -> Result<T> {
 /// such a column is read only as the argument of `ST_GeomFromWKB`, carried as a bare column
 /// through projections and the nodes that pass rows through, and not output.
 fn check_l3_uses(plan: &LogicalPlan) -> Result<()> {
+    // Without an L3 column in any scan there is nothing to guard.
+    let mut l3 = false;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            l3 |= scan
+                .projected_schema
+                .fields()
+                .iter()
+                .any(|f| is_l3_field(f));
+        }
+        Ok(match l3 {
+            true => TreeNodeRecursion::Stop,
+            false => TreeNodeRecursion::Continue,
+        })
+    })?;
+    if !l3 {
+        return Ok(());
+    }
     for (index, field) in plan.schema().fields().iter().enumerate() {
-        if is_l3_output(plan, index) {
+        if may_be_l3_output(plan, index) {
             return refuse_l3(format!("the output column {}", field.name()));
         }
     }
@@ -817,7 +858,7 @@ fn check_l3_uses(plan: &LogicalPlan) -> Result<()> {
         ) {
             for input in node.inputs() {
                 for (index, field) in input.schema().fields().iter().enumerate() {
-                    if is_l3_output(input, index) {
+                    if may_be_l3_output(input, index) {
                         return refuse_l3(format!("{} in {}", field.name(), node.display()));
                     }
                 }
@@ -832,26 +873,44 @@ fn check_l3_uses(plan: &LogicalPlan) -> Result<()> {
     .map(|_| ())
 }
 
-/// Whether `e` is an L3 column of the expressions of `node` (a join's of either input: the
-/// schema of a semi or anti join holds one side).
-fn is_l3_column_of(e: &Expr, node: &LogicalPlan) -> bool {
-    match node {
-        LogicalPlan::Join(join) => is_l3_blob(e, &join.left) || is_l3_blob(e, &join.right),
-        node => is_l3_blob(e, scope(node)),
+/// Whether the column `e` (under aliases), an expression of `node`, is an L3 column (`strict`) or
+/// may be one (otherwise: an untraced or unresolved column too). A join's expressions refer to
+/// either input (the schema of a semi or anti join holds one side).
+fn is_l3_column_of(e: &Expr, node: &LogicalPlan, strict: bool) -> bool {
+    let Expr::Column(c) = strip_alias(e) else {
+        return false;
+    };
+    let scopes: Vec<&LogicalPlan> = match node {
+        LogicalPlan::Join(join) => vec![&join.left, &join.right],
+        node => vec![scope(node)],
+    };
+    let mut resolved = false;
+    for scope in scopes {
+        if let Ok(index) = scope.schema().index_of_column(c) {
+            resolved = true;
+            let l3 = match strict {
+                true => is_l3_output(scope, index),
+                false => may_be_l3_output(scope, index),
+            };
+            if l3 {
+                return true;
+            }
+        }
     }
+    !strict && !resolved
 }
 
 /// The uses of L3 columns in `e`, an expression of `node` ([`check_l3_uses`]); `carried`: `e` is
 /// a projected expression.
 fn check_l3_expr(e: &Expr, node: &LogicalPlan, carried: bool) -> Result<()> {
     if let Some((Kind::GeomFromWkb, [arg])) = spatial_call(e) {
-        if is_l3_column_of(arg, node) {
+        if is_l3_column_of(arg, node, true) {
             return Ok(());
         }
     }
     let subquery = match e {
         Expr::Alias(alias) => return check_l3_expr(&alias.expr, node, carried),
-        Expr::Column(_) if is_l3_column_of(e, node) => {
+        Expr::Column(_) if is_l3_column_of(e, node, false) => {
             return match carried {
                 true => Ok(()),
                 false => refuse_l3(e),
@@ -863,7 +922,7 @@ fn check_l3_expr(e: &Expr, node: &LogicalPlan, carried: bool) -> Result<()> {
     };
     if let Some(subquery) = subquery {
         let plan = subquery.subquery.as_ref();
-        if (0..plan.schema().fields().len()).any(|index| is_l3_output(plan, index)) {
+        if (0..plan.schema().fields().len()).any(|index| may_be_l3_output(plan, index)) {
             return refuse_l3(e);
         }
     }
@@ -1385,6 +1444,75 @@ pub fn lower_spatial(plan: LogicalPlan) -> Result<LogicalPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex review-spatial-r2: the L3 guard fails closed where `origin` stops tracing (deeper
+    /// than MAX_DEPTH): such a column counts as an L3 column.
+    #[test]
+    fn l3_guard_fails_closed_beyond_the_trace_depth() {
+        use datafusion::logical_expr::{LogicalPlanBuilder, LogicalTableSource, col};
+        use std::collections::HashMap;
+        let l3 = HashMap::from([
+            (
+                crate::guard::SOURCE_TYPE_KEY.to_string(),
+                "BLOB".to_string(),
+            ),
+            (crate::guard::LOAD_RULE_KEY.to_string(), "L3".to_string()),
+            (
+                crate::guard::GQE_TYPE_KEY.to_string(),
+                "VARCHAR".to_string(),
+            ),
+        ]);
+        let schema = datafusion::arrow::datatypes::Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("g", DataType::Utf8, true).with_metadata(l3),
+        ]);
+        let chain = |aliases: usize, column: &str| {
+            let mut builder = LogicalPlanBuilder::scan(
+                "t",
+                Arc::new(LogicalTableSource::new(Arc::new(schema.clone()))),
+                None,
+            )
+            .unwrap();
+            for i in 0..aliases {
+                builder = builder.alias(format!("a{i}")).unwrap();
+            }
+            builder.project(vec![col(column)]).unwrap().build().unwrap()
+        };
+        assert!(check_l3_uses(&chain(3, "k")).is_ok());
+        let traced = check_l3_uses(&chain(3, "g")).unwrap_err().to_string();
+        assert!(
+            traced.contains("only as the argument of ST_GeomFromWKB"),
+            "{traced}"
+        );
+        // Beyond the depth: refused, the L3 column and (not traced) the other one too.
+        for column in ["g", "k"] {
+            let deep = check_l3_uses(&chain(2 * MAX_DEPTH, column))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                deep.contains("only as the argument of ST_GeomFromWKB"),
+                "{deep}"
+            );
+        }
+        // Without an L3 column in a scan nothing is guarded.
+        let plain = LogicalPlanBuilder::scan(
+            "t",
+            Arc::new(LogicalTableSource::new(Arc::new(
+                datafusion::arrow::datatypes::Schema::new(vec![Field::new(
+                    "k",
+                    DataType::Int64,
+                    true,
+                )]),
+            ))),
+            None,
+        )
+        .unwrap();
+        let mut builder = plain;
+        for i in 0..2 * MAX_DEPTH {
+            builder = builder.alias(format!("a{i}")).unwrap();
+        }
+        assert!(check_l3_uses(&builder.project(vec![col("k")]).unwrap().build().unwrap()).is_ok());
+    }
 
     #[test]
     fn blob_text_round_trips_every_byte() {

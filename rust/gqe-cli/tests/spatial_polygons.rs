@@ -411,7 +411,8 @@ async fn refuses_unproven_scalar_subqueries_and_raw_blobs() {
     .await;
     assert_eq!(got, rows(&[&["272"]]));
 
-    // DuckDB 1.5.6 returns the 21-byte BLOB, OCTET_LENGTH 21; GQE holds the L3 text (54 bytes).
+    // DuckDB 1.5.6 returns trip 1's 21-byte BLOB (OCTET_LENGTH 21); GQE holds its L3 text (75
+    // bytes).
     for sql in [
         "SELECT t_pickuploc FROM trip WHERE t_tripkey = 1",
         "SELECT t_tripkey, octet_length(t_pickuploc) AS n FROM trip WHERE t_tripkey = 1",

@@ -445,7 +445,7 @@ bool host_point_polygon_predicate(std::string const& point_text,
  * i) on the GPU: BOOL8, NULL if either row is NULL. Any non-NULL value outside the S2 values fails
  * the call (`std::invalid_argument`, "only of a 2D POINT and a POLYGON or MULTIPOLYGON").
  * Kernels: `gqe::spatial::detail::{decode_points_kernel, count_polygons_kernel,
- * write_polygons_kernel, predicate_kernel}`, plus Thrust scans.
+ * write_polygons_kernel, polygon_flags_kernel, predicate_kernel}`, plus Thrust scans.
  */
 std::unique_ptr<cudf::column> spatial_point_polygon_predicate(
   cudf::column_view const& points,
@@ -478,8 +478,8 @@ struct spatial_join_pairs {
  * envelope covers the point (a superset of the matches: both predicates are false outside the
  * envelope); each candidate is then evaluated exactly. More than 2^31 - 1 candidates fail
  * (`std::overflow_error`). Kernels: `gqe::spatial::detail::{decode_points_kernel,
- * count_polygons_kernel, write_polygons_kernel, candidate_count_kernel, candidate_write_kernel,
- * refine_kernel}`, plus Thrust scans and a copy_if.
+ * count_polygons_kernel, write_polygons_kernel, polygon_flags_kernel, candidate_count_kernel,
+ * candidate_write_kernel, refine_kernel}`, plus Thrust scans and a copy_if.
  */
 spatial_join_pairs spatial_join(
   cudf::column_view const& points,
