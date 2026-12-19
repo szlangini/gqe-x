@@ -810,6 +810,18 @@ fn check_typed_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Resu
                 }
                 return Ok(());
             }
+            // F25b (SNB bi-13): YEAR and MONTH of a DATE, as in a query without timestamp
+            // columns (F38b's date_part; not lowered).
+            if !trunc && *t_type == DataType::Date32 {
+                let unit = unit.to_ascii_lowercase();
+                if matches!(unit.as_str(), "year" | "month") {
+                    return Ok(());
+                }
+                return plan_err!(
+                    "GQE supports date_part of a DATE in a query on timestamp columns only with the \
+                     units [\"year\", \"month\"], not '{unit}'"
+                );
+            }
             let allowed: &[&str] =
                 if trunc {
                     &["second", "minute", "hour", "day"]
@@ -1762,6 +1774,10 @@ fn lower_scalar_function(
             };
             let t = bounded_column(t, schema, input, name)?;
             Ok(sub(t.clone(), pmod_shifted(t, width, 0)))
+        }
+        // F25b: a DATE's YEAR or MONTH (admitted by the check) is not a timestamp expression.
+        "date_part" | "datepart" if arg_types.get(1) == Some(&DataType::Date32) => {
+            lower_children(e, schema, input)
         }
         "date_part" | "datepart" => {
             let (unit, t, tz) = temporal_part(f, &arg_types, name)?;

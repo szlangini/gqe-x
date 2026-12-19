@@ -50,14 +50,28 @@
 //! match NULL, and a key that is not a plain column (GQE's left join takes column keys only; A3).
 //! The generated column names avoid the names of both inputs (B).
 
+//!
+//! F25b (design §8): DataFusion decorrelates an EXISTS only in a filter. [`MarkExistsInExpressions`]
+//! plans an EXISTS in a SELECT list or an aggregate (SNB bi-13 `sum(CASE WHEN EXISTS (...) ...)`,
+//! bi-14 `CASE WHEN EXISTS (...)`) as the LeftMark join that DataFusion builds for an EXISTS inside
+//! a filter expression; [`lower_left_marks`] then lowers it with every check above.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use datafusion::common::alias::AliasGenerator;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, NullEquality, Result, plan_err};
-use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::expr::Exists;
+use datafusion::logical_expr::expr_rewriter::{NamePreserver, replace_col};
+use datafusion::logical_expr::utils::{conjunction, expr_to_columns, split_conjunction};
 use datafusion::logical_expr::{
-    Aggregate, Expr, Join, JoinConstraint, JoinType, LogicalPlan, Projection, lit,
+    Aggregate, Expr, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, Projection,
+    lit,
 };
+use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
+use datafusion::optimizer::optimizer::ApplyOrder;
+use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 /// The prefix of the columns that [`lower_left_marks`] adds.
 const MARK_PREFIX: &str = "__gqe_mark_";
@@ -294,4 +308,161 @@ fn has_subquery(e: &Expr) -> bool {
         })
     });
     found
+}
+
+/// The name of DataFusion's rule that decorrelates the subqueries of filters;
+/// [`MarkExistsInExpressions`] runs right before it.
+pub const DECORRELATE_PREDICATE_SUBQUERY: &str = "decorrelate_predicate_subquery";
+
+/// F25b: plans every `[NOT] EXISTS (subquery)` in the expressions of a Projection, or in the
+/// grouping or aggregate expressions of an Aggregate, as `[NOT] <alias>.mark` over a LeftMark join
+/// of the node's input with the subquery, built as DataFusion's `decorrelate_predicate_subquery`
+/// builds it for an EXISTS inside a filter expression (`PullUpCorrelatedExpr`, the subquery
+/// aliased, its correlated columns qualified by the alias, the right side projected to the columns
+/// of the join condition). The LeftMark keeps every input row once, so the node keeps its rows (a
+/// Projection) or its groups and their rows (an Aggregate); it keeps its output names.
+///
+/// An EXISTS whose correlation cannot be pulled up, or whose join condition names a column of
+/// neither side (a correlation to an outer query level), and every IN subquery stay as written
+/// and fail as before. The LeftMark joins are checked and lowered by [`lower_left_marks`].
+#[derive(Debug, Default)]
+pub struct MarkExistsInExpressions;
+
+impl MarkExistsInExpressions {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl OptimizerRule for MarkExistsInExpressions {
+    fn name(&self) -> &str {
+        "gqe_mark_exists_in_expressions"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        // The subqueries first, as DataFusion's rule does.
+        let Transformed { data: plan, transformed: in_subqueries, .. } = plan
+            .map_subqueries(|subquery| subquery.transform_down(|p| self.rewrite(p, config)))?;
+        let has_exists = match &plan {
+            LogicalPlan::Projection(p) => p.expr.iter().any(contains_exists),
+            LogicalPlan::Aggregate(a) => {
+                a.group_expr.iter().chain(&a.aggr_expr).any(contains_exists)
+            }
+            _ => false,
+        };
+        if !has_exists {
+            return Ok(Transformed::new_transformed(plan, in_subqueries));
+        }
+        let preserver = NamePreserver::new(&plan);
+        let alias = config.alias_generator();
+        let mut marked = false;
+        let mut mark = |e: Expr, input: &mut LogicalPlan| -> Result<Expr> {
+            let saved = preserver.save(&e);
+            let e = e
+                .transform(|x| match x {
+                    Expr::Exists(Exists { subquery, negated }) => {
+                        match mark_join(input, &subquery.subquery, negated, alias)? {
+                            Some((joined, mark)) => {
+                                *input = joined;
+                                marked = true;
+                                Ok(Transformed::yes(mark))
+                            }
+                            None => Ok(Transformed::no(Expr::Exists(Exists { subquery, negated }))),
+                        }
+                    }
+                    x => Ok(Transformed::no(x)),
+                })?
+                .data;
+            Ok(saved.restore(e))
+        };
+        let rewritten = match plan {
+            LogicalPlan::Projection(p) => {
+                let mut input = Arc::unwrap_or_clone(p.input);
+                let exprs =
+                    p.expr.into_iter().map(|e| mark(e, &mut input)).collect::<Result<Vec<_>>>()?;
+                LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(input))?)
+            }
+            LogicalPlan::Aggregate(a) => {
+                let mut input = Arc::unwrap_or_clone(a.input);
+                let group =
+                    a.group_expr.into_iter().map(|e| mark(e, &mut input)).collect::<Result<Vec<_>>>()?;
+                let aggr =
+                    a.aggr_expr.into_iter().map(|e| mark(e, &mut input)).collect::<Result<Vec<_>>>()?;
+                LogicalPlan::Aggregate(Aggregate::try_new(Arc::new(input), group, aggr)?)
+            }
+            _ => unreachable!("only a Projection or an Aggregate has an EXISTS here"),
+        };
+        Ok(if marked {
+            Transformed::yes(rewritten)
+        } else {
+            Transformed::new_transformed(rewritten, in_subqueries)
+        })
+    }
+}
+
+/// Whether `e` has an EXISTS (not one inside a subquery's plan).
+fn contains_exists(e: &Expr) -> bool {
+    e.exists(|x| Ok(matches!(x, Expr::Exists(_)))).unwrap_or(false)
+}
+
+/// The LeftMark join of `left` with the EXISTS subquery `subquery` and the expression of its value,
+/// as DataFusion's `mark_join` and `build_join` (decorrelate_predicate_subquery.rs, 52.5) build it
+/// for an EXISTS; None if the correlation cannot be pulled up or the join condition names a column
+/// of neither side.
+fn mark_join(
+    left: &LogicalPlan,
+    subquery: &LogicalPlan,
+    negated: bool,
+    alias: &Arc<AliasGenerator>,
+) -> Result<Option<(LogicalPlan, Expr)>> {
+    let mut pull_up = PullUpCorrelatedExpr::new().with_exists_sub_query(true);
+    let pulled = subquery.clone().rewrite(&mut pull_up)?.data;
+    if !pull_up.can_pull_up {
+        return Ok(None);
+    }
+    let name = alias.next("__correlated_sq");
+    let right = LogicalPlanBuilder::from(pulled).alias(name.clone())?.build()?;
+    let correlated: BTreeSet<Column> =
+        pull_up.correlated_subquery_cols_map.values().flatten().cloned().collect();
+    let qualified: Vec<Column> =
+        correlated.iter().map(|c| Column::new(Some(name.clone()), &c.name)).collect();
+    let map: HashMap<&Column, &Column> = correlated.iter().zip(qualified.iter()).collect();
+    let condition = match conjunction(pull_up.join_filters) {
+        Some(filter) => replace_col(filter, &map)?,
+        None => lit(true),
+    };
+    let mut needed = HashSet::new();
+    expr_to_columns(&condition, &mut needed)?;
+    if needed.iter().any(|c| !left.schema().has_column(c) && !right.schema().has_column(c)) {
+        return Ok(None);
+    }
+    let mut right_columns: Vec<(usize, Column)> = needed
+        .into_iter()
+        .filter_map(|c| right.schema().index_of_column(&c).ok().map(|i| (i, c)))
+        .collect();
+    right_columns.sort_by_key(|(i, _)| *i);
+    let right = if right_columns.is_empty() {
+        right
+    } else {
+        LogicalPlanBuilder::from(right)
+            .project(right_columns.into_iter().map(|(_, c)| Expr::Column(c)))?
+            .build()?
+    };
+    let joined = LogicalPlanBuilder::from(left.clone())
+        .join_on(right, JoinType::LeftMark, Some(condition))?
+        .build()?;
+    let mark = Expr::Column(Column::new(Some(name), "mark"));
+    Ok(Some((joined, if negated { Expr::Not(Box::new(mark)) } else { mark })))
 }
