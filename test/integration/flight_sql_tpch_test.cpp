@@ -5002,8 +5002,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCollateC)
 TEST_F(QepFlightSqlTpchTest, RejectsOtherCollations)
 {
   constexpr std::string_view collate = "Unsupported ast node in sqltorel: Collate";
-  constexpr std::string_view varchar =
-    "GQE supports COLLATE \"C\" only on a plain VARCHAR table column";
+  // build-091: gqe-cli prints the planning error in Rust's debug form, which escapes the quotes
+  // of "C" (`Plan("... COLLATE \"C\" ...")`); the substring avoids them.
+  constexpr std::string_view varchar = "only on a plain VARCHAR table column";
   constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
     {"SELECT n_name FROM nation ORDER BY n_name COLLATE NOCASE", collate},
     {"SELECT n_name FROM nation WHERE n_name COLLATE \"C\" < 'B' ORDER BY n_name", collate},
