@@ -693,7 +693,24 @@ fn origin(plan: &LogicalPlan, index: usize, depth: usize) -> Origin<'_> {
             false => Origin::Other,
         },
         LogicalPlan::Join(j) => {
+            use datafusion::logical_expr::JoinType;
             let left = j.left.schema().fields().len();
+            // Semi, anti and mark joins output one side (and the mark).
+            match j.join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+                    return match index < left {
+                        true => origin(&j.left, index, depth + 1),
+                        false => Origin::Other,
+                    };
+                }
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                    return match index < j.right.schema().fields().len() {
+                        true => origin(&j.right, index, depth + 1),
+                        false => Origin::Other,
+                    };
+                }
+                _ => {}
+            }
             if j.schema.fields().len() != left + j.right.schema().fields().len() {
                 return Origin::Other;
             }
@@ -727,9 +744,18 @@ fn is_l3_blob(e: &Expr, scope: &LogicalPlan) -> bool {
     let Ok(index) = scope.schema().index_of_column(c) else {
         return false;
     };
-    let Origin::Scan(field) = origin(scope, index, 0) else {
+    is_l3_output(scope, index)
+}
+
+/// Whether output column `index` of `plan` is a BLOB column loaded by rule L3, passed through.
+fn is_l3_output(plan: &LogicalPlan, index: usize) -> bool {
+    let Origin::Scan(field) = origin(plan, index, 0) else {
         return false;
     };
+    is_l3_field(field)
+}
+
+fn is_l3_field(field: &Field) -> bool {
     let metadata = field.metadata();
     let get = |k: &str| metadata.get(k).map(String::as_str);
     field.data_type() == &DataType::Utf8
@@ -763,7 +789,122 @@ fn is_geometry_source(e: &Expr, scope: &LogicalPlan, depth: usize) -> bool {
     }
 }
 
-/// Whether `e` is a scalar subquery of one geometry column ([`is_geometry_source`]; q02).
+fn refuse_l3<T>(what: impl std::fmt::Display) -> Result<T> {
+    plan_err!(
+        "GQE supports a BLOB column (loaded as its text by rule L3) only as the argument of \
+         ST_GeomFromWKB, not {what}"
+    )
+}
+
+/// Codex review-spatial-r1 F4: GQE holds a BLOB column as its L3 text (`\xNN` escapes), so its
+/// value, length, order and comparisons are the text's, not DuckDB's bytes. In the optimized plan
+/// such a column is read only as the argument of `ST_GeomFromWKB`, carried as a bare column
+/// through projections and the nodes that pass rows through, and not output.
+fn check_l3_uses(plan: &LogicalPlan) -> Result<()> {
+    for (index, field) in plan.schema().fields().iter().enumerate() {
+        if is_l3_output(plan, index) {
+            return refuse_l3(format!("the output column {}", field.name()));
+        }
+    }
+    plan.apply_with_subqueries(|node| {
+        // The nodes that read every column of their inputs without expressions.
+        if matches!(
+            node,
+            LogicalPlan::Union(_)
+                | LogicalPlan::Distinct(_)
+                | LogicalPlan::RecursiveQuery(_)
+                | LogicalPlan::Extension(_)
+        ) {
+            for input in node.inputs() {
+                for (index, field) in input.schema().fields().iter().enumerate() {
+                    if is_l3_output(input, index) {
+                        return refuse_l3(format!("{} in {}", field.name(), node.display()));
+                    }
+                }
+            }
+        }
+        let projection = matches!(node, LogicalPlan::Projection(_));
+        node.apply_expressions(|expr| {
+            check_l3_expr(expr, node, projection)?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })
+    .map(|_| ())
+}
+
+/// Whether `e` is an L3 column of the expressions of `node` (a join's of either input: the
+/// schema of a semi or anti join holds one side).
+fn is_l3_column_of(e: &Expr, node: &LogicalPlan) -> bool {
+    match node {
+        LogicalPlan::Join(join) => is_l3_blob(e, &join.left) || is_l3_blob(e, &join.right),
+        node => is_l3_blob(e, scope(node)),
+    }
+}
+
+/// The uses of L3 columns in `e`, an expression of `node` ([`check_l3_uses`]); `carried`: `e` is
+/// a projected expression.
+fn check_l3_expr(e: &Expr, node: &LogicalPlan, carried: bool) -> Result<()> {
+    if let Some((Kind::GeomFromWkb, [arg])) = spatial_call(e) {
+        if is_l3_column_of(arg, node) {
+            return Ok(());
+        }
+    }
+    let subquery = match e {
+        Expr::Alias(alias) => return check_l3_expr(&alias.expr, node, carried),
+        Expr::Column(_) if is_l3_column_of(e, node) => {
+            return match carried {
+                true => Ok(()),
+                false => refuse_l3(e),
+            };
+        }
+        Expr::ScalarSubquery(subquery) => Some(subquery),
+        Expr::InSubquery(in_subquery) => Some(&in_subquery.subquery),
+        _ => None,
+    };
+    if let Some(subquery) = subquery {
+        let plan = subquery.subquery.as_ref();
+        if (0..plan.schema().fields().len()).any(|index| is_l3_output(plan, index)) {
+            return refuse_l3(e);
+        }
+    }
+    let mut result = Ok(());
+    e.apply_children(|child| {
+        result = check_l3_expr(child, node, false);
+        Ok(match result.is_ok() {
+            true => TreeNodeRecursion::Continue,
+            false => TreeNodeRecursion::Stop,
+        })
+    })?;
+    result
+}
+
+/// Whether `plan` returns at most one row whatever its input: a LIMIT of at most one row, a
+/// sort that keeps at most one row, or an aggregate without grouping keys, under projections,
+/// filters, sorts and aliases (Codex review-spatial-r1 F2: DataFusion decorrelates a scalar
+/// subquery into a keyless LEFT join without DuckDB's check that it returns at most one row).
+fn at_most_one_row(plan: &LogicalPlan, depth: usize) -> bool {
+    use datafusion::logical_expr::FetchType;
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match plan {
+        LogicalPlan::Limit(limit) => {
+            matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(n))) if n <= 1)
+                || at_most_one_row(&limit.input, depth + 1)
+        }
+        LogicalPlan::Sort(sort) => {
+            sort.fetch.is_some_and(|n| n <= 1) || at_most_one_row(&sort.input, depth + 1)
+        }
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) => {
+            at_most_one_row(plan.inputs()[0], depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a scalar subquery of one geometry column ([`is_geometry_source`]; q02); whether
+/// it returns at most one row is checked apart ([`at_most_one_row`]).
 fn is_subquery_geometry(e: &Expr) -> bool {
     match strip_alias(e) {
         Expr::ScalarSubquery(subquery) => {
@@ -829,9 +970,20 @@ pub fn check_coerced(plan: &LogicalPlan) -> Result<()> {
             },
             _ => {
                 for arg in &args[..kind.geometries().min(args.len())] {
-                    if !(is_geometry_source(arg, scope, 0)
-                        || (predicate && is_subquery_geometry(arg)))
-                    {
+                    if predicate && is_subquery_geometry(arg) {
+                        let Expr::ScalarSubquery(subquery) = strip_alias(arg) else {
+                            unreachable!("is_subquery_geometry holds only for a scalar subquery");
+                        };
+                        if !at_most_one_row(&subquery.subquery, 0) {
+                            return plan_err!(
+                                "GQE supports a scalar subquery of a geometry only when it \
+                                 returns at most one row (a LIMIT 1 or an aggregate without \
+                                 GROUP BY), not {arg}"
+                            );
+                        }
+                        continue;
+                    }
+                    if !is_geometry_source(arg, scope, 0) {
                         return plan_err!(
                             "GQE supports the geometry argument of {} only as ST_GeomFromWKB of a \
                              BLOB column or ST_GeomFromText of a POINT literal, not {arg}",
@@ -1179,6 +1331,7 @@ fn spatial_left_joins(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// functions over L3 strings, with the schemas above them recomputed (a geometry column becomes
 /// Utf8). A plan that keeps a geometry is an error.
 pub fn lower_spatial(plan: LogicalPlan) -> Result<LogicalPlan> {
+    check_l3_uses(&plan)?;
     let mut calls = false;
     for_each_call(&plan, |_, _, _, _| {
         calls = true;

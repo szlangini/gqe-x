@@ -388,7 +388,11 @@ async fn refuses_unproven_scalar_subqueries_and_raw_blobs() {
     };
     // DuckDB 1.5.6: "More than one row returned by a subquery used as an expression" for the
     // first two; 272 for the third (GQE refuses it: no proof).
-    for subquery in ["z.z_zonekey < 5 LIMIT 2", "z.z_zonekey < 5", "z.z_zonekey = 2 LIMIT 2"] {
+    for subquery in [
+        "z.z_zonekey < 5 LIMIT 2",
+        "z.z_zonekey < 5",
+        "z.z_zonekey = 2 LIMIT 2",
+    ] {
         let sql = q02_shape(subquery);
         match plan(&ctx, &sql).await {
             Ok(plan) => panic!("planned {sql}:\n{}", plan.display_indent()),
@@ -400,8 +404,11 @@ async fn refuses_unproven_scalar_subqueries_and_raw_blobs() {
         }
     }
     // DuckDB 1.5.6: 272 (zone 2, the first by key).
-    let (_, _, got) =
-        plan_and_rows(&ctx, &q02_shape("z.z_zonekey < 5 ORDER BY z.z_zonekey LIMIT 1")).await;
+    let (_, _, got) = plan_and_rows(
+        &ctx,
+        &q02_shape("z.z_zonekey < 5 ORDER BY z.z_zonekey LIMIT 1"),
+    )
+    .await;
     assert_eq!(got, rows(&[&["272"]]));
 
     // DuckDB 1.5.6 returns the 21-byte BLOB, OCTET_LENGTH 21; GQE holds the L3 text (54 bytes).
@@ -417,6 +424,9 @@ async fn refuses_unproven_scalar_subqueries_and_raw_blobs() {
         "SELECT t_pickuploc FROM trip UNION SELECT z_boundary FROM zone",
         "SELECT min(t_pickuploc) AS m FROM trip",
         "SELECT t_tripkey FROM trip WHERE t_pickuploc IN (SELECT z_boundary FROM zone)",
+        "SELECT t_pickuploc FROM trip WHERE t_tripkey IN (SELECT z_zonekey FROM zone)",
+        "SELECT t_pickuploc FROM trip AS t WHERE NOT EXISTS (SELECT 1 FROM zone AS z WHERE \
+         z.z_zonekey = t.t_tripkey)",
         "SELECT ST_X(ST_GeomFromWKB(t_pickuploc)) AS x, t_pickuploc FROM trip WHERE t_tripkey = 1",
     ] {
         match plan(&ctx, sql).await {

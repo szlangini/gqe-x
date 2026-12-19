@@ -178,10 +178,14 @@ struct polygonal_writer {
   __device__ void end_ring() { ring_envelopes[next_ring++] = current; }
 };
 
+/** @brief A scratch bit of `row_flags` between the two kernels: the row is a MULTIPOLYGON. */
+constexpr std::uint8_t row_multi = 0x80;
+
 /**
  * @brief One thread per row: writes the parts, rings and vertices of each (valid) row at its
- * offsets, then the row's envelope and flags (GEOS's envelope of a POLYGON is its shell's, of a
- * MULTIPOLYGON the union of its non-empty parts'; `Polygon::isRectangle`).
+ * offsets, and whether it is a MULTIPOLYGON (`row_multi`). The row's last part and ring end at
+ * the next row's offsets, which another thread writes: `polygon_flags_kernel` reads them after
+ * this kernel (Codex review-spatial-r1 F1).
  */
 __global__ void write_polygons_kernel(cudf::column_device_view const input,
                                       std::int64_t const* row_parts,
@@ -192,14 +196,12 @@ __global__ void write_polygons_kernel(cudf::column_device_view const input,
                                       double* x,
                                       double* y,
                                       envelope* ring_envelopes,
-                                      envelope* row_envelopes,
                                       std::uint8_t* row_flags)
 {
   auto const row = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= input.size()) { return; }
-  auto const r = static_cast<cudf::size_type>(row);
+  auto const r       = static_cast<cudf::size_type>(row);
   std::uint8_t flags = 0;
-  envelope env{0.0, 0.0, 0.0, 0.0};
   if (input.is_valid(r)) {
     auto const text = input.element<cudf::string_view>(r);
     polygonal_writer writer{row_parts[row],
@@ -214,41 +216,66 @@ __global__ void write_polygons_kernel(cudf::column_device_view const input,
                             false};
     // The counting pass accepted every row: the walk succeeds.
     walk_polygonal(text.data(), text.size_bytes(), writer);
-    for (auto part = row_parts[row]; part < row_parts[row + 1]; ++part) {
-      auto const first = part_rings[part];
-      if (first == part_rings[part + 1]) { continue; }
-      auto const& shell = ring_envelopes[first];
-      if ((flags & row_nonempty) == 0) {
-        env = shell;
-      } else {
-        env.min_x = shell.min_x < env.min_x ? shell.min_x : env.min_x;
-        env.min_y = shell.min_y < env.min_y ? shell.min_y : env.min_y;
-        env.max_x = shell.max_x > env.max_x ? shell.max_x : env.max_x;
-        env.max_y = shell.max_y > env.max_y ? shell.max_y : env.max_y;
-      }
-      flags |= row_nonempty;
+    if (writer.multi) { flags = row_multi; }
+  }
+  row_flags[row] = flags;
+}
+
+/**
+ * @brief One thread per row, after `write_polygons_kernel` (every offset written, the sentinels
+ * set): the row's envelope and flags (GEOS's envelope of a POLYGON is its shell's, of a
+ * MULTIPOLYGON the union of its non-empty parts'; `Polygon::isRectangle`). A NULL row has no
+ * parts.
+ */
+__global__ void polygon_flags_kernel(std::int64_t rows,
+                                     std::int64_t const* row_parts,
+                                     std::int64_t const* part_rings,
+                                     std::int64_t const* ring_vertices,
+                                     double const* x,
+                                     double const* y,
+                                     envelope const* ring_envelopes,
+                                     envelope* row_envelopes,
+                                     std::uint8_t* row_flags)
+{
+  auto const row = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= rows) { return; }
+  bool const multi   = (row_flags[row] & row_multi) != 0;
+  std::uint8_t flags = 0;
+  envelope env{0.0, 0.0, 0.0, 0.0};
+  for (auto part = row_parts[row]; part < row_parts[row + 1]; ++part) {
+    auto const first = part_rings[part];
+    if (first == part_rings[part + 1]) { continue; }
+    auto const& shell = ring_envelopes[first];
+    if ((flags & row_nonempty) == 0) {
+      env = shell;
+    } else {
+      env.min_x = shell.min_x < env.min_x ? shell.min_x : env.min_x;
+      env.min_y = shell.min_y < env.min_y ? shell.min_y : env.min_y;
+      env.max_x = shell.max_x > env.max_x ? shell.max_x : env.max_x;
+      env.max_y = shell.max_y > env.max_y ? shell.max_y : env.max_y;
     }
-    // Polygon::isRectangle: a POLYGON without holes, 5 points on the envelope's sides, and each
-    // step changes exactly one coordinate.
-    auto const first_part = row_parts[row];
-    if (!writer.multi && row_parts[row + 1] - first_part == 1 &&
-        part_rings[first_part + 1] - part_rings[first_part] == 1) {
-      auto const ring  = part_rings[first_part];
-      auto const begin = ring_vertices[ring];
-      if (ring_vertices[ring + 1] - begin == 5) {
-        auto const& e  = ring_envelopes[ring];
-        bool rectangle = true;
-        for (int i = 0; i < 5 && rectangle; ++i) {
-          double const px = x[begin + i], py = y[begin + i];
-          rectangle = (px == e.min_x || px == e.max_x) && (py == e.min_y || py == e.max_y);
-        }
-        for (int i = 1; i < 5 && rectangle; ++i) {
-          bool const x_changed = x[begin + i] != x[begin + i - 1];
-          bool const y_changed = y[begin + i] != y[begin + i - 1];
-          rectangle            = x_changed != y_changed;
-        }
-        if (rectangle) { flags |= row_rectangle; }
+    flags |= row_nonempty;
+  }
+  // Polygon::isRectangle: a POLYGON without holes, 5 points on the envelope's sides, and each
+  // step changes exactly one coordinate.
+  auto const first_part = row_parts[row];
+  if (!multi && row_parts[row + 1] - first_part == 1 &&
+      part_rings[first_part + 1] - part_rings[first_part] == 1) {
+    auto const ring  = part_rings[first_part];
+    auto const begin = ring_vertices[ring];
+    if (ring_vertices[ring + 1] - begin == 5) {
+      auto const& e  = ring_envelopes[ring];
+      bool rectangle = true;
+      for (int i = 0; i < 5 && rectangle; ++i) {
+        double const px = x[begin + i], py = y[begin + i];
+        rectangle = (px == e.min_x || px == e.max_x) && (py == e.min_y || py == e.max_y);
       }
+      for (int i = 1; i < 5 && rectangle; ++i) {
+        bool const x_changed = x[begin + i] != x[begin + i - 1];
+        bool const y_changed = y[begin + i] != y[begin + i - 1];
+        rectangle            = x_changed != y_changed;
+      }
+      if (rectangle) { flags |= row_rectangle; }
     }
   }
   row_envelopes[row] = env;
@@ -361,10 +388,20 @@ decoded_polygons decode_polygons(cudf::column_view const& input, cuda::stream_re
     out.x.data(),
     out.y.data(),
     out.ring_envelopes.data(),
+    out.row_flags.data());
+  CUDF_CHECK_CUDA(stream.get());
+  polygon_flags_kernel<<<blocks_for(input.size()), block_size, 0, stream.get()>>>(
+    static_cast<std::int64_t>(rows),
+    out.row_parts.data(),
+    out.part_rings.data(),
+    out.ring_vertices.data(),
+    out.x.data(),
+    out.y.data(),
+    out.ring_envelopes.data(),
     out.row_envelopes.data(),
     out.row_flags.data());
   CUDF_CHECK_CUDA(stream.get());
-  // `rings` and `vertices` are freed in stream order after the kernel.
+  // `rings` and `vertices` are freed in stream order after the kernels.
   return out;
 }
 
