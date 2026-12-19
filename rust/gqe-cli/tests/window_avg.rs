@@ -339,7 +339,20 @@ const QUERY_42: &str = "WITH v1 AS (SELECT g1, m, SUM(price) AS sum_sales, AVG(S
      > 0 THEN CAST(ABS(sum_sales - avg_monthly_sales) AS DOUBLE) / CAST(avg_monthly_sales AS \
      DOUBLE) ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, avg_monthly_sales, g1, m";
 
-/// DuckDB 1.5.6's rows (`$SP/f31/rs/oracle.py`); the lowered SUM prints as its DOUBLE, the
+/// Prod-DS query_70's shape: the filter on a key of the AVG's partition only (`g2`, query_70's
+/// `d_year`) is pushed between the two windows, under a projection that drops `m` (the hidden
+/// count of the lowering must pass it).
+const QUERY_70: &str = "WITH v1 AS (SELECT g1, g2, m, SUM(price) AS sum_sales, AVG(SUM(price)) OVER \
+     (PARTITION BY g1, g2) AS avg_monthly_sales, RANK() OVER (PARTITION BY g1 ORDER BY g2, m) AS \
+     rn FROM sales GROUP BY g1, g2, m), v2 AS (SELECT v1.g1, v1.g2, v1.avg_monthly_sales, \
+     v1.sum_sales, v1_lag.sum_sales AS psum, v1_lead.sum_sales AS nsum FROM v1, v1 AS v1_lag, v1 \
+     AS v1_lead WHERE v1.g1 = v1_lag.g1 AND v1.g1 = v1_lead.g1 AND v1.rn = v1_lag.rn + 1 AND \
+     v1.rn = v1_lead.rn - 1) SELECT * FROM v2 WHERE g2 = 'y' AND avg_monthly_sales > 0 AND CASE \
+     WHEN avg_monthly_sales > 0 THEN CAST(ABS(sum_sales - avg_monthly_sales) AS DOUBLE) / \
+     CAST(avg_monthly_sales AS DOUBLE) ELSE NULL END > 0.1 ORDER BY sum_sales - \
+     avg_monthly_sales, avg_monthly_sales, g1";
+
+/// DuckDB 1.5.6's rows (`$SP/f31/rs/oracle.py`, `oracle70.py`); the lowered SUM prints as its DOUBLE, the
 /// other copies' SUMs as DataFusion's DECIMAL.
 const QUERY_56_ROWS: [&str; 13] = [
     "a|y|1|192.3|971.28|-778.98",
@@ -386,6 +399,11 @@ const QUERY_42_ROWS: [&str; 2] = [
     "a|2|1725.3466666666666|3581.41|544.42|1050.21",
 ];
 
+const QUERY_70_ROWS: [&str; 2] = [
+    "a|y|971.28|192.3|1910.08|1671.33",
+    "a|y|971.28|1671.33|192.30|1050.21",
+];
+
 #[test]
 fn sum_minus_window_avg_as_duckdb() {
     let ctx = data_context();
@@ -393,6 +411,7 @@ fn sum_minus_window_avg_as_duckdb() {
         ("query_56", QUERY_56, &QUERY_56_ROWS[..]),
         ("all rows", ALL_ROWS, &ALL_ROWS_ROWS[..]),
         ("query_42", QUERY_42, &QUERY_42_ROWS[..]),
+        ("query_70", QUERY_70, &QUERY_70_ROWS[..]),
     ] {
         let rows = execute(&ctx, sql, "gqe_decimal_avg").unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(rows, expected, "{name}");
