@@ -420,4 +420,15 @@ async fn reviewed_constants_plan() {
             }
         }
     }
+    // The batch session's DOUBLE literals compared with a DECIMAL column (Prod-DS query_74,
+    // query_91, TSBS high-cpu-1 with server types): DataFusion casts them to DECIMAL(30, 15), the
+    // value of DuckDB's DECIMAL literal.
+    for sql in [
+        "SELECT i FROM u WHERE m > 100.0",
+        "SELECT i FROM u WHERE m > 90.0 AND m < 0.1",
+    ] {
+        if let Err(error) = outcome(sql, false).await {
+            panic!("refused: {sql}\n{error}");
+        }
+    }
 }

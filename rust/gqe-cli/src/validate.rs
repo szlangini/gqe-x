@@ -169,6 +169,8 @@ pub async fn plan_statement(
         check_statement_intervals(std::slice::from_ref(statement))?;
     }
     // The policies of new shapes verify intervals on the SQL text (crate::guard).
+    // G-CF r2: every interval count is a written integer (crate::folding).
+    crate::folding::check_written_intervals(statement)?;
     let intervals = crate::guard::WrittenIntervals::of(statement);
     let numerics = crate::decimal::WrittenNumerics::of(statement);
     crate::decimal::check_statement_functions(statement)?;
@@ -422,6 +424,10 @@ fn plan_for_gqe(
 /// otherwise the base `plan` itself, byte for byte. The base plan is planned without F16 and
 /// F22a, so the lowering starts from the plan that the base would send.
 fn lower_sort_sums(plan: LogicalPlan, written: &LogicalPlan) -> LogicalPlan {
+    // The trigger holds on the written plan too (written defaults and casts).
+    if !crate::rank::written_sort_sums(written) {
+        return plan;
+    }
     let lowered = crate::rank::lower_sort_sums(plan.clone()).and_then(|lowered| {
         check_plan(&lowered, Pass::Optimized)?;
         crate::semi_anti::check_sources(written, &lowered)?;

@@ -2143,27 +2143,27 @@ fn final_sort(plan: &LogicalPlan) -> Option<&datafusion::logical_expr::Sort> {
 /// scale s (F22a's summands: a stored DECIMAL under value-preserving casts, or its COALESCE with
 /// an integer literal) of an aggregate without grouping sets, of type DECIMAL(p, s), reached
 /// through bare columns of projections, aliases, filters, sorts, limits and INNER or LEFT joins.
-fn decimal_sum_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32> {
+fn decimal_sum_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> Option<u32> {
     if depth > MAX_DEPTH {
         return None;
     }
     match plan {
         LogicalPlan::Projection(p) => {
             let i = bare_column(p.expr.get(index)?, &p.input)?;
-            decimal_sum_at(&p.input, i, depth + 1)
+            decimal_sum_at(&p.input, i, depth + 1, written)
         }
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_) => decimal_sum_at(plan.inputs()[0], index, depth + 1),
+        | LogicalPlan::Limit(_) => decimal_sum_at(plan.inputs()[0], index, depth + 1, written),
         LogicalPlan::Join(j) if matches!(j.join_type, JoinType::Inner | JoinType::Left) => {
             let left = j.left.schema().fields().len();
             if j.schema.fields().len() != left + j.right.schema().fields().len() {
                 return None;
             }
             match index < left {
-                true => decimal_sum_at(&j.left, index, depth + 1),
-                false => decimal_sum_at(&j.right, index - left, depth + 1),
+                true => decimal_sum_at(&j.left, index, depth + 1, written),
+                false => decimal_sum_at(&j.right, index - left, depth + 1, written),
             }
         }
         LogicalPlan::Aggregate(a) => {
@@ -2180,7 +2180,7 @@ fn decimal_sum_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32>
             if !is_plain_sum(f) {
                 return None;
             }
-            let (Input::Decimal(s), _) = summand_parts(&f.params.args[0], &a.input, 0, false)?
+            let (Input::Decimal(s), _) = summand_parts(&f.params.args[0], &a.input, 0, written)?
             else {
                 return None;
             };
@@ -2196,7 +2196,7 @@ fn decimal_sum_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32>
 /// The scale s if `e` over `input` is `COALESCE(S1, 0) + COALESCE(S2, 0)` or `COALESCE(S1, 0) -
 /// COALESCE(S2, 0)` (or the `CASE WHEN S IS NOT NULL THEN S ELSE 0 END` form), S1 and S2 columns
 /// that are SUMs of stored DECIMALs of scale s ([`decimal_sum_at`]), of type DECIMAL(p, s).
-fn total_expr(e: &Expr, input: &LogicalPlan) -> Option<u32> {
+fn total_expr(e: &Expr, input: &LogicalPlan, written: bool) -> Option<u32> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = strip_alias(e) else {
         return None;
     };
@@ -2205,10 +2205,15 @@ fn total_expr(e: &Expr, input: &LogicalPlan) -> Option<u32> {
     }
     let side = |e: &Expr| -> Option<u32> {
         let (value, default) = defaulted(e, input)?;
-        if integer_literal(default) != Some(0) {
+        // In the written plan the literal 0 itself (a typed default changes DuckDB's type).
+        let zero = match written {
+            true => default_value(default, true),
+            false => integer_literal(default),
+        };
+        if zero != Some(0) {
             return None;
         }
-        decimal_sum_at(input, bare_column(value, input)?, 0)
+        decimal_sum_at(input, bare_column(value, input)?, 0, written)
     };
     let (l, r) = (side(left)?, side(right)?);
     match e.get_type(input.schema()).ok()? {
@@ -2219,7 +2224,7 @@ fn total_expr(e: &Expr, input: &LogicalPlan) -> Option<u32> {
 
 /// [`total_expr`] of output column `index` of `plan`, computed in a projection and read through
 /// bare columns of projections, aliases, filters, sorts, limits and INNER or LEFT joins.
-fn total_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32> {
+fn total_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> Option<u32> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -2227,22 +2232,22 @@ fn total_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32> {
         LogicalPlan::Projection(p) => {
             let e = p.expr.get(index)?;
             match bare_column(e, &p.input) {
-                Some(i) => total_at(&p.input, i, depth + 1),
-                None => total_expr(e, &p.input),
+                Some(i) => total_at(&p.input, i, depth + 1, written),
+                None => total_expr(e, &p.input, written),
             }
         }
         LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_) => total_at(plan.inputs()[0], index, depth + 1),
+        | LogicalPlan::Limit(_) => total_at(plan.inputs()[0], index, depth + 1, written),
         LogicalPlan::Join(j) if matches!(j.join_type, JoinType::Inner | JoinType::Left) => {
             let left = j.left.schema().fields().len();
             if j.schema.fields().len() != left + j.right.schema().fields().len() {
                 return None;
             }
             match index < left {
-                true => total_at(&j.left, index, depth + 1),
-                false => total_at(&j.right, index - left, depth + 1),
+                true => total_at(&j.left, index, depth + 1, written),
+                false => total_at(&j.right, index - left, depth + 1, written),
             }
         }
         _ => None,
@@ -2251,8 +2256,10 @@ fn total_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<u32> {
 
 /// The F32 trigger on the optimized `plan`: a key of its final Sort is a sum of two
 /// ([`total_expr`], [`total_at`]) and every DECIMAL key of that Sort is one or a bare SUM of a
-/// stored DECIMAL ([`decimal_sum_at`]). The lineage of these DECIMAL keys, or None.
-fn sort_sum_marks(plan: &LogicalPlan) -> Option<Marks> {
+/// stored DECIMAL ([`decimal_sum_at`]). The lineage of these DECIMAL keys, or None. In the
+/// `written` plan (before type coercion) the summands, defaults and sources carry no cast, as
+/// F22a requires of its written plan ([`summand_parts`]).
+fn sort_sum_marks(plan: &LogicalPlan, written: bool) -> Option<Marks> {
     let sort = final_sort(plan)?;
     let input = sort.input.as_ref();
     let mut marks = Marks::default();
@@ -2263,10 +2270,10 @@ fn sort_sum_marks(plan: &LogicalPlan) -> Option<Marks> {
         }
         let (is_total, is_sum) = match bare_column(&key.expr, input) {
             Some(i) => (
-                total_at(input, i, 0).is_some(),
-                decimal_sum_at(input, i, 0).is_some(),
+                total_at(input, i, 0, written).is_some(),
+                decimal_sum_at(input, i, 0, written).is_some(),
             ),
-            None => (total_expr(&key.expr, input).is_some(), false),
+            None => (total_expr(&key.expr, input, written).is_some(), false),
         };
         if !is_total && !is_sum {
             return None;
@@ -2314,10 +2321,22 @@ fn exact_total(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(E
     })
 }
 
+/// F32's trigger on the `written` plan of the statement (before type coercion): written
+/// DECIMAL(38,0) defaults and source casts such as `::DECIMAL(28,2)`, which the optimized plan
+/// no longer shows, change DuckDB's sums (Codex review-gcf-f32 r1).
+pub fn written_sort_sums(written: &LogicalPlan) -> bool {
+    let written = match written {
+        LogicalPlan::Explain(explain) => explain.plan.as_ref(),
+        written => written,
+    };
+    sort_sum_marks(written, true).is_some()
+}
+
 /// F32: lowers the sums of the final sort of the optimized `plan` if it has the trigger's shape
-/// ([`sort_sum_marks`]); an error leaves the base plan.
+/// ([`sort_sum_marks`]); an error leaves the base plan. The caller also checks the written plan
+/// ([`written_sort_sums`]).
 pub fn lower_sort_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let Some(marks) = sort_sum_marks(&plan) else {
+    let Some(marks) = sort_sum_marks(&plan, false) else {
         return refuse("no final sort over a sum of two DECIMAL sums");
     };
     let mut lowering = Lowering {

@@ -357,6 +357,11 @@ const GCF_DIVISION: &str = "GQE does not support the integer division";
 const GCF_CAST: &str = "DuckDB rounds to an integer, DataFusion and GQE truncate";
 const GCF_DATE: &str = "DataFusion a DATE without it";
 const GCF_FRACTION: &str = "with a fractional DOUBLE literal";
+// G-CF r2 (Codex review-gcf-f32 r1): a column-free expression outside the reviewed grammar (a
+// constant ROUND, a cast to BOOLEAN, a DOUBLE literal cast to a DECIMAL beyond 2^52 units), and an
+// interval count that is no written integer, are refused before any policy decides.
+const GCF_GRAMMAR: &str = "outside the reviewed grammar of constant expressions";
+const GCF_INTERVAL: &str = "it accepts only a written integer count of each unit";
 
 /// The reasons of the policies.
 const REASONS: [&str; 11] = [
@@ -696,7 +701,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r2 #6",
         "SELECT id FROM t ORDER BY round(0.285,2)*id-0.285*id, id LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_GRAMMAR),
     ),
     (
         "framework r2 #6",
@@ -708,7 +713,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r2 #10",
         "SELECT ROUND(x, 2::BOOLEAN::INTEGER) FROM t",
-        Fails(PLACES),
+        Fails(GCF_GRAMMAR),
     ),
     // ---------------------------------------------------------------- framework r3
     // #1: a fractional month reaches the plan as whole days; intervals are checked on the SQL.
@@ -716,7 +721,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r3 #1",
         "SELECT id FROM ev ORDER BY CASE WHEN d < DATE '2010-01-01' + INTERVAL '0.5' MONTH THEN \
          id ELSE NULL END + id, id LIMIT 1",
-        Fails(SORT),
+        Fails(GCF_INTERVAL),
     ),
     (
         "framework r3 #1",
@@ -942,11 +947,12 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT ROUND(p_size, -1) FROM part",
         Fails(ROUND),
     ),
-    // A constant: DataFusion folds it, as on the base (P1).
+    // A constant: DataFusion folds it, as on the base (P1). G-CF r2: a constant ROUND is
+    // outside the reviewed grammar of constants.
     (
         "F13 r1 #1 P1",
         "SELECT ROUND(2147483647::INTEGER,-1) AS r FROM nation",
-        Plans,
+        Fails(GCF_GRAMMAR),
     ),
     (
         "F13 r1 #2",
@@ -978,7 +984,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F13 r2 #4 P1",
         "SELECT n_nationkey, round(1.5::DOUBLE) AS r FROM nation",
-        Plans,
+        Fails(GCF_GRAMMAR),
     ),
     (
         "F13 r2 #4 P1",
@@ -1065,7 +1071,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework",
         "SELECT round(x, 2), round(1.5::DOUBLE, 0) FROM t",
-        Fails(ROUND),
+        Fails(GCF_GRAMMAR),
     ),
     // ---------------------------------------------------------------- F4'a (windows)
     (
@@ -1145,7 +1151,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r1 #8",
         "SELECT MAX(a-b) OVER (PARTITION BY k) FROM (SELECT x AS a,x AS b,rk AS k FROM t WHERE \
          FALSE UNION ALL SELECT 1000000000000.1,1000000000000.0,id FROM t) q",
-        Fails(WINDOW_ARG),
+        Fails(GCF_GRAMMAR),
     ),
     // P1 (Codex F4'a r6 #3): pruned windows.
     (
