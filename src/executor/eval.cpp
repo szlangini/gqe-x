@@ -1680,18 +1680,25 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 throw std::logic_error("Evaluating ILIKE expression not implemented");
               }
 
+              // F40 r2 (Codex review-f40-r1): unsupported escapes fail loudly on both paths.
+              gqe::check_like_escape(like_expr->pattern(), like_expr->escape_character());
               cudf::string_scalar const escape_char{
                 like_expr->escape_character(), true, _stream, _temporary_mr};
 
               if (use_like_shift_and) {
                 // if filter_use_like_shift_and is true,
-                // we use the like_shift_and kernel for better performance
+                // we use the like_shift_and kernel for better performance. F40: the bytewise
+                // UTF-8 variant. F40 r3 (Codex review-f40-r2): it is the only LIKE on this path
+                // (no cuDF fallback); a '_' (one character in DuckDB, not one byte) and masks
+                // above 48 KiB of shared memory fail loudly before the dispatch mark.
+                gqe::check_like_utf8_bytewise(like_expr->pattern(),
+                                              like_expr->escape_character());
                 utility::evidence_expr_dispatch("like_shift_and");
-                append_result(gqe::like(table.column(col_ref->column_idx()),
-                                        like_expr->pattern(),
-                                        escape_char,
-                                        _stream,
-                                        output_mr));
+                append_result(gqe::like_utf8_bytewise(table.column(col_ref->column_idx()),
+                                                      like_expr->pattern(),
+                                                      escape_char,
+                                                      _stream,
+                                                      output_mr));
               } else {
                 utility::evidence_expr_dispatch("like");
                 append_result(cudf::strings::like(table.column(col_ref->column_idx()),
@@ -2012,9 +2019,12 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
         case gqe::expression::expression_type::scalar_function: {
           auto const scalar_func = dynamic_cast<gqe::scalar_function_expression*>(expression);
           switch (scalar_func->fn_kind()) {
-            case gqe::scalar_function_expression::function_kind::like:
+            case gqe::scalar_function_expression::function_kind::like: {
+              // F40 r3 (Codex review-f40-r2): the implementation that runs. The shift-and path
+              // has no cuDF fallback; a pattern beyond its kernel fails at the dispatch.
               plan.push_back(use_like_shift_and ? "like_shift_and" : "like");
               break;
+            }
             case gqe::scalar_function_expression::function_kind::substr:
               plan.push_back("slice_strings");
               break;

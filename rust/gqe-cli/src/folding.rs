@@ -302,8 +302,124 @@ fn check_interval_operands(e: &Expr, operand: bool, schema: &DFSchema) -> Result
     Ok(())
 }
 
+/// F40 r2 (Codex review-f40-r1): LIKE escapes whose DuckDB 1.5.6 semantics GQE does not
+/// emulate. ESCAPE '%' or '_': DuckDB's matching does not follow the escape rule ('0-500%%'
+/// ESCAPE '%' is true for '0-500'). A constant pattern that ends with an unescaped escape: DuckDB
+/// fails only for the strings that reach it ('0-50!' ESCAPE '!' over '0-500'). GQE's engine
+/// refuses both again (`gqe::check_like_escape`).
+fn check_like(like: &datafusion::logical_expr::Like) -> Result<()> {
+    if let Some(escape) = like.escape_char {
+        if escape == '%' || escape == '_' {
+            return plan_err!(
+                "GQE does not support LIKE with ESCAPE '{escape}': DuckDB's matching does not \
+                 follow the escape rule"
+            );
+        }
+        if !escape.is_ascii() {
+            return plan_err!("GQE supports a LIKE escape of one byte only, not '{escape}'");
+        }
+    }
+    let mut pattern = like.pattern.as_ref();
+    while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = pattern {
+        pattern = expr.as_ref();
+    }
+    if let Expr::Literal(
+        ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) | ScalarValue::Utf8View(Some(text)),
+        _,
+    ) = pattern
+    {
+        if let Some(escape) = like.escape_char {
+            let trailing = text.chars().rev().take_while(|c| *c == escape).count();
+            if trailing % 2 == 1 {
+                return plan_err!(
+                    "GQE does not support the LIKE pattern '{text}': it ends with an unescaped \
+                     escape character '{escape}' (DuckDB fails only for strings that reach it)"
+                );
+            }
+        }
+        check_shift_and(text, like.escape_char.map(|c| c as u8))?;
+    }
+    Ok(())
+}
+
+/// F40 r3 (Codex review-f40-r2): GQE matches LIKE only with its shift-and kernel (like.cu; cuDF's
+/// LIKE answers long multi-segment patterns and an escaped escape before '%' wrongly). As
+/// `gqe::detail::parse_like_pattern` and `check_shift_and` (src/executor/like_match.hpp), over the
+/// pattern's bytes: an unescaped '_' (one UTF-8 character in DuckDB, the kernel compares bytes),
+/// a middle segment (between two unescaped '%', not the anchored prefix or suffix) longer than 64
+/// bytes, or masks above a block's default shared memory, 48 KiB (per middle segment 256 masks of
+/// 1, 2, 4 or 8 bytes by the longest middle segment, plus 8 bytes), are refused.
+fn check_shift_and(text: &str, escape: Option<u8>) -> Result<()> {
+    let bytes = text.as_bytes();
+    let mut segments: Vec<usize> = vec![0];
+    let (mut leading, mut trailing, mut wildcard) = (false, false, false);
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut c = bytes[i];
+        let mut escaped = false;
+        if escape == Some(c) && i + 1 < bytes.len() {
+            i += 1;
+            c = bytes[i];
+            escaped = true;
+        }
+        if !escaped && c == b'%' {
+            wildcard = true;
+            leading |= i == 0;
+            trailing |= i + 1 == bytes.len();
+            if *segments.last().unwrap() != 0 {
+                segments.push(0);
+            }
+        } else if !escaped && c == b'_' {
+            return plan_err!(
+                "GQE does not support '_' in the LIKE pattern '{text}': DuckDB matches one UTF-8 \
+                 character, GQE's LIKE kernel compares bytes"
+            );
+        } else {
+            *segments.last_mut().unwrap() += 1;
+        }
+        i += 1;
+    }
+    if !wildcard {
+        return Ok(());
+    }
+    if segments.last() == Some(&0) {
+        segments.pop();
+    }
+    let (mut first, mut last) = (0, segments.len());
+    if !leading && first < last {
+        first += 1;
+    }
+    if !trailing && first < last {
+        last -= 1;
+    }
+    let middle = &segments[first..last];
+    let longest = middle.iter().copied().max().unwrap_or(0);
+    let mask = match longest {
+        0..=8 => 1,
+        9..=16 => 2,
+        17..=32 => 4,
+        33..=64 => 8,
+        _ => {
+            return plan_err!(
+                "GQE does not support the LIKE pattern '{text}': a segment between two '%' is \
+                 longer than 64 bytes"
+            )
+        }
+    };
+    let needed = middle.len() * (mask * 256 + 8);
+    if needed > 48 * 1024 {
+        return plan_err!(
+            "GQE does not support the LIKE pattern '{text}': its {} segments between '%' need \
+             {needed} bytes of shared memory (at most 49152)",
+            middle.len()
+        );
+    }
+    Ok(())
+}
+
 fn check_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
     match e {
+        Expr::Like(like) => check_like(like),
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             check_binary(e, left, *op, right, schema)
         }
