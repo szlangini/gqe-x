@@ -5945,6 +5945,125 @@ TEST_F(QepFlightSqlTpchTest, ExecutesInnerJoinsWithNonAstResiduals)
 }
 
 /**
+ * @brief Sets the optimization parameter `join_probe_max_pairs` for one scope and restores its
+ * default (2^28) afterwards, so later tests of the same server see the default.
+ */
+class scoped_join_probe_max_pairs {
+ public:
+  explicit scoped_join_probe_max_pairs(std::size_t bound)
+  {
+    std::tie(exit_code, output) = run_sql(
+      g_config.client_bin, g_server.port(), std::format("SET join_probe_max_pairs TO {}", bound));
+  }
+  ~scoped_join_probe_max_pairs()
+  {
+    std::ignore = run_sql(
+      g_config.client_bin, g_server.port(), "SET join_probe_max_pairs TO 268435456");
+  }
+  scoped_join_probe_max_pairs(scoped_join_probe_max_pairs const&)            = delete;
+  scoped_join_probe_max_pairs& operator=(scoped_join_probe_max_pairs const&) = delete;
+
+  int exit_code = -1;   ///< Exit code of the SET statement.
+  std::string output;  ///< Output of the SET statement.
+};
+
+/**
+ * @brief Equi-joins with a residual whose candidate pairs exceed `join_probe_max_pairs` (F41,
+ * Prod-DS query_87: 2.9e9 candidates per probe partition, above cudf::size_type, before the
+ * residual keeps 2.0e8). The probe slices its rows so that each slice has at most that many
+ * candidates and applies the residual per slice. The test lowers the bound to 1024: each of the
+ * 8 probe partitions of `orders` has about 33,000 candidates on `o_custkey` (at most 32 per row).
+ * The cases cover INNER and LEFT joins (probe rows whose candidates all fail the residual), an
+ * empty probe input, an empty LEFT build input and exact COUNT(*) over the full result. A probe
+ * row with more candidates than the bound (about 7,300 on `o_orderstatus`) fails loudly. The
+ * expected tables come from test/resource/gqex_tpch_sf0.01/f41_sliced_residual_join_duckdb.py.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
+{
+  scoped_join_probe_max_pairs const bound{1024};
+  ASSERT_EQ(bound.exit_code, 0) << "SET join_probe_max_pairs failed. Output:\n" << bound.output;
+  constexpr std::array<exact_case, 6> cases{{
+    // s_inner
+    {"SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS s2 FROM orders AS o1 "
+     "JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+--------+------------+------------+\n"
+     "| c      | s1         | s2         |\n"
+     "+--------+------------+------------+\n"
+     "| 124210 | 2477769556 | 4954912476 |\n"
+     "+--------+------------+------------+\n"},
+    // s_inner_groups
+    {"SELECT o1.o_orderpriority AS p, count(*) AS c, sum(o2.o_orderkey - o1.o_orderkey) AS d FROM "
+     "orders AS o1 JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < "
+     "o2.o_orderkey GROUP BY o1.o_orderpriority ORDER BY p",
+     "Results (5 rows):\n"
+     "+-----------------+-------+-----------+\n"
+     "| p               | c     | d         |\n"
+     "+-----------------+-------+-----------+\n"
+     "| 1-URGENT        | 24901 | 499404028 |\n"
+     "| 2-HIGH          | 25215 | 500604248 |\n"
+     "| 3-MEDIUM        | 24180 | 479428944 |\n"
+     "| 4-NOT SPECIFIED | 25345 | 508509342 |\n"
+     "| 5-LOW           | 24569 | 489196358 |\n"
+     "+-----------------+-------+-----------+\n"},
+    // s_left
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM orders AS o1 "
+     "LEFT JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+--------+--------+------------+\n"
+     "| c      | m      | s2         |\n"
+     "+--------+--------+------------+\n"
+     "| 125210 | 124210 | 4954912476 |\n"
+     "+--------+--------+------------+\n"},
+    // s_left_groups
+    {"SELECT o1.o_orderpriority AS p, count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 "
+     "LEFT JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey + 40000 < "
+     "o2.o_orderkey GROUP BY o1.o_orderpriority ORDER BY p",
+     "Results (5 rows):\n"
+     "+-----------------+------+------+\n"
+     "| p               | c    | m    |\n"
+     "+-----------------+------+------+\n"
+     "| 1-URGENT        | 5032 | 2834 |\n"
+     "| 2-HIGH          | 5004 | 2735 |\n"
+     "| 3-MEDIUM        | 4821 | 2667 |\n"
+     "| 4-NOT SPECIFIED | 5068 | 2893 |\n"
+     "| 5-LOW           | 4897 | 2749 |\n"
+     "+-----------------+------+------+\n"},
+    // s_empty_probe
+    {"SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND "
+     "o1.o_orderkey < o2.o_orderkey WHERE o1.o_orderkey < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // s_empty_build
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 LEFT JOIN (SELECT "
+     "o_custkey, o_orderkey FROM orders WHERE o_orderkey < 0) AS o2 ON o1.o_custkey = o2.o_custkey "
+     "AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+---+\n"
+     "| c     | m |\n"
+     "+-------+---+\n"
+     "| 15000 | 0 |\n"
+     "+-------+---+\n"},
+  }};
+  expect_exact_results(cases);
+
+  // s_skew (refused)
+  auto const* skew =
+    "SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
+    "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey";
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), skew);
+  EXPECT_NE(exit_code, 0) << skew << "\nOutput:\n" << output;
+  EXPECT_EQ(output.find("Results ("), std::string::npos) << skew << "\nOutput:\n" << output;
+  EXPECT_NE(output.find("matches more than join_probe_max_pairs"), std::string::npos)
+    << skew << "\nOutput:\n"
+    << output;
+}
+
+/**
  * @brief Joins without a join condition (F6): cross joins, `ON TRUE` and uncorrelated scalar
  * subqueries, which DataFusion plans as JoinRels without an expression.
  *
