@@ -455,6 +455,12 @@ void gqe::zone_map_expression_transformer::visit(const unary_op_expression* expr
   }
 }
 
+void gqe::zone_map_expression_transformer::visit(const literal_expression<bool>* expression)
+{
+  GQE_LOG_DEBUG("Ignoring literal_expression<bool> during zone map filter transformation");
+  _transformation_map.emplace(expression, std::nullopt);
+}
+
 void gqe::zone_map_expression_transformer::visit(const literal_expression<int64_t>* expression)
 {
   GQE_LOG_DEBUG("Ignoring literal_expression<int64_t> during zone map filter transformation");

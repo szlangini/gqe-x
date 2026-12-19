@@ -98,6 +98,7 @@ class zone_map_expression_transformer : public gqe::expression_visitor {
 
   // The following visit methods are not tested. They are not needed for TPC-H and are therefore
   // ignored.
+  void visit(const literal_expression<bool>* expression) override;
   void visit(const literal_expression<int64_t>* expression) override;
   void visit(const literal_expression<float>* expression) override;
   void visit(const literal_expression<numeric::decimal32>* expression) override;
