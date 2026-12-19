@@ -2735,4 +2735,78 @@ mod tests {
             }
         });
     }
+
+    /// F33 r1 (Codex review-f33-r1): in a plan with timestamp columns, DATE ± a constant INTEGER
+    /// day count plans as `gqe_date_add_days` (SNB: `birthday + 5` beside `creationdate`), and the
+    /// bi-2a variant with `+ 100` instead of `+ INTERVAL '100 days'` plans and returns the rows of
+    /// the interval form (DuckDB compares both at midnight of 2010-09-16). The count checks stay
+    /// (BIGINT, beyond 106751 days, a column), and a TIMESTAMP ± INTERVAL of a column with the
+    /// loaded data's bounds (F26, SNB bi-17) keeps its plan.
+    #[test]
+    fn date_plus_integer_plans_beside_timestamp_columns() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let planning = planning_context();
+            let p = Schema::new(vec![
+                Field::new("k", DataType::Int64, true),
+                Field::new("birthday", DataType::Date32, true),
+                Field::new("creationdate", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            ]);
+            crate::client::register_planning_table(&planning, "p".into(), &p, None).unwrap();
+            let plan = |sql: &'static str| {
+                let planning = planning.clone();
+                async move {
+                    crate::validate::gqe_plan(crate::validate::plan_sql(&planning, sql).await?)
+                }
+            };
+            for sql in [
+                "SELECT k, birthday + 5 AS p FROM p WHERE creationdate IS NOT NULL",
+                "SELECT k, 5 + birthday AS p, birthday - 5 AS m FROM p",
+                "SELECT k FROM p WHERE birthday + 5 > DATE '2000-01-01' AND \
+                 creationdate < TIMESTAMP '2012-01-01 00:00:00'",
+                "SELECT k, creationdate FROM p WHERE birthday - 106751 < DATE '1900-01-01'",
+            ] {
+                let text = plan(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                    .display_indent()
+                    .to_string();
+                assert!(text.contains(crate::date_days::ADD_DAYS), "{sql}\n{text}");
+                assert!(!text.contains("Interval"), "{sql}\n{text}");
+            }
+            for (sql, reason) in [
+                (
+                    "SELECT k, birthday + 5::INTEGER::BIGINT AS p FROM p",
+                    "DuckDB adds only an INTEGER number of days to a DATE",
+                ),
+                ("SELECT k, birthday + 106752 AS p FROM p", "at most 106751 days"),
+                ("SELECT k, birthday + k AS p FROM p", "a day count that is not a constant"),
+                ("SELECT k, birthday + INTERVAL '5 days' AS p FROM p", "TIMESTAMP"),
+            ] {
+                match plan(sql).await {
+                    Ok(plan) => panic!("planned: {sql}\n{}", plan.display_indent()),
+                    Err(error) => assert!(error.to_string().contains(reason), "{sql}: {error}"),
+                }
+            }
+            // SNB bi-2a's form over t.ts, with the interval and with the INTEGER count.
+            let bi_2a = |shift: &str| {
+                format!(
+                    "SELECT count(CASE WHEN ts < '2010-06-08 00:00:00'::DATE + {shift} THEN k \
+                     ELSE NULL END) AS c1, count(CASE WHEN ts >= '2010-06-08 00:00:00'::DATE + \
+                     {shift} THEN k ELSE NULL END) AS c2 FROM t"
+                )
+            };
+            let interval = lowered_rows(VALUES, &bi_2a("INTERVAL '100 days'")).await.unwrap();
+            let integer = lowered_rows(VALUES, &bi_2a("100")).await.unwrap();
+            assert_eq!(integer, interval);
+            // F26 (bi-17): b.ts has the loaded data's bounds; the plan must succeed.
+            let sql = "SELECT k FROM b WHERE ts + INTERVAL '1 day' > TIMESTAMP '2000-01-01 00:00:00'";
+            let text = plan(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .display_indent()
+                .to_string();
+            assert!(!text.contains(crate::date_days::ADD_DAYS), "{sql}\n{text}");
+        });
+    }
 }

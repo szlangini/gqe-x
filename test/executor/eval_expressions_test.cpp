@@ -782,8 +782,9 @@ TEST_P(EvalExpressionsTest, DateAddDaysShiftsWithinDuckDBsRange)
   // day later (false).
   auto bound_early = column_wrapper<cudf::timestamp_D>{day(9190), day(0), day(26), day(9584)};
   auto early_table = cudf::table_view{{dates, bound_early}};
-  auto compared    = gqe::evaluate_expressions(
-    optimization_params, gqe::expression_input(early_table), {&later});
+  std::vector<gqe::expression const*> const compare_only{&later};
+  auto compared = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(early_table), compare_only);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     cudf::test::fixed_width_column_wrapper<bool>({true, false, false, false},
                                                  {true, false, true, true}),
@@ -800,12 +801,14 @@ TEST_P(EvalExpressionsTest, DateAddDaysShiftsWithinDuckDBsRange)
     std::make_shared<gqe::column_reference_expression>(0), 5);
   auto shift_down = gqe::date_add_days_expression(
     std::make_shared<gqe::column_reference_expression>(0), -5);
+  std::vector<gqe::expression const*> const up_only{&shift_up};
+  std::vector<gqe::expression const*> const down_only{&shift_down};
   auto up_and_down = gqe::evaluate_expressions(
-    optimization_params, gqe::expression_input(ends_table), {&shift_up});
+    optimization_params, gqe::expression_input(ends_table), up_only);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<cudf::timestamp_D>{day(last), day(-last + 10)},
                                  up_and_down.evaluated_result[0]);
   auto down = gqe::evaluate_expressions(
-    optimization_params, gqe::expression_input(ends_table), {&shift_down});
+    optimization_params, gqe::expression_input(ends_table), down_only);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<cudf::timestamp_D>{day(last - 10), day(-last)},
                                  down.evaluated_result[0]);
   // One day beyond, and DuckDB's infinities.
@@ -813,9 +816,10 @@ TEST_P(EvalExpressionsTest, DateAddDaysShiftsWithinDuckDBsRange)
     std::make_shared<gqe::column_reference_expression>(0), 6);
   auto six_down = gqe::date_add_days_expression(
     std::make_shared<gqe::column_reference_expression>(0), -6);
-  for (auto const* shift : {&six_up, &six_down}) {
+  for (auto const* shift : std::array<gqe::date_add_days_expression const*, 2>{&six_up, &six_down}) {
+    std::vector<gqe::expression const*> const beyond{shift};
     EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
-                   optimization_params, gqe::expression_input(ends_table), {shift}),
+                   optimization_params, gqe::expression_input(ends_table), beyond),
                  std::overflow_error)
       << shift->to_string();
   }
@@ -824,23 +828,25 @@ TEST_P(EvalExpressionsTest, DateAddDaysShiftsWithinDuckDBsRange)
     auto value_table = cudf::table_view{{value}};
     auto zero        = gqe::date_add_days_expression(
       std::make_shared<gqe::column_reference_expression>(0), 0);
+    std::vector<gqe::expression const*> const zero_only{&zero};
     EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
-                   optimization_params, gqe::expression_input(value_table), {&zero}),
+                   optimization_params, gqe::expression_input(value_table), zero_only),
                  std::overflow_error)
       << infinity;
   }
   // NULL rows are not checked; an all-NULL and an empty input pass.
   auto nulls       = column_wrapper<cudf::timestamp_D>({day(last), day(last)}, {false, false});
   auto nulls_table = cudf::table_view{{nulls}};
-  auto all_null    = gqe::evaluate_expressions(
-    optimization_params, gqe::expression_input(nulls_table), {&plus_five});
+  std::vector<gqe::expression const*> const plus_five_only{&plus_five};
+  auto all_null = gqe::evaluate_expressions(
+    optimization_params, gqe::expression_input(nulls_table), plus_five_only);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     column_wrapper<cudf::timestamp_D>({day(0), day(0)}, {false, false}),
     all_null.evaluated_result[0]);
   auto empty       = column_wrapper<cudf::timestamp_D>{};
   auto empty_table = cudf::table_view{{empty}};
   auto none        = gqe::evaluate_expressions(
-    optimization_params, gqe::expression_input(empty_table), {&plus_five});
+    optimization_params, gqe::expression_input(empty_table), plus_five_only);
   EXPECT_EQ(none.evaluated_result[0].size(), 0);
 }
 
@@ -3631,4 +3637,75 @@ TEST(EvalExpressionsEvidenceTest, DecimalAverageAndRangeDispatchTheirKernels)
   }
   ASSERT_GE(events.size(), expected.size());
   EXPECT_EQ(evidence_events(events.begin(), events.begin() + expected.size()), expected);
+}
+
+/**
+ * F33 r1 (Codex review-f33-r1, B): `date_add_days` of an all-NULL input (also an empty one) is all
+ * NULL without its `minmax` range check and its `binary_operation` (`cudf::minmax` returns NULL
+ * scalars without a kernel there). The plan declares no kind for a shift of an all-NULL input
+ * column, both kinds for a shift of a column with values, and both as optional (`minmax?`,
+ * `binary_operation?`) for a shift of an intermediate result, whose NULLs are known only when it
+ * is evaluated. Run with GQE_EVIDENCE unset (no events) and set (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, DateAddDaysOfAllNullInputDispatchesNothing)
+{
+  using days     = cuda::std::chrono::days;
+  auto const day = [](std::int32_t d) { return cudf::timestamp_D{days{d}}; };
+  // DuckDB's last finite day: a range check of these values would fail.
+  constexpr std::int32_t last = 2'147'483'646;
+  auto nulls = column_wrapper<cudf::timestamp_D>({day(last), day(last)}, {false, false});
+  auto dates = column_wrapper<cudf::timestamp_D>{day(9161), day(-4)};
+  cudf::table_view const table{{nulls, dates}};
+  auto const params = gqe::make_optimization_parameters(true);
+  gqe::date_add_days_expression const of_nulls(
+    std::make_shared<gqe::column_reference_expression>(0), 5);
+  gqe::date_add_days_expression const of_dates(
+    std::make_shared<gqe::column_reference_expression>(1), -5);
+  gqe::date_add_days_expression const nested(
+    std::make_shared<gqe::date_add_days_expression>(
+      std::make_shared<gqe::column_reference_expression>(0), 1),
+    1);
+  std::vector<gqe::expression const*> const expressions{&of_nulls, &of_dates, &nested};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r33.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 3u);
+  auto const all_null = column_wrapper<cudf::timestamp_D>({day(0), day(0)}, {false, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<cudf::timestamp_D>{day(9156), day(-9)},
+                                 evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, evaluated.evaluated_result[2]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  auto const marked  = [&](std::string const& message) {
+    return std::count(events.begin(),
+                      events.end(),
+                      std::pair<evidence_event, std::string>{evidence_event::mark, message});
+  };
+  auto const dispatched = [&](std::string const& site) {
+    std::string const prefix = "gqe_evidence:expr_dispatch:" + site + ":";
+    return std::count_if(events.begin(), events.end(), [&](auto const& event) {
+      return event.second.rfind(prefix, 0) == 0;
+    });
+  };
+  std::string const label = "gqe_evidence:expr_plan:r33.project#0:";
+  EXPECT_EQ(marked(label + "0:0:cast?"), 1);
+  EXPECT_EQ(marked(label + "1:2:minmax:binary_operation:cast?"), 1);
+  EXPECT_EQ(marked(label + "2:0:minmax?:binary_operation?:cast?"), 1);
+  EXPECT_EQ(dispatched("r33.project#0:0"), 0);
+  EXPECT_EQ(dispatched("r33.project#0:2"), 0);
+  EXPECT_EQ(marked("gqe_evidence:expr_dispatch:r33.project#0:1:0:minmax"), 1);
+  EXPECT_EQ(marked("gqe_evidence:expr_dispatch:r33.project#0:1:1:binary_operation"), 1);
+  EXPECT_EQ(marked("gqe_evidence:expr_dispatches:r33.project#0:0:0"), 1);
+  EXPECT_EQ(marked("gqe_evidence:expr_dispatches:r33.project#0:1:2"), 1);
+  EXPECT_EQ(marked("gqe_evidence:expr_dispatches:r33.project#0:2:0"), 1);
 }

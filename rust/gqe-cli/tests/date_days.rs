@@ -312,8 +312,109 @@ fn constants_and_timestamps_keep_their_plans() {
         let text = plan.display_indent().to_string();
         assert!(!text.contains(ADD_DAYS) && !text.contains("Interval"), "{sql}\n{text}");
     }
+    // A TIMESTAMP ± INTERVAL keeps F26's plan: it needs the loaded data's bounds of an L2 column,
+    // which `timestamps::tests::date_plus_integer_plans_beside_timestamp_columns` provides (Codex
+    // review-f33-r1: this table has none, so its planning must fail for that reason, not pass).
     let sql = "SELECT k FROM u WHERE ts + INTERVAL '1 day' > TIMESTAMP '2000-01-01 00:00:00'";
-    if let Ok(plan) = runtime().block_on(async { plan_sql(&ctx, sql).await.and_then(gqe_plan) }) {
-        assert!(!plan.display_indent().to_string().contains(ADD_DAYS), "{sql}");
+    let error = refusal(&ctx, sql);
+    assert!(error.contains("stays in range"), "{sql}: refused for another reason:\n{error}");
+}
+
+/// Codex review-f33-r1: DuckDB has no DATE + BIGINT ("Binder Error: No function matches ...
+/// '+(DATE, BIGINT)'"), also for a BIGINT cast of an INTEGER or SMALLINT. DataFusion's coercion
+/// widens every count to BIGINT, so the written type decides. INTEGER, SMALLINT and TINYINT counts
+/// and a BIGINT elsewhere in the statement keep their plans (DuckDB 1.5.6's rows).
+#[test]
+fn bigint_counts_are_refused_behind_narrower_casts() {
+    let ctx = context();
+    let bigint = "DuckDB adds only an INTEGER number of days to a DATE";
+    for sql in [
+        "SELECT k, d + 5::INTEGER::BIGINT AS p FROM t",
+        "SELECT k, d + 5::SMALLINT::BIGINT AS p FROM t",
+        "SELECT k, d + CAST(CAST(5 AS INTEGER) AS BIGINT) AS p FROM t",
+        "SELECT k, 5::INTEGER::BIGINT + d AS p FROM t",
+        "SELECT k, d - 5::SMALLINT::BIGINT AS p FROM t",
+        "SELECT k, d + (5::INTEGER::BIGINT + 1) AS p FROM t",
+        "SELECT k, d + (5::INTEGER + 1::BIGINT) AS p FROM t",
+        "SELECT k, d + 5::INTEGER::INT8 AS p FROM t",
+        "SELECT a.k AS ak, b.k AS bk FROM t a JOIN t b ON a.g = b.g \
+         AND b.d > a.d + 360::INTEGER::BIGINT",
+        "SELECT k FROM t WHERE d > DATE '1999-01-01' + 5::INTEGER::BIGINT",
+    ] {
+        let error = refusal(&ctx, sql);
+        assert!(error.contains(bigint), "{sql}: refused for another reason:\n{error}");
+    }
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "SELECT k, d + 5::INTEGER AS p, d + 5::SMALLINT AS q, d + 5::TINYINT AS r, \
+             d - (5::INTEGER + 1) AS s, 5::SMALLINT + d AS u FROM t WHERE k = 1",
+            &["1|1995-02-05|1995-02-05|1995-02-05|1995-01-25|1995-02-05"],
+        ),
+        (
+            "SELECT a.k AS ak, b.k AS bk FROM t a JOIN t b ON a.g = b.g \
+             AND b.d > a.d + 360::INTEGER ORDER BY ak, bk",
+            &["1|2", "1|5", "2|5", "4|1", "4|2", "4|5"],
+        ),
+        ("SELECT k, CAST(5 AS BIGINT) AS big, d + 5 AS p FROM t WHERE k = 1", &["1|5|1995-02-05"]),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(rows(&ctx, sql), expected, "{sql}");
+    }
+}
+
+/// Codex review-f33-r1: DuckDB's DATE ± INTERVAL is a TIMESTAMP, so a CASE, COALESCE, GREATEST,
+/// LEAST or UNION that merges a DATE ± INTEGER days with it is a TIMESTAMP in DuckDB; DataFusion
+/// folds the constant to a DATE and the merged value stays a DATE. Such merges are refused before
+/// the folding. Comparisons with DATE ± INTERVAL (DuckDB compares the TIMESTAMP at midnight), a
+/// merge with DATE ± INTEGER (a DATE in DuckDB too) keep their plans (DuckDB 1.5.6's rows). NULLIF
+/// (DuckDB's type is its first argument's) is no merge; its plans need the load manifest (guard).
+#[test]
+fn merges_with_a_timestamp_in_duckdb_are_refused() {
+    let ctx = context();
+    let merged = "merged with DATE ± INTERVAL";
+    for sql in [
+        "SELECT k, CASE WHEN k = 1 THEN d + 5 ELSE DATE '1999-01-01' + INTERVAL '1 day' END AS x \
+         FROM t",
+        "SELECT k, CASE WHEN k = 1 THEN DATE '1999-01-01' - INTERVAL '1' DAY ELSE d - 5 END AS x \
+         FROM t",
+        "SELECT k, COALESCE(d + 5, DATE '1999-01-01' + INTERVAL '1 day') AS x FROM t",
+        "SELECT k, COALESCE(CASE WHEN k = 1 THEN d + 5 END, DATE '1999-01-01' - INTERVAL '1 day') \
+         AS x FROM t",
+        "SELECT k, GREATEST(d + 5, DATE '1999-01-01' + INTERVAL '1 day') AS x FROM t",
+        "SELECT k, LEAST(d + 5, CASE WHEN k = 1 THEN DATE '1999-01-01' + INTERVAL '1 day' END) AS x \
+         FROM t",
+        "SELECT d + 5 AS x FROM t UNION ALL SELECT DATE '1999-01-01' + INTERVAL '1 day' AS x",
+        "SELECT DATE '1999-01-01' + INTERVAL '1 day' AS x UNION ALL SELECT d + 5 AS x FROM t",
+        "SELECT k FROM t WHERE CASE WHEN k = 1 THEN d + 5 ELSE DATE '1999-01-01' + INTERVAL '1 day' \
+         END > DATE '1996-01-01'",
+    ] {
+        let error = refusal(&ctx, sql);
+        assert!(error.contains(merged), "{sql}: refused for another reason:\n{error}");
+    }
+    let cases: [(&str, &[&str]); 5] = [
+        ("SELECT k FROM t WHERE d + 5 > DATE '1996-01-01' + INTERVAL '1 day' ORDER BY k", &["2", "5"]),
+        (
+            "SELECT k FROM t WHERE d + 5 IN (DATE '1995-02-04' + INTERVAL '1 day', \
+             DATE '1970-01-02') ORDER BY k",
+            &["1", "4"],
+        ),
+        (
+            "SELECT k FROM t WHERE d + 5 BETWEEN DATE '1995-01-01' + INTERVAL '1 day' AND \
+             DATE '1997-01-01' - INTERVAL '1 day' ORDER BY k",
+            &["1", "2"],
+        ),
+        (
+            "SELECT k FROM t WHERE CASE WHEN k = 1 THEN d + 5 ELSE d END > \
+             DATE '1996-01-01' + INTERVAL '1 day' ORDER BY k",
+            &["2", "5"],
+        ),
+        (
+            "SELECT k, CASE WHEN k = 1 THEN d + 5 ELSE DATE '1999-01-01' + 1 END AS x FROM t \
+             ORDER BY k",
+            &["1|1995-02-05", "2|1999-01-02", "3|1999-01-02", "4|1999-01-02", "5|1999-01-02"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(rows(&ctx, sql), expected, "{sql}");
     }
 }
