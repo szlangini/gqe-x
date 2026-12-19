@@ -658,8 +658,31 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     ("SELECT k, extract(month FROM tz) FROM t", Err("GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1970', '10|2000', '11|2000', '12|2000', '13|2000', '14|1970', '15|1970', '16|1970', '17|1970', '18|2015', '19|2016', '1|1969', '20|2016', '21|2016', '22|2016', '23|2022', '24|2022', '25|2022', '26|2022', '27|2022', '2|1970', '30|2000', '31|2000', '32|1900', '7|1969', '8|1939', '9|2000'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date out of range in timestamp conversion)
     ("SELECT k, extract(year FROM date_trunc('minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Err("GQE supports date_part only of a column, not of date_trunc(Utf8(\"minute\"")),
-    // DuckDB ['BIGINT', 'BIGINT']: ['0|2016', '10|2016', '11|2016', '12|2016', '13|2016', '14|2016', '15|2016', '16|2016', '17|2016', '18|2016', '19|2016', '1|2016', '20|2016', '21|2016', '22|2016', '23|2016', '24|2016', '25|2016', '26|2016', '27|2016', '28|2016', '29|2016', '2|2016', '30|2016', '31|2016', '32|2016', '3|2016', '4|2016', '5|2016', '6|2016', '7|2016', '8|2016', '9|2016']
-    ("SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL", Err("GQE supports date_part only of a timestamp, not Date32")),
+    // DuckDB types ['BIGINT', 'BIGINT']
+    ("SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL", Ok(Expected {
+        types: &["Int64", "Int64"],
+        ordered: false,
+        rows: &["0|2016", "10|2016", "11|2016", "12|2016", "13|2016", "14|2016", "15|2016", "16|2016", "17|2016", "18|2016", "19|2016", "1|2016", "20|2016", "21|2016", "22|2016", "23|2016", "24|2016", "25|2016", "26|2016", "27|2016", "28|2016", "29|2016", "2|2016", "30|2016", "31|2016", "32|2016", "3|2016", "4|2016", "5|2016", "6|2016", "7|2016", "8|2016", "9|2016"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT', 'BIGINT', 'BIGINT', 'BIGINT']
+    ("SELECT k, extract(month FROM DATE '2016-03-31'), date_part('year', DATE '1999-12-31'), date_part('month', DATE '1999-12-31') FROM t WHERE ts IS NOT NULL", Ok(Expected {
+        types: &["Int64", "Int64", "Int64", "Int64"],
+        ordered: false,
+        rows: &["0|3|1999|12", "10|3|1999|12", "11|3|1999|12", "12|3|1999|12", "13|3|1999|12", "14|3|1999|12", "15|3|1999|12", "16|3|1999|12", "17|3|1999|12", "18|3|1999|12", "19|3|1999|12", "1|3|1999|12", "20|3|1999|12", "21|3|1999|12", "22|3|1999|12", "23|3|1999|12", "24|3|1999|12", "25|3|1999|12", "26|3|1999|12", "27|3|1999|12", "28|3|1999|12", "29|3|1999|12", "2|3|1999|12", "30|3|1999|12", "31|3|1999|12", "32|3|1999|12", "3|3|1999|12", "4|3|1999|12", "5|3|1999|12", "6|3|1999|12", "7|3|1999|12", "8|3|1999|12", "9|3|1999|12"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT', 'BIGINT']
+    ("SELECT k, 12 * extract(year FROM DATE '2012-11-09') + extract(month FROM DATE '2012-11-09') - (12 * extract(year FROM ts) + extract(month FROM ts)) + 1 FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Ok(Expected {
+        types: &["Int64", "Int64"],
+        ordered: false,
+        rows: &["0|515", "10|155", "11|155", "12|155", "13|155", "14|515", "15|515", "16|515", "17|515", "18|-36", "19|-37", "1|516", "20|-37", "21|-37", "22|-37", "23|-114", "24|-114", "25|-114", "26|-115", "27|-115", "2|515", "30|154", "31|153", "32|1353", "7|516", "8|877", "9|155"],
+        divergence: None,
+    })),
+    // DuckDB ['BIGINT', 'BIGINT']: ['0|5', '10|5', '11|5', '12|5', '13|5', '14|5', '15|5', '16|5', '17|5', '18|5', '19|5', '1|5', '20|5', '21|5', '22|5', '23|5', '24|5', '25|5', '26|5', '27|5', '28|5', '29|5', '2|5', '30|5', '31|5', '32|5', '3|5', '4|5', '5|5', '6|5', '7|5', '8|5', '9|5']
+    ("SELECT k, extract(dow FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL", Err("GQE supports date_part of a DATE in a query on timestamp columns only with the units [\"year\", \"month\"], not 'dow'")),
+    // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|1', '11|1', '12|1', '13|1', '14|1', '15|1', '16|1', '17|1', '18|1', '19|1', '1|1', '20|1', '21|1', '22|1', '23|1', '24|1', '25|1', '26|1', '27|1', '28|1', '29|1', '2|1', '30|1', '31|1', '32|1', '3|1', '4|1', '5|1', '6|1', '7|1', '8|1', '9|1']
+    ("SELECT k, extract(day FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL", Err("GQE supports date_part of a DATE in a query on timestamp columns only with the units [\"year\", \"month\"], not 'day'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|23', '11|0', '12|20', '13|23', '14|1', '15|2', '16|0', '17|1', '18|23', '19|0', '1|0', '20|0', '21|11', '22|23', '23|1', '24|1', '25|0', '26|1', '27|0', '28|23', '29|23', '2|1', '30|0', '31|0', '32|0', '33|NULL', '3|19', '4|23', '5|23', '6|4', '7|0', '8|15', '9|0']
     ("SELECT k, extract(hour FROM tz) FROM t", Err("GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|0', '10|59', '11|0', '12|0', '13|38', '14|59', '15|0', '16|59', '17|0', '18|59', '19|0', '1|59', '20|0', '21|22', '22|22', '23|0', '24|0', '25|59', '26|0', '27|59', '28|58', '29|58', '2|0', '30|0', '31|0', '32|0', '33|NULL', '3|57', '4|58', '5|58', '6|0', '7|58', '8|8', '9|0']
