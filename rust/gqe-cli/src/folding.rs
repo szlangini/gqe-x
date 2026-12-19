@@ -102,12 +102,27 @@ pub fn check(plan: &LogicalPlan, written: crate::date_days::WrittenCounts) -> Re
 /// concerned.
 fn check_interval_constants(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
+        let schema = node_schema(node);
         node.apply_expressions(|expr| {
-            check_interval_operands(expr, false)?;
+            check_interval_operands(expr, false, &schema)?;
             Ok(TreeNodeRecursion::Continue)
         })
     })?;
     Ok(())
+}
+
+/// The schema that the expressions of `node` are evaluated over (its inputs' merged, or its own).
+fn node_schema(node: &LogicalPlan) -> DFSchema {
+    match node.inputs().as_slice() {
+        [] => node.schema().as_ref().clone(),
+        [first, rest @ ..] => {
+            let mut schema = first.schema().as_ref().clone();
+            for input in rest {
+                schema.merge(input.schema());
+            }
+            schema
+        }
+    }
 }
 
 /// Whether `e` is a constant DATE ± INTERVAL (INTERVAL + DATE), the interval not an INTEGER day
@@ -124,10 +139,119 @@ fn is_date_interval_constant(e: &Expr) -> bool {
     is_constant(e) && ((date(left) && interval(right)) || (interval(left) && date(right)))
 }
 
-/// Refuses a constant DATE ± INTERVAL in `e` that is not a direct comparison operand; `operand`:
-/// `e` is one (or a cast of one).
-fn check_interval_operands(e: &Expr, operand: bool) -> Result<()> {
+/// F33 r3b (Codex review-f33-r3): the narrowest admitted form, `<DATE> ± <INTERVAL>` with `<DATE>`
+/// a DATE literal or a string literal of a plain date cast to DATE, and `<INTERVAL>` one interval literal of whole
+/// units (no time of day), nothing else inside.
+fn is_narrow_date_interval(e: &Expr) -> bool {
+    let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right }) = e else {
+        return false;
+    };
+    let date = match left.as_ref() {
+        Expr::Literal(ScalarValue::Date32(Some(_)), _) => true,
+        Expr::Cast(Cast { expr, data_type: DataType::Date32 }) => matches!(
+            expr.as_ref(),
+            Expr::Literal(ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)), _)
+                if plain_date_text(text)
+        ),
+        _ => false,
+    };
+    let interval = match right.as_ref() {
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(i)), _) => i.nanoseconds == 0,
+        Expr::Literal(ScalarValue::IntervalDayTime(Some(i)), _) => i.milliseconds == 0,
+        Expr::Literal(ScalarValue::IntervalYearMonth(Some(_)), _) => true,
+        _ => false,
+    };
+    date && interval
+}
+
+/// Whether `e` (under casts) is a constant DATE ± INTERVAL.
+fn holds_date_interval(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+            holds_date_interval(expr)
+        }
+        e => is_date_interval_constant(e),
+    }
+}
+
+/// Whether the string literal `text` is a plain date (`YYYY-M-D`, optionally at `00:00:00`): its
+/// TIMESTAMP (DuckDB's comparison type with a DATE ± INTERVAL) is the DATE at midnight.
+fn plain_date_text(text: &str) -> bool {
+    let date = text.strip_suffix(" 00:00:00").unwrap_or(text);
+    let parts: Vec<&str> = date.split('-').collect();
+    matches!(parts.as_slice(), [y, m, d]
+        if y.len() == 4
+            && (1..=2).contains(&m.len())
+            && (1..=2).contains(&d.len())
+            && [y, m, d].iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// F33 r3b: another operand `e` of a comparison with a constant DATE ± INTERVAL must compare as
+/// in DuckDB: a DATE or TIMESTAMP value that is no string (DuckDB compares DATE and TIMESTAMP in
+/// TIMESTAMP, the constant at midnight; DataFusion casts the folded DATE to the same TIMESTAMP),
+/// or a string literal of a plain date. A string value (DuckDB casts it to TIMESTAMP with its time
+/// of day, DataFusion to DATE), a NULL or another type is refused.
+fn check_date_operand(e: &Expr, schema: &DFSchema) -> Result<()> {
+    let refuse = || {
+        plan_err!(
+            "GQE does not support the comparison operand {e} beside a constant DATE ± INTERVAL: \
+             DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP and compares a string or another type \
+             with it unlike DataFusion's folded DATE (admitted: DATE or TIMESTAMP values, string \
+             literals of a plain date)"
+        )
+    };
+    let mut inner = match e {
+        Expr::Alias(alias) => alias.expr.as_ref(),
+        e => e,
+    };
+    loop {
+        match inner {
+            Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+                if matches!(
+                    expr.get_type(schema),
+                    Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+                ) {
+                    return match expr.as_ref() {
+                        Expr::Literal(
+                            ScalarValue::Utf8(Some(text))
+                            | ScalarValue::LargeUtf8(Some(text))
+                            | ScalarValue::Utf8View(Some(text)),
+                            _,
+                        ) if plain_date_text(text) => Ok(()),
+                        _ => refuse(),
+                    };
+                }
+                inner = expr;
+            }
+            _ => break,
+        }
+    }
+    if is_date_interval_constant(inner) {
+        return Ok(());
+    }
+    match inner.get_type(schema) {
+        Ok(DataType::Date32 | DataType::Date64 | DataType::Timestamp(..))
+            if !matches!(inner, Expr::Literal(v, _) if v.is_null()) =>
+        {
+            Ok(())
+        }
+        _ => refuse(),
+    }
+}
+
+/// Refuses a constant DATE ± INTERVAL in `e` (over `schema`) that is not of the narrow form
+/// ([`is_narrow_date_interval`]) or not a direct comparison operand, and a comparison of one with
+/// another operand that does not compare as in DuckDB ([`check_date_operand`]); `operand`: `e` is
+/// a direct comparison operand (or a cast of one).
+fn check_interval_operands(e: &Expr, operand: bool, schema: &DFSchema) -> Result<()> {
     if is_date_interval_constant(e) {
+        if !is_narrow_date_interval(e) {
+            return plan_err!(
+                "GQE does not support the constant {e}: DuckDB 1.5.6 types DATE ± INTERVAL as \
+                 TIMESTAMP, DataFusion folds it to a DATE (admitted only as a DATE literal ± one \
+                 interval literal, as an operand of =, <>, <, <=, >, >=, BETWEEN or IN)"
+            );
+        }
         if operand {
             return Ok(());
         }
@@ -137,7 +261,7 @@ fn check_interval_operands(e: &Expr, operand: bool) -> Result<()> {
              =, <>, <, <=, >, >=, BETWEEN or IN)"
         );
     }
-    match e {
+    let operands: Vec<&Expr> = match e {
         Expr::BinaryExpr(BinaryExpr { left, op, right })
             if matches!(
                 op,
@@ -149,32 +273,32 @@ fn check_interval_operands(e: &Expr, operand: bool) -> Result<()> {
                     | Operator::GtEq
             ) =>
         {
-            check_interval_operands(left, true)?;
-            check_interval_operands(right, true)
+            vec![left, right]
         }
-        Expr::Between(between) => {
-            check_interval_operands(&between.expr, true)?;
-            check_interval_operands(&between.low, true)?;
-            check_interval_operands(&between.high, true)
-        }
-        Expr::InList(in_list) => {
-            check_interval_operands(&in_list.expr, true)?;
-            for item in &in_list.list {
-                check_interval_operands(item, true)?;
-            }
-            Ok(())
-        }
+        Expr::Between(between) => vec![&between.expr, &between.low, &between.high],
+        Expr::InList(in_list) => std::iter::once(in_list.expr.as_ref())
+            .chain(in_list.list.iter())
+            .collect(),
         Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
-            check_interval_operands(expr, operand)
+            return check_interval_operands(expr, operand, schema);
         }
         _ => {
             e.apply_children(|child| {
-                check_interval_operands(child, false)?;
+                check_interval_operands(child, false, schema)?;
                 Ok(TreeNodeRecursion::Continue)
             })?;
-            Ok(())
+            return Ok(());
+        }
+    };
+    if operands.iter().any(|x| holds_date_interval(x)) {
+        for x in &operands {
+            check_date_operand(x, schema)?;
         }
     }
+    for x in operands {
+        check_interval_operands(x, true, schema)?;
+    }
+    Ok(())
 }
 
 fn check_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
