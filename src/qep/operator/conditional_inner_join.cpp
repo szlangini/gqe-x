@@ -38,6 +38,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/join/conditional_join.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/error.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
@@ -355,8 +356,8 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
       evidence_materialization_op_count(
         *logical, probe_layout.logical_indices(), /*compacted=*/true, has_probe_projection) +
       (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites) +
-        // S2b: the LEFT join's extension site.
-        (_left_outer ? 1 : 0),
+        // S2b: the LEFT join's memset and extension sites.
+        (_left_outer ? 2 : 0),
       "join_pred_only");
   }
   auto probe = materialize_compacted_columns(
@@ -431,9 +432,22 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   if (_left_outer) {
     // S2b: the probe (logical left) rows of this batch without a pair follow the pairs, each once,
     // with the build position JoinNoMatch (NULL right columns); positions address the compacted
-    // probe rows. One inventoried site `left_join_extend` (gqe::spatial::extend_left_join marks
-    // its stages); an empty probe batch dispatches nothing.
+    // probe rows. Two inventoried sites: the typed memset of the row marks, then
+    // `left_join_extend` (gqe::spatial::extend_left_join marks its compute stages); an empty probe
+    // batch dispatches neither.
     auto const probe_rows = left.num_rows();
+    std::optional<rmm::device_uvector<int>> words;
+    auto const bytes = probe_rows == 0 ? std::size_t{0}
+                                       : spatial::left_join_words(probe_rows) * sizeof(int);
+    {
+      utility::evidence_op_range evidence_zero;
+      evidence_zero.open_memset(static_cast<std::uint64_t>(bytes), probe_rows == 0);
+      if (probe_rows > 0) {
+        words.emplace(
+          spatial::left_join_words(probe_rows), stream, cudf::get_current_device_resource_ref());
+        CUDF_CUDA_TRY(cudaMemsetAsync(words->data(), 0, bytes, stream.get()));
+      }
+    }
     utility::evidence_op_range evidence_extend;
     evidence_extend.open("left_join_extend", probe_rows == 0);
     if (probe_rows > 0) {
@@ -441,6 +455,7 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
                                                 right_matches->data(),
                                                 left_matches->size(),
                                                 probe_rows,
+                                                words->data(),
                                                 _projection_indices.empty(),
                                                 stream,
                                                 mr);

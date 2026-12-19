@@ -575,6 +575,7 @@ left_join_rows extend_left_join(cudf::size_type const* left,
                                 cudf::size_type const* right,
                                 std::size_t matches,
                                 cudf::size_type probe_rows,
+                                int* words,
                                 bool count_only,
                                 cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr)
@@ -583,9 +584,6 @@ left_join_rows extend_left_join(cudf::size_type const* left,
   auto const temporary = cudf::get_current_device_resource_ref();
   auto const n         = static_cast<std::size_t>(probe_rows);
   // words[0, n): the marks; words[n]: the error word; words[n + 1]: cub's selected count.
-  rmm::device_uvector<int> words(n + 2, stream, temporary);
-  utility::evidence_op_dispatch("memset");
-  CUDF_CUDA_TRY(cudaMemsetAsync(words.data(), 0, (n + 2) * sizeof(int), stream.get()));
   if (matches == 0) {
     utility::evidence_op_dispatch_skipped("mark", "skipped_empty");
   } else {
@@ -593,19 +591,19 @@ left_join_rows extend_left_join(cudf::size_type const* left,
     detail::left_join_mark_kernel<<<detail::extend_blocks(matches),
                                     detail::extend_block_size,
                                     0,
-                                    stream.get()>>>(left, matches, probe_rows, words.data());
+                                    stream.get()>>>(left, matches, probe_rows, words);
     CUDF_CHECK_CUDA(stream.get());
   }
   // The unmatched rows in ascending order.
   rmm::device_uvector<cudf::size_type> unmatched(n, stream, temporary);
   auto const rows_in = thrust::counting_iterator<cudf::size_type>(0);
-  detail::is_unmarked const select{words.data()};
+  detail::is_unmarked const select{words};
   std::size_t temp_bytes = 0;
   CUDF_CUDA_TRY(cub::DeviceSelect::If(nullptr,
                                       temp_bytes,
                                       rows_in,
                                       unmatched.data(),
-                                      words.data() + n + 1,
+                                      words + n + 1,
                                       probe_rows,
                                       select,
                                       stream.get()));
@@ -615,14 +613,14 @@ left_join_rows extend_left_join(cudf::size_type const* left,
                                       temp_bytes,
                                       rows_in,
                                       unmatched.data(),
-                                      words.data() + n + 1,
+                                      words + n + 1,
                                       probe_rows,
                                       select,
                                       stream.get()));
+  // Part of the selection: the error word and the selected count (8 bytes).
   std::array<int, 2> host{};
-  utility::evidence_op_dispatch("count_d2h");
   CUDF_CUDA_TRY(cudaMemcpyAsync(
-    host.data(), words.data() + n, 2 * sizeof(int), cudaMemcpyDeviceToHost, stream.get()));
+    host.data(), words + n, 2 * sizeof(int), cudaMemcpyDeviceToHost, stream.get()));
   stream.sync();
   GQE_EXPECTS(host[0] == 0,
               "extend_left_join: a probe position outside the probe batch",
@@ -636,8 +634,9 @@ left_join_rows extend_left_join(cudf::size_type const* left,
   left_join_rows out{rmm::device_uvector<cudf::size_type>(0, stream, mr),
                      rmm::device_uvector<cudf::size_type>(0, stream, mr),
                      rows};
-  if (count_only || rows == 0) {
-    utility::evidence_op_dispatch_skipped("append", count_only ? "count_only" : "skipped_empty");
+  // rows >= probe_rows > 0: every probe row is in a pair or unmatched.
+  if (count_only) {
+    utility::evidence_op_dispatch_skipped("append", "count_only");
     return out;
   }
   out.left.resize(rows, stream);

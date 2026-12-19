@@ -367,25 +367,33 @@ struct left_join_rows {
   std::size_t rows;
 };
 
+/** @brief The words of `extend_left_join` for a batch of `probe_rows` rows (marks, error, count). */
+constexpr std::size_t left_join_words(cudf::size_type probe_rows)
+{
+  return static_cast<std::size_t>(probe_rows) + 2;
+}
+
 /**
  * @brief Spatial S2b: the LEFT join rows of a probe batch of `probe_rows` rows from its `matches`
  * matched pairs (`left[i]`, `right[i]`), which keep their order and multiplicity; the probe rows
  * that appear in no pair follow in ascending order, each once, with the build position
  * `cudf::JoinNoMatch`.
  *
- * A probe row may appear in any number of pairs: each row's mark is an atomic OR into its own
- * word (`left_join_mark_kernel`), so duplicates are safe. The unmatched rows are selected in
- * order (`cub::DeviceSelect::If` over the row numbers), and both outputs are written by
- * `left_join_append_kernel`. Device work, in order, each preceded by its stage mark
- * (`utility::evidence_op_dispatch`) inside the caller's open `gqe_op` range:
- * `memset` (the marks, the error word), `mark` (skipped without pairs), `select` (cub's
- * select kernels), `count_d2h` (the unmatched count and the error word, 8 bytes, then a stream
- * synchronization), `append` (skipped for `count_only` or no row).
+ * `words` holds `left_join_words(probe_rows)` zeroed ints (the caller zeroes them, inside its typed
+ * memset site): a mark per probe row, the error word, cub's selected count. A probe row may appear
+ * in any number of pairs: each row's mark is an atomic OR into its own word
+ * (`left_join_mark_kernel`), so duplicates are safe. The unmatched rows are selected in order
+ * (`cub::DeviceSelect::If` over the row numbers; then the 8-byte read of the error word and the
+ * count, and a stream synchronization), and both outputs are written by
+ * `left_join_append_kernel`. The compute stages, each marked (`utility::evidence_op_dispatch`)
+ * inside the caller's open `gqe_op` range: `mark` (skipped as `skipped_empty` without pairs),
+ * `select`, `append` (skipped as `count_only`).
  *
  * @param[in] left Probe positions of the pairs (device).
  * @param[in] right Build positions of the pairs (device).
  * @param[in] matches Number of pairs.
  * @param[in] probe_rows Rows of the probe batch, positive.
+ * @param[in,out] words The zeroed words (device).
  * @param[in] count_only Only count the rows (the vectors stay empty).
  * @throw std::logic_error If a probe position lies outside [0, probe_rows)
  * @throw std::overflow_error If the rows exceed `cudf::size_type`
@@ -395,6 +403,7 @@ left_join_rows extend_left_join(
   cudf::size_type const* right,
   std::size_t matches,
   cudf::size_type probe_rows,
+  int* words,
   bool count_only,
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
