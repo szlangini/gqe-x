@@ -2994,6 +2994,8 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepartDayOfWeek)
 {
   using days_t   = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
   using micros_t = cuda::std::chrono::duration<int64_t, cuda::std::micro>;
+  // F38b r2 (Codex review-f38b-r1): both columns have six rows; every part is BIGINT (INT64) as in
+  // DuckDB 1.5.6.
   // 1970-01-01 (Thursday), 1970-01-03 (Saturday), 1970-01-04 (Sunday), 1970-01-05 (Monday),
   // 1969-12-28 (Sunday), NULL
   auto dates = column_wrapper<cudf::timestamp_D>(
@@ -3005,43 +3007,147 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepartDayOfWeek)
      cudf::timestamp_D{days_t{0}}},
     {true, true, true, true, true, false});
   // -1 us (1969-12-31 23:59:59.999999, Wednesday), 1970-01-04 00:00:00 (Sunday), one microsecond
-  // before it (Saturday), 2024-06-02 23:59:59.999999 (Sunday)
+  // before it (Saturday), 2024-06-02 23:59:59.999999 (Sunday), 1969-12-28 00:00:00 (Sunday), NULL
   constexpr int64_t day = 86'400'000'000;
   auto stamps           = column_wrapper<cudf::timestamp_us>(
     {cudf::timestamp_us{micros_t{-1}},
      cudf::timestamp_us{micros_t{3 * day}},
      cudf::timestamp_us{micros_t{3 * day - 1}},
-     cudf::timestamp_us{micros_t{19876 * day + day - 1}}});
+     cudf::timestamp_us{micros_t{19876 * day + day - 1}},
+     cudf::timestamp_us{micros_t{-4 * day}},
+     cudf::timestamp_us{micros_t{0}}},
+    {true, true, true, true, true, false});
   auto table = cudf::table_view{{dates, stamps}};
 
-  auto const weekday = cudf::datetime::datetime_component::WEEKDAY;
-  auto dow_d = gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(0),
-                                        weekday,
-                                        true);
-  auto iso_d = gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(0),
-                                        weekday);
-  auto dow_us = gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(1),
-                                         weekday,
-                                         true);
-  std::vector<gqe::expression const*> expressions = {&dow_d, &iso_d, &dow_us};
+  using component    = cudf::datetime::datetime_component;
+  auto const column  = [](cudf::size_type i) {
+    return std::make_shared<gqe::column_reference_expression>(i);
+  };
+  auto dow_d   = gqe::datepart_expression(column(0), component::WEEKDAY, true);
+  auto iso_d   = gqe::datepart_expression(column(0), component::WEEKDAY);
+  auto year_d  = gqe::datepart_expression(column(0), component::YEAR);
+  auto dow_us  = gqe::datepart_expression(column(1), component::WEEKDAY, true);
+  auto iso_us  = gqe::datepart_expression(column(1), component::WEEKDAY);
+  std::vector<gqe::expression const*> expressions = {&dow_d, &iso_d, &year_d, &dow_us, &iso_us};
+  for (auto const* expression : expressions) {
+    EXPECT_EQ(expression->data_type({cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                                     cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}}),
+              cudf::data_type{cudf::type_id::INT64});
+  }
 
   auto evaluated =
     gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
 
+  std::vector<bool> const valid{true, true, true, true, true, false};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({4, 6, 0, 1, 0, 0}, valid.begin()),
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({4, 6, 7, 1, 7, 0}, valid.begin()),
+                                 evaluated.evaluated_result[1]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    column_wrapper<int16_t>({4, 6, 0, 1, 0, 0}, {true, true, true, true, true, false}),
-    evaluated.evaluated_result[0]);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    column_wrapper<int16_t>({4, 6, 7, 1, 7, 0}, {true, true, true, true, true, false}),
-    evaluated.evaluated_result[1]);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int16_t>{3, 0, 6, 0},
-                                 evaluated.evaluated_result[2]);
-  EXPECT_EQ(dow_d.to_string(), "date_part(" + dow_d.children()[0]->to_string() + ", DOW)");
-  EXPECT_THROW(std::ignore = gqe::datepart_expression(
-                 std::make_shared<gqe::column_reference_expression>(0),
-                 cudf::datetime::datetime_component::DAY,
-                 true),
+    column_wrapper<int64_t>({1970, 1970, 1970, 1970, 1969, 0}, valid.begin()),
+    evaluated.evaluated_result[2]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({3, 0, 6, 0, 0, 0}, valid.begin()),
+                                 evaluated.evaluated_result[3]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({3, 7, 6, 7, 7, 0}, valid.begin()),
+                                 evaluated.evaluated_result[4]);
+  auto const child = dow_d.children()[0]->to_string();
+  EXPECT_EQ(dow_d.to_string(), "date_part(" + child + ", DOW)");
+  EXPECT_EQ(iso_d.to_string(), "date_part(" + child + ", ISODOW)");
+  EXPECT_THROW(std::ignore = gqe::datepart_expression(column(0), component::DAY, true),
                std::invalid_argument);
+
+  // All-NULL and empty inputs.
+  for (cudf::size_type const rows : {3, 0}) {
+    SCOPED_TRACE(rows);
+    std::vector<cudf::timestamp_D> values(static_cast<std::size_t>(rows),
+                                          cudf::timestamp_D{days_t{3}});
+    std::vector<bool> const none(static_cast<std::size_t>(rows), false);
+    auto nulls = column_wrapper<cudf::timestamp_D>(values.begin(), values.end(), none.begin());
+    auto null_table = cudf::table_view{{nulls}};
+    std::vector<gqe::expression const*> const date_parts = {&dow_d, &iso_d};
+    auto result = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(null_table), date_parts);
+    std::vector<int64_t> const zeros(static_cast<std::size_t>(rows), 0);
+    for (std::size_t i = 0; i < date_parts.size(); ++i) {
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+        column_wrapper<int64_t>(zeros.begin(), zeros.end(), none.begin()),
+        result.evaluated_result[i]);
+    }
+  }
+}
+
+/**
+ * F38b r2 (Codex review-f38b-r1): DuckDB 1.5.6's DATE infinity and -infinity are the days
+ * +-2147483647; every part of them is NULL. The finite DATEs reach the days +-2147483646
+ * (5881580-07-10, 5877642-06-25 BC), where DuckDB's DOW and ISODOW are 4 and its YEAR is BIGINT.
+ * cuDF's year, month and day are INT16 and exact only for the years -32767 to 32767 (the days
+ * -12687428 to 11248737): GQE computes the day of the week of a DATE itself and refuses YEAR, MONTH
+ * and DAY of a finite DATE beyond that range loudly.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionDatepartOfInfiniteAndFarDates)
+{
+  using days_t = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  constexpr int infinity = std::numeric_limits<int32_t>::max();
+  auto const dates_of    = [](std::vector<int> const& days, std::vector<bool> const& valid) {
+    std::vector<cudf::timestamp_D> values;
+    for (auto const d : days) {
+      values.emplace_back(days_t{d});
+    }
+    return column_wrapper<cudf::timestamp_D>(values.begin(), values.end(), valid.begin());
+  };
+  using component   = cudf::datetime::datetime_component;
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  auto dow          = gqe::datepart_expression(column, component::WEEKDAY, true);
+  auto iso          = gqe::datepart_expression(column, component::WEEKDAY);
+  auto year         = gqe::datepart_expression(column, component::YEAR);
+  auto month        = gqe::datepart_expression(column, component::MONTH);
+  auto day          = gqe::datepart_expression(column, component::DAY);
+  auto hour         = gqe::datepart_expression(column, component::HOUR);
+
+  // infinity, -infinity, the last and first finite days, 32767-12-31, -32767-01-01, NULL
+  std::vector<bool> const valid{true, true, true, true, true, true, false};
+  auto far = dates_of({infinity, -infinity, infinity - 1, 1 - infinity, 11248737, -12687428, 0},
+                      valid);
+  auto far_table = cudf::table_view{{far}};
+  std::vector<gqe::expression const*> const weekdays = {&dow, &iso, &hour};
+  auto result =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(far_table), weekdays);
+  std::vector<bool> const finite{false, false, true, true, true, true, false};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0, 4, 4, 0, 6, 0}, finite.begin()),
+                                 result.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0, 4, 4, 7, 6, 0}, finite.begin()),
+                                 result.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0, 0, 0, 0, 0, 0}, finite.begin()),
+                                 result.evaluated_result[2]);
+
+  // Within cuDF's range and the infinities: YEAR, MONTH and DAY as DuckDB, the infinities NULL.
+  std::vector<bool> const in_range_valid{true, true, true, true, false};
+  auto in_range = dates_of({infinity, -infinity, 11248737, -12687428, 0}, in_range_valid);
+  auto in_range_table = cudf::table_view{{in_range}};
+  std::vector<gqe::expression const*> const ymd = {&year, &month, &day};
+  result                                        = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(in_range_table), ymd);
+  std::vector<bool> const in_range_finite{false, false, true, true, false};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>({0, 0, 32767, -32767, 0}, in_range_finite.begin()),
+    result.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0, 12, 1, 0}, in_range_finite.begin()),
+                                 result.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({0, 0, 31, 1, 0}, in_range_finite.begin()),
+                                 result.evaluated_result[2]);
+
+  // One finite DATE beyond cuDF's range (32768-01-01; DuckDB's year 32768) fails loudly.
+  for (auto const beyond : {11248738, -12687429, infinity - 1}) {
+    SCOPED_TRACE(beyond);
+    auto beyond_column = dates_of({0, beyond}, {true, true});
+    auto beyond_table  = cudf::table_view{{beyond_column}};
+    for (auto const* part : ymd) {
+      std::vector<gqe::expression const*> const one{part};
+      EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                     this->optimization_params, gqe::expression_input(beyond_table), one),
+                   std::domain_error);
+    }
+  }
 }
 
 TEST_P(EvalExpressionsTest, LogicalOperators)

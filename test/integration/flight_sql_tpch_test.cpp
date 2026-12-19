@@ -4855,16 +4855,18 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
 }
 
 /**
- * F38b (MLFE uc08, uc03: `EXTRACT(DOW FROM date)`, "Unsupported datetime component string: dow").
+ * F38b (MLFE uc08: `EXTRACT(DOW FROM date)`, "Unsupported datetime component string: dow").
  * DuckDB 1.5.6 numbers the days of the week from Sunday = 0 to Saturday = 6 for DOW and its alias
- * WEEKDAY, and from Monday = 1 to Sunday = 7 for ISODOW, for a DATE and a TIMESTAMP alike. Before
- * F38b GQE rejected DOW and ISODOW and computed WEEKDAY as ISODOW. The cases cover all seven days
- * over every partition of orders with exact counts, a TIMESTAMP, uc08's weekday_number, a
+ * WEEKDAY, and from Monday = 1 to Sunday = 7 for ISODOW, for a DATE and a TIMESTAMP alike, as
+ * BIGINT. Before F38b GQE rejected DOW and ISODOW and computed WEEKDAY as ISODOW. The cases cover
+ * all seven days over every partition of orders with exact counts, a TIMESTAMP, uc08's
+ * weekday_number (also with an INTEGER THEN branch, F38b r2: DataFusion typed the part INT32), an
+ * ISODOW that DataFusion's optimizer folds (F38b r2: DataFusion counts it from Monday = 0), a
  * filter and an empty input (f38b_extract_dow_duckdb.py, DuckDB 1.5.6).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
 {
-  constexpr std::array<exact_case, 7> cases{{
+  constexpr std::array<exact_case, 9> cases{{
     // e_dow
     {"SELECT EXTRACT(DOW FROM o_orderdate) AS d, count(*) AS n, min(o_orderdate) AS f FROM orders "
      "GROUP BY d ORDER BY d",
@@ -4910,6 +4912,30 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
      "| 6 | 2198 |\n"
      "| 7 | 2115 |\n"
      "+---+------+\n"},
+    // e_uc08_int
+    {"SELECT CASE WHEN EXTRACT(DOW FROM o_orderdate) = 0 THEN 7::INTEGER ELSE EXTRACT(DOW FROM "
+     "o_orderdate) END AS w, count(*) AS n FROM orders GROUP BY w ORDER BY w",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| w | n    |\n"
+     "+---+------+\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "| 7 | 2115 |\n"
+     "+---+------+\n"},
+    // e_isodow_folded
+    {"SELECT EXTRACT(ISODOW FROM CASE WHEN TRUE THEN DATE '2024-06-02' ELSE o_orderdate END) AS i, "
+     "count(*) AS n FROM orders GROUP BY i",
+     "Results (1 rows):\n"
+     "+---+-------+\n"
+     "| i | n     |\n"
+     "+---+-------+\n"
+     "| 7 | 15000 |\n"
+     "+---+-------+\n"},
     // e_weekday
     {"SELECT EXTRACT(WEEKDAY FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP BY d ORDER BY "
      "d",
@@ -4962,8 +4988,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
 }
 
 /**
- * F38b: DuckDB's EXTRACT(MILLISECOND) and EXTRACT(NANOSECOND) count the seconds in (12.345 s is
- * 12345 milliseconds), cuDF's components only the fraction, so GQE refuses them.
+ * F38b: DuckDB's EXTRACT(MILLISECOND) counts the seconds in (12.345 s is 12345 milliseconds),
+ * cuDF's component only the fraction, and DuckDB 1.5.6 has no NANOSECOND part (it rejects the
+ * query), so GQE refuses both.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsExtractOfSubsecondParts)
 {

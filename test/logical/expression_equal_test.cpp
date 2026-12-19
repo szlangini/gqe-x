@@ -188,6 +188,12 @@ TEST_F(ExpressionEqualTest, DatepartScalarFunction)
   auto const isodow = gqe::datepart_expression(col_1, cudf::datetime::datetime_component::WEEKDAY);
   EXPECT_FALSE(dow == isodow);
   EXPECT_EQ(dow, *dow.clone());
+  // F38b r2 (Codex review-f38b-r1): a datepart and another scalar function (a ROUND) are unequal
+  // in both directions, without std::bad_cast.
+  auto const rounded = gqe::round_expression(col_1, 1);
+  gqe::expression const& as_expression = rounded;
+  EXPECT_NO_THROW(EXPECT_FALSE(dow == as_expression));
+  EXPECT_NO_THROW(EXPECT_FALSE(as_expression == dow));
 }
 
 TEST_F(ExpressionEqualTest, LikeScalarFunction)

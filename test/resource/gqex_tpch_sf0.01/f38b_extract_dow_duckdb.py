@@ -9,10 +9,10 @@ first ExecutesExtractDayOfWeek (orders, DATE), then ExecutesExtractDayOfWeekOfTi
 spatial fixture's TIMESTAMP columns, Int64 microseconds loaded by rule L2: gqex_temporal.a has
 negative values, -1, 0 and NULLs, trip.t_pickuptime 1,150 values and NULLs).
 
-MLFE uc08/uc03: `EXTRACT(DOW FROM date)`. DuckDB numbers the days of the week from Sunday = 0 to
+MLFE uc08: `EXTRACT(DOW FROM date)` (uc03 extracts WEEK, MONTH and YEAR, not DOW). DuckDB numbers the days of the week from Sunday = 0 to
 Saturday = 6 (DOW, and its alias WEEKDAY), ISODOW from Monday = 1 to Sunday = 7, for a DATE and a
-TIMESTAMP alike. The script asserts these conventions on two known dates and that every case
-covers all seven days.
+TIMESTAMP alike, as BIGINT (as every date part; F38b r2). The script asserts these conventions on
+two known dates and that every case covers all seven days.
 """
 
 import os
@@ -30,6 +30,14 @@ CASES = [
     # uc08's weekday_number
     ("e_uc08", "SELECT CASE WHEN EXTRACT(DOW FROM o_orderdate) = 0 THEN 7 ELSE EXTRACT(DOW FROM "
      "o_orderdate) END AS w, count(*) AS n FROM orders GROUP BY w ORDER BY w"),
+    # F38b r2 (Codex review-f38b-r1): uc08's weekday_number with the THEN literal typed INTEGER;
+    # DuckDB's CASE is BIGINT
+    ("e_uc08_int", "SELECT CASE WHEN EXTRACT(DOW FROM o_orderdate) = 0 THEN 7::INTEGER ELSE "
+     "EXTRACT(DOW FROM o_orderdate) END AS w, count(*) AS n FROM orders GROUP BY w ORDER BY w"),
+    # F38b r2 (Codex review-f38b-r1): an ISODOW that DataFusion's optimizer folds (2024-06-02 is a
+    # Sunday: 7)
+    ("e_isodow_folded", "SELECT EXTRACT(ISODOW FROM CASE WHEN TRUE THEN DATE '2024-06-02' ELSE "
+     "o_orderdate END) AS i, count(*) AS n FROM orders GROUP BY i"),
     # WEEKDAY is DOW in DuckDB
     ("e_weekday", "SELECT EXTRACT(WEEKDAY FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP "
      "BY d ORDER BY d"),
@@ -112,12 +120,16 @@ def main():
             print("    // ExecutesExtractDayOfWeekOfTimestamps")
         result = con.execute(sql)
         columns = [d[0] for d in result.description]
+        # Every date part is BIGINT in DuckDB (F38b r2).
+        assert str(result.description[0][1]) == "BIGINT" or name == "t_rows", (name, result.description)
         rows = result.fetchall()
         assert con.execute(sql).fetchall() == rows, name
         if name in ("t_trip", "t_uc08"):
             assert len(rows) == 8 and rows[-1][0] is None, name
         elif name == "e_empty":
             assert not rows, name
+        elif name == "e_isodow_folded":
+            assert len(rows) == 1 and rows[0][0] == 7, name
         elif name not in ("e_sunday", "t_rows"):
             assert len(rows) == 7, name
         table = pretty(columns, rows)
