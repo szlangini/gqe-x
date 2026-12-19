@@ -2505,6 +2505,17 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLike)
 
   auto expected = column_wrapper<bool>{true, true, false};
   rmm::cuda_stream stream;
+  // F40 r3 (Codex review-f40-r2): the shift-and path refuses '_' (one UTF-8 character in DuckDB)
+  // loudly; it has no cuDF fallback.
+  if (this->optimization_params.filter_use_like_shift_and) {
+    EXPECT_THROW(gqe::evaluate_expressions(this->optimization_params,
+                                           gqe::expression_input(table),
+                                           expressions,
+                                           stream,
+                                           cudf::get_current_device_resource_ref()),
+                 std::invalid_argument);
+    return;
+  }
   auto evaluated = gqe::evaluate_expressions(this->optimization_params,
                                              gqe::expression_input(table),
                                              expressions,
@@ -2529,6 +2540,13 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeInputNullable)
 
   auto expected =
     column_wrapper<bool>({true, false, true, true, false}, {false, true, false, true, true});
+  // F40 r3: the shift-and path refuses '_' loudly.
+  if (this->optimization_params.filter_use_like_shift_and) {
+    EXPECT_THROW(gqe::evaluate_expressions(
+                   this->optimization_params, gqe::expression_input(table), expressions),
+                 std::invalid_argument);
+    return;
+  }
   auto evaluated =
     gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
 
@@ -2579,6 +2597,23 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeMatchesDuckDb)
     }
     auto expected =
       column_wrapper<bool>(expected_values.begin(), expected_values.end(), valid.begin());
+    // F40 r3: the shift-and path refuses an unescaped '_' loudly.
+    bool underscore = false;
+    std::string const pattern{c.pattern};
+    std::string const escape{c.escape};
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+      if (!escape.empty() && pattern[i] == escape[0] && i + 1 < pattern.size()) {
+        ++i;
+      } else if (pattern[i] == '_') {
+        underscore = true;
+      }
+    }
+    if (underscore && this->optimization_params.filter_use_like_shift_and) {
+      EXPECT_THROW(gqe::evaluate_expressions(
+                     this->optimization_params, gqe::expression_input(table), expressions),
+                   std::invalid_argument);
+      continue;
+    }
     auto evaluated = gqe::evaluate_expressions(
       this->optimization_params, gqe::expression_input(table), expressions);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
@@ -2600,6 +2635,35 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeRejectsUnsupportedEscapes)
     SCOPED_TRACE(pattern + " ESCAPE " + escape);
     auto like_expr =
       gqe::like_expression(std::make_shared<gqe::column_reference_expression>(0), pattern, escape);
+    std::vector<gqe::expression const*> expressions = {&like_expr};
+    EXPECT_THROW(gqe::evaluate_expressions(
+                   this->optimization_params, gqe::expression_input(table), expressions),
+                 std::invalid_argument);
+  }
+}
+
+/**
+ * F40 r3 (Codex review-f40-r2): on the shift-and path (the default) LIKE has no cuDF fallback. A
+ * '_' (one UTF-8 character in DuckDB), a middle segment longer than 64 bytes and masks above a
+ * block's default shared memory (48 KiB; 24 segments with a 33-byte one need 49,344 bytes) are
+ * refused loudly through the evaluator; gqe-cli refuses them when planning.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionLikeRejectsPatternsBeyondTheKernel)
+{
+  if (!this->optimization_params.filter_use_like_shift_and) {
+    GTEST_SKIP() << "cuDF's LIKE (GQE_FILTER_USE_LIKE_SHIFT_AND=0)";
+  }
+  auto c_0   = cudf::test::strings_column_wrapper{"a_b", "abab", "http://example.com/"};
+  auto table = cudf::table_view{{c_0}};
+  std::string wide = "%http://example.com/a/b/c/d/e/f/g/%";
+  for (int i = 1; i < 24; ++i) {
+    wide += (i % 2 == 1) ? "=%" : "&%";
+  }
+  for (std::string const& pattern :
+       std::vector<std::string>{"a_b", "%_%", "%" + std::string(65, 'x') + "%", wide}) {
+    SCOPED_TRACE(pattern);
+    auto like_expr =
+      gqe::like_expression(std::make_shared<gqe::column_reference_expression>(0), pattern, "");
     std::vector<gqe::expression const*> expressions = {&like_expr};
     EXPECT_THROW(gqe::evaluate_expressions(
                    this->optimization_params, gqe::expression_input(table), expressions),
@@ -3339,35 +3403,22 @@ TEST(EvalExpressionsEvidenceTest, LiteralFillMarksNullFlagAndRowCount)
 }
 
 /**
- * F40 r2 (Codex review-f40-r1): the evidence plan and the dispatch mark of a LIKE name the
- * implementation that runs: `like_shift_and` (GQE's kernel) for a pattern without '_' whose masks
- * fit a block's shared memory, `like_cudf` (cuDF's LIKE) for a '_' (one UTF-8 character in
- * DuckDB) and for masks above the device's shared memory per block. Run with GQE_EVIDENCE unset
- * (no events) and set (ctest eval_expressions_evidence).
+ * F40 r3 (Codex review-f40-r2): LIKE runs only GQE's shift-and kernel, so its evidence plan and
+ * dispatch mark are `like_shift_and`, and no `like_cudf` exists. A pattern beyond the kernel fails
+ * before its dispatch mark. Run with GQE_EVIDENCE unset (no events) and set (ctest
+ * eval_expressions_evidence).
  */
 TEST(EvalExpressionsEvidenceTest, LikeNamesTheImplementationThatRuns)
 {
-  std::string ab;
-  for (int i = 0; i < 60; ++i) {
-    ab += "ab";
-  }
-  // 120 segments, one of 33 bytes (64-bit masks): 246,720 bytes of shared memory, above every
-  // device's opt-in limit (227 KiB).
-  std::string const longest = "http://example.com/a/b/c/d/e/f/g/";
-  std::string many          = "%" + longest + "%";
-  for (int i = 0; i < 119; ++i) {
-    many += (i % 2 == 0) ? "a%" : "b%";
-  }
   cudf::test::strings_column_wrapper text(
-    {std::string{"xabcx"}, std::string{"a\xc3\xa9"} + "c", longest + ab});
+    {std::string{"xabcx"}, std::string{"a\xc3\xa9"} + "c", std::string{"abc"}});
   cudf::table_view const table{{text}};
   auto const params = gqe::make_optimization_parameters(true);
   ASSERT_TRUE(params.filter_use_like_shift_and);
   auto const column = std::make_shared<gqe::column_reference_expression>(0);
-  gqe::like_expression const shift_and(column, "%abc%", "");
-  gqe::like_expression const underscore(column, "a_c", "");
-  gqe::like_expression const large(column, many, "");
-  std::vector<gqe::expression const*> const expressions{&shift_and, &underscore, &large};
+  gqe::like_expression const contains(column, "%abc%", "");
+  gqe::like_expression const prefix(column, "a!_%", "!");
+  std::vector<gqe::expression const*> const expressions{&contains, &prefix};
 
   scoped_evidence_sink const sink;
   gqe::evaluated_expressions evaluated;
@@ -3375,10 +3426,9 @@ TEST(EvalExpressionsEvidenceTest, LikeNamesTheImplementationThatRuns)
     gqe::utility::evidence_task_call const call{"r9.filter#0", "next", "gqe::qep::filter_task"};
     evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
   }
-  ASSERT_EQ(evaluated.evaluated_result.size(), 3u);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<bool>{1, 0, 0}, evaluated.evaluated_result[0]);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<bool>{0, 1, 0}, evaluated.evaluated_result[1]);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<bool>{0, 0, 1}, evaluated.evaluated_result[2]);
+  ASSERT_EQ(evaluated.evaluated_result.size(), 2u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<bool>{1, 0, 1}, evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<bool>{0, 0, 0}, evaluated.evaluated_result[1]);
 
   if (!gqe::utility::evidence_enabled()) {
     EXPECT_TRUE(recorded_evidence().empty());
@@ -3390,22 +3440,21 @@ TEST(EvalExpressionsEvidenceTest, LikeNamesTheImplementationThatRuns)
   auto const ends_with = [](std::string const& s, std::string const& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
   };
-  for (auto const& [ordinal, label] : std::vector<std::pair<std::string, std::string>>{
-         {"0", "like_shift_and"}, {"1", "like_cudf"}, {"2", "like_cudf"}}) {
-    SCOPED_TRACE(ordinal + " " + label);
+  for (auto const& message : recorded_evidence()) {
+    EXPECT_EQ(message.second.find("like_cudf"), std::string::npos) << message.second;
+  }
+  for (std::string const ordinal : {"0", "1"}) {
+    SCOPED_TRACE(ordinal);
     std::string const site = "r9.filter#0:" + ordinal;
-    std::string const other = label == "like_cudf" ? "like_shift_and" : "like_cudf";
-    int plans = 0;
-    int dispatches = 0;
+    int plans              = 0;
+    int dispatches         = 0;
     for (auto const& [event, message] : recorded_evidence()) {
       if (starts_with(message, "gqe_evidence:expr_plan:" + site + ":")) {
         ++plans;
-        EXPECT_NE(message.find(":" + label), std::string::npos) << message;
-        EXPECT_EQ(message.find(":" + other), std::string::npos) << message;
+        EXPECT_NE(message.find(":like_shift_and"), std::string::npos) << message;
       }
       if (starts_with(message, "gqe_evidence:expr_dispatch:" + site + ":")) {
-        EXPECT_FALSE(ends_with(message, ":" + other)) << message;
-        dispatches += ends_with(message, ":" + label) ? 1 : 0;
+        dispatches += ends_with(message, ":like_shift_and") ? 1 : 0;
       }
     }
     EXPECT_EQ(plans, 1);
