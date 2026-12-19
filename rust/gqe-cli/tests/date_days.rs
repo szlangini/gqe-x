@@ -490,3 +490,82 @@ fn date_interval_constants_only_in_comparisons() {
         assert_eq!(rows(&ctx, sql), expected, "{sql}");
     }
 }
+
+/// F33 r3b (Codex review-f33-r3, decided by the coordinator): a constant DATE ± INTERVAL is
+/// admitted only in its narrowest form, a DATE literal (or a string literal cast to DATE) ± one
+/// interval literal of whole units, with nothing around or inside it but a comparison; every other
+/// operand of that comparison (BETWEEN bound, IN probe and item) must be a DATE or TIMESTAMP value
+/// that is no string (DuckDB compares a string with the TIMESTAMP as a TIMESTAMP, DataFusion with
+/// the folded DATE as a DATE), or a string literal of a plain date. Codex's reproducers: query_32's
+/// bound with `- 1 + INTERVAL '7' DAYS` (DuckDB rejects -(TIMESTAMP, INTEGER_LITERAL)) and
+/// query_87's `d + 5 IN (cutoff, DATE - INTERVAL)` with a projected string at noon (DuckDB: no
+/// match; DataFusion: the DATE matches) and at midnight. One positive control per corpus
+/// spelling (Prod-DS BETWEEN with two constants, with a string bound and with a CAST bound, SNB's
+/// TIMESTAMP column against `'...'::DATE + INTERVAL`), DuckDB 1.5.6's rows.
+#[test]
+fn date_interval_constants_need_the_narrow_form_and_date_operands() {
+    let ctx = context();
+    let typed = "DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP";
+    for sql in [
+        // Codex r3 major 2 (query_32's upper bound) and other non-narrow forms.
+        "SELECT k FROM t WHERE d BETWEEN CAST('2000-04-01' AS DATE) AND CAST('2000-04-01' AS DATE) \
+         + INTERVAL '30' DAYS - 1 + INTERVAL '7' DAYS",
+        "SELECT k FROM t WHERE d < DATE '1999-01-01' + INTERVAL '1 day' + INTERVAL '2 days'",
+        "SELECT k FROM t WHERE d < (DATE '1999-01-01' + 1) + INTERVAL '1 day'",
+        "SELECT k FROM t WHERE d < INTERVAL '1 day' + DATE '1999-01-01'",
+        // Codex r3 major 1 (query_87's IN list): a projected string at noon and at midnight, a
+        // string literal with a time, a NULL item.
+        "SELECT k FROM (SELECT *, '1995-02-05 12:00:00' AS cutoff FROM t) s WHERE d + 5 IN \
+         (cutoff, DATE '1995-02-07' - INTERVAL '1 day')",
+        "SELECT k FROM (SELECT *, '1995-02-05 00:00:00' AS cutoff FROM t) s WHERE d + 5 IN \
+         (cutoff, DATE '1995-02-07' - INTERVAL '1 day')",
+        "SELECT k FROM t WHERE d + 5 IN (NULL, DATE '1995-02-07' - INTERVAL '1 day')",
+        "SELECT k FROM (SELECT *, '1995-02-05 12:00:00' AS cutoff FROM t) s WHERE cutoff < \
+         DATE '1995-02-07' - INTERVAL '1 day'",
+        "SELECT k FROM (SELECT *, '1995-02-05' AS lo FROM t) s WHERE d BETWEEN lo AND \
+         DATE '1995-02-07' - INTERVAL '1 day'",
+    ] {
+        let error = refusal(&ctx, sql);
+        assert!(error.contains(typed), "{sql}: refused for another reason:\n{error}");
+    }
+    // A string literal with a time of day: G-CF's constant grammar refuses its cast to DATE first.
+    let sql = "SELECT k FROM t WHERE d + 5 IN ('1995-02-05 12:00:00', DATE '1995-02-07' - \
+               INTERVAL '1 day')";
+    let error = refusal(&ctx, sql);
+    assert!(
+        error.contains(typed) || error.contains("outside the reviewed grammar of constant"),
+        "{sql}: planned or refused for another reason:\n{error}"
+    );
+    // The corpus spellings (Prod-DS query_14/86, query_17/25/43/44, query_6/31/32/64/65/67/78/98).
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            "SELECT k FROM t WHERE d + 5 BETWEEN (CAST('1995-03-01' AS DATE) - INTERVAL '30' DAYS) \
+             AND (CAST('1996-03-01' AS DATE) + INTERVAL '30' DAYS) ORDER BY k",
+            &["1", "2"],
+        ),
+        (
+            "SELECT k FROM t WHERE d + 5 BETWEEN '1995-2-05' AND (CAST('1995-2-05' AS DATE) + \
+             INTERVAL '60 days') ORDER BY k",
+            &["1"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(rows(&ctx, sql), expected, "{sql}");
+    }
+    // SNB bi-2a/bi-2b: a TIMESTAMP column against '...'::DATE + INTERVAL (DuckDB and DataFusion
+    // both compare in TIMESTAMP at midnight), also in a CASE condition; Prod-DS query_6's CAST
+    // bound with d.
+    for sql in [
+        "SELECT k FROM u WHERE ts >= '2010-06-08 00:00:00'::DATE AND ts < '2010-06-08 00:00:00'::DATE \
+         + INTERVAL '200 days'",
+        "SELECT count(CASE WHEN ts < '2010-06-08 00:00:00'::DATE + INTERVAL '100 days' THEN k ELSE \
+         NULL END) AS c FROM u",
+        "SELECT k FROM t WHERE d BETWEEN CAST('2001-08-03' AS DATE) AND (CAST('2001-08-03' AS DATE) \
+         + INTERVAL '30 days')",
+    ] {
+        // They plan (the constant folded; an output name may keep the written text).
+        runtime()
+            .block_on(async { plan_sql(&ctx, sql).await.and_then(gqe_plan) })
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
