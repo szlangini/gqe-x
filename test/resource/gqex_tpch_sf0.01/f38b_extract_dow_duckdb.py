@@ -45,9 +45,11 @@ CASES = [
 ]
 
 TIMESTAMP_CASES = [
-    # every row of gqex_temporal: TIMESTAMP a (before 1970, -1, 0, NULL) and DATE d
+    # every row of gqex_temporal: TIMESTAMP a (before 1970, -1, 0, NULL). A DATE part beside
+    # timestamp columns (EXTRACT(DOW FROM d)) is refused by the timestamp lowering, a scope limit
+    # older than F38b; the Flight test checks that refusal.
     ("t_rows", "SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(WEEKDAY FROM a) AS wd, EXTRACT(ISODOW "
-     "FROM a) AS iso, EXTRACT(DOW FROM d) AS ddow FROM gqex_temporal ORDER BY k"),
+     "FROM a) AS iso FROM gqex_temporal ORDER BY k"),
     # trip: every day of the week and the NULL group
     ("t_trip", "SELECT EXTRACT(DOW FROM t_pickuptime) AS d, count(*) AS n FROM trip GROUP BY d ORDER "
      "BY d NULLS LAST"),

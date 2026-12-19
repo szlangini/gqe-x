@@ -7170,8 +7170,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPointFunctions)
 /**
  * F38b: EXTRACT(DOW | WEEKDAY | ISODOW) of a TIMESTAMP column (Int64 microseconds, rule L2) as
  * DuckDB 1.5.6 computes it, Sunday = 0 (ISODOW Sunday = 7), for every Int64 including values
- * before 1970, -1 and 0; and DOW of a DATE column of the same table. The cases cover all seven
- * days and NULLs (f38b_extract_dow_duckdb.py).
+ * before 1970, -1 and 0. The cases cover all seven days and NULLs (f38b_extract_dow_duckdb.py).
+ * A DATE part in the same query (DOW of gqex_temporal.d) stays refused by the timestamp lowering,
+ * a scope limit older than F38b.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
 {
@@ -7180,41 +7181,41 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
   constexpr std::array<exact_case, 3> cases{{
     // t_rows
     {"SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(WEEKDAY FROM a) AS wd, EXTRACT(ISODOW FROM a) "
-     "AS iso, EXTRACT(DOW FROM d) AS ddow FROM gqex_temporal ORDER BY k",
+     "AS iso FROM gqex_temporal ORDER BY k",
      "Results (29 rows):\n"
-     "+----+-----+----+-----+------+\n"
-     "| k  | dow | wd | iso | ddow |\n"
-     "+----+-----+----+-----+------+\n"
-     "| 1  | 5   | 5  | 5   | 5    |\n"
-     "| 2  | 5   | 5  | 5   | 5    |\n"
-     "| 3  | 5   | 5  | 5   | 5    |\n"
-     "| 4  | 2   | 2  | 2   | 2    |\n"
-     "| 5  | 2   | 2  | 2   | 2    |\n"
-     "| 6  | 1   | 1  | 1   | 1    |\n"
-     "| 7  | 2   | 2  | 2   | 2    |\n"
-     "| 8  | 6   | 6  | 6   | 6    |\n"
-     "| 9  | 1   | 1  | 1   | 1    |\n"
-     "| 10 | 3   | 3  | 3   | 3    |\n"
-     "| 11 | 3   | 3  | 3   | 3    |\n"
-     "| 12 | 2   | 2  | 2   | 2    |\n"
-     "| 13 |     |    |     |      |\n"
-     "| 14 | 2   | 2  | 2   | 2    |\n"
-     "| 15 |     |    |     |      |\n"
-     "| 16 | 2   | 2  | 2   | 2    |\n"
-     "| 17 | 4   | 4  | 4   | 4    |\n"
-     "| 18 | 5   | 5  | 5   | 5    |\n"
-     "| 19 | 6   | 6  | 6   | 6    |\n"
-     "| 20 | 4   | 4  | 4   | 4    |\n"
-     "| 21 | 6   | 6  | 6   | 6    |\n"
-     "| 22 | 0   | 0  | 7   | 0    |\n"
-     "| 23 | 2   | 2  | 2   | 2    |\n"
-     "| 24 | 3   | 3  | 3   | 3    |\n"
-     "| 25 | 4   | 4  | 4   | 4    |\n"
-     "| 26 | 3   | 3  | 3   | 3    |\n"
-     "| 27 | 4   | 4  | 4   | 4    |\n"
-     "| 28 | 2   | 2  | 2   | 2    |\n"
-     "| 29 | 2   | 2  | 2   | 2    |\n"
-     "+----+-----+----+-----+------+\n"},
+     "+----+-----+----+-----+\n"
+     "| k  | dow | wd | iso |\n"
+     "+----+-----+----+-----+\n"
+     "| 1  | 5   | 5  | 5   |\n"
+     "| 2  | 5   | 5  | 5   |\n"
+     "| 3  | 5   | 5  | 5   |\n"
+     "| 4  | 2   | 2  | 2   |\n"
+     "| 5  | 2   | 2  | 2   |\n"
+     "| 6  | 1   | 1  | 1   |\n"
+     "| 7  | 2   | 2  | 2   |\n"
+     "| 8  | 6   | 6  | 6   |\n"
+     "| 9  | 1   | 1  | 1   |\n"
+     "| 10 | 3   | 3  | 3   |\n"
+     "| 11 | 3   | 3  | 3   |\n"
+     "| 12 | 2   | 2  | 2   |\n"
+     "| 13 |     |    |     |\n"
+     "| 14 | 2   | 2  | 2   |\n"
+     "| 15 |     |    |     |\n"
+     "| 16 | 2   | 2  | 2   |\n"
+     "| 17 | 4   | 4  | 4   |\n"
+     "| 18 | 5   | 5  | 5   |\n"
+     "| 19 | 6   | 6  | 6   |\n"
+     "| 20 | 4   | 4  | 4   |\n"
+     "| 21 | 6   | 6  | 6   |\n"
+     "| 22 | 0   | 0  | 7   |\n"
+     "| 23 | 2   | 2  | 2   |\n"
+     "| 24 | 3   | 3  | 3   |\n"
+     "| 25 | 4   | 4  | 4   |\n"
+     "| 26 | 3   | 3  | 3   |\n"
+     "| 27 | 4   | 4  | 4   |\n"
+     "| 28 | 2   | 2  | 2   |\n"
+     "| 29 | 2   | 2  | 2   |\n"
+     "+----+-----+----+-----+\n"},
     // t_trip
     {"SELECT EXTRACT(DOW FROM t_pickuptime) AS d, count(*) AS n FROM trip GROUP BY d ORDER BY d "
      "NULLS LAST",
@@ -7249,6 +7250,17 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
      "+---+-----+\n"},
   }};
   expect_exact_results(cases);
+
+  // A DATE part beside timestamp columns stays refused by the timestamp lowering (a scope limit
+  // older than F38b, also for YEAR of a DATE): loudly, before execution.
+  auto const* mixed =
+    "SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(DOW FROM d) AS ddow FROM gqex_temporal ORDER BY k";
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), mixed);
+  EXPECT_NE(exit_code, 0) << mixed << "\nOutput:\n" << output;
+  EXPECT_EQ(output.find("Results ("), std::string::npos) << mixed << "\nOutput:\n" << output;
+  EXPECT_NE(output.find("GQE supports date_part only of a timestamp, not Date32"), std::string::npos)
+    << mixed << "\nOutput:\n"
+    << output;
 }
 
 /**
