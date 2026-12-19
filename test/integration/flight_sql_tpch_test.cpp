@@ -4679,6 +4679,100 @@ TEST_F(QepFlightSqlTpchTest, RejectsFrameOnlyWindowsOutsideTheShape)
 }
 
 /**
+ * F37 (Prod-DS query_62): `ANY_VALUE(x) OVER ()` of a bare VARCHAR column ("GQE does not support
+ * ANY_VALUE as a window function"). DuckDB may return any non-null value of the input, NULL if
+ * there is none, the same on every row. GQE computes the MIN once on F17's constant key and joins
+ * it back, so every row gets one value of the input. Each case is deterministic in DuckDB: one
+ * non-null value, none, no rows, or (a_member) only the constant value's membership. The expected
+ * tables come from f37_any_value_windows_duckdb.py (DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesAnyValueWindows)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // a_q62
+    {"SELECT DISTINCT n_regionkey AS k, r_name AS r, any_value(r_name) OVER () AS a, max(n_name) "
+     "OVER () AS m FROM nation JOIN region ON n_regionkey = r_regionkey WHERE n_regionkey = 1 "
+     "ORDER BY k DESC",
+     "Results (1 rows):\n"
+     "+---+---------+---------+---------------+\n"
+     "| k | r       | a       | m             |\n"
+     "+---+---------+---------+---------------+\n"
+     "| 1 | AMERICA | AMERICA | UNITED STATES |\n"
+     "+---+---------+---------+---------------+\n"},
+    // a_nulls
+    {"SELECT n_nationkey AS k, any_value(r_name) OVER () AS a FROM nation LEFT JOIN (SELECT "
+     "r_regionkey, r_name FROM region WHERE r_regionkey = 1) AS r ON n_regionkey = r_regionkey "
+     "WHERE n_nationkey < 4 ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+---------+\n"
+     "| k | a       |\n"
+     "+---+---------+\n"
+     "| 0 | AMERICA |\n"
+     "| 1 | AMERICA |\n"
+     "| 2 | AMERICA |\n"
+     "| 3 | AMERICA |\n"
+     "+---+---------+\n"},
+    // a_all_null
+    {"SELECT k, CASE WHEN a IS NULL THEN 1 ELSE 0 END AS a_is_null FROM (SELECT n_nationkey AS k, "
+     "any_value(r_name) OVER () AS a FROM nation LEFT JOIN (SELECT r_regionkey, r_name FROM region "
+     "WHERE r_regionkey = 9) AS r ON n_regionkey = r_regionkey WHERE n_nationkey < 3) AS t ORDER "
+     "BY k",
+     "Results (3 rows):\n"
+     "+---+-----------+\n"
+     "| k | a_is_null |\n"
+     "+---+-----------+\n"
+     "| 0 | 1         |\n"
+     "| 1 | 1         |\n"
+     "| 2 | 1         |\n"
+     "+---+-----------+\n"},
+    // a_empty
+    {"SELECT n_nationkey AS k, any_value(n_name) OVER () AS a FROM nation WHERE n_nationkey < "
+     "n_regionkey - 100 ORDER BY k",
+     "Results (0 rows):\n"},
+    // a_member
+    {"SELECT count(*) AS c FROM (SELECT DISTINCT any_value(n_name) OVER () AS a FROM nation) AS d "
+     "JOIN nation ON a = n_name",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 1 |\n"
+     "+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F37: other ANY_VALUE windows keep the base refusal: with PARTITION BY, ORDER BY or a bounded
+ * frame, and of a computed value; an integer argument keeps WindowArgument's refusal.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
+{
+  constexpr std::string_view any_value = "GQE does not support ANY_VALUE as a window function";
+  constexpr std::string_view argument =
+    "as a window function over a value outside the verified grammar";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 5> cases{{
+    {"SELECT n_nationkey, any_value(n_name) OVER (PARTITION BY n_regionkey) AS a FROM nation",
+     any_value},
+    {"SELECT n_nationkey, any_value(n_name) OVER (ORDER BY n_nationkey) AS a FROM nation",
+     any_value},
+    {"SELECT n_nationkey, any_value(n_name) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a "
+     "FROM nation",
+     any_value},
+    {"SELECT n_nationkey, any_value(CASE WHEN n_nationkey = 1 THEN NULL ELSE n_name END) OVER () "
+     "AS a FROM nation",
+     any_value},
+    {"SELECT n_name, any_value(n_nationkey) OVER () AS a FROM nation", argument},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F17: `nullif` (Prod-DS query_40: "SubstraitParser cannot parse binary scalar function
  * \"nullif\""), DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`, in query_40's shape
  * only: an integer COUNT cast to DECIMAL, compared with a zero, read at once as DOUBLE. A NULLIF of

@@ -116,6 +116,56 @@ std::string project_plan(std::string const& function, std::string const& express
     "names": ["e"]}}]})";
 }
 
+/**
+ * @brief `SELECT <function>(n_name) OVER (<partitions> <sorts> <frame>) FROM nation`, in the shape
+ * the datafusion-substrait 52.5.0 producer emits for a window (a project with the window function).
+ */
+std::string window_plan(std::string const& function,
+                        std::string const& partitions,
+                        std::string const& sorts,
+                        std::string const& lower_bound)
+{
+  return R"({"extensions": [{"extensionFunction": {"name": ")" + function + R"("}}],
+  "relations": [{"root": {"input": {"project": {
+    "common": {"emit": {"outputMapping": [3]}},
+    "expressions": [{"windowFunction": {
+      "arguments": [{"value": {"selection": {"directReference": {"structField": {"field": 1}},
+                                             "rootReference": {}}}}],
+      "partitions": [)" +
+         partitions + R"(],
+      "sorts": [)" + sorts +
+         R"(],
+      "boundsType": "BOUNDS_TYPE_ROWS",
+      "lowerBound": )" +
+         lower_bound + R"(,
+      "upperBound": {"unbounded": {}}}}],
+    "input": {"read": {
+      "baseSchema": {"names": ["n_nationkey", "n_name", "n_regionkey"],
+        "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"string": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}}]}},
+      "namedTable": {"names": ["nation"]},
+      "projection": {"select": {"structItems": [{}, {"field": 1}, {"field": 2}]}}}}}},
+    "names": ["w"]}}]})";
+}
+
+std::string const unbounded_bound = R"({"unbounded": {}})";
+std::string const regionkey_partition =
+  R"({"selection": {"directReference": {"structField": {"field": 2}}, "rootReference": {}}})";
+
+/** @brief The window relations of the plan below `relation`. */
+void collect_windows(gqe::logical::relation* relation,
+                     std::vector<gqe::logical::window_relation*>& windows)
+{
+  if (auto* window = dynamic_cast<gqe::logical::window_relation*>(relation)) {
+    windows.push_back(window);
+  }
+  for (auto* child : relation->children_unsafe()) {
+    collect_windows(child, windows);
+  }
+}
+
 /** @brief `SELECT * FROM nation LIMIT <count> OFFSET <offset>` with literal expressions. */
 std::string fetch_plan(std::string const& offset, std::string const& count)
 {
@@ -182,6 +232,44 @@ TEST_F(SubstraitAggregateTest, UnorderedAnyValueIsParsed)
 {
   gqe::substrait_parser parser(&catalog, &opms);
   EXPECT_EQ(parser.from_json(aggregate_plan("any_value", 1, "")).size(), 1u);
+}
+
+/**
+ * F37 (Prod-DS query_62): `ANY_VALUE(x) OVER ()` is parsed as the window MIN, which F17's
+ * frame-only path computes once on a constant key and joins back (plan_window.cpp): one non-null
+ * value of the input, or NULL, on every row, as DuckDB's ANY_VALUE allows.
+ */
+TEST_F(SubstraitAggregateTest, FrameOnlyAnyValueWindowIsParsedAsMin)
+{
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const relations = parser.from_json(window_plan("any_value", "", "", unbounded_bound));
+  ASSERT_EQ(relations.size(), 1u);
+  std::vector<gqe::logical::window_relation*> windows;
+  collect_windows(relations[0].relation.get(), windows);
+  ASSERT_EQ(windows.size(), 1u);
+  EXPECT_EQ(windows[0]->aggr_func(), cudf::aggregation::Kind::MIN);
+}
+
+/**
+ * F37: an ANY_VALUE window with a PARTITION BY, an ORDER BY or a bounded frame is rejected (an
+ * ordered or bounded ANY_VALUE is not one value per partition; gqe-cli admits `OVER ()` only).
+ */
+TEST_F(SubstraitAggregateTest, OtherAnyValueWindowsAreRejected)
+{
+  std::string const bounded = R"({"preceding": {"offset": "1"}})";
+  for (auto const& plan : {window_plan("any_value", regionkey_partition, "", unbounded_bound),
+                           window_plan("any_value", "", descending_nationkey, unbounded_bound),
+                           window_plan("any_value", "", "", bounded)}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    try {
+      static_cast<void>(parser.from_json(plan));
+      ADD_FAILURE() << "an ANY_VALUE window outside OVER () was parsed";
+    } catch (std::invalid_argument const& error) {
+      EXPECT_EQ(std::string(error.what()),
+                "SubstraitParser supports window function \"any_value\" only over the whole "
+                "input (OVER ())");
+    }
+  }
 }
 
 TEST_F(SubstraitAggregateTest, OrderedOrderSensitiveAggregatesAreRejected)

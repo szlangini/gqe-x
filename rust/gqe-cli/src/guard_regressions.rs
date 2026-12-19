@@ -347,6 +347,7 @@ const WINDOW_ARG: &str = "as a window function over a value outside the verified
 const TOO_LARGE: &str = "too large to verify";
 const MANIFEST: &str = "GQE verifies new shapes only over load-manifest tables";
 const NULLIF: &str = "GQE supports nullif only";
+const ANY_VALUE_WINDOW: &str = "GQE does not support ANY_VALUE as a window function";
 const ORDERED: &str = "GQE supports ordered windows only";
 const LN: &str = "GQE supports ln only";
 const STDDEV: &str = "GQE supports STDDEV only";
@@ -1273,6 +1274,41 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT n_nationkey, max(CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE n_name END) OVER () \
          AS m FROM nation",
         Fails(WINDOW_ARG),
+    ),
+    // ---------------------------------------------------------------- F37 (ANY_VALUE OVER ())
+    // ANY_VALUE of a bare VARCHAR column over the whole input (Prod-DS query_62): the F17 path.
+    (
+        "Prod-DS query_62 (F37)",
+        "SELECT DISTINCT n_name, max(n_comment) OVER () AS a, any_value(n_comment) OVER () AS b \
+         FROM nation ORDER BY n_name DESC",
+        Plans,
+    ),
+    (
+        "F37 partitioned ANY_VALUE",
+        "SELECT n_nationkey, any_value(n_name) OVER (PARTITION BY n_regionkey) AS a FROM nation",
+        Fails(ANY_VALUE_WINDOW),
+    ),
+    (
+        "F37 ordered ANY_VALUE",
+        "SELECT n_nationkey, any_value(n_name) OVER (ORDER BY n_nationkey) AS a FROM nation",
+        Fails(ANY_VALUE_WINDOW),
+    ),
+    (
+        "F37 bounded ANY_VALUE",
+        "SELECT n_nationkey, any_value(n_name) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS \
+         a FROM nation",
+        Fails(ANY_VALUE_WINDOW),
+    ),
+    (
+        "F37 integer ANY_VALUE",
+        "SELECT n_name, any_value(n_nationkey) OVER () AS a FROM nation",
+        Fails(WINDOW_ARG),
+    ),
+    (
+        "F37 computed ANY_VALUE",
+        "SELECT n_nationkey, any_value(CASE WHEN n_name = 'BRAZIL' THEN NULL ELSE n_name END) OVER \
+         () AS a FROM nation",
+        Fails(ANY_VALUE_WINDOW),
     ),
     ("Prod-DS query_40", Q40, Plans),
     (
