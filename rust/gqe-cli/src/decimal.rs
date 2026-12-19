@@ -489,8 +489,12 @@ fn source_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Source> {
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_) => source_at(plan.inputs()[0], index, depth + 1),
-        // A semi or anti join outputs rows of its left input, with its columns (F35).
-        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti) => {
+        // A semi or anti join outputs rows of its left input, with its columns (F35); r2: only in
+        // a query whose semi/anti joins are sound (crate::semi_anti::SoundSources).
+        LogicalPlan::Join(j)
+            if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                && crate::semi_anti::pass_semi_anti() =>
+        {
             source_at(&j.left, index, depth + 1)
         }
         LogicalPlan::Join(j) => {

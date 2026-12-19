@@ -275,8 +275,12 @@ fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize, written: bo
         | LogicalPlan::Distinct(Distinct::All(_)) => {
             integer_source_at(plan.inputs()[0], index, depth + 1, written)
         }
-        // A semi or anti join outputs rows of its left input, with its columns (F35).
-        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti) => {
+        // A semi or anti join outputs rows of its left input, with its columns (F35); r2: only in
+        // a query whose semi/anti joins are sound (crate::semi_anti::SoundSources).
+        LogicalPlan::Join(j)
+            if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                && crate::semi_anti::pass_semi_anti() =>
+        {
             integer_source_at(&j.left, index, depth + 1, written)
         }
         LogicalPlan::Join(j) => {
@@ -364,8 +368,12 @@ fn plain_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Sou
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_) => plain_source_at(plan.inputs()[0], index, depth + 1),
-        // A semi or anti join outputs rows of its left input, with its columns (F35).
-        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti) => {
+        // A semi or anti join outputs rows of its left input, with its columns (F35); r2: only in
+        // a query whose semi/anti joins are sound (crate::semi_anti::SoundSources).
+        LogicalPlan::Join(j)
+            if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                && crate::semi_anti::pass_semi_anti() =>
+        {
             plain_source_at(&j.left, index, depth + 1)
         }
         LogicalPlan::Join(j) => {
@@ -1291,11 +1299,13 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
         counts: std::collections::HashMap::new(),
         sort_sums: false,
         running: false,
+        dropped: false,
     };
     if lowering.required.is_empty() {
         return refuse("no RANK over an exact value in the optimized plan");
     }
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    lowering.check_dropped()?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
     check_lowered_keys(&lowered)?;
     check_lowered_sorts(&lowered)?;
@@ -1667,9 +1677,25 @@ struct Lowering {
     /// F34 ([`lower_running_sums`]): running windows of lowered SUMs, comparisons of two and sort
     /// keys over them.
     running: bool,
+    /// F35 r2: a projection read a lowered value into a column without lowering (a DOUBLE
+    /// quotient of two SUMs, an F31 condition), whose later consumers nothing checks.
+    dropped: bool,
 }
 
 impl Lowering {
+    /// F35 r2 (Codex review-f34r2-f35-r1): a lineage through a semi or anti join (F35) reaches
+    /// only consumers whose lowering is checked (as F34 r2 for running values): a DOUBLE quotient
+    /// of two zero SUMs is NaN, which DuckDB's comparison orders above every number and cuDF's
+    /// does not.
+    fn check_dropped(&self) -> Result<()> {
+        if self.dropped && crate::semi_anti::passed_semi_anti() {
+            return refuse(
+                "a projection over a lowered value whose lineage passes a semi or anti join",
+            );
+        }
+        Ok(())
+    }
+
     fn name(&mut self, what: &str) -> String {
         self.names += 1;
         format!("__gqe_f22_{what}_{}", self.names)
@@ -2020,6 +2046,7 @@ impl Lowering {
                 // F31: a condition over F31 operands and comparisons of an AVG with a literal.
                 exprs.push(named(lower_condition(strip_alias(e), &input, lows)?));
                 out.push(None);
+                self.dropped = true;
                 continue;
             }
             let value = unscale_sums(strip_alias(e), &input, lows)?;
@@ -2035,6 +2062,7 @@ impl Lowering {
             }
             exprs.push(named(value));
             out.push(None);
+            self.dropped = true;
         }
         // F31: the hidden counts pass to the window AVGs above.
         for (i, low) in lows.iter().enumerate() {
@@ -2412,8 +2440,10 @@ pub fn lower_sort_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
         counts: std::collections::HashMap::new(),
         sort_sums: true,
         running: false,
+        dropped: false,
     };
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    lowering.check_dropped()?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
     check_lowered_keys(&lowered)?;
     check_lowered_sorts(&lowered)?;
@@ -2678,8 +2708,10 @@ pub fn lower_running_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
         counts: std::collections::HashMap::new(),
         sort_sums: false,
         running: true,
+        dropped: false,
     };
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    lowering.check_dropped()?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
     check_lowered_keys(&lowered)?;
     check_lowered_sorts(&lowered)?;

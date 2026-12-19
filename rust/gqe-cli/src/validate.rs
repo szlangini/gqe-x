@@ -338,6 +338,8 @@ fn plan_for_gqe(
     df: datafusion::prelude::DataFrame,
     attempt: Attempt,
 ) -> Result<Option<LogicalPlan>> {
+    // F35 r2: the lineage tracers follow semi/anti joins only in a query with sound ones.
+    let _sources = crate::semi_anti::SoundSources::enter(df.logical_plan());
     if !crate::guard::any_active() {
         let written = df.logical_plan().clone();
         let (state, _) = df.clone().into_parts();

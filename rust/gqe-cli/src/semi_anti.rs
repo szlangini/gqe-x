@@ -98,6 +98,61 @@ pub fn unsound_source(written: &LogicalPlan) -> Option<&'static str> {
     found
 }
 
+thread_local! {
+    /// (the query of the current planning has no [`unsound_source`], a lineage tracer passed a
+    /// semi or anti join) for the planning of the current thread ([`SoundSources`]).
+    static PASS_THROUGH: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
+}
+
+/// F35 r2 (Codex review-f34r2-f35-r1): while it lives, the lineage tracers of F16/F22a/F31/F32/F34
+/// (`decimal::source_at`, `rank::plain_source_at`, `rank::integer_source_at`) follow a LeftSemi or
+/// LeftAnti join to its left input only if the planned query has no [`unsound_source`]: the
+/// criterion by which [`check_sources`] admits a semi/anti join as the plain join that GQE runs.
+/// A numeric join of a query with such a shape (NOT IN, a negated IN, a correlated subquery over
+/// an ungrouped aggregate, ...) keeps the base behavior; no second admission path exists.
+/// `validate::plan_for_gqe` holds it for each planning; without it no join is followed.
+pub(crate) struct SoundSources {
+    previous: (bool, bool),
+}
+
+impl SoundSources {
+    /// For the planning of `written` (an EXPLAIN's input for an EXPLAIN).
+    pub(crate) fn enter(written: &LogicalPlan) -> Self {
+        let written = match written {
+            LogicalPlan::Explain(explain) => explain.plan.as_ref(),
+            other => other,
+        };
+        let sound = unsound_source(written).is_none();
+        SoundSources {
+            previous: PASS_THROUGH.with(|p| p.replace((sound, false))),
+        }
+    }
+}
+
+impl Drop for SoundSources {
+    fn drop(&mut self) {
+        PASS_THROUGH.with(|p| p.set(self.previous));
+    }
+}
+
+/// Whether a lineage tracer may follow a LeftSemi or LeftAnti join to its left input
+/// ([`SoundSources`]); if so, records that it did ([`passed_semi_anti`]).
+pub(crate) fn pass_semi_anti() -> bool {
+    PASS_THROUGH.with(|p| {
+        let (sound, _) = p.get();
+        if sound {
+            p.set((true, true));
+        }
+        sound
+    })
+}
+
+/// Whether a lineage tracer followed a semi or anti join in the current planning.
+pub(crate) fn passed_semi_anti() -> bool {
+    PASS_THROUGH.with(|p| p.get().1)
+}
+
 /// Whether `e` contains a subquery expression.
 fn has_subquery(e: &Expr) -> bool {
     let mut found = false;
