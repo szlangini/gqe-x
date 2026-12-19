@@ -5944,27 +5944,64 @@ TEST_F(QepFlightSqlTpchTest, ExecutesInnerJoinsWithNonAstResiduals)
   expect_exact_results(cases);
 }
 
+/** @brief The value row of `name` in the output of `gqe-cli SHOW <name>`. */
+[[nodiscard]] std::optional<std::string> parse_shown_value(std::string_view output,
+                                                           std::string_view name)
+{
+  for (std::size_t line_start = 0; line_start < output.size();) {
+    auto const line_end = output.find('\n', line_start);
+    auto const line     = output.substr(line_start, line_end - line_start);
+    auto const first    = line.find('|');
+    auto const second   = first == std::string_view::npos ? first : line.find('|', first + 1);
+    auto const third    = second == std::string_view::npos ? second : line.find('|', second + 1);
+    if (third != std::string_view::npos &&
+        trim_ascii_whitespace(line.substr(first + 1, second - first - 1)) == name) {
+      auto const value = trim_ascii_whitespace(line.substr(second + 1, third - second - 1));
+      if (!value.empty()) { return std::string(value); }
+    }
+    if (line_end == std::string_view::npos) { break; }
+    line_start = line_end + 1;
+  }
+  return std::nullopt;
+}
+
 /**
- * @brief Sets the optimization parameter `join_probe_max_pairs` for one scope and restores its
- * default (2^28) afterwards, so later tests of the same server see the default.
+ * @brief Sets the optimization parameter `join_probe_max_pairs` for one scope and restores the
+ * server's previous value afterwards (F41 r2, Codex review-f41-r1: SET changes the shared
+ * node-manager configuration, so later tests must see the value the server had). The previous
+ * value is read with SHOW before the SET; the restore is checked with SHOW.
  */
 class scoped_join_probe_max_pairs {
  public:
   explicit scoped_join_probe_max_pairs(std::size_t bound)
   {
+    auto [show_code, show_output] =
+      run_sql(g_config.client_bin, g_server.port(), "SHOW join_probe_max_pairs");
+    previous = parse_shown_value(show_output, "join_probe_max_pairs");
+    if (show_code != 0 || !previous.has_value()) {
+      output = "SHOW join_probe_max_pairs failed:\n" + show_output;
+      return;
+    }
     std::tie(exit_code, output) = run_sql(
       g_config.client_bin, g_server.port(), std::format("SET join_probe_max_pairs TO {}", bound));
   }
   ~scoped_join_probe_max_pairs()
   {
-    std::ignore = run_sql(
-      g_config.client_bin, g_server.port(), "SET join_probe_max_pairs TO 268435456");
+    if (!previous.has_value()) { return; }
+    auto [set_code, set_output] = run_sql(
+      g_config.client_bin, g_server.port(), "SET join_probe_max_pairs TO " + *previous);
+    EXPECT_EQ(set_code, 0) << "restoring join_probe_max_pairs failed:\n" << set_output;
+    auto [show_code, show_output] =
+      run_sql(g_config.client_bin, g_server.port(), "SHOW join_probe_max_pairs");
+    EXPECT_EQ(show_code, 0) << show_output;
+    EXPECT_EQ(parse_shown_value(show_output, "join_probe_max_pairs"), previous) << show_output;
   }
   scoped_join_probe_max_pairs(scoped_join_probe_max_pairs const&)            = delete;
   scoped_join_probe_max_pairs& operator=(scoped_join_probe_max_pairs const&) = delete;
 
-  int exit_code = -1;   ///< Exit code of the SET statement.
-  std::string output;  ///< Output of the SET statement.
+  int exit_code = -1;                   ///< Exit code of the SET statement (-1: not run).
+  std::string output;                   ///< Output of the SET statement or the failed SHOW.
+  std::optional<std::string> previous;  ///< The server's value before the scope.
 };
 
 /**

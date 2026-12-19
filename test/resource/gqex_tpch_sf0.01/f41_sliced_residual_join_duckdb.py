@@ -96,15 +96,16 @@ def main():
     con = duckdb.connect()
     con.execute(f"CREATE VIEW orders AS SELECT * FROM read_parquet('{fixture}/orders/*.parquet')")
 
-    total, widest = candidates(con, "o_custkey")
-    assert total > 64 * BOUND and widest <= BOUND, (total, widest)
-    total, widest = candidates(con, "o_orderstatus")
-    assert widest > BOUND, widest
+    # F41 r2 (Codex review-f41-r1): the custkey and orderstatus totals stay apart.
+    custkey_total, custkey_widest = candidates(con, "o_custkey")
+    assert custkey_total > 64 * BOUND and custkey_widest <= BOUND, (custkey_total, custkey_widest)
+    _, status_widest = candidates(con, "o_orderstatus")
+    assert status_widest > BOUND, status_widest
     for residual in ["o1.o_orderkey < o2.o_orderkey", "o1.o_orderkey + 40000 < o2.o_orderkey"]:
         kept, unmatched = con.execute(
             "SELECT count(o2.o_orderkey), count(*) - count(o2.o_orderkey) FROM orders AS o1 LEFT "
             f"JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND {residual}").fetchone()
-        assert 0 < kept < total and unmatched > 0, (residual, kept, unmatched)
+        assert 0 < kept < custkey_total and unmatched > 0, (residual, kept, unmatched)
 
     for name, sql in CASES:
         result = con.execute(sql)

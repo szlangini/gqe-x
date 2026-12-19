@@ -488,6 +488,11 @@ target_link_libraries(qep_hash_join_slicing_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_hash_join_slicing_test PUBLIC cudf::cudftestutil
                                                         cudf::cudftestutil_impl)
 add_test(NAME qep_hash_join_slicing COMMAND qep_hash_join_slicing_test)
+# F41 r2: the sliced evidence (disjoint sites and predicate ranges, slice marks).
+add_test(NAME qep_hash_join_slicing_evidence COMMAND qep_hash_join_slicing_test
+         --gtest_filter=*SlicedEvidenceHasDisjointSites)
+set_tests_properties(qep_hash_join_slicing_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                            GQE_EVIDENCE=set:1)
 
 add_executable(qep_equality_semi_anti_join_task_test
                qep/operator/equality_semi_anti_join_task_test.cpp)
