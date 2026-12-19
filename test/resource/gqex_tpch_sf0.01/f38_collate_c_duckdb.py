@@ -7,10 +7,12 @@ Run: python -I f38_collate_c_duckdb.py [FIXTURE_DIR] (default: this directory). 
 `exact_case` entry (gqe-cli's arrow pretty table) of every case, as f37_any_value_windows_duckdb.py
 does.
 
-MLFE uc08: `ROW_NUMBER() OVER (ORDER BY department COLLATE "C")`. DuckDB orders a VARCHAR under the
-collation C by its bytes, as without a collation; GQE sorts strings bytewise. Each case mixes upper
-and lower case ('MIDDLE EAST' < 'Manufacturer#1' in bytes, the reverse ignoring case), and the
-script asserts that NOCASE orders it differently and that the rows without the collation are equal.
+MLFE uc08: `ROW_NUMBER() OVER (ORDER BY department COLLATE "C")`. DuckDB orders a VARCHAR under
+the collation C by its bytes, as without a collation under the binary default collation; GQE sorts
+strings bytewise. The keys are plain table columns (F38 r2 admits nothing else) whose addresses
+mix upper and lower case, and the script asserts that NOCASE orders each nonempty case differently
+and that the rows without the collation are equal. No expression outside the engine's Substrait
+grammar is used (Codex review-f38-r1, major 6).
 """
 
 import decimal
@@ -20,11 +22,18 @@ import sys
 import duckdb
 
 CASES = [
-    # uc08's shape: the rank of each distinct value
-    ("c_ranks", "SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM (SELECT DISTINCT s FROM (SELECT r_name AS s FROM region UNION ALL SELECT p_mfgr AS s FROM part) AS a) AS u ORDER BY r"),
-    # a query ORDER BY item, descending, over a computed VARCHAR (lower-case names first)
-    ("c_desc", "SELECT s FROM (SELECT n_nationkey, CASE WHEN n_nationkey % 3 = 0 THEN lower(n_name) "
-     "ELSE n_name END AS s FROM nation) AS t ORDER BY s COLLATE \"C\" DESC LIMIT 6"),
+    # uc08's shape: the rank of each distinct value of a plain table column
+    ("c_ranks", "SELECT s_address, row_number() OVER (ORDER BY s_address COLLATE \"C\") AS r FROM "
+     "(SELECT DISTINCT s_address FROM supplier WHERE s_suppkey <= 12) AS u ORDER BY r"),
+    # a query ORDER BY item, descending
+    ("c_desc", "SELECT s_suppkey, s_address FROM supplier WHERE s_suppkey <= 12 ORDER BY s_address "
+     "COLLATE \"C\" DESC LIMIT 6"),
+    # through a join, over several partitions of customer
+    ("c_join", "SELECT c_custkey, c_address FROM customer JOIN nation ON c_nationkey = n_nationkey "
+     "WHERE c_custkey <= 40 ORDER BY c_address COLLATE \"C\" LIMIT 8"),
+    # empty input
+    ("c_empty", "SELECT s_address, row_number() OVER (ORDER BY s_address COLLATE \"C\") AS r FROM "
+     "supplier WHERE s_suppkey < 0"),
 ]
 
 
@@ -70,7 +79,7 @@ def cpp_string(sql, first, rest):
 def main():
     fixture = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
     con = duckdb.connect()
-    for table in ["nation", "region", "part"]:
+    for table in ["nation", "supplier", "customer"]:
         con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{fixture}/{table}/*.parquet')")
     for name, sql in CASES:
         result = con.execute(sql)
@@ -78,11 +87,13 @@ def main():
         rows = result.fetchall()
         assert con.execute(sql).fetchall() == rows, name
         assert con.execute(sql.replace(' COLLATE "C"', "")).fetchall() == rows, name
-        assert con.execute(sql.replace(' COLLATE "C"', " COLLATE NOCASE")).fetchall() != rows, name
+        nocase = con.execute(sql.replace(' COLLATE "C"', " COLLATE NOCASE")).fetchall()
+        assert (nocase != rows) == (name != "c_empty"), name
         table = pretty(columns, rows)
         print(f"    // {name}")
         print(cpp_string(sql.replace('"', '\\"'), "    {", "     ") + ",")
-        print("\n".join(f'     "{line}\\n"' for line in table[:-1]))
+        if table[:-1]:
+            print("\n".join(f'     "{line}\\n"' for line in table[:-1]))
         print(f'     "{table[-1]}\\n"}},')
 
 

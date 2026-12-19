@@ -4774,63 +4774,95 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
 
 /**
  * F38 (MLFE uc08): `ROW_NUMBER() OVER (ORDER BY department COLLATE "C")`. DuckDB 1.5.6 orders a
- * VARCHAR under the collation C by its bytes, as GQE sorts strings, so gqe-cli plans the ORDER BY
- * item `<column> COLLATE "C"` as `<column>`. The cases mix upper and lower case, which NOCASE
- * orders differently (f38_collate_c_duckdb.py, DuckDB 1.5.6).
+ * VARCHAR under the collation C by its bytes, as without a collation under the campaign database's
+ * binary default and as GQE sorts strings, so gqe-cli plans the ORDER BY item `<column> COLLATE
+ * "C"` as `<column>` when the column is a plain VARCHAR table column (F38 r2). The keys mix upper
+ * and lower case, which NOCASE orders differently; the cases cover a window over a DISTINCT
+ * derived table (uc08's shape), a descending query ORDER BY, a join over several partitions and
+ * empty input (f38_collate_c_duckdb.py, DuckDB 1.5.6).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesCollateC)
 {
-  constexpr std::array<exact_case, 2> cases{{
+  constexpr std::array<exact_case, 4> cases{{
     // c_ranks
-    {"SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM (SELECT DISTINCT s FROM "
-     "(SELECT r_name AS s FROM region UNION ALL SELECT p_mfgr AS s FROM part) AS a) AS u ORDER BY "
-     "r",
-     "Results (10 rows):\n"
-     "+----------------+----+\n"
-     "| s              | r  |\n"
-     "+----------------+----+\n"
-     "| AFRICA         | 1  |\n"
-     "| AMERICA        | 2  |\n"
-     "| ASIA           | 3  |\n"
-     "| EUROPE         | 4  |\n"
-     "| MIDDLE EAST    | 5  |\n"
-     "| Manufacturer#1 | 6  |\n"
-     "| Manufacturer#2 | 7  |\n"
-     "| Manufacturer#3 | 8  |\n"
-     "| Manufacturer#4 | 9  |\n"
-     "| Manufacturer#5 | 10 |\n"
-     "+----------------+----+\n"},
+    {"SELECT s_address, row_number() OVER (ORDER BY s_address COLLATE \"C\") AS r FROM (SELECT "
+     "DISTINCT s_address FROM supplier WHERE s_suppkey <= 12) AS u ORDER BY r",
+     "Results (12 rows):\n"
+     "+-------------------------------------+----+\n"
+     "| s_address                           | r  |\n"
+     "+-------------------------------------+----+\n"
+     "|  0W7IPdkpWycUbQ9Adp6B               | 1  |\n"
+     "| ,gJ6K2MKveYxQTN 2EMG3pzg            | 2  |\n"
+     "| 9QtKQKXK24fBTYIsb2                  | 3  |\n"
+     "| BZ0kXcHUcHjx62L7CjZSql7gbWQ6RPn5X   | 4  |\n"
+     "| Rfi4rsA,j2O                         | 5  |\n"
+     "| S8AWPqjYlanEQlcDO2WV 97uCVtxCk      | 6  |\n"
+     "| TRMhVHz3XiFuhapxucPo1               | 7  |\n"
+     "| iLv7z1f1 51re0Rp                    | 8  |\n"
+     "| lONEYAh9sFWAF75tO                   | 9  |\n"
+     "| qGTQJXogS83a7MBnEweGHKevK           | 10 |\n"
+     "| sdrGnXCDRcfriBvY0KL,ipCanOTyK t NN1 | 11 |\n"
+     "| zaux5FTzToEg                        | 12 |\n"
+     "+-------------------------------------+----+\n"},
     // c_desc
-    {"SELECT s FROM (SELECT n_nationkey, CASE WHEN n_nationkey % 3 = 0 THEN lower(n_name) ELSE "
-     "n_name END AS s FROM nation) AS t ORDER BY s COLLATE \"C\" DESC LIMIT 6",
+    {"SELECT s_suppkey, s_address FROM supplier WHERE s_suppkey <= 12 ORDER BY s_address COLLATE "
+     "\"C\" DESC LIMIT 6",
      "Results (6 rows):\n"
-     "+---------------+\n"
-     "| s             |\n"
-     "+---------------+\n"
-     "| vietnam       |\n"
-     "| united states |\n"
-     "| morocco       |\n"
-     "| japan         |\n"
-     "| indonesia     |\n"
-     "| france        |\n"
-     "+---------------+\n"},
+     "+-----------+-------------------------------------+\n"
+     "| s_suppkey | s_address                           |\n"
+     "+-----------+-------------------------------------+\n"
+     "| 6         | zaux5FTzToEg                        |\n"
+     "| 1         | sdrGnXCDRcfriBvY0KL,ipCanOTyK t NN1 |\n"
+     "| 4         | qGTQJXogS83a7MBnEweGHKevK           |\n"
+     "| 5         | lONEYAh9sFWAF75tO                   |\n"
+     "| 11        | iLv7z1f1 51re0Rp                    |\n"
+     "| 2         | TRMhVHz3XiFuhapxucPo1               |\n"
+     "+-----------+-------------------------------------+\n"},
+    // c_join
+    {"SELECT c_custkey, c_address FROM customer JOIN nation ON c_nationkey = n_nationkey WHERE "
+     "c_custkey <= 40 ORDER BY c_address COLLATE \"C\" LIMIT 8",
+     "Results (8 rows):\n"
+     "+-----------+----------------------------------------+\n"
+     "| c_custkey | c_address                              |\n"
+     "+-----------+----------------------------------------+\n"
+     "| 6         |  g1s,pzDenUEBW3O,2 pxu0f9n2g64rJrt5E   |\n"
+     "| 29        |  hVQNzLtqGpgUXNMY0wlZVstaf52mXXxJ      |\n"
+     "| 15        | 3y4KK4CcfNwNCTP0u0p1Rk6aeghe3Z30mo0VnD |\n"
+     "| 21        | 42E5BARtqjomD                          |\n"
+     "| 2         | 487LW1dovn6Q4dMVymKwwLE9OKf3QG         |\n"
+     "| 4         | 4u58h fqkyE                            |\n"
+     "| 7         | 8OkMVLQ1dK6Mbu6WG9 w4pLGQ n7MQ         |\n"
+     "| 35        | 8mH4knWDpsifY                          |\n"
+     "+-----------+----------------------------------------+\n"},
+    // c_empty
+    {"SELECT s_address, row_number() OVER (ORDER BY s_address COLLATE \"C\") AS r FROM supplier "
+     "WHERE s_suppkey < 0",
+     "Results (0 rows):\n"},
   }};
   expect_exact_results(cases);
 }
 
 /**
- * F38: other collations and positions stay refused, as does COLLATE "C" on a value that is not a
- * VARCHAR (DuckDB: "COLLATE can only be applied to varchar columns").
+ * F38: other collations, positions and spellings stay refused, as does COLLATE "C" on a value that
+ * is not a plain VARCHAR table column (DuckDB: "COLLATE can only be applied to varchar columns";
+ * a UNION or CASE may coerce it, Codex review-f38-r1).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsOtherCollations)
 {
   constexpr std::string_view collate = "Unsupported ast node in sqltorel: Collate";
-  constexpr std::string_view varchar = "COLLATE \"C\" applies only to a VARCHAR column";
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+  constexpr std::string_view varchar =
+    "GQE supports COLLATE \"C\" only on a plain VARCHAR table column";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
     {"SELECT n_name FROM nation ORDER BY n_name COLLATE NOCASE", collate},
     {"SELECT n_name FROM nation WHERE n_name COLLATE \"C\" < 'B' ORDER BY n_name", collate},
     {"SELECT n_name, count(*) AS n FROM nation GROUP BY n_name COLLATE \"C\"", collate},
     {"SELECT n_nationkey FROM nation ORDER BY n_nationkey COLLATE \"C\"", varchar},
+    {"SELECT n_name FROM nation ORDER BY n_name COLLATE 'C'", varchar},
+    {"SELECT n.n_name FROM nation AS n ORDER BY n.n_name COLLATE \"C\"", varchar},
+    {"SELECT s FROM (SELECT r_name AS s FROM region UNION ALL SELECT p_mfgr AS s FROM part) AS a "
+     "ORDER BY s COLLATE \"C\"",
+     varchar},
+    {"SELECT n_comment AS \"N_Name\", n_name FROM nation ORDER BY n_name COLLATE \"C\"", varchar},
   }};
   for (auto const& [sql, message] : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);

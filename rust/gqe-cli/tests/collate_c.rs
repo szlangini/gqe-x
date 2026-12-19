@@ -13,11 +13,12 @@
 // limitations under the License.
 
 //! F38 (MLFE uc08: `ROW_NUMBER() OVER (ORDER BY department COLLATE "C")`). DuckDB 1.5.6 orders a
-//! VARCHAR under the collation C (any case, quoted or not) by its bytes, as without a collation
-//! and as GQE (cuDF) and DataFusion sort strings, and rejects it on any other type ("COLLATE can
-//! only be applied to varchar columns"). gqe-cli admits exactly `<column> COLLATE C` as a whole
-//! ORDER BY item of a query or an inline window, on a VARCHAR column; every other collation and
-//! position stays refused. Rows: DuckDB 1.5.6 over `t`.
+//! VARCHAR under the collation C by its bytes, as without a collation under the campaign
+//! database's binary default and as GQE (cuDF) sorts strings, and rejects it on any other type
+//! ("COLLATE can only be applied to varchar columns"). gqe-cli admits exactly `COLLATE C` or
+//! `COLLATE "C"` as a whole ORDER BY item of a query or an inline window, on an unqualified
+//! column whose lineage is a plain VARCHAR table column (src/collate.rs); everything else is
+//! refused. Rows: DuckDB 1.5.6 over `t`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,20 +33,30 @@ use gqe_cli::guard::{GQE_TYPE_KEY, LOAD_RULE_KEY, SOURCE_TYPE_KEY};
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
 /// A column with its load-manifest entry, as the server plans a loaded table (`l2::L2Types`
-/// copies `GQEX_LOAD_MANIFEST`'s `duckdb_type`, `rule` and `gqe_type` into these keys; the guard
-/// verifies new shapes only over such columns).
-fn loaded(name: &str, t: DataType, nullable: bool, source: &str) -> Field {
-    Field::new(name, t, nullable).with_metadata(HashMap::from([
+/// copies `GQEX_LOAD_MANIFEST`'s `duckdb_type`, `rule` and `gqe_type` into these keys).
+fn entry(name: &str, t: DataType, source: &str, rule: &str, gqe: &str) -> Field {
+    Field::new(name, t, true).with_metadata(HashMap::from([
         (SOURCE_TYPE_KEY.to_string(), source.to_string()),
-        (LOAD_RULE_KEY.to_string(), "none".to_string()),
-        (GQE_TYPE_KEY.to_string(), source.to_string()),
+        (LOAD_RULE_KEY.to_string(), rule.to_string()),
+        (GQE_TYPE_KEY.to_string(), gqe.to_string()),
     ]))
 }
 
+fn loaded(name: &str, t: DataType, source: &str) -> Field {
+    entry(name, t, source, "none", source)
+}
+
+fn empty(ctx: &SessionContext, name: &str, fields: Vec<Field>) {
+    let schema = Arc::new(Schema::new(fields));
+    ctx.register_table(name, Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap())).unwrap();
+}
+
+/// `t` with rows, and empty tables with the columns of Codex's MLFE and Spatial counterexamples
+/// (review-f38-r1; the two-part names `train.product` etc. become `product` etc.).
 fn context() -> SessionContext {
     let schema = Arc::new(Schema::new(vec![
-        loaded("i", DataType::Int32, false, "INTEGER"),
-        loaded("s", DataType::Utf8, true, "VARCHAR"),
+        loaded("i", DataType::Int32, "INTEGER"),
+        loaded("s", DataType::Utf8, "VARCHAR"),
     ]));
     let strings = ["a", "B", "é", "Z", "e", "", "", "ab", "a b", "A"];
     let batch = RecordBatch::try_new(
@@ -66,6 +77,35 @@ fn context() -> SessionContext {
     register_gqe_functions(&ctx);
     ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()))
         .unwrap();
+    empty(
+        &ctx,
+        "product",
+        vec![
+            loaded("p_product_id", DataType::Int64, "BIGINT"),
+            loaded("name", DataType::Utf8, "VARCHAR"),
+            loaded("department", DataType::Utf8, "VARCHAR"),
+        ],
+    );
+    empty(
+        &ctx,
+        "order",
+        vec![loaded("o_order_id", DataType::Int64, "BIGINT"), loaded("date", DataType::Date32, "DATE")],
+    );
+    empty(
+        &ctx,
+        "store_dept",
+        vec![loaded("store", DataType::Int64, "BIGINT"), loaded("department", DataType::Utf8, "VARCHAR")],
+    );
+    empty(
+        &ctx,
+        "building",
+        vec![
+            loaded("b_buildingkey", DataType::Int64, "BIGINT"),
+            entry("b_boundary", DataType::Utf8, "BLOB", "L3", "VARCHAR"),
+        ],
+    );
+    // A table without manifest entries.
+    empty(&ctx, "unloaded", vec![Field::new("s", DataType::Utf8, true)]);
     ctx
 }
 
@@ -95,7 +135,7 @@ async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
 }
 
 /// DuckDB's rows, and the plan of the same statement without the collation.
-const ADMITTED: [(&str, &[&str]); 6] = [
+const ADMITTED: [(&str, &[&str]); 8] = [
     (
         "SELECT s FROM t ORDER BY s COLLATE \"C\"",
         &["", "A", "B", "Z", "a", "a b", "ab", "e", "é", "NULL"],
@@ -114,19 +154,24 @@ const ADMITTED: [(&str, &[&str]); 6] = [
          FROM t WHERE s IS NOT NULL) AS u ORDER BY r",
         &["|1", "A|2", "B|3", "Z|4", "a|5", "a b|6", "ab|7", "e|8", "é|9"],
     ),
-    // A subquery's select item names a computed value as the collated column (the Flight cases
-    // c_desc and c_ranks): the name is that subquery's output column, a VARCHAR.
+    // A sort key that is not a select item, NULLS FIRST.
     (
-        "SELECT s FROM (SELECT i, CASE WHEN i % 3 = 0 THEN upper(s) ELSE s END AS s FROM t) AS x \
-         ORDER BY s COLLATE \"C\" DESC, i LIMIT 5",
-        &["É", "e", "ab", "a", "Z"],
+        "SELECT i FROM t ORDER BY s COLLATE \"C\" NULLS FIRST, i",
+        &["7", "6", "10", "2", "4", "1", "9", "8", "5", "3"],
     ),
+    // Through a join.
     (
-        "SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM (SELECT DISTINCT v AS s \
-         FROM (SELECT s AS v FROM t WHERE i < 5 UNION ALL SELECT s AS v FROM t WHERE i >= 8) AS a) \
-         AS u ORDER BY r",
-        &["A|1", "B|2", "Z|3", "a|4", "a b|5", "ab|6", "é|7"],
+        "SELECT x.i, s FROM t AS x JOIN (SELECT i AS j FROM t) AS y ON x.i = y.j ORDER BY s \
+         COLLATE \"C\" DESC, x.i",
+        &["3|é", "5|e", "8|ab", "9|a b", "1|a", "4|Z", "2|B", "10|A", "6|", "7|NULL"],
     ),
+    // A grouping key.
+    (
+        "SELECT s, count(*) AS n FROM t GROUP BY s ORDER BY s COLLATE \"C\"",
+        &["|1", "A|1", "B|1", "Z|1", "a|1", "a b|1", "ab|1", "e|1", "é|1", "NULL|1"],
+    ),
+    // Empty input.
+    ("SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM t WHERE i < 0", &[]),
 ];
 
 #[tokio::test]
@@ -142,29 +187,125 @@ async fn collate_c_orders_bytes_like_duckdb() {
     }
 }
 
-/// Refused: other collations (NOCASE and en_US order 'a' < 'A' < 'B', POSIX is not needed), a
-/// non-VARCHAR value (DuckDB: "COLLATE can only be applied to varchar columns", also through a
-/// select alias), a computed value, and every position other than a query's or an inline
-/// window's ORDER BY item (a comparison, a select item, a GROUP BY key, an aggregate's ORDER BY,
-/// a named window).
-const REFUSED: [&str; 11] = [
-    "SELECT s FROM t ORDER BY s COLLATE NOCASE",
-    "SELECT s FROM t ORDER BY s COLLATE \"en_US\"",
-    "SELECT s FROM t ORDER BY s COLLATE \"POSIX\"",
-    "SELECT i FROM t ORDER BY i COLLATE \"C\"",
-    "SELECT i AS s2 FROM t ORDER BY s2 COLLATE \"C\"",
-    "SELECT s FROM t ORDER BY upper(s) COLLATE \"C\"",
-    "SELECT s FROM t WHERE s COLLATE \"C\" < 'b' ORDER BY i",
-    "SELECT s COLLATE \"C\" AS c FROM t",
-    "SELECT s, count(*) AS n FROM t GROUP BY s COLLATE \"C\"",
-    "SELECT string_agg(s, ',' ORDER BY s COLLATE \"C\") AS a FROM t",
-    "SELECT s, row_number() OVER w AS r FROM t WINDOW w AS (ORDER BY s COLLATE \"C\")",
+/// Refused, with the reason: Codex review-f38-r1's counterexamples (majors 1-5, minors 7-9), other
+/// collations (NOCASE and en_US order 'a' < 'A' < 'B'), non-VARCHAR, computed or unloaded values,
+/// and every position other than a query's or an inline window's ORDER BY item.
+const REFUSED: [(&str, &str); 32] = [
+    // Major 1: a quoted alias that DuckDB binds ignoring case, in a query and in a window's input.
+    (
+        "SELECT p_product_id, name AS \"Department\" FROM product WHERE p_product_id IN (1251, \
+         1507) ORDER BY department COLLATE \"C\" LIMIT 1",
+        "which a select item of the same query names",
+    ),
+    (
+        "SELECT p_product_id, row_number() OVER (ORDER BY department COLLATE \"C\") AS r FROM \
+         (SELECT name AS \"Department\", department, p_product_id FROM product) AS d",
+        "columns of its input ignoring case",
+    ),
+    // Major 2: a UNION that coerces a DATE and a VARCHAR literal.
+    (
+        "SELECT o_order_id FROM (SELECT o_order_id, '2011-2-01' AS k FROM \"order\" WHERE \
+         o_order_id = 1 UNION ALL SELECT o_order_id, date FROM \"order\" WHERE o_order_id = 2) u \
+         ORDER BY k COLLATE \"C\" LIMIT 1",
+        "not a table column",
+    ),
+    // Major 3: the inner sort key is the INTEGER store, the outer one an unrelated VARCHAR.
+    (
+        "SELECT department AS store FROM (SELECT store AS id, department FROM store_dept GROUP \
+         BY store, department ORDER BY store COLLATE \"C\", department LIMIT 1) q ORDER BY store",
+        "COLLATE \"C\" key store",
+    ),
+    // Major 4: an L3 BLOB exported as VARCHAR, directly and through a derived table.
+    (
+        "SELECT b_buildingkey FROM building ORDER BY b_boundary COLLATE \"C\" LIMIT 1",
+        "source type BLOB (load rule L3)",
+    ),
+    (
+        "SELECT b_buildingkey FROM (SELECT b_buildingkey, b_boundary FROM building) AS x ORDER BY \
+         b_boundary COLLATE \"C\" LIMIT 1",
+        "source type BLOB (load rule L3)",
+    ),
+    // Major 5: a CASE with an INTEGER branch.
+    (
+        "SELECT p_product_id FROM (SELECT p_product_id, CASE WHEN p_product_id = 1251 THEN '2' \
+         ELSE p_product_id END AS k FROM product WHERE p_product_id IN (1251, 1507)) a ORDER BY \
+         k COLLATE \"C\" LIMIT 1",
+        "not a table column",
+    ),
+    // Minor 7: other quote styles.
+    ("SELECT s FROM t ORDER BY s COLLATE 'C'", "only as COLLATE C or COLLATE \"C\""),
+    ("SELECT s FROM t ORDER BY s COLLATE `C`", "COLLATE"),
+    // Minor 8: a wildcard replacement.
+    (
+        "SELECT * REPLACE (name || department AS department) FROM product ORDER BY department \
+         COLLATE C LIMIT 1",
+        "REPLACE, RENAME",
+    ),
+    // Minor 9: qualified names, in a query and in a window.
+    (
+        "SELECT d.department FROM store_dept d ORDER BY d.department COLLATE \"C\"",
+        "only on an unqualified column name",
+    ),
+    (
+        "SELECT row_number() OVER (ORDER BY d.department COLLATE \"C\") AS r FROM store_dept d",
+        "only on an unqualified column name",
+    ),
+    // Aliases, also of the same column, renames and computed values.
+    ("SELECT s AS s FROM t ORDER BY s COLLATE \"C\"", "which a select item of the same query names"),
+    ("SELECT i AS s2 FROM t ORDER BY s2 COLLATE \"C\"", "which a select item of the same query names"),
+    (
+        "SELECT v FROM (SELECT s AS v FROM t) AS x ORDER BY v COLLATE \"C\"",
+        "a renamed or computed value",
+    ),
+    (
+        "SELECT s FROM (SELECT max(s) AS s FROM t GROUP BY i) AS x ORDER BY s COLLATE \"C\"",
+        "not a table column",
+    ),
+    (
+        "SELECT s FROM (SELECT CAST(i AS VARCHAR) AS s FROM t) AS x ORDER BY s COLLATE \"C\"",
+        "not a table column",
+    ),
+    (
+        "SELECT s FROM (SELECT upper(s) AS s FROM t) AS x ORDER BY s COLLATE \"C\"",
+        "not a table column",
+    ),
+    // Unions, in the input and in the ORDER BY of the set operation.
+    (
+        "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) AS u ORDER BY s COLLATE \"C\"",
+        "a UNION's column",
+    ),
+    ("SELECT s FROM t UNION ALL SELECT s FROM t ORDER BY s COLLATE \"C\"", "set operation"),
+    // Non-VARCHAR and unloaded columns.
+    ("SELECT i FROM t ORDER BY i COLLATE \"C\"", "source type INTEGER"),
+    ("SELECT s FROM unloaded ORDER BY s COLLATE \"C\"", "source type unknown"),
+    // Other collations and positions.
+    ("SELECT s FROM t ORDER BY s COLLATE NOCASE", "Collate"),
+    ("SELECT s FROM t ORDER BY s COLLATE \"en_US\"", "Collate"),
+    ("SELECT s FROM t ORDER BY s COLLATE \"POSIX\"", "Collate"),
+    ("SELECT s FROM t ORDER BY upper(s) COLLATE \"C\"", "only on an unqualified column name"),
+    ("SELECT s FROM t WHERE s COLLATE \"C\" < 'b' ORDER BY i", "Collate"),
+    ("SELECT s COLLATE \"C\" AS c FROM t", "Collate"),
+    ("SELECT s, count(*) AS n FROM t GROUP BY s COLLATE \"C\"", "Collate"),
+    ("SELECT string_agg(s, ',' ORDER BY s COLLATE \"C\") AS a FROM t", "Collate"),
+    (
+        "SELECT s, row_number() OVER w AS r FROM t WINDOW w AS (ORDER BY s COLLATE \"C\")",
+        "Collate",
+    ),
+    ("SELECT s FROM t ORDER BY (s COLLATE \"C\")", "Collate"),
 ];
 
 #[tokio::test]
 async fn other_collations_and_positions_are_refused() {
     let ctx = context();
-    for sql in REFUSED {
-        assert!(plan(&ctx, sql).await.is_err(), "{sql}: planned");
+    let mut wrong = vec![];
+    for (sql, reason) in REFUSED {
+        match plan(&ctx, sql).await {
+            Ok(_) => wrong.push(format!("{sql}: planned")),
+            Err(e) if !e.to_string().contains(reason) => {
+                wrong.push(format!("{sql}: refused without '{reason}': {e}"))
+            }
+            Err(_) => {}
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
