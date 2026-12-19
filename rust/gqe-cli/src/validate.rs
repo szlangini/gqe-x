@@ -259,6 +259,21 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     plan_for_gqe(df, Attempt::Base).map(|plan| plan.expect("planned without F16 and F22a"))
 }
 
+thread_local! {
+    /// Whether [`gqe_plan`] applies F32 on this thread ([`gqe_plan_without_sort_sums`]).
+    static SORT_SUMS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// [`gqe_plan`] without F32 ([`lower_sort_sums`]): the base outcome, plan or refusal, that the F32
+/// tests compare every shape outside its trigger with (Codex review-gcf-f32 r1).
+#[doc(hidden)]
+pub fn gqe_plan_without_sort_sums(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
+    SORT_SUMS.with(|on| on.set(false));
+    let plan = gqe_plan(df);
+    SORT_SUMS.with(|on| on.set(true));
+    plan
+}
+
 /// One planning of [`gqe_plan`].
 #[derive(Clone, Copy)]
 enum Attempt<'a> {
@@ -272,11 +287,12 @@ enum Attempt<'a> {
 
 impl Attempt<'_> {
     /// Whether the attempt planned the base's plan: the base planning, or the F16 attempt in which
-    /// no rule deferred a key (its plan is the base's, [`lower_decimal_keys`]). F32 starts from it.
+    /// no rule deferred a key (its plan is the base's, [`lower_decimal_keys`]). F32 starts from it
+    /// (unless [`gqe_plan_without_sort_sums`] turned F32 off).
     fn is_base(&self) -> bool {
         match self {
-            Attempt::Base => true,
-            Attempt::Decimal(deferral) => !deferral.happened(),
+            Attempt::Base => SORT_SUMS.with(|on| on.get()),
+            Attempt::Decimal(deferral) => !deferral.happened() && SORT_SUMS.with(|on| on.get()),
             Attempt::Rank(_) => false,
         }
     }

@@ -289,3 +289,135 @@ async fn aligned_constants_still_plan() {
         }
     }
 }
+
+/// G-CF r2 (Codex G-CF r1): a column-free expression reaches the plan only as a plain literal or
+/// in the reviewed grammar of constants that DuckDB 1.5.6 and DataFusion evaluate alike. Codex's
+/// counterexamples: integer arithmetic that overflows or narrows (DuckDB fits an integer literal
+/// to the other operand's type), unpadded dates with a time of day and computed strings under
+/// TRY_CAST, constant DECIMAL division, ROUND, ABS and `%` of fractional literals.
+#[tokio::test]
+async fn constants_outside_the_reviewed_grammar_are_refused() {
+    let reason = "outside the reviewed grammar";
+    assert_refused(
+        &[
+            (
+                "SELECT i FROM u WHERE b > CAST('9223372036854775807' AS BIGINT) + 1",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE b > 2147483647 + ABS(-1)", reason),
+            ("SELECT i FROM u WHERE b > -(-2147483647 - 1)", reason),
+            ("SELECT CAST(32767 AS SMALLINT) + 1 AS k FROM u", reason),
+            (
+                "SELECT i FROM u WHERE dt = TRY_CAST('2000-1-2 00:00:00' AS DATE)",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE dt = COALESCE(TRY_CAST('2000-1-2 00:00:00' AS DATE), \
+                 DATE '2000-01-01')",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE dt = CAST('2000-01-02T00:00:00' AS DATE)",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE i = TRY_CAST(TRIM('1999.5') AS INTEGER)", reason),
+            (
+                "SELECT CAST(CAST(1 AS DECIMAL(7,2)) / 6 AS DOUBLE) AS ratio FROM u",
+                reason,
+            ),
+            ("SELECT ROUND(1.005, 2) AS r FROM u", reason),
+            ("SELECT ROUND(ABS(1.15) - ABS(1.00), 1) AS r FROM u", reason),
+            ("SELECT 0.3 % 0.1 AS r FROM u", reason),
+            ("SELECT i FROM u WHERE b > 7 % 2", reason),
+        ],
+        BOTH,
+    )
+    .await;
+    // gqe-cli's own session reads 1.0 and 7.0 as DECIMALs, which DataFusion divides at a fixed
+    // scale (0.14285).
+    assert_refused(&[("SELECT 1.0 / 7.0 AS r FROM u", reason)], &[true]).await;
+}
+
+/// G-CF r2 (Codex G-CF r1): an interval count must be a written integer. DataFusion reads
+/// `INTERVAL '1.5' MONTH` as one month and 15 days, DuckDB 1.5.6 as one month.
+#[tokio::test]
+async fn fractional_interval_counts_are_refused() {
+    let reason = "written integer count";
+    assert_refused(
+        &[
+            (
+                "SELECT i FROM u WHERE dt >= DATE '2000-01-01' AND dt < DATE '2000-01-01' + \
+                 INTERVAL '1.5' MONTH",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE dt < DATE '2000-01-01' + INTERVAL '1.5' YEAR",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE dt < DATE '1995-01-01' + INTERVAL '0.5' MONTH",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE dt < dt + INTERVAL '1.5 months'", reason),
+            ("SELECT i FROM u WHERE dt < dt + INTERVAL '1.5' DAY", reason),
+            (
+                "SELECT i FROM u WHERE dt < CAST('2000-01-01' AS DATE) + '0.5 month'::INTERVAL",
+                reason,
+            ),
+        ],
+        BOTH,
+    )
+    .await;
+}
+
+/// DATE + INTEGER over a column: DataFusion converts n days to n * 86400 seconds, which the
+/// Substrait interval literal that GQE receives holds in 32 bits (DuckDB adds n days). The
+/// reason says so (G-CF r1's R4 reason claimed a DuckDB overflow).
+#[tokio::test]
+async fn date_plus_integer_beyond_the_interval_literal_is_refused() {
+    assert_refused(
+        &[(
+            "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 24856",
+            "32-bit seconds of GQE's interval literal",
+        )],
+        BOTH,
+    )
+    .await;
+}
+
+/// The column-free expressions of the campaign's queries (G-CF §3, the minimum set of the
+/// reviewed grammar) and Codex G-CF r1's false refusals plan in both sessions.
+#[tokio::test]
+async fn reviewed_constants_plan() {
+    let both = [
+        "SELECT CAST(2147483647 AS BIGINT) + 1 AS k FROM u",
+        "SELECT i FROM u WHERE dt = DATE '1900-01-01' + 36525",
+        "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 24855",
+        "SELECT i FROM u WHERE dt BETWEEN CAST('2001-03-14' AS DATE) - INTERVAL '30' DAYS AND \
+         CAST('2001-03-14' AS DATE) + INTERVAL '30' DAYS",
+        "SELECT i FROM u WHERE dt BETWEEN '2002-02-16' AND (CAST('2002-02-16' AS DATE) + \
+         INTERVAL '30 days')",
+        "SELECT i FROM u WHERE dt = '2010-01-07 00:00:00'::DATE",
+        "SELECT i FROM u WHERE dt < '2010-06-08 00:00:00'::DATE + INTERVAL '200 days'",
+        "SELECT i FROM u WHERE b = CAST(regexp_replace(CAST(30 AS TEXT), '[^0-9-]', '', 'g') \
+         AS BIGINT)",
+        "SELECT i FROM u WHERE s = 'FEDEX' || ',' || 'AIRBORNE'",
+        "SELECT i FROM u WHERE b < 12 * EXTRACT(YEAR FROM '2012-11-09 00:00:00'::DATE) + \
+         EXTRACT(MONTH FROM '2012-11-09 00:00:00'::DATE)",
+        "SELECT i FROM u WHERE b IN (2199023302404::BIGINT, 129::BIGINT)",
+        "SELECT i FROM u WHERE x > 0::DOUBLE PRECISION AND x < 10::DOUBLE PRECISION",
+        "SELECT i FROM u WHERE i > -1 + 2 AND b < 31428 + 50000 AND b > 1195 + 11",
+        "SELECT i FROM u WHERE m > CAST(0 AS DECIMAL(7,2))",
+        "SELECT i FROM u WHERE x > CAST(3.0 AS DOUBLE) / CAST(2.0 AS DOUBLE)",
+        "SELECT i FROM u WHERE x > CAST(50 AS DOUBLE)",
+        "SELECT i FROM u WHERE ts >= TIMESTAMP '2010-08-01 12:12:48'",
+        "SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL 1 MONTH",
+    ];
+    for &decimal in BOTH {
+        for sql in both {
+            if let Err(error) = outcome(sql, decimal).await {
+                panic!("refused (decimal literals: {decimal}): {sql}\n{error}");
+            }
+        }
+    }
+}

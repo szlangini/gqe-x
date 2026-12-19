@@ -43,7 +43,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
-use gqe_cli::validate::{gqe_plan, plan_sql};
+use gqe_cli::validate::{gqe_plan, gqe_plan_without_sort_sums, plan_sql};
 
 /// A column's source type in the load manifest.
 #[derive(Clone, Copy)]
@@ -218,6 +218,50 @@ fn plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<LogicalPl
         let plan = gqe_plan(plan_sql(ctx, sql).await?)?;
         to_substrait_plan(&plan, &ctx.state())?;
         Ok(plan)
+    })
+}
+
+/// The outcome of `sql` with F32 (`lowered`) or without it, as the base plans it: the plan's
+/// display or the refusal.
+fn outcome(ctx: &SessionContext, sql: &str, lowered: bool) -> Result<String, String> {
+    runtime().block_on(async {
+        let df = plan_sql(ctx, sql).await.map_err(|e| e.to_string())?;
+        let plan = match lowered {
+            true => gqe_plan(df),
+            false => gqe_plan_without_sort_sums(df),
+        };
+        plan.map(|p| p.display_indent().to_string())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The keys of the statement's final Sort (below the root's projections, aliases and limits)
+/// with their types.
+fn final_sort_key_types(plan: &LogicalPlan) -> Vec<(String, DataType)> {
+    match plan {
+        LogicalPlan::Sort(sort) => sort
+            .expr
+            .iter()
+            .map(|key| {
+                let t = datafusion::logical_expr::ExprSchemable::get_type(
+                    &key.expr,
+                    sort.input.schema(),
+                )
+                .unwrap();
+                (key.expr.to_string(), t)
+            })
+            .collect(),
+        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Limit(_) => {
+            final_sort_key_types(plan.inputs()[0])
+        }
+        _ => panic!("no final sort:\n{}", plan.display_indent()),
+    }
+}
+
+/// The base plan of `sql` (F32 off).
+fn base_plan(ctx: &SessionContext, sql: &str) -> LogicalPlan {
+    runtime().block_on(async {
+        gqe_plan_without_sort_sums(plan_sql(ctx, sql).await.unwrap()).unwrap()
     })
 }
 
@@ -440,18 +484,34 @@ fn exact_sort_sums_as_duckdb() {
     }
 }
 
-/// The planned shapes sort by K: no DECIMAL sort key is left in the final Sort.
+/// The planned shapes sort by K: each key of the final Sort that is a DECIMAL in the base plan
+/// is an INT64 (K or the total of two) in the lowered plan, key by key (Codex review-gcf-f32 r1).
 #[test]
 fn sort_keys_are_exact() {
     let ctx = context(Types::Server);
     for sql in [QUERY_10, ORDER_GAP] {
-        let text = plan(&ctx, sql).unwrap().display_indent().to_string();
+        let lowered = plan(&ctx, sql).unwrap();
+        let text = lowered.display_indent().to_string();
         assert!(text.contains("gqe_decimal_checked_sum"), "{text}");
         assert!(text.contains("gqe_decimal_unscale"), "{text}");
-        assert_ne!(
-            text,
+        let base = base_plan(&ctx, sql);
+        assert_eq!(
+            base.display_indent().to_string(),
             optimized(&ctx, sql).unwrap().display_indent().to_string()
         );
+        let (base_keys, keys) = (final_sort_key_types(&base), final_sort_key_types(&lowered));
+        assert_eq!(base_keys.len(), keys.len(), "{text}");
+        let mut decimal = 0;
+        for ((base_key, base_type), (key, t)) in base_keys.iter().zip(&keys) {
+            match base_type {
+                DataType::Decimal128(..) => {
+                    decimal += 1;
+                    assert_eq!(t, &DataType::Int64, "{base_key} became {key}\n{text}");
+                }
+                _ => assert_eq!(t, base_type, "{base_key} became {key}\n{text}"),
+            }
+        }
+        assert!(decimal >= 2, "{text}");
     }
 }
 
@@ -542,6 +602,62 @@ fn other_shapes_keep_the_base_plan() {
             &server,
             QUERY_10.replace("COALESCE(ws_wc, 0)", "COALESCE(ws_wc, 1.5)"),
         ),
+        // Codex review-gcf-f32 r1: the optimized plan loses the written types of defaults and
+        // source casts (DuckDB rounds each value to the written scale, or sums in it).
+        (
+            "a DECIMAL(38,0) default inside SUM",
+            &server,
+            ORDER_GAP.replace(
+                "SUM(o_totalprice) AS tot",
+                "SUM(COALESCE(o_totalprice, 0::DECIMAL(38,0))) AS tot",
+            ),
+        ),
+        (
+            "a DECIMAL(38,1) default inside SUM",
+            &server,
+            ORDER_GAP.replace(
+                "SUM(l_price) AS rev",
+                "SUM(COALESCE(l_price, CAST(0 AS DECIMAL(38,1)))) AS rev",
+            ),
+        ),
+        (
+            "a DECIMAL(38,0) default outside SUM",
+            &server,
+            ORDER_GAP.replace("COALESCE(tot, 0)", "COALESCE(tot, 0::DECIMAL(38,0))"),
+        ),
+        (
+            "a CASE default DECIMAL(38,0)",
+            &server,
+            ORDER_GAP.replace(
+                "COALESCE(tot, 0) - COALESCE(rev, 0)",
+                "CASE WHEN tot IS NOT NULL THEN tot ELSE 0::DECIMAL(38,0) END - COALESCE(rev, 0)",
+            ),
+        ),
+        (
+            "a source cast",
+            &server,
+            ORDER_GAP.replace("SUM(o_totalprice) AS tot", "SUM(o_totalprice::DECIMAL(28,2)) AS tot"),
+        ),
+        (
+            "a source cast and a DECIMAL(38,0) default",
+            &server,
+            ORDER_GAP
+                .replace("SUM(o_totalprice) AS tot", "SUM(o_totalprice::DECIMAL(28,2)) AS tot")
+                .replace("COALESCE(tot, 0)", "COALESCE(tot, 0::DECIMAL(38,0))"),
+        ),
+        (
+            "query_10 with a DECIMAL(38,0) default inside SUM",
+            &server,
+            QUERY_10.replace(
+                "SUM(s_wc) AS ss_wc",
+                "SUM(COALESCE(s_wc, 0::DECIMAL(38,0))) AS ss_wc",
+            ),
+        ),
+        (
+            "query_10 with a source cast",
+            &server,
+            QUERY_10.replace("SUM(w_wc) AS ws_wc", "SUM(w_wc::DECIMAL(28,2)) AS ws_wc"),
+        ),
     ];
     let query_10_doubled = QUERY_10.replace("ss_wc DESC,", "2 * ss_wc DESC,");
     cases.push(("query_10 with 2 * ss_wc", &server, query_10_doubled));
@@ -549,20 +665,19 @@ fn other_shapes_keep_the_base_plan() {
         if !name.starts_with("physical") {
             assert!(sql != QUERY_10 && sql != ORDER_GAP, "{name}: not changed");
         }
-        match plan(ctx, sql) {
-            Ok(planned) => {
-                let text = planned.display_indent().to_string();
+        // The outcome, plan or refusal, is the base's (F32 off) byte for byte.
+        let got = outcome(ctx, sql, true);
+        assert_eq!(got, outcome(ctx, sql, false), "{name}: not the base outcome");
+        match got {
+            Ok(text) => {
                 assert!(
                     !text.contains("gqe_decimal_checked_sum"),
                     "{name}: lowered\n{text}"
                 );
                 let base = optimized(ctx, sql).unwrap().display_indent().to_string();
-                assert_eq!(text, base, "{name}: not the base plan");
+                assert_eq!(text, base, "{name}: not DataFusion's plan");
             }
-            Err(error) => assert!(
-                !error.to_string().contains("gqe_decimal"),
-                "{name}: {error}"
-            ),
+            Err(error) => assert!(!error.contains("gqe_decimal"), "{name}: {error}"),
         }
     }
 }
