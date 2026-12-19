@@ -179,20 +179,22 @@ class hash_join_build_task : public fold_task {
  *
  * ## Bounded probing with a residual (F41)
  *
- * A probe followed by a residual (`filter_join_indices_task`) receives a copy of that filter. It
- * counts the matches `C` of each batch first and passes `C` to cuDF's retrieval, so a batch with
- * `C <= max_pairs` runs the same count and retrieval as before and emits the candidates for the
- * filter task. A batch with `C > max_pairs` (Prod-DS query_87: 2.9e9 candidates in one batch,
- * above `cudf::size_type`) is sliced by probe rows into `ceil(C / max_pairs)` contiguous slices; a
- * slice with more than `max_pairs` matches is halved until it fits. Each slice is probed and
- * filtered on its own, and the surviving position lists are concatenated. Every probe row lies in
- * exactly one slice, so INNER results are the same multiset of pairs and the LEFT null extension of
- * a row is decided over all of its candidates. The output then carries the
- * `join_residual_applied_state` marker, and the filter task passes it through. Peak storage is one
- * slice's candidates plus the survivors.
+ * A probe followed by a residual (`filter_join_indices_task`) receives a copy of that filter and
+ * counts the candidate pairs `C` of a batch first (`inner_join_size` / `left_join_size`); a join
+ * without a residual, an empty probe and an INNER join against an empty build keep the probe
+ * above unchanged. cuDF's retrieval counts again internally (pinned libcudf 26.10: it recomputes
+ * and validates the size), so a probed batch of such a join pays one extra count. A batch with
+ * `C <= max_pairs` then runs as before and emits its candidates for the filter task.
  *
- * Without a residual, a batch with more than `2^31 - 1` matches fails with `std::overflow_error`,
- * as does a probe row with more than `max_pairs` matches, or survivors above `2^31 - 1`.
+ * A batch with `C > max_pairs` (Prod-DS query_87: 2.9e9 candidates in one batch, above
+ * `cudf::size_type`) is planned in contiguous slices of its compacted probe rows: first
+ * `ceil(C / max_pairs)` equal ranges, each counted with `inner_join_size`; a range with more than
+ * `max_pairs` pairs is halved until it fits (`std::overflow_error` if one probe row has more). The
+ * count and the plan run in the `hash_probe` site. The probe then returns a lone
+ * `join_probe_slices_state`, which keeps the hash table, the compacted probe keys and their row
+ * positions alive; the filter task probes each slice (an INNER retrieval) and applies the residual
+ * slice by slice, and completes a LEFT join's unmatched rows once per batch. Slicing needs direct
+ * probe columns (no inherited indirection), else the batch fails with `std::overflow_error`.
  */
 class hash_join_probe_task : public stateful_transform_task {
  public:
@@ -203,6 +205,7 @@ class hash_join_probe_task : public stateful_transform_task {
    * @param[in] join_type Join semantics. Only `inner` and `left` are supported.
    * @param[in] projection_indices Output column indices in the execution-order schema.
    * @param[in] output_data_types Expected projected output types in emission order.
+   *
    * @param[in] residual_filter The residual filter task that follows this probe, or null.
    * @param[in] max_pairs Bound on the candidate pairs of one slice when `residual_filter` is set.
    *

@@ -277,8 +277,18 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.join_use_perfect_hash =
       parse_env_variable("GQE_JOIN_USE_PERFECT_HASH", p.join_use_perfect_hash);
 
-    p.join_probe_max_pairs =
-      parse_env_variable("GQE_JOIN_PROBE_MAX_PAIRS", p.join_probe_max_pairs);
+    // F41 r2 (Codex review-f41-r1): the whole value must be a decimal number ("1024junk" and
+    // "1e6" are rejected rather than read as a prefix).
+    if (auto const* value = std::getenv("GQE_JOIN_PROBE_MAX_PAIRS"); value != nullptr) {
+      std::string const text{value};
+      GQE_EXPECTS(!text.empty() && text.size() <= 19 &&
+                    std::all_of(text.begin(),
+                                text.end(),
+                                [](unsigned char c) { return std::isdigit(c) != 0; }),
+                  "GQE_JOIN_PROBE_MAX_PAIRS must be a decimal number, not '" + text + "'",
+                  std::invalid_argument);
+      p.join_probe_max_pairs = std::stoull(text);
+    }
 
     p.aggregation_use_perfect_hash =
       parse_env_variable("GQE_AGGREGATION_USE_PERFECT_HASH", p.aggregation_use_perfect_hash);

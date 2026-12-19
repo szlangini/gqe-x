@@ -22,9 +22,15 @@
 #include <gqe/qep/task.hpp>
 #include <gqe/query_context.hpp>
 
+#include <cudf/join/join.hpp>
 #include <cudf/types.hpp>
 
+#include <cstddef>
+#include <functional>
+
 #include <memory>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace gqe {
@@ -55,24 +61,45 @@ struct mixed_join_candidate_layout {
 };
 
 /**
- * @brief Marker a hash-join probe appends to an output whose residual it applied already.
+ * @brief The deferred slices of one hash-join probe batch with a residual (F41).
  *
- * A probe whose candidate pairs exceed `join_probe_max_pairs` slices its probe rows and applies
- * the residual per slice through its copy of the `filter_join_indices_task` (F41). It appends this
- * marker as the last `task_private` slot, and the filter task that follows it in the plan passes
- * the other slots through unchanged.
+ * A `hash_join_probe_task` followed by a residual returns this state as its only slot when the
+ * batch has more candidate pairs than `join_probe_max_pairs`. The probe has counted the pairs and
+ * planned contiguous slices of its compacted probe rows with at most that many pairs each; the
+ * following `filter_join_indices_task` probes and filters them one at a time, so at most one
+ * slice's candidates are held at once.
  */
-struct join_residual_applied_state final : public task_private_state {};
+struct join_probe_slices_state final : public task_private_state {
+  /** @brief One slice: the compacted probe rows [begin, end) and their candidate pairs. */
+  struct slice {
+    std::size_t begin = 0;  ///< First compacted probe row.
+    std::size_t end   = 0;  ///< One past the last compacted probe row.
+    std::size_t pairs = 0;  ///< Candidate pairs of the slice (equality matches only).
+  };
+
+  /** Slices in probe-row order; they partition the compacted probe rows. */
+  std::vector<slice> slices;
+
+  /** The operator kinds of the evidence sites `probe_slice` takes for a slice with pairs, in
+   * order. A slice without pairs is not probed; its sites are skipped. */
+  std::vector<char const*> slice_site_kinds;
+
+  /** Zero-row candidates over the sources of every slice's candidates: the same relation
+   * sources, bounds policies and column order, with empty position lists. */
+  state_container template_candidates;
+
+  /**
+   * Probes one slice with pairs (an INNER retrieval, also for a LEFT join, whose unmatched rows the
+   * filter completes) and returns its candidates over the template's relation sources.
+   */
+  std::function<state_container(slice const&, query_stream const&, rmm::device_async_resource_ref)>
+    probe_slice;
+};
 
 /**
- * @brief Whether the last slot of `inputs` is a `join_residual_applied_state` marker.
+ * @brief The `join_probe_slices_state` of `inputs` if it is a lone slot holding one, or null.
  */
-[[nodiscard]] bool is_join_residual_applied(state_container_view inputs);
-
-/**
- * @brief Make the `join_residual_applied_state` marker slot.
- */
-[[nodiscard]] shared_state make_join_residual_applied_marker();
+[[nodiscard]] join_probe_slices_state const* try_join_probe_slices(state_container_view inputs);
 
 /**
  * @brief Filter hash-join candidate position lists with a residual predicate.
@@ -102,12 +129,18 @@ struct join_residual_applied_state final : public task_private_state {};
  * Left joins retain one null-extended row for each logical-left row with no candidate satisfying
  * the residual predicate.
  *
- * An input whose last slot is a `join_residual_applied_state` marker was filtered by the probe
- * (F41). The task then returns the other slots unchanged.
- *
  * Inner joins support multiple underlying sources per logical side. Left joins require one source
  * per side and reject multiple-source input. A zero-row plain table with the candidate schema is
  * also accepted for inner joins.
+ *
+ * ## Sliced input (F41)
+ *
+ * An input that is a `join_probe_slices_state` is filtered slice by slice. Each slice's candidates
+ * must have one source per logical side; the residual keeps its passing pairs (an INNER filter for
+ * both join types), and the survivors are concatenated. For a LEFT join, the logical-left rows of
+ * the left relation that no surviving pair names are then appended once each with a `JoinNoMatch`
+ * right position, as cuDF's LEFT `filter_join_indices` does for one unsliced batch. The survivors
+ * are checked against `cudf::size_type` after every slice (`std::overflow_error`).
  */
 class filter_join_indices_task : public stateless_transform_task {
  public:
@@ -142,35 +175,14 @@ class filter_join_indices_task : public stateless_transform_task {
   /** @copydoc task::clone */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
-  /**
-   * @brief Apply the residual to one candidate batch, as `next` does, inside another task's call.
-   *
-   * Used by a hash-join probe for each of its slices (F41). It declares no evidence operator
-   * inventory of its own, so its device work stays in the caller's operator site.
-   *
-   * @throws std::logic_error If `inputs` carries the `join_residual_applied_state` marker.
-   */
-  [[nodiscard]] state_container filter_candidates(
-    state_container_view inputs,
-    query_stream const& stream_handle = query_stream::default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
-
  private:
-  /** @brief The body of `next` and `filter_candidates`. */
-  [[nodiscard]] state_container filter(state_container_view inputs,
-                                       query_stream const& stream_handle,
-                                       rmm::device_async_resource_ref mr,
-                                       bool declare_inventory) const;
-
-
   /** @brief Gather predicate operands, select candidate rows, and retain indirect output payloads.
    */
   [[nodiscard]] state_container filter_with_gathered_predicate_operands(
     state_container_view inputs,
     indirect_table_view const& candidates,
     query_stream const& stream_handle,
-    rmm::device_async_resource_ref mr,
-    bool declare_inventory) const;
+    rmm::device_async_resource_ref mr) const;
 
   /** @brief Evaluate source columns through candidate positions and retain indirect output
    * payloads. */
@@ -180,8 +192,34 @@ class filter_join_indices_task : public stateless_transform_task {
     indirect_gather_source const& left_source,
     indirect_gather_source const& right_source,
     query_stream const& stream_handle,
-    rmm::device_async_resource_ref mr,
-    bool declare_inventory) const;
+    rmm::device_async_resource_ref mr) const;
+
+  /**
+   * @brief The candidate pairs that pass the residual, as cuDF's `filter_join_indices` of `kind`
+   * returns them, evaluated through the sides' source columns inside a `gqe_join_pred` range
+   * named `site`.
+   */
+  [[nodiscard]] std::pair<position_list_handle, position_list_handle> filter_source_positions(
+    indirect_table_view const& candidates,
+    indirect_gather_source const& left_source,
+    indirect_gather_source const& right_source,
+    cudf::join_kind kind,
+    char const* site,
+    query_stream const& stream_handle,
+    rmm::device_async_resource_ref mr) const;
+
+  /** @brief The output of `candidates`' columns over new positions of their two sources. */
+  [[nodiscard]] state_container source_positions_output(
+    indirect_table_view const& candidates,
+    indirect_gather_source const& left_source,
+    indirect_gather_source const& right_source,
+    position_list_handle left_positions,
+    position_list_handle right_positions) const;
+
+  /** @brief Probe, filter and recombine the slices of a `join_probe_slices_state` (F41). */
+  [[nodiscard]] state_container filter_slices(join_probe_slices_state const& sliced,
+                                              query_stream const& stream_handle,
+                                              rmm::device_async_resource_ref mr) const;
 
   join_type_type _join_type;
   std::unique_ptr<expression> _residual;
