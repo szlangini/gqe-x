@@ -723,13 +723,8 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     ("SELECT k FROM t WHERE ts >= TIMESTAMP_NS '2016-11-02'", Err("GQE cannot parse the SQL text")),
     // DuckDB error: Conversion Error: Could not convert Timestamp(US) to Timestamp(NS)
     ("SELECT k FROM t WHERE ts >= CAST('2016-11-02' AS TIMESTAMP_NS)", Err("GQE does not convert to nanoseconds (CAST('2016-11-02' AS TIMESTAMP_NS))")),
-    // DuckDB types ['BIGINT']
-    ("SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'", Ok(Expected {
-        types: &["Int64"],
-        ordered: false,
-        rows: &["0", "1", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "2", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "3", "30", "31", "32", "33", "4", "5", "6", "7", "8", "9"],
-        divergence: None,
-    })),
+    // DuckDB ['BIGINT']: ['0', '1', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '2', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '3', '30', '31', '32', '33', '4', '5', '6', '7', '8', '9']
+    ("SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'", Err("GQE does not support the constant expression CAST(Utf8(\"2016-01-01\") AS Date32) + In")),
     // DuckDB ['BIGINT']: ['20', '21', '22', '23', '24', '25', '26', '27', '6']
     ("SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' AND DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'", Err("GQE does not support the interval INTERVAL '1 month'")),
     // DuckDB error: Binder Error: Cannot compare values of type BIGINT and VARCHAR in IN/ANY/ALL clause - an explicit cast is required

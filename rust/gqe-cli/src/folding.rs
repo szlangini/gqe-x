@@ -17,19 +17,23 @@
 //! result (`x > 1/10` arrives as `x > 0`). The coerced plan (after type coercion, before the
 //! optimizer) of every query is checked, folded or not:
 //!
-//! - **Constants (r2, an allowlist; Codex review-gcf-f32 r1).** A maximal column-free
+//! - **Constants (an allowlist; r2 Codex review-gcf-f32 r1, r3 r2).** A maximal column-free
 //!   subexpression reaches the plan only as a plain literal or in the reviewed grammar of
-//!   constants that DuckDB 1.5.6 and DataFusion evaluate alike ([`constant`]); anything else is
-//!   refused as a constant expression outside the reviewed grammar. The grammar holds the forms of
-//!   the campaign's 178 column-free expressions (G-CF §3): casts of canonical literals (DATE,
-//!   TIMESTAMP, integer, DOUBLE, DECIMAL, string and interval spellings that both engines read
-//!   alike, value-preserving numeric casts), integer `+ - *` and negation in the integer type
-//!   that DuckDB computes it in (an integer literal fits the other operand's type), DOUBLE `+ - *
-//!   /` of exact DOUBLE values, `||` of strings, DATE ± a whole-day or whole-month interval or an
-//!   INTEGER day count, TIMESTAMP ± an interval, EXTRACT of a year, quarter, month or day from a
-//!   DATE, and `regexp_replace` of an integer's text by a class of everything but digits and `-`.
-//!   An interval's count must be a written integer ([`check_written_intervals`], on the SQL text:
-//!   DataFusion reads `INTERVAL '1.5' MONTH` as one month and 15 days, DuckDB as one month).
+//!   constants ([`constant`]); anything else is refused as a constant expression outside the
+//!   reviewed grammar. Since r3 the grammar holds only the forms of the campaign's column-free
+//!   expressions (G-CF §3, the coerced plans of all five modes), each in its narrowest spelling:
+//!   casts of NULL and of canonical literals (DATE, TIMESTAMP without fractional seconds, integer
+//!   text, interval text, 'NaN'), value-preserving casts of integers, short DOUBLE literals and
+//!   DECIMALs (to integer, DOUBLE, REAL, DECIMAL and string types), integer `+ - *` whose value
+//!   fits DuckDB's type and DataFusion's type at every node, integer comparisons, `/` of two
+//!   exact non-zero DOUBLEs (query_14), `||` of strings, DATE ± whole days or an INTEGER day count,
+//!   EXTRACT of a year, quarter, month or day from a DATE, the byte-equal
+//!   `regexp_replace(<integer text>, '[^0-9-]', '', 'g')` of query_24/60/94, and the Boolean
+//!   CASE of GQE's own rewrites. No DOUBLE or DECIMAL arithmetic or comparison beyond that (DuckDB
+//!   computes DECIMAL literals exactly in its own widths and keeps signed zeros), no month or
+//!   TIMESTAMP arithmetic, no negation, TRY_CAST or other function. An interval's count must be a
+//!   written integer ([`check_written_intervals`], on the SQL text: DataFusion reads
+//!   `INTERVAL '1.5' MONTH` as one month and 15 days, DuckDB as one month).
 //! - **Every expression**: R1 a division of two integers (DuckDB divides in DOUBLE: `1/10` is
 //!   0.1, not 0); R2 `^` (DataFusion's BitwiseXor; DuckDB's power) and bit shifts; R3 a cast of a
 //!   DOUBLE, REAL or DECIMAL with a scale to an integer type (DuckDB rounds, DataFusion and GQE
@@ -278,7 +282,7 @@ fn whole_days(e: &Expr) -> bool {
 }
 
 // ------------------------------------------------------------------------------------------------
-// The reviewed grammar of constants (r2).
+// The reviewed grammar of constants (r3: the campaign's forms only).
 
 /// The reason of every refused constant.
 const OUTSIDE: &str = "it is outside the reviewed grammar of constant expressions that DuckDB \
@@ -288,29 +292,42 @@ const OUTSIDE: &str = "it is outside the reviewed grammar of constant expression
 /// years 0001 to 9999 (DataFusion's dates end at year 262143, DuckDB's at 5881580).
 const DATE_DAYS: std::ops::RangeInclusive<i64> = -719_162..=2_932_896;
 
-/// What a constant of the grammar is.
+/// The only `regexp_replace` of the grammar: Prod-DS query_24, query_60 and query_94 strip
+/// everything but digits and `-` from an integer's text, which keeps it (byte-equal pattern,
+/// replacement and flags; Codex review-gcf-f32 r2: '[^0-9--0-]' is read differently).
+const REGEXP_REPLACE: (&str, &str, &str) = ("[^0-9-]", "", "g");
+
+/// What a constant of the grammar is. Values that DuckDB and DataFusion compute alike only as a
+/// whole (a DOUBLE, a DECIMAL, a TIMESTAMP) take part in no arithmetic or comparison of the
+/// grammar beyond the listed forms.
 #[derive(Clone, Debug)]
 enum K {
     Null,
     Bool,
     /// An integer value and the width in bits of DuckDB's type of it; None for integer literals
-    /// only, which DuckDB fits to the other operand's type (an INTEGER on their own).
+    /// only (an INTEGER, which DuckDB fits to the other operand's type).
     Int(i128, Option<u32>),
-    /// A DOUBLE that both engines hold alike (an exact cast, or IEEE arithmetic of such values).
+    /// A DOUBLE value that both engines hold exactly alike: a cast of an integer of at most 2^53,
+    /// of a short DOUBLE literal, of a DECIMAL (one correctly rounded division in both), or of
+    /// 'NaN'/'Infinity'. Only `/` of two of them (Prod-DS query_14) computes with it.
     Double(f64),
+    /// A quotient of two [`K::Double`]s (one IEEE division in both engines); no further use.
+    Quotient,
     /// A DOUBLE literal of the batch session, which DuckDB reads as a DECIMAL.
     FloatLiteral(f64),
-    /// An exact DECIMAL: (unscaled value, scale).
+    /// An exact DECIMAL: (unscaled value, scale); no arithmetic.
     Decimal(i128, i8),
     Str(String),
     /// A DATE, with its days since 1970-01-01 where known.
     Date(Option<i64>),
-    Timestamp,
+    /// A TIMESTAMP with its number of fractional digits (at most 6, DuckDB's microseconds; no cast
+    /// to a coarser unit rounds it) and whether it has a time zone (no cast changes that).
+    Timestamp(u32, bool),
     Interval { months: i32, days: i32, nanos: i64 },
     /// DataFusion's DATE + INTEGER coercion of n days: `CAST(CAST(n * 86400 AS Duration(s)) AS
     /// Interval)`, n an INTEGER (DuckDB has no DATE + BIGINT).
     Days(i128),
-    /// A literal of another type (allowed only as a plain literal).
+    /// A literal of another type, or an exact REAL; no arithmetic.
     Other,
 }
 
@@ -357,6 +374,11 @@ fn integer_bits(t: &DataType) -> Option<u32> {
     }
 }
 
+/// The bits of DataFusion's integer type of the constant `e` (its type without columns).
+fn datafusion_bits(e: &Expr) -> Option<u32> {
+    e.get_type(&DFSchema::empty()).ok().as_ref().and_then(integer_bits)
+}
+
 /// The value of a DOUBLE literal if its shortest decimal form has at most 15 significant digits
 /// (DuckDB's DECIMAL of the same digits converts to the same DOUBLE).
 fn short_double(v: f64) -> Option<f64> {
@@ -388,16 +410,7 @@ fn constant(e: &Expr) -> Result<K, String> {
     match e {
         Expr::Alias(a) => constant(&a.expr),
         Expr::Literal(v, _) => Ok(literal(v)),
-        Expr::Negative(x) => match constant(x)? {
-            K::Int(v, w) => int(-v, w, e),
-            K::Double(v) => Ok(K::Double(-v)),
-            K::FloatLiteral(v) => Ok(K::FloatLiteral(-v)),
-            K::Decimal(v, s) => Ok(K::Decimal(-v, s)),
-            _ => Err(format!("the negation {e}")),
-        },
-        Expr::Cast(Cast { expr, data_type }) | Expr::TryCast(TryCast { expr, data_type }) => {
-            cast(e, expr, data_type)
-        }
+        Expr::Cast(Cast { expr, data_type }) => cast(e, expr, data_type),
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => binary(e, left, *op, right),
         Expr::ScalarFunction(f) => function(e, f.name(), &f.args),
         Expr::Not(x) => match constant(x)? {
@@ -433,10 +446,6 @@ fn literal(v: &ScalarValue) -> K {
         ScalarValue::Int16(Some(x)) => int(i128::from(*x)),
         ScalarValue::Int32(Some(x)) => int(i128::from(*x)),
         ScalarValue::Int64(Some(x)) => int(i128::from(*x)),
-        ScalarValue::UInt8(Some(x)) => int(i128::from(*x)),
-        ScalarValue::UInt16(Some(x)) => int(i128::from(*x)),
-        ScalarValue::UInt32(Some(x)) => int(i128::from(*x)),
-        ScalarValue::UInt64(Some(x)) => int(i128::from(*x)),
         ScalarValue::Float64(Some(x)) => K::FloatLiteral(*x),
         ScalarValue::Decimal128(Some(x), _, s) => K::Decimal(*x, *s),
         ScalarValue::Utf8(Some(t)) | ScalarValue::Utf8View(Some(t)) | ScalarValue::LargeUtf8(Some(t)) => {
@@ -449,24 +458,23 @@ fn literal(v: &ScalarValue) -> K {
             days: i.days,
             nanos: i.nanoseconds,
         },
-        ScalarValue::IntervalYearMonth(Some(m)) => K::Interval { months: *m, days: 0, nanos: 0 },
-        ScalarValue::IntervalDayTime(Some(i)) => K::Interval {
-            months: 0,
-            days: i.days,
-            nanos: i64::from(i.milliseconds) * 1_000_000,
-        },
         _ => K::Other,
     }
 }
 
-/// An integer result `v` of DuckDB width `w` (None: INTEGER); Err if it overflows.
+/// An integer result `v` of the node `e` of DuckDB width `w` (None: INTEGER literals): it must fit
+/// DuckDB's type and DataFusion's type of `e` (Codex review-gcf-f32 r2: DataFusion computes
+/// `2147483647::INTEGER + EXTRACT(...)` in Int32, DuckDB in BIGINT).
 fn int(v: i128, w: Option<u32>, e: &Expr) -> Result<K, String> {
     let bits = w.unwrap_or(32);
-    match bits <= 64 && fits(v, bits) {
+    let Some(datafusion) = datafusion_bits(e) else {
+        return Err(format!("{e}: not an integer type in DataFusion"));
+    };
+    match bits <= 64 && fits(v, bits) && fits(v, datafusion) {
         true => Ok(K::Int(v, w)),
         false => Err(format!(
-            "{e}: its value {v} overflows the {bits}-bit integer that DuckDB computes it in (an \
-             error in DuckDB), while DataFusion widens or wraps it"
+            "{e}: its value {v} overflows the {bits}-bit integer that DuckDB computes it in or \
+             DataFusion's {datafusion}-bit integer"
         )),
     }
 }
@@ -494,6 +502,28 @@ fn interval_text(text: &str) -> Option<K> {
         days: i32::try_from(days).ok()?,
         nanos,
     })
+}
+
+/// The fractional digits of a timestamp's text (after its `.`, before an offset).
+fn fraction_digits(text: &str) -> u32 {
+    match text.split_once('.') {
+        Some((_, rest)) => rest.bytes().take_while(u8::is_ascii_digit).count() as u32,
+        None => 0,
+    }
+}
+
+/// The fractional digits of a timestamp unit.
+fn unit_digits(unit: &TimeUnit) -> u32 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    }
+}
+
+fn is_string(t: &DataType) -> bool {
+    matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
 }
 
 fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
@@ -530,6 +560,8 @@ fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
             if !fits(v, b) {
                 return Err(format!("{e}: {v} does not fit {t}"));
             }
+            // A widening cast may be DataFusion's coercion, which DuckDB does not apply: the
+            // narrower width stays (conservative).
             Some(K::Int(v, Some(w.map_or(b, |w| w.min(b)))))
         }
         (K::Int(v, _), DataType::Float64) => {
@@ -542,12 +574,8 @@ fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
             .and_then(|f| v.checked_mul(f))
             .filter(|u| u.unsigned_abs() < 10u128.pow(u32::from(*p)))
             .map(|u| K::Decimal(u, *s)),
-        (K::Int(v, _), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8) => {
-            Some(K::Str(v.to_string()))
-        }
-        (K::FloatLiteral(v) | K::Double(v), DataType::Float64) => {
-            short_double(v).map(K::Double)
-        }
+        (K::Int(v, _), t) if is_string(t) => Some(K::Str(v.to_string())),
+        (K::FloatLiteral(v), DataType::Float64) => short_double(v).map(K::Double),
         (K::FloatLiteral(v), DataType::Decimal128(p, s)) if *s >= 0 => {
             // A short DOUBLE literal whose digits fit the DECIMAL: DuckDB's DECIMAL literal of the
             // same digits, if DataFusion's cast (RN(v * 10^s), rounded to an integer) gives
@@ -569,6 +597,7 @@ fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
                     .then_some(K::Decimal(exact, *s))
             })
         }
+        // One correctly rounded division of two exact DOUBLEs in both engines.
         (K::Decimal(v, s), DataType::Float64) => (v.unsigned_abs() <= 1u128 << 53
             && (0..=22).contains(&s))
         .then(|| K::Double(v as f64 / 10f64.powi(i32::from(s)))),
@@ -581,11 +610,15 @@ fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
             Some(d) => Some(K::Date(Some(d))),
             None => return Err(format!("{e}: {read_alike}")),
         },
-        (K::Str(text), DataType::Timestamp(_, tz)) => {
-            match crate::timestamps::timestamp_text(&text)
-                .is_some_and(|t| t.offset.is_some() == tz.is_some())
+        // At most the target unit's fractional digits, so that no precision rounds or truncates
+        // it (Codex review-gcf-f32 r2: TIMESTAMP(3) and TIMESTAMP(0) of '...59.999999').
+        (K::Str(text), DataType::Timestamp(unit, tz)) => {
+            let digits = fraction_digits(&text);
+            match digits <= unit_digits(unit)
+                && crate::timestamps::timestamp_text(&text)
+                    .is_some_and(|t| t.offset.is_some() == tz.is_some())
             {
-                true => Some(K::Timestamp),
+                true => Some(K::Timestamp(digits, tz.is_some())),
                 false => return Err(format!("{e}: {read_alike}")),
             }
         }
@@ -596,40 +629,27 @@ fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
                 _ => return Err(format!("{e}: {read_alike}")),
             }
         }
-        (K::Str(text), DataType::Float64) => {
-            match matches!(text.as_str(), "NaN" | "nan" | "inf" | "-inf" | "Infinity" | "-Infinity")
-                || decimal_text(&text).is_some_and(|(int, frac)| int + frac <= 15)
-            {
-                true => Some(K::Double(text.parse::<f64>().map_err(|_| read_alike.to_string())?)),
-                false => return Err(format!("{e}: {read_alike}")),
-            }
-        }
-        (K::Str(text), DataType::Decimal128(p, s)) if *s >= 0 => {
-            match decimal_text(&text).filter(|(int, frac)| {
-                *frac <= *s as usize && int + (*s as usize) <= usize::from(*p)
-            }) {
-                Some(_) => {
-                    let negative = text.starts_with('-');
-                    let body = text.trim_start_matches(['+', '-']);
-                    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-                    let digits = format!("{int}{frac:0<width$}", width = *s as usize);
-                    let v: i128 = digits.parse().map_err(|_| read_alike.to_string())?;
-                    Some(K::Decimal(if negative { -v } else { v }, *s))
-                }
-                None => return Err(format!("{e}: {read_alike}")),
-            }
-        }
-        (K::Str(t), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8) => Some(K::Str(t)),
+        // Only the names of NaN and the infinities.
+        (K::Str(text), DataType::Float64) => match text.as_str() {
+            "NaN" => Some(K::Double(f64::NAN)),
+            "Infinity" => Some(K::Double(f64::INFINITY)),
+            "-Infinity" => Some(K::Double(f64::NEG_INFINITY)),
+            _ => return Err(format!("{e}: {read_alike}")),
+        },
+        (K::Str(t), t2) if is_string(t2) => Some(K::Str(t)),
         (K::Str(text), DataType::Interval(IntervalUnit::MonthDayNano)) => match interval_text(&text)
         {
             Some(k) => Some(k),
             None => return Err(format!("{e}: {read_alike}")),
         },
         (K::Date(d), DataType::Date32) => Some(K::Date(d)),
-        (K::Date(_), DataType::Timestamp(_, None)) => Some(K::Timestamp),
-        (K::Timestamp, DataType::Timestamp(..)) => Some(K::Timestamp),
+        (K::Date(_), DataType::Timestamp(_, None)) => Some(K::Timestamp(0, false)),
+        (K::Timestamp(digits, zoned), DataType::Timestamp(unit, tz))
+            if digits <= unit_digits(unit) && zoned == tz.is_some() =>
+        {
+            Some(K::Timestamp(digits, zoned))
+        }
         (K::Bool, DataType::Boolean) => Some(K::Bool),
-        (i @ K::Interval { .. }, DataType::Interval(IntervalUnit::MonthDayNano)) => Some(i),
         _ => None,
     };
     out.ok_or_else(|| format!("the cast {e}"))
@@ -637,10 +657,8 @@ fn cast(e: &Expr, inner: &Expr, to: &DataType) -> Result<K, String> {
 
 fn binary(e: &Expr, left: &Expr, op: Operator, right: &Expr) -> Result<K, String> {
     let (l, r) = (constant(left)?, constant(right)?);
-    // A DOUBLE literal of the batch session is DuckDB's DECIMAL: alike only if integral.
-    let fraction = |k: &K| matches!(k, K::FloatLiteral(v) if !v.is_finite() || v.fract() != 0.0 || v.abs() > 2f64.powi(53));
-    let fractional = fraction(&l) || fraction(&r);
     match (l, op, r) {
+        // Integer + - * checked at every node against both engines' types.
         (K::Int(a, wa), Operator::Plus | Operator::Minus | Operator::Multiply, K::Int(b, wb)) => {
             let v = match op {
                 Operator::Plus => a.checked_add(b),
@@ -658,74 +676,42 @@ fn binary(e: &Expr, left: &Expr, op: Operator, right: &Expr) -> Result<K, String
             }
         }
         (K::Int(..), Operator::Divide, K::Int(..)) => Err(format!("the integer division {e}")),
-        (
-            K::FloatLiteral(a) | K::Double(a),
-            Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide,
-            K::FloatLiteral(b) | K::Double(b),
-        ) => {
-            if fractional {
-                return Err(format!(
+        // Prod-DS query_14: CAST(2.0 AS DOUBLE) / CAST(3.0 AS DOUBLE), one IEEE division of exact
+        // values; no zero (signed zeros), no NaN or infinity.
+        (K::Double(a), Operator::Divide, K::Double(b))
+            if a.is_finite() && b.is_finite() && a != 0.0 && b != 0.0 =>
+        {
+            Ok(K::Quotient)
+        }
+        (l @ (K::FloatLiteral(_) | K::Double(_) | K::Quotient | K::Decimal(..)), _, r)
+        | (l, _, r @ (K::FloatLiteral(_) | K::Double(_) | K::Quotient | K::Decimal(..))) => {
+            let fractional =
+                |k: &K| matches!(k, K::FloatLiteral(v) if !v.is_finite() || v.fract() != 0.0);
+            match fractional(&l) || fractional(&r) {
+                true => Err(format!(
                     "{e} with a fractional DOUBLE literal: DuckDB computes it in exact DECIMAL, \
                      DataFusion folds it in DOUBLE"
-                ));
-            }
-            let v = match op {
-                Operator::Plus => a + b,
-                Operator::Minus => a - b,
-                Operator::Multiply => a * b,
-                _ if b == 0.0 => return Err(format!("{e}: a division by zero")),
-                _ => a / b,
-            };
-            match v.is_finite() {
-                true => Ok(K::Double(v)),
-                false => Err(format!("{e}: not finite")),
+                )),
+                false => Err(format!(
+                    "{e}: DuckDB computes DOUBLE and DECIMAL constants in its own types (exact \
+                     DECIMAL literals, its DECIMAL widths, signed zeros), DataFusion in its own"
+                )),
             }
         }
         (K::Str(a), Operator::StringConcat, K::Str(b)) => Ok(K::Str(a + &b)),
-        // Exact DECIMAL addition and subtraction (both engines compute them exactly).
-        (K::Decimal(a, sa), Operator::Plus | Operator::Minus, K::Decimal(b, sb))
-            if sa >= 0 && sb >= 0 =>
-        {
-            let s = sa.max(sb);
-            let up = |v: i128, from: i8| 10i128.checked_pow((s - from) as u32).and_then(|f| v.checked_mul(f));
-            let v = match (up(a, sa), up(b, sb)) {
-                (Some(a), Some(b)) if op == Operator::Plus => a.checked_add(b),
-                (Some(a), Some(b)) => a.checked_sub(b),
-                _ => None,
-            };
-            match v.filter(|v| v.unsigned_abs() < 10u128.pow(38)) {
-                Some(v) => Ok(K::Decimal(v, s)),
-                None => Err(format!("{e}: outside DECIMAL(38)")),
-            }
-        }
         (K::Date(d), Operator::Plus | Operator::Minus, K::Days(n))
         | (K::Days(n), Operator::Plus, K::Date(d)) => {
             add_days(d, if op == Operator::Minus { -n } else { n })
         }
-        (K::Date(d), Operator::Plus | Operator::Minus, K::Interval { months, days, nanos })
-        | (K::Interval { months, days, nanos }, Operator::Plus, K::Date(d)) => {
-            let sign: i32 = if op == Operator::Minus { -1 } else { 1 };
-            match (months, days, nanos) {
-                (0, days, 0) => add_days(d, i128::from(sign) * i128::from(days)),
-                // Both engines clamp the day to the month's last (DuckDB as a TIMESTAMP).
-                (months, 0, 0) => {
-                    let (y, m, _) = civil(d.ok_or("DATE arithmetic of an unknown DATE")?);
-                    let total = y * 12 + (m - 1) + i64::from(sign) * i64::from(months);
-                    match (1..=9999).contains(&total.div_euclid(12)) {
-                        true => Ok(K::Date(None)),
-                        false => Err("a DATE outside the years 0001 to 9999".to_string()),
-                    }
-                }
-                _ => Err(format!(
-                    "{e}: DATE ± an interval of days and months, or with a time of day"
-                )),
-            }
+        // DATE ± whole days.
+        (K::Date(d), Operator::Plus | Operator::Minus, K::Interval { months: 0, days, nanos: 0 })
+        | (K::Interval { months: 0, days, nanos: 0 }, Operator::Plus, K::Date(d)) => {
+            let sign: i128 = if op == Operator::Minus { -1 } else { 1 };
+            add_days(d, sign * i128::from(days))
         }
-        (K::Timestamp, Operator::Plus | Operator::Minus, K::Interval { .. })
-        | (K::Interval { .. }, Operator::Plus, K::Timestamp) => Ok(K::Timestamp),
-        // A comparison of two values of one class that both engines hold alike.
+        // A comparison of two integers.
         (
-            l @ (K::Int(..) | K::Double(_) | K::Decimal(..) | K::Str(_) | K::Date(_) | K::Bool),
+            K::Int(..),
             Operator::Eq
             | Operator::NotEq
             | Operator::Lt
@@ -734,8 +720,17 @@ fn binary(e: &Expr, left: &Expr, op: Operator, right: &Expr) -> Result<K, String
             | Operator::GtEq
             | Operator::IsDistinctFrom
             | Operator::IsNotDistinctFrom,
-            r,
-        ) if std::mem::discriminant(&l) == std::mem::discriminant(&r) => Ok(K::Bool),
+            K::Int(..),
+        ) => Ok(K::Bool),
+        // Two known DATEs (day numbers), and string equality (GQE's own CASE of crate::string_case;
+        // both engines compare bytes).
+        (
+            K::Date(Some(_)),
+            Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt
+            | Operator::GtEq,
+            K::Date(Some(_)),
+        )
+        | (K::Str(_), Operator::Eq | Operator::NotEq, K::Str(_)) => Ok(K::Bool),
         (K::Bool, Operator::And | Operator::Or, K::Bool) => Ok(K::Bool),
         _ => Err(format!("the operation {e}")),
     }
@@ -743,7 +738,7 @@ fn binary(e: &Expr, left: &Expr, op: Operator, right: &Expr) -> Result<K, String
 
 fn function(e: &Expr, name: &str, args: &[Expr]) -> Result<K, String> {
     match (name, args) {
-        // EXTRACT(<field> FROM <DATE>): DuckDB's BIGINT.
+        // EXTRACT(<field> FROM <DATE>): DuckDB's BIGINT, DataFusion's type of the call.
         ("date_part", [field, date]) => {
             let (K::Str(field), K::Date(Some(d))) = (constant(field)?, constant(date)?) else {
                 return Err(format!("the function {e}"));
@@ -756,32 +751,23 @@ fn function(e: &Expr, name: &str, args: &[Expr]) -> Result<K, String> {
                 "day" => day,
                 _ => return Err(format!("the field {field} of {e}")),
             };
-            Ok(K::Int(i128::from(v), Some(64)))
+            int(i128::from(v), Some(64), e)
         }
-        // regexp_replace(<integer's text>, '[^...0-9...-...]', <replacement>[, 'g']): the class
-        // matches no character of the text, so the text stays.
-        ("regexp_replace", [text, pattern, replacement, rest @ ..]) if rest.len() <= 1 => {
-            let K::Str(text) = constant(text)? else {
+        // regexp_replace(<integer's text>, '[^0-9-]', '', 'g'): the class matches no character of
+        // the text, so the text stays (byte-equal arguments only).
+        ("regexp_replace", [text, pattern, replacement, flags]) => {
+            let (K::Str(text), K::Str(pattern), K::Str(replacement), K::Str(flags)) = (
+                constant(text)?,
+                constant(pattern)?,
+                constant(replacement)?,
+                constant(flags)?,
+            ) else {
                 return Err(format!("the function {e}"));
             };
-            let (K::Str(pattern), K::Str(_)) = (constant(pattern)?, constant(replacement)?) else {
-                return Err(format!("the function {e}"));
-            };
-            let flags_ok = match rest {
-                [] => true,
-                [flags] => matches!(constant(flags)?, K::Str(f) if f == "g"),
-                _ => false,
-            };
-            let class = pattern
-                .strip_prefix("[^")
-                .and_then(|p| p.strip_suffix(']'))
-                .filter(|c| {
-                    c.contains("0-9")
-                        && c.ends_with('-')
-                        && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                });
             let integer = integer_text(&text) && !text.starts_with('+');
-            match flags_ok && class.is_some() && integer {
+            match (pattern.as_str(), replacement.as_str(), flags.as_str()) == REGEXP_REPLACE
+                && integer
+            {
                 true => Ok(K::Str(text)),
                 false => Err(format!("the function {e}")),
             }

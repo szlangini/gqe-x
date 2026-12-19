@@ -4780,8 +4780,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
     {"SELECT count(*) AS c FROM orders WHERE o_orderkey > CAST(regexp_replace(CAST(30 AS TEXT), "
      "'[^0-9--0-]', '', 'g') AS BIGINT)",
      grammar},
-    {"SELECT count(*) AS c FROM orders WHERE CAST(o_orderdate AS TIMESTAMP) < CAST('1999-12-31 "
-     "23:59:59.999999' AS TIMESTAMP(3))",
+    {"SELECT n_nationkey, CAST('1999-12-31 23:59:59.999999' AS TIMESTAMP(3)) AS t FROM nation",
      grammar},
     {"SELECT count(*) AS c FROM nation WHERE -0.0::DOUBLE < 0.0::DOUBLE", grammar},
     {"SELECT n_nationkey, CAST(0.9 AS DECIMAL(18,18)) + CAST(0.9 AS DECIMAL(18,18)) AS v FROM "

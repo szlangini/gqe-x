@@ -82,6 +82,8 @@ REJECTIONS = {
         "GQE cannot parse the SQL text",
     "SELECT k FROM t WHERE ts >= CAST('2016-11-02' AS TIMESTAMP_NS)":
         "GQE does not convert to nanoseconds (CAST('2016-11-02' AS TIMESTAMP_NS))",
+    "SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'":
+        "GQE does not support the constant expression CAST(Utf8(\"2016-01-01\") AS Date32) + In",
     "SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' AND DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'":
         "GQE does not support the interval INTERVAL '1 month'",
     "SELECT k FROM t WHERE tz >= '2022-07-01 00:00:00'":
@@ -532,9 +534,9 @@ reject("SELECT k FROM t WHERE ts BETWEEN TIMESTAMP(9) '2016-11-02' AND TIMESTAMP
 reject("SELECT k FROM t WHERE ts >= TIMESTAMP(7) '2016-11-02'")
 reject("SELECT k FROM t WHERE ts >= TIMESTAMP_NS '2016-11-02'")
 reject("SELECT k FROM t WHERE ts >= CAST('2016-11-02' AS TIMESTAMP_NS)")
-# Intervals in a plan that reads no L2 column keep DataFusion's (pre-F2) semantics; in a plan
-# that reads one they are checked.
-ok("SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'")
+# Intervals in a plan that reads one L2 column are checked; constant month arithmetic is outside
+# G-CF's reviewed grammar (r3) in every plan.
+reject("SELECT k FROM t WHERE DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'")
 reject("SELECT k FROM t WHERE ts > TIMESTAMP '2016-01-01' "
        "AND DATE '2016-01-01' + INTERVAL '1 month' = DATE '2016-02-01'")
 # Strings compared with numbers: DataFusion compares text, DuckDB numbers.

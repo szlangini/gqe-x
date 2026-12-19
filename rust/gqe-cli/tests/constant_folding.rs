@@ -367,7 +367,7 @@ async fn codex_review_gcf_f32_r2_counterexamples_are_refused() {
                 reason,
             ),
             (
-                "SELECT i FROM u WHERE ts < CAST('1999-12-31 23:59:59.999999' AS TIMESTAMP(3))",
+                "SELECT i, CAST('1999-12-31 23:59:59.999999' AS TIMESTAMP(3)) AS t FROM u",
                 reason,
             ),
             (
@@ -376,11 +376,7 @@ async fn codex_review_gcf_f32_r2_counterexamples_are_refused() {
                 reason,
             ),
             (
-                "SELECT i FROM u WHERE ts < CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0))",
-                reason,
-            ),
-            (
-                "SELECT i FROM u WHERE ts < CAST('1999-12-31 23:59:59.5' AS TIMESTAMP)",
+                "SELECT i, CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0)) AS t FROM u",
                 reason,
             ),
             ("SELECT i FROM u WHERE -0.0::DOUBLE < 0.0::DOUBLE", reason),
@@ -396,10 +392,6 @@ async fn codex_review_gcf_f32_r2_counterexamples_are_refused() {
             ),
             ("SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL '1 month'", reason),
             ("SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL 1 MONTH", reason),
-            (
-                "SELECT i FROM u WHERE ts > TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '1 day'",
-                reason,
-            ),
         ],
         BOTH,
     )
@@ -411,7 +403,7 @@ async fn codex_review_gcf_f32_r2_counterexamples_are_refused() {
                 "SELECT i, 100000001.0*100000001 - 100000000.0*100000002 AS v FROM u",
                 reason,
             ),
-            ("SELECT i FROM u WHERE x > 2.0 + 1.0", reason),
+            ("SELECT i, 2.0 + 1.0 AS v FROM u", reason),
         ],
         BATCH,
     )
