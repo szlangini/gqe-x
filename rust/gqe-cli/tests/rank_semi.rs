@@ -54,6 +54,7 @@ const TABLES: [Table; 2] = [
             ("s_c", Varchar),
             ("s_k", Integer),
             ("s_p", Money(7, 2)),
+            ("s_x", Money(7, 2)),
         ],
     ),
     ("keep", &[("k_k", Integer)]),
@@ -189,17 +190,18 @@ enum V {
 
 use V::{D, I, Null, S};
 
-/// Groups a and b (and e and f) tie at 0.30 in DuckDB; FLOAT64 sums give 0.1 + 0.2 > 0.3.
-const SALES: [[V; 4]; 9] = [
-    [S("a"), S("x"), I(1), D(10)],
-    [S("a"), S("y"), I(2), D(20)],
-    [S("b"), S("x"), I(3), D(30)],
-    [S("c"), S("x"), I(4), D(50)],
-    [S("c"), S("x"), I(4), Null],
-    [S("c"), S("y"), I(9), D(40)],
-    [S("e"), S("x"), I(6), D(10)],
-    [S("e"), S("y"), I(7), D(20)],
-    [S("f"), S("x"), I(8), D(30)],
+/// Groups a and b (and e and f) tie at 0.30 in DuckDB; FLOAT64 sums give 0.1 + 0.2 > 0.3. `s_x`
+/// (0.00) is F35 r3's second SUM of F32's sort key.
+const SALES: [[V; 5]; 9] = [
+    [S("a"), S("x"), I(1), D(10), D(0)],
+    [S("a"), S("y"), I(2), D(20), D(0)],
+    [S("b"), S("x"), I(3), D(30), D(0)],
+    [S("c"), S("x"), I(4), D(50), D(0)],
+    [S("c"), S("x"), I(4), Null, D(0)],
+    [S("c"), S("y"), I(9), D(40), D(0)],
+    [S("e"), S("x"), I(6), D(10), D(0)],
+    [S("e"), S("y"), I(7), D(20), D(0)],
+    [S("f"), S("x"), I(8), D(30), D(0)],
 ];
 
 const KEEP: [[V; 1]; 4] = [[I(1)], [I(2)], [I(3)], [I(4)]];
@@ -404,4 +406,46 @@ fn unsound_sources_and_unchecked_consumers_keep_the_refusal() {
         })
         .collect();
     assert!(planned.is_empty(), "{}", planned.join("\n"));
+}
+
+/// F35 r3 (Codex review-f34r3-f35-r2 major 1): F32's exact final sort over sums above a semi join
+/// keeps its lowering when the output also reads a plain DOUBLE cast of one SUM (never NaN, the
+/// value of DuckDB's cast) that nothing but the output reads; a quotient of lowered sums, or the
+/// cast as a sort key, is refused loudly instead of falling back to the FLOAT64 sums. DuckDB 1.5.6: a and b tie at
+/// 0.30; FLOAT64 sums give a 0.30000000000000004 and sort b first.
+#[test]
+fn sort_sums_above_semi_joins_keep_output_casts_and_refuse_quotients() {
+    let planning = context(Types::Server);
+    let data = data_context();
+    let sorted = |extra: &str| {
+        format!(
+            "SELECT s_g, COALESCE(sum(s_p), 0) + COALESCE(sum(s_x), 0) AS t{extra} FROM sales WHERE \
+             s_k IN (SELECT k_k FROM keep) GROUP BY s_g ORDER BY t, s_g LIMIT 2"
+        )
+    };
+    for (sql, expected) in [
+        (sorted(""), vec!["a|0.3", "b|0.3"]),
+        (
+            sorted(", CAST(sum(s_p) AS DOUBLE) AS s"),
+            vec!["a|0.3|0.3", "b|0.3|0.3"],
+        ),
+    ] {
+        let lowered = plan(&planning, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let text = lowered.display_indent().to_string();
+        assert!(text.contains("gqe_decimal_checked_sum"), "{sql}: not lowered\n{text}");
+        assert_eq!(
+            execute(&data, &sql).unwrap_or_else(|e| panic!("{sql}: {e}")),
+            expected,
+            "{sql}"
+        );
+    }
+    // A quotient (also after the optimizer shares the cast of the sum), and the cast as a sort key
+    // (only an output column is admitted).
+    for sql in [
+        sorted(", CAST(sum(s_p) AS DOUBLE) / CAST(sum(s_p) AS DOUBLE) AS q"),
+        sorted(", CAST(sum(s_p) AS DOUBLE) AS s").replace("ORDER BY t,", "ORDER BY t, s,"),
+    ] {
+        let error = refusal(&planning, &sql);
+        assert!(error.contains("semi or anti join"), "{sql}: {error}");
+    }
 }
