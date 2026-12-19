@@ -1229,10 +1229,11 @@ impl Tracer {
     }
 
     /// F34 r2 (Codex review-f34-r1): whether an aggregate computes `e` over `plan` or any value
-    /// in its lineage. A GROUP BY key is followed to its input, a window output to the columns
-    /// of its arguments and keys (a verified running SUM over plain integers fails loudly outside
-    /// BIGINT; corpus P1 stacks a running MAX on it); an aggregate function (a measure, a COUNT)
-    /// ends the walk with true. Each plan column is decided once.
+    /// in its lineage. A GROUP BY key is followed to its input, a running SUM, MIN or MAX window
+    /// output to the columns of its arguments and keys (a verified running SUM over plain
+    /// integers fails loudly outside BIGINT; corpus P1 stacks a running MAX on it); an aggregate
+    /// function (a measure, a COUNT) or any other window (r3: a partition-only SUM, a RANK) ends
+    /// the walk with true. Each plan column is decided once.
     fn aggregated(&mut self, e: &Expr, plan: &LogicalPlan, depth: usize) -> Result<bool, String> {
         let mut seen = HashSet::new();
         self.aggregated_expr(e, plan, depth, &mut seen)
@@ -1247,8 +1248,17 @@ impl Tracer {
         seen: &mut HashSet<(*const LogicalPlan, usize)>,
     ) -> Result<bool, String> {
         self.visit(depth)?;
+        // r3 (Codex review-f34r2-f35-r1): every window but a running SUM, MIN or MAX (the ordered
+        // window task, whose SUM fails loudly outside BIGINT) computes an aggregate: a
+        // partition-only SUM window is an unchecked INT64 aggregate.
         let computed = e
-            .exists(|e| Ok(matches!(e, Expr::AggregateFunction(_))))
+            .exists(|e| {
+                Ok(match e {
+                    Expr::AggregateFunction(_) => true,
+                    Expr::WindowFunction(w) => !crate::rank::is_running(w),
+                    _ => false,
+                })
+            })
             .unwrap_or(true);
         if computed {
             return Ok(true);
