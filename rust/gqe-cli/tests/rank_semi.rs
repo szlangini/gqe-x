@@ -363,3 +363,45 @@ fn physical_types_keep_the_refusal() {
         );
     }
 }
+
+/// F35 r2 (Codex review-f34r2-f35-r1): the semi/anti join passes the exact sums only if the
+/// query has none of the shapes whose join has other semantics (`semi_anti::unsound_source`: NOT
+/// IN, a negated IN, a correlated subquery over an ungrouped aggregate), and no projection over
+/// those sums drops their lineage for a later filter (a DOUBLE quotient of two zero sums is NaN,
+/// which DuckDB orders above every number and cuDF's comparison does not).
+#[test]
+fn unsound_sources_and_unchecked_consumers_keep_the_refusal() {
+    let planning = context(Types::Server);
+    let ranked = |filter: &str| {
+        format!(
+            "SELECT s_g, sum(s_p) AS t, rank() OVER (ORDER BY sum(s_p) DESC) AS r FROM sales \
+             WHERE {filter} GROUP BY s_g ORDER BY r, s_g"
+        )
+    };
+    let cases = [
+        // An anti join without NULL awareness: a NULL k_k empties DuckDB's result.
+        ("NOT IN", ranked("s_k NOT IN (SELECT k_k FROM keep)")),
+        ("a negated IN", ranked("(s_k IN (SELECT k_k FROM keep)) = FALSE")),
+        // Decorrelation groups keep by k_k and loses the row of count(*) = 0.
+        (
+            "a correlated EXISTS over an ungrouped aggregate",
+            ranked("EXISTS (SELECT count(*) FROM keep WHERE k_k = s_k HAVING count(*) = 0)"),
+        ),
+        (
+            "a DOUBLE quotient of ranked sums below a filter",
+            "SELECT s_g, r FROM (SELECT s_g, rank() OVER (ORDER BY sum(s_p)) AS r, CAST(sum(s_p) \
+             AS DOUBLE) / CAST(sum(s_p) AS DOUBLE) AS v FROM sales WHERE s_k IN (SELECT k_k FROM \
+             keep) GROUP BY s_g ORDER BY r, s_g LIMIT 10) AS x WHERE v > 0"
+                .to_string(),
+        ),
+    ];
+    let planned: Vec<String> = cases
+        .iter()
+        .filter_map(|(what, sql)| {
+            plan(&planning, sql)
+                .ok()
+                .map(|p| format!("{what}: planned\n{}", p.display_indent()))
+        })
+        .collect();
+    assert!(planned.is_empty(), "{}", planned.join("\n"));
+}
