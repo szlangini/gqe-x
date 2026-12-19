@@ -2990,6 +2990,62 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepart)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
 }
 
+// build-091: a date part of a DATE keeps cuDF's nullability: a column without a validity mask gives
+// one without a mask (as cudf::datetime::extract_datetime_component), a column with a mask but no
+// NULL keeps a mask without NULLs, a NULL stays NULL, and an infinite DATE (DuckDB: NULL part)
+// adds a mask to a column that had none.
+TEST_P(EvalExpressionsTest, ScalarFunctionDatepartKeepsCudfNullability)
+{
+  using days_t      = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  constexpr int inf = std::numeric_limits<int32_t>::max();
+  using component   = cudf::datetime::datetime_component;
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  auto year         = gqe::datepart_expression(column, component::YEAR);
+  auto dow          = gqe::datepart_expression(column, component::WEEKDAY, true);
+  std::vector<gqe::expression const*> const parts = {&year, &dow};
+  // 1970-01-01 (Thursday), 2023-01-01 (Sunday)
+  std::vector<cudf::timestamp_D> const days{cudf::timestamp_D{days_t{0}},
+                                            cudf::timestamp_D{days_t{19358}}};
+
+  auto plain       = column_wrapper<cudf::timestamp_D>(days.begin(), days.end());
+  auto plain_table = cudf::table_view{{plain}};
+  auto result =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(plain_table), parts);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>{1970, 2023}, result.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>{4, 0}, result.evaluated_result[1]);
+
+  std::vector<bool> const all_valid{true, true};
+  auto masked = column_wrapper<cudf::timestamp_D>(days.begin(), days.end(), all_valid.begin());
+  auto masked_table = cudf::table_view{{masked}};
+  result =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(masked_table), parts);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({1970, 2023}, all_valid.begin()),
+                                 result.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({4, 0}, all_valid.begin()),
+                                 result.evaluated_result[1]);
+
+  std::vector<bool> const second_null{true, false};
+  auto with_null = column_wrapper<cudf::timestamp_D>(days.begin(), days.end(), second_null.begin());
+  auto with_null_table = cudf::table_view{{with_null}};
+  result               = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(with_null_table), parts);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({1970, 0}, second_null.begin()),
+                                 result.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({4, 0}, second_null.begin()),
+                                 result.evaluated_result[1]);
+
+  std::vector<cudf::timestamp_D> const infinite_days{cudf::timestamp_D{days_t{0}},
+                                                     cudf::timestamp_D{days_t{inf}}};
+  auto infinite       = column_wrapper<cudf::timestamp_D>(infinite_days.begin(), infinite_days.end());
+  auto infinite_table = cudf::table_view{{infinite}};
+  result              = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(infinite_table), parts);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({1970, 0}, second_null.begin()),
+                                 result.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({4, 0}, second_null.begin()),
+                                 result.evaluated_result[1]);
+}
+
 // F38b: DuckDB's DOW (Sunday = 0 to Saturday = 6) is cuDF's ISO weekday modulo 7, for days and
 // microseconds before and after 1970; NULLs stay NULL. ISODOW keeps Sunday = 7.
 TEST_P(EvalExpressionsTest, ScalarFunctionDatepartDayOfWeek)
