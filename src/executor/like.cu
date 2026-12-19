@@ -40,6 +40,8 @@
 
 #include <cooperative_groups.h>
 
+#include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -142,6 +144,13 @@ __global__ void like_fn_shift_and_kernel(cudf::column_device_view d_strings,
 
   // Update bitmap when active and the string is not null
   if (is_active) { results[tid] = result; }
+}
+
+/** @brief The dynamic shared memory of the shift-and kernel: the masks and lengths of the middle
+ * segments. */
+size_t shift_and_shared_memory(size_t num_middle_patterns, size_t mask_bytes)
+{
+  return num_middle_patterns * mask_bytes * num_chars + sizeof(size_t) * num_middle_patterns;
 }
 
 /**
@@ -261,8 +270,19 @@ void run_string_match(cudf::strings_column_view const& input,
 
   size_t block_size = 256;
   size_t grid_size  = gqe::utility::divide_round_up(d_strings->size(), block_size);
-  size_t smem_size =
-    num_middle_patterns * sizeof(MASK_TYPE) * num_chars + sizeof(size_t) * num_middle_patterns;
+  size_t smem_size  = shift_and_shared_memory(num_middle_patterns, sizeof(MASK_TYPE));
+  // F40 r2 (Codex review-f40-r1): like_impl chose this kernel only if `smem_size` fits the
+  // device's opt-in limit per block; above the default limit the kernel opts in.
+  int device = 0;
+  GQE_CUDA_TRY(cudaGetDevice(&device));
+  int default_limit = 0;
+  GQE_CUDA_TRY(
+    cudaDeviceGetAttribute(&default_limit, cudaDevAttrMaxSharedMemoryPerBlock, device));
+  if (smem_size > static_cast<size_t>(default_limit)) {
+    GQE_CUDA_TRY(cudaFuncSetAttribute(like_fn_shift_and_kernel<MASK_TYPE>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      static_cast<int>(smem_size)));
+  }
   // performs the like pattern matching on a single string per thread
   like_fn_shift_and_kernel<<<grid_size, block_size, smem_size, stream.get()>>>(
     *d_strings,
@@ -278,6 +298,7 @@ void run_string_match(cudf::strings_column_view const& input,
     num_middle_patterns,
     total_pattern_len,
     results.data<bool>());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 /**
@@ -309,6 +330,34 @@ bool is_valid_pattern_escape(std::string const& pattern, char const escape_char)
   return (escape_count % 2 == 0);
 }
 
+/**
+ * @brief F40 r2: the mask width in bytes of the shift-and kernel for `parsed`, or 0 for cuDF's
+ * LIKE: a '_' in the UTF-8 variant, a middle segment longer than 64 bytes, or masks above the
+ * opt-in shared memory per block of the current device (Codex review-f40-r1: 24 segments of
+ * 64-bit masks need 49,344 bytes).
+ */
+std::size_t shift_and_mask_bytes(like_pattern const& parsed, EncodingTag encoding) noexcept
+{
+  if (encoding == EncodingTag::utf8Bytewise && parsed.has_single_wildcard) { return 0; }
+  std::size_t const bytes = parsed.max_mid_pattern_len <= 8    ? 1
+                            : parsed.max_mid_pattern_len <= 16 ? 2
+                            : parsed.max_mid_pattern_len <= 32 ? 4
+                            : parsed.max_mid_pattern_len <= 64 ? 8
+                                                               : 0;
+  if (bytes == 0) { return 0; }
+  int device = 0;
+  int limit  = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
+        cudaSuccess) {
+    return 0;
+  }
+  return shift_and_shared_memory(parsed.middle_patterns.size(), bytes) <=
+             static_cast<std::size_t>(limit)
+           ? bytes
+           : 0;
+}
+
 }  // end of namespace detail
 
 // Internal implementation that handles both ASCII and UTF-8 bytewise matching
@@ -329,6 +378,25 @@ std::unique_ptr<cudf::column> like_impl(cudf::strings_column_view const& input,
                "Parameter escape_character must be a single character",
                std::invalid_argument);
 
+  auto const h_escape = escape_character.to_string(stream);
+  // F40 r2 (Codex review-f40-r1): escapes whose DuckDB semantics GQE does not emulate fail loudly
+  // (an unwritten result was returned for a pattern ending in an unescaped escape).
+  check_like_escape(pattern, h_escape);
+  char const esc_char = h_escape.empty() ? 0 : h_escape.data()[0];
+
+  // F40: split the pattern at its unescaped '%'; whether it starts or ends with a wildcard and
+  // whether it has one at all come from the parse (an escaped '%' or escape is a character).
+  auto const parsed = gqe::detail::parse_like_pattern(pattern, esc_char);
+
+  // F40 r2: the implementation is chosen before any allocation. cuDF's character-aware LIKE for
+  // a '_' in the UTF-8 variant ('_' is one character, not one byte), for a middle segment longer
+  // than 64 bytes and for masks above the device's shared memory per block.
+  auto const mask_bytes = gqe::detail::shift_and_mask_bytes(parsed, encoding);
+  if (mask_bytes == 0) {
+    return cudf::strings::like(
+      input, std::string_view{pattern}, std::string_view{h_escape}, stream, mr);
+  }
+
   auto results = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
                                            input.size(),
                                            cudf::copy_bitmask(input.parent(), stream, mr),
@@ -336,31 +404,6 @@ std::unique_ptr<cudf::column> like_impl(cudf::strings_column_view const& input,
                                            stream,
                                            mr);
   if (input.is_empty()) { return results; }
-  // If there is no character after an escape character in the LIKE pattern,
-  // the pattern isn't valid and the LIKE returns FALSE.
-  // REF:
-  // https://learn.microsoft.com/en-us/sql/t-sql/language-elements/like-transact-sql?view=sql-server-ver17
-  // the escape is a cudf::string_scalar as a parameter in the interface, which starts from the
-  // device memory.
-  auto const h_escape = escape_character.to_string(stream);
-  if (!gqe::detail::is_valid_pattern_escape(pattern, h_escape.empty() ? 0 : h_escape.data()[0])) {
-    return results;
-  }
-
-  char const esc_char = h_escape.empty() ? 0 : h_escape.data()[0];
-
-  // F40: split the pattern at its unescaped '%'; whether it starts or ends with a wildcard and
-  // whether it has one at all come from the parse (an escaped '%' or escape is a character).
-  auto const parsed = gqe::detail::parse_like_pattern(pattern, esc_char);
-
-  // For UTF-8 bytewise: '_' matches one UTF-8 character, which may be several bytes: fall back
-  // to cuDF's character-aware LIKE. For ASCII, '_' matches one byte.
-  if constexpr (encoding == detail::EncodingTag::utf8Bytewise) {
-    if (parsed.has_single_wildcard) {
-      return cudf::strings::like(
-        input, std::string_view{pattern}, std::string_view{h_escape}, stream, mr);
-    }
-  }
 
   auto const run = [&](auto mask_tag) {
     using mask_type = decltype(mask_tag);
@@ -376,23 +419,46 @@ std::unique_ptr<cudf::column> like_impl(cudf::strings_column_view const& input,
                                                        stream,
                                                        mr);
   };
-  // run string match based on different max length of mid pattern strings
-  if (parsed.max_mid_pattern_len <= 8) {
-    run(uint8_t{});
-  } else if (parsed.max_mid_pattern_len <= 16) {
-    run(uint16_t{});
-  } else if (parsed.max_mid_pattern_len <= 32) {
-    run(uint32_t{});
-  } else if (parsed.max_mid_pattern_len <= 64) {
-    run(uint64_t{});
-  } else {
-    // call cudf::strings::like - slow path
-    return cudf::strings::like(
-      input, std::string_view{pattern}, std::string_view{h_escape}, stream, mr);
+  switch (mask_bytes) {
+    case 1: run(uint8_t{}); break;
+    case 2: run(uint16_t{}); break;
+    case 4: run(uint32_t{}); break;
+    default: run(uint64_t{}); break;
   }
 
   results->set_null_count(input.null_count());
   return results;
+}
+
+void check_like_escape(std::string const& pattern, std::string_view escape_character)
+{
+  if (escape_character.empty()) { return; }
+  if (escape_character.size() != 1) {
+    throw std::invalid_argument("GQE supports a LIKE escape of one byte only");
+  }
+  char const escape = escape_character[0];
+  if (escape == '%' || escape == '_') {
+    throw std::invalid_argument(std::string{"GQE does not support LIKE with ESCAPE '"} + escape +
+                                "': DuckDB's matching does not follow the escape rule");
+  }
+  if (!detail::is_valid_pattern_escape(pattern, escape)) {
+    throw std::invalid_argument(
+      "GQE does not support a LIKE pattern that ends with an unescaped escape character (DuckDB "
+      "fails only for strings that reach it)");
+  }
+}
+
+bool like_utf8_bytewise_uses_shift_and(std::string const& pattern,
+                                       std::string_view escape_character) noexcept
+{
+  try {
+    check_like_escape(pattern, escape_character);
+    auto const parsed =
+      detail::parse_like_pattern(pattern, escape_character.empty() ? 0 : escape_character[0]);
+    return detail::shift_and_mask_bytes(parsed, detail::EncodingTag::utf8Bytewise) != 0;
+  } catch (...) {
+    return false;
+  }
 }
 
 std::unique_ptr<cudf::column> like_utf8_bytewise(cudf::strings_column_view const& input,
@@ -775,6 +841,11 @@ std::unique_ptr<cudf::column> like_utf8(cudf::strings_column_view const& input,
   // device memory.
   auto const h_escape = escape_character.to_string(stream);
   if (!gqe::detail::is_valid_pattern_escape(pattern, h_escape.empty() ? 0 : h_escape.data()[0])) {
+    // F40 r2 (Codex review-f40-r1): a written result (FALSE), never an unwritten buffer. Not on
+    // the SQL path: the evaluator uses like_utf8_bytewise or cuDF's LIKE, after
+    // check_like_escape.
+    GQE_CUDA_TRY(cudaMemsetAsync(
+      results->mutable_view().data<bool>(), 0, static_cast<size_t>(input.size()), stream.get()));
     return results;
   }
 

@@ -21,7 +21,29 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
+#include <string>
+#include <string_view>
+
 namespace gqe {
+
+/**
+ * @brief F40 r2 (Codex review-f40-r1): throws `std::invalid_argument` for a LIKE escape whose
+ * DuckDB 1.5.6 semantics GQE does not emulate: ESCAPE '%' or '_' (DuckDB's matching does not
+ * follow the escape rule: '0-500%%' ESCAPE '%' is true for '0-500'), an escape of more than one
+ * byte, and a pattern that ends with an unescaped escape (DuckDB fails only for the strings that
+ * reach it). gqe-cli refuses these when planning; the evaluator and `like`/`like_utf8_bytewise`
+ * check again.
+ */
+void check_like_escape(std::string const& pattern, std::string_view escape_character);
+
+/**
+ * @brief F40 r2: whether `like_utf8_bytewise` runs GQE's shift-and kernel (true) or cuDF's LIKE
+ * (false: a '_', a middle segment longer than 64 bytes, masks above the current device's shared
+ * memory per block, or an escape that `check_like_escape` refuses). The evidence plan and dispatch
+ * marks name the implementation from it.
+ */
+bool like_utf8_bytewise_uses_shift_and(std::string const& pattern,
+                                       std::string_view escape_character) noexcept;
 
 /**
  * @brief Implements SQL LIKE pattern matching using a Shift-And style algorithm on a

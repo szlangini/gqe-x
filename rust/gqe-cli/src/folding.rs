@@ -301,8 +301,47 @@ fn check_interval_operands(e: &Expr, operand: bool, schema: &DFSchema) -> Result
     Ok(())
 }
 
+/// F40 r2 (Codex review-f40-r1): LIKE escapes whose DuckDB 1.5.6 semantics GQE does not
+/// emulate. ESCAPE '%' or '_': DuckDB's matching does not follow the escape rule ('0-500%%'
+/// ESCAPE '%' is true for '0-500'). A constant pattern that ends with an unescaped escape: DuckDB
+/// fails only for the strings that reach it ('0-50!' ESCAPE '!' over '0-500'). GQE's engine
+/// refuses both again (`gqe::check_like_escape`).
+fn check_like(like: &datafusion::logical_expr::Like) -> Result<()> {
+    let Some(escape) = like.escape_char else {
+        return Ok(());
+    };
+    if escape == '%' || escape == '_' {
+        return plan_err!(
+            "GQE does not support LIKE with ESCAPE '{escape}': DuckDB's matching does not follow \
+             the escape rule"
+        );
+    }
+    if !escape.is_ascii() {
+        return plan_err!("GQE supports a LIKE escape of one byte only, not '{escape}'");
+    }
+    let mut pattern = like.pattern.as_ref();
+    while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = pattern {
+        pattern = expr.as_ref();
+    }
+    if let Expr::Literal(
+        ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) | ScalarValue::Utf8View(Some(text)),
+        _,
+    ) = pattern
+    {
+        let trailing = text.chars().rev().take_while(|c| *c == escape).count();
+        if trailing % 2 == 1 {
+            return plan_err!(
+                "GQE does not support the LIKE pattern '{text}': it ends with an unescaped escape \
+                 character '{escape}' (DuckDB fails only for strings that reach it)"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
     match e {
+        Expr::Like(like) => check_like(like),
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             check_binary(e, left, *op, right, schema)
         }
