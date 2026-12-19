@@ -38,6 +38,10 @@ CASES = [
     # Sunday: 7)
     ("e_isodow_folded", "SELECT EXTRACT(ISODOW FROM CASE WHEN TRUE THEN DATE '2024-06-02' ELSE "
      "o_orderdate END) AS i, count(*) AS n FROM orders GROUP BY i"),
+    # F38b r2: Codex's G-CF r2 counterexample, formerly refused (RejectsConstantsFoldedUnlikeDuckDB):
+    # with EXTRACT BIGINT the sum is DuckDB's BIGINT 2147483648, not DataFusion's wrapped Int32
+    ("e_gcf_sum", "SELECT count(*) AS c FROM orders WHERE o_orderkey < 2147483647::INTEGER + "
+     "EXTRACT(MONTH FROM DATE '2000-01-01')"),
     # WEEKDAY is DOW in DuckDB
     ("e_weekday", "SELECT EXTRACT(WEEKDAY FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP "
      "BY d ORDER BY d"),
@@ -128,6 +132,8 @@ def main():
             assert len(rows) == 8 and rows[-1][0] is None, name
         elif name == "e_empty":
             assert not rows, name
+        elif name == "e_gcf_sum":
+            assert rows == [(15000,)], name
         elif name == "e_isodow_folded":
             assert len(rows) == 1 and rows[0][0] == 7, name
         elif name not in ("e_sunday", "t_rows"):

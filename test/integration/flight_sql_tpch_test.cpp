@@ -4861,12 +4861,14 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
  * BIGINT. Before F38b GQE rejected DOW and ISODOW and computed WEEKDAY as ISODOW. The cases cover
  * all seven days over every partition of orders with exact counts, a TIMESTAMP, uc08's
  * weekday_number (also with an INTEGER THEN branch, F38b r2: DataFusion typed the part INT32), an
- * ISODOW that DataFusion's optimizer folds (F38b r2: DataFusion counts it from Monday = 0), a
- * filter and an empty input (f38b_extract_dow_duckdb.py, DuckDB 1.5.6).
+ * ISODOW that DataFusion's optimizer folds (F38b r2: DataFusion counts it from Monday = 0), Codex's
+ * G-CF r2 counterexample `2147483647::INTEGER + EXTRACT(MONTH ...)` (F38b r2: DuckDB's BIGINT
+ * 2147483648; refused before, when DataFusion's INT32 EXTRACT wrapped), a filter and an empty
+ * input (f38b_extract_dow_duckdb.py, DuckDB 1.5.6).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
 {
-  constexpr std::array<exact_case, 9> cases{{
+  constexpr std::array<exact_case, 10> cases{{
     // e_dow
     {"SELECT EXTRACT(DOW FROM o_orderdate) AS d, count(*) AS n, min(o_orderdate) AS f FROM orders "
      "GROUP BY d ORDER BY d",
@@ -4936,6 +4938,15 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
      "+---+-------+\n"
      "| 7 | 15000 |\n"
      "+---+-------+\n"},
+    // e_gcf_sum
+    {"SELECT count(*) AS c FROM orders WHERE o_orderkey < 2147483647::INTEGER + EXTRACT(MONTH FROM "
+     "DATE '2000-01-01')",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| c     |\n"
+     "+-------+\n"
+     "| 15000 |\n"
+     "+-------+\n"},
     // e_weekday
     {"SELECT EXTRACT(WEEKDAY FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP BY d ORDER BY "
      "d",
@@ -5937,18 +5948,16 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
  * the orders of 1995-01-02) and a truncating cast of a DOUBLE to INTEGER (DuckDB rounds 1.5 to 2).
  * gqe-cli refuses each form before it plans (crate::folding). G-CF r3 (Codex review-gcf-f32 r2):
  * the reviewed grammar of constants holds only the campaign's forms; Codex's counterexamples are
- * refused: `2147483647::INTEGER + EXTRACT(...)` (DuckDB 2147483648, DataFusion's Int32 wraps), a
- * character class the regex engines read differently (DuckDB keeps 30, DataFusion folds 3), a
+ * refused (`2147483647::INTEGER + EXTRACT(...)`, DuckDB 2147483648, was refused while DataFusion's
+ * INT32 EXTRACT wrapped; since F38b r2 EXTRACT is BIGINT and ExecutesExtractDayOfWeek checks
+ * DuckDB's result): a character class the regex engines read differently (DuckDB keeps 30, DataFusion folds 3), a
  * fractional timestamp cast to TIMESTAMP(3) (DuckDB rounds to midnight), signed zeros (DuckDB:
  * `-0.0 < 0.0` is false) and a DECIMAL(18, 18) sum that overflows in DuckDB.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
 {
   constexpr std::string_view grammar = "outside the reviewed grammar of constant expressions";
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 9> cases{{
-    {"SELECT count(*) AS c FROM orders WHERE o_orderkey < 2147483647::INTEGER + EXTRACT(MONTH FROM "
-     "DATE '2000-01-01')",
-     grammar},
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
     {"SELECT count(*) AS c FROM orders WHERE o_orderkey > CAST(regexp_replace(CAST(30 AS TEXT), "
      "'[^0-9--0-]', '', 'g') AS BIGINT)",
      grammar},
