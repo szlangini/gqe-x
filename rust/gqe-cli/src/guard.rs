@@ -61,7 +61,7 @@
 //! join conjunct and plan column of both phases, and [`MAX_DEPTH`] bounds the plan and expression
 //! nesting together. Every diagnostic is rendered by a bounded renderer, suffix included.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
@@ -1144,7 +1144,8 @@ impl Tracer {
 
     /// F28 (Codex F28a r1 A3, m4): visits the aggregates in the lineage of `e` over `plan`
     /// (through projections, pass-through nodes, windows and UNION inputs; not below an
-    /// aggregate). `check` sees each aggregate node, its input and its GROUP BY expressions.
+    /// aggregate), each plan column once (Codex F28a r2 B). `check` sees each aggregate node, its
+    /// input and its GROUP BY expressions.
     fn lineage_aggregates(
         &mut self,
         e: &Expr,
@@ -1157,13 +1158,30 @@ impl Tracer {
             &[Expr],
         ) -> Result<(), String>,
     ) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        self.lineage_expr(e, plan, depth, &mut seen, check)
+    }
+
+    /// [`Self::lineage_aggregates`] of `e` over `plan`, skipping the columns in `seen`.
+    fn lineage_expr(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+        seen: &mut HashSet<(*const LogicalPlan, usize)>,
+        check: &mut dyn FnMut(
+            &mut Tracer,
+            &LogicalPlan,
+            &LogicalPlan,
+            &[Expr],
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.visit(depth)?;
         for c in e.column_refs() {
-            let index = plan
-                .schema()
-                .index_of_column(c)
-                .map_err(|_| why!("the column {c}, not in its input"))?;
-            self.lineage_column(plan, index, depth + 1, check)?;
+            let index = self
+                .index_of_column(plan.schema(), c)?
+                .ok_or_else(|| why!("the column {c}, not in its input"))?;
+            self.lineage_column(plan, index, depth + 1, seen, check)?;
         }
         Ok(())
     }
@@ -1174,6 +1192,7 @@ impl Tracer {
         plan: &LogicalPlan,
         index: usize,
         depth: usize,
+        seen: &mut HashSet<(*const LogicalPlan, usize)>,
         check: &mut dyn FnMut(
             &mut Tracer,
             &LogicalPlan,
@@ -1181,17 +1200,67 @@ impl Tracer {
             &[Expr],
         ) -> Result<(), String>,
     ) -> Result<(), String> {
+        if !seen.insert((plan as *const LogicalPlan, index)) {
+            return Ok(());
+        }
         self.visit(depth)?;
         match Self::definition(plan, index)? {
             Definition::Source(_) => Ok(()),
-            Definition::Expr(e, input) => self.lineage_aggregates(e, input, depth + 1, check),
+            Definition::Expr(e, input) => self.lineage_expr(e, input, depth + 1, seen, check),
             Definition::Aggregate(_, input, node, groups) => check(self, node, input, groups),
             Definition::Column(input, i) | Definition::Distinct(_, input, i) => {
-                self.lineage_column(input, i, depth + 1, check)
+                self.lineage_column(input, i, depth + 1, seen, check)
             }
             Definition::Union(inputs, i) => inputs
                 .iter()
-                .try_for_each(|input| self.lineage_column(input, i, depth + 1, check)),
+                .try_for_each(|input| self.lineage_column(input, i, depth + 1, seen, check)),
+        }
+    }
+
+    /// F28 (G3): whether `e` over `plan` is a GROUPING() value: `GROUPING(k..)` of an aggregate
+    /// over an expanded grouping set (an output column, through projections and pass-through
+    /// nodes), a sum or difference of such values, or an integer cast of one. Only these take
+    /// the integer CASE predicate (F9's CASE keys with other integer predicates stay refused).
+    fn grouping_value(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+    ) -> Result<bool, String> {
+        self.visit(depth)?;
+        match strip_alias(e) {
+            Expr::Cast(cast) if cast.data_type.is_integer() => {
+                self.grouping_value(&cast.expr, plan, depth + 1)
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Plus | Operator::Minus,
+                right,
+            }) => Ok(self.grouping_value(left, plan, depth + 1)?
+                && self.grouping_value(right, plan, depth + 1)?),
+            Expr::Column(c) => match self.index_of_column(plan.schema(), c)? {
+                Some(index) => self.grouping_column(plan, index, depth + 1),
+                None => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    /// [`Self::grouping_value`] of output column `index` of `plan`.
+    fn grouping_column(
+        &mut self,
+        plan: &LogicalPlan,
+        index: usize,
+        depth: usize,
+    ) -> Result<bool, String> {
+        self.visit(depth)?;
+        match Self::definition(plan, index) {
+            Ok(Definition::Aggregate(e, _, _, groups)) => {
+                Ok(matches!(grouping_call(e, groups), Some(Ok(()))))
+            }
+            Ok(Definition::Expr(e, input)) => self.grouping_value(e, input, depth + 1),
+            Ok(Definition::Column(input, i)) => self.grouping_column(input, i, depth + 1),
+            _ => Ok(false),
         }
     }
 
@@ -1588,8 +1657,8 @@ impl Tracer {
 
     /// A CASE predicate: `<VARCHAR> = '<text>'` (or `<>`), `<value> IS [NOT] NULL`, a
     /// comparison of a DATE or TIMESTAMP value with a DATE literal plus or minus whole days, or
-    /// (F28, `CASE WHEN GROUPING(k) = 0 THEN ...`) an integer key `=` (or `<>`) an integer
-    /// literal, exact in both engines. The value tested, for its provenance.
+    /// (F28, `CASE WHEN GROUPING(k) = 0 THEN ...`) a GROUPING() value ([`Self::grouping_value`])
+    /// `=` (or `<>`) an integer literal, exact in both engines. The value tested, for its provenance.
     fn predicate(
         &mut self,
         p: &Expr,
@@ -1606,7 +1675,10 @@ impl Tracer {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 for (value, literal) in [(left, right), (right, left)] {
                     self.visit(depth + 1)?;
-                    if matches!(op, Eq | NotEq) && integer_literal(literal).is_some() {
+                    if matches!(op, Eq | NotEq)
+                        && integer_literal(literal).is_some()
+                        && self.grouping_value(value, plan, depth + 1)?
+                    {
                         return match self.value(value, plan, phase, depth + 1)? {
                             v if v.class == Class::Integer && v.is_key() => Ok(v),
                             _ => Err(why!(
@@ -2148,14 +2220,19 @@ fn verified_ordered_window(
                     {
                         return Err(why);
                     }
-                    // The exception covers the exact measure only: the GROUP BY keys of every
-                    // aggregate in its lineage must pass on their own (Codex F28a r1 A3).
+                    // The exception covers the exact measure only: the keys of every grouping-set
+                    // aggregate (F28) in its lineage must pass on their own (Codex F28a r1 A3).
+                    // An ordinary GROUP BY keeps F22a's path as before (Codex F28a r2).
                     tracer.lineage_aggregates(
                         &sort.expr,
                         input,
                         depth + 1,
-                        &mut |tracer, node, input, groups| {
-                            tracer.group_keys(node, input, groups, phase, depth + 1)
+                        &mut |tracer, node, input, groups| match groups
+                            .iter()
+                            .any(|g| matches!(g, Expr::GroupingSet(_)))
+                        {
+                            true => tracer.group_keys(node, input, groups, phase, depth + 1),
+                            false => Ok(()),
                         },
                     )?;
                     crate::rank::note();
