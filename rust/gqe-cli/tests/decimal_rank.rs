@@ -933,6 +933,18 @@ fn query_4_with_a_coalesced_key_ranks_as_duckdb() {
     assert_eq!(peers_sorted(rows), QUERY_4_ROWS);
 }
 
+/// Codex F31 r2 major 3: query_4 with its first `rnk < 11` written `rnk < 10 + 1` plans and ranks
+/// as the original (an integer RANK compared with a folded sum of integers; the RANK orders by an
+/// AVG but is not one).
+#[test]
+fn query_4_with_a_computed_rank_limit_ranks_as_duckdb() {
+    let ctx = data_context();
+    let sql = QUERY_4.replacen("rnk < 11", "rnk < 10 + 1", 1);
+    assert_ne!(sql, QUERY_4);
+    let rows = execute(&ctx, &sql, "gqe_decimal_avg").unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(peers_sorted(rows), QUERY_4_ROWS);
+}
+
 /// The cast chain alone, over an INTEGER and over a DECIMAL(15,2) sum: the values below 10^11
 /// are exact, those at 10^11 fail loudly as DuckDB's CAST does.
 #[test]

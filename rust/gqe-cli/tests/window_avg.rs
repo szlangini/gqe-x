@@ -23,8 +23,9 @@
 //! AVG skips, a NULL partition key (b/NULL), an all-NULL partition (c/z: NULL AVG and key, sorted
 //! last), tied keys across partitions (b/x, d/w, e/w), a ratio |sum - avg| / avg that is 0.1 in
 //! Q but 0.10000000000000009 in DOUBLE (f/v, kept) and one exactly RN(0.1) (g/u, filtered out),
-//! and two partitions whose ratios are 0.1 in Q but 1 ulp on either side of RN(0.1) in DuckDB
-//! (Codex F31 r1 m7): i/x/2 is kept (0.10000000000000009) and j/x/2 dropped (0.09999999999999998),
+//! and two partitions whose ratios are 0.1 in Q but on either side of RN(0.1) in DuckDB (Codex
+//! F31 r1 m7, r2: 6 ulps above, 2 below): i/x/2 is kept (0.10000000000000009) and j/x/2 dropped
+//! (0.09999999999999998),
 //! where FLOAT64 sums and means (9.24 + 7.5600000000000005, 8.8 + 7.199999999999999) would drop
 //! i/x/2 and keep j/x/2.
 //! The tables have Prod-DS's manifest types, planned as the campaign's batch client plans them
@@ -521,6 +522,43 @@ fn folded_constants_are_refused() {
             QUERY_42.replace("avg_monthly_sales > 0", "avg_monthly_sales > 1/10"),
         ),
     ] {
+        assert!(plan(&ctx, &sql).is_err(), "{name}: planned\n{sql}");
+    }
+}
+
+/// Codex F31 r2 majors 1-2: DataFusion's integer division (`1/10` = 0, DuckDB's `/` gives the
+/// DOUBLE 0.1) folds into a constant that no later check can tell from a written one: through an
+/// alias of the inner query, COALESCE, BETWEEN and IN. A written plan with a division of two
+/// integers declines the F22a/F31 attempt (the base refusal follows).
+#[test]
+fn integer_divisions_are_refused() {
+    let ctx = context(Types::Server);
+    let ratio = "CASE WHEN (avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) \
+         AS DOUBLE) / CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END";
+    let filter = format!("{ratio} > 0.1");
+    assert!(QUERY_56.contains(&filter));
+    let cutoff = QUERY_56
+        .replace(
+            "AS avg_monthly_sales FROM sales",
+            "AS avg_monthly_sales, 1/10 AS cutoff FROM sales",
+        )
+        .replace(&filter, &format!("{ratio} > cutoff"));
+    for (name, sql) in [
+        ("an aliased 1/10", cutoff),
+        (
+            "COALESCE(1/10, m)",
+            QUERY_56.replace(&filter, &format!("{ratio} > COALESCE(1/10, m)")),
+        ),
+        (
+            "1/10 BETWEEN 0 AND R",
+            QUERY_56.replace(&filter, &format!("1/10 BETWEEN 0 AND {ratio}")),
+        ),
+        (
+            "1/10 IN (R)",
+            QUERY_56.replace(&filter, &format!("1/10 IN ({ratio})")),
+        ),
+    ] {
+        assert!(sql.contains("1/10"), "{name}");
         assert!(plan(&ctx, &sql).is_err(), "{name}: planned\n{sql}");
     }
 }
