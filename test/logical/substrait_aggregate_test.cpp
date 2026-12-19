@@ -32,6 +32,7 @@
 #include <gqe/logical/from_substrait.hpp>
 #include <gqe/logical/project.hpp>
 #include <gqe/logical/read.hpp>
+#include <gqe/logical/sort.hpp>
 #include <gqe/logical/window.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/physical/aggregate.hpp>
@@ -988,4 +989,74 @@ TEST_F(SubstraitAggregateTest, AvgWindowsOverInt64AreRejected)
     EXPECT_NE(std::string(error.what()).find("AVG window over a 64-bit integer"), std::string::npos)
       << error.what();
   }
+}
+
+namespace {
+
+/**
+ * @brief `SELECT * FROM nation ORDER BY n_nationkey <direction>, ...` with one sort field per
+ * direction, in the shape the datafusion-substrait 52.5.0 producer emits.
+ */
+std::string sort_plan(std::vector<std::string> const& directions)
+{
+  std::string sorts;
+  for (auto const& direction : directions) {
+    if (!sorts.empty()) { sorts += ", "; }
+    sorts += R"({"direction": ")" + direction +
+             R"(", "expr": {"selection": {"directReference": {"structField": {}},
+                                          "rootReference": {}}}})";
+  }
+  return R"({"relations": [{"root": {"input": {"sort": {
+    "sorts": [)" +
+         sorts + R"(],
+    "input": {"read": {
+      "baseSchema": {"names": ["n_nationkey", "n_name", "n_regionkey"],
+        "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"string": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}}]}},
+      "namedTable": {"names": ["nation"]},
+      "projection": {"select": {"structItems": [{}, {"field": 1}, {"field": 2}]}}}}}},
+    "names": ["n_nationkey", "n_name", "n_regionkey"]}}]})";
+}
+
+/** @brief The sort relation at or right below the root of `relation`. */
+gqe::logical::sort_relation const* sort_of(gqe::logical::relation const* relation)
+{
+  if (auto const* sort = dynamic_cast<gqe::logical::sort_relation const*>(relation)) {
+    return sort;
+  }
+  auto const children = relation->children_unsafe();
+  return children.empty() ? nullptr
+                          : dynamic_cast<gqe::logical::sort_relation const*>(children[0]);
+}
+
+}  // namespace
+
+// review-gcf-f32 r2 (Codex r1): a Substrait sort direction names the SQL placement of NULLs
+// (NULLS FIRST: NULLs come first in the output). cuDF's null order says whether a NULL compares
+// below (BEFORE) or above (AFTER) every value, and DESCENDING reverses that comparison, so a
+// descending key that puts NULLs first needs AFTER. The sort relation holds cuDF's order (as the
+// physical sort, merge sort and top-k pass it to cuDF); before r2 the parser passed the placement,
+// and a DESC NULLS LAST key sorted NULLs first.
+TEST_F(SubstraitAggregateTest, SortRelationsTranslateNullPlacements)
+{
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const parsed = parser.from_json(sort_plan({"SORT_DIRECTION_ASC_NULLS_FIRST",
+                                                  "SORT_DIRECTION_ASC_NULLS_LAST",
+                                                  "SORT_DIRECTION_DESC_NULLS_FIRST",
+                                                  "SORT_DIRECTION_DESC_NULLS_LAST"}));
+  ASSERT_EQ(parsed.size(), 1u);
+  auto const* sort = sort_of(parsed[0].relation.get());
+  ASSERT_NE(sort, nullptr);
+  EXPECT_EQ(sort->column_orders(),
+            (std::vector<cudf::order>{cudf::order::ASCENDING,
+                                      cudf::order::ASCENDING,
+                                      cudf::order::DESCENDING,
+                                      cudf::order::DESCENDING}));
+  EXPECT_EQ(sort->null_orders(),
+            (std::vector<cudf::null_order>{cudf::null_order::BEFORE,
+                                           cudf::null_order::AFTER,
+                                           cudf::null_order::AFTER,
+                                           cudf::null_order::BEFORE}));
 }

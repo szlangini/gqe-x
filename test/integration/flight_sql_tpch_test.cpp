@@ -2004,6 +2004,246 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExactSortSums)
   expect_exact_results(cases);
 }
 
+/**
+ * review-gcf-f32 r2 (Codex r1): the written NULL placement of sort keys holds on the GPU. cuDF's
+ * null order says whether a NULL compares below (BEFORE) or above (AFTER) every value and a
+ * DESCENDING key reverses it; the Substrait parser passed the SQL placement, so a written DESC
+ * NULLS LAST sorted NULLs first and DESC NULLS FIRST last (a plain DESC, planned DESC NULLS FIRST,
+ * came out right by the double inversion). gqe-cli now plans a plain DESC as DESC NULLS LAST
+ * (DuckDB's default) and the parser translates the placement into cuDF's order. NULL keys come
+ * from nations of region 2 without their region: every direction and placement, with and without
+ * LIMIT (one key with LIMIT is the top-k), and Codex's F32 case, exact sums that tie (S - S = 0,
+ * F32's lowered keys) ordered next by a SUM DESC NULLS LAST/FIRST with NULL sums (nations 4 and
+ * 10 without customers). The expected tables come from
+ * test/resource/gqex_tpch_sf0.01/r2_null_placement_duckdb.py (DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, KeepsWrittenNullPlacement)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 10> cases{{
+    // null_desc_nulls_last
+    {"SELECT t.n_name, t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN "
+     "(SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = "
+     "n.n_regionkey) AS t ORDER BY t.k DESC NULLS LAST, t.n_name LIMIT 12",
+     "Results (12 rows):\n"
+     "+----------------+---+\n"
+     "| n_name         | k |\n"
+     "+----------------+---+\n"
+     "| EGYPT          | 4 |\n"
+     "| IRAN           | 4 |\n"
+     "| IRAQ           | 4 |\n"
+     "| JORDAN         | 4 |\n"
+     "| SAUDI ARABIA   | 4 |\n"
+     "| FRANCE         | 3 |\n"
+     "| GERMANY        | 3 |\n"
+     "| ROMANIA        | 3 |\n"
+     "| RUSSIA         | 3 |\n"
+     "| UNITED KINGDOM | 3 |\n"
+     "| ARGENTINA      | 1 |\n"
+     "| BRAZIL         | 1 |\n"
+     "+----------------+---+\n"},
+    // null_desc_nulls_first
+    {"SELECT t.n_name, t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN "
+     "(SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = "
+     "n.n_regionkey) AS t ORDER BY t.k DESC NULLS FIRST, t.n_name LIMIT 8",
+     "Results (8 rows):\n"
+     "+-----------+---+\n"
+     "| n_name    | k |\n"
+     "+-----------+---+\n"
+     "| CHINA     |   |\n"
+     "| INDIA     |   |\n"
+     "| INDONESIA |   |\n"
+     "| JAPAN     |   |\n"
+     "| VIETNAM   |   |\n"
+     "| EGYPT     | 4 |\n"
+     "| IRAN      | 4 |\n"
+     "| IRAQ      | 4 |\n"
+     "+-----------+---+\n"},
+    // null_desc_default
+    {"SELECT t.n_name, t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN "
+     "(SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = "
+     "n.n_regionkey) AS t ORDER BY t.k DESC, t.n_name DESC",
+     "Results (25 rows):\n"
+     "+----------------+---+\n"
+     "| n_name         | k |\n"
+     "+----------------+---+\n"
+     "| SAUDI ARABIA   | 4 |\n"
+     "| JORDAN         | 4 |\n"
+     "| IRAQ           | 4 |\n"
+     "| IRAN           | 4 |\n"
+     "| EGYPT          | 4 |\n"
+     "| UNITED KINGDOM | 3 |\n"
+     "| RUSSIA         | 3 |\n"
+     "| ROMANIA        | 3 |\n"
+     "| GERMANY        | 3 |\n"
+     "| FRANCE         | 3 |\n"
+     "| UNITED STATES  | 1 |\n"
+     "| PERU           | 1 |\n"
+     "| CANADA         | 1 |\n"
+     "| BRAZIL         | 1 |\n"
+     "| ARGENTINA      | 1 |\n"
+     "| MOZAMBIQUE     | 0 |\n"
+     "| MOROCCO        | 0 |\n"
+     "| KENYA          | 0 |\n"
+     "| ETHIOPIA       | 0 |\n"
+     "| ALGERIA        | 0 |\n"
+     "| VIETNAM        |   |\n"
+     "| JAPAN          |   |\n"
+     "| INDONESIA      |   |\n"
+     "| INDIA          |   |\n"
+     "| CHINA          |   |\n"
+     "+----------------+---+\n"},
+    // null_asc_nulls_first
+    {"SELECT t.n_name, t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN "
+     "(SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = "
+     "n.n_regionkey) AS t ORDER BY t.k ASC NULLS FIRST, t.n_name DESC LIMIT 8",
+     "Results (8 rows):\n"
+     "+------------+---+\n"
+     "| n_name     | k |\n"
+     "+------------+---+\n"
+     "| VIETNAM    |   |\n"
+     "| JAPAN      |   |\n"
+     "| INDONESIA  |   |\n"
+     "| INDIA      |   |\n"
+     "| CHINA      |   |\n"
+     "| MOZAMBIQUE | 0 |\n"
+     "| MOROCCO    | 0 |\n"
+     "| KENYA      | 0 |\n"
+     "+------------+---+\n"},
+    // null_asc_nulls_last
+    {"SELECT t.n_name, t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN "
+     "(SELECT r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = "
+     "n.n_regionkey) AS t ORDER BY t.k ASC NULLS LAST, t.n_name",
+     "Results (25 rows):\n"
+     "+----------------+---+\n"
+     "| n_name         | k |\n"
+     "+----------------+---+\n"
+     "| ALGERIA        | 0 |\n"
+     "| ETHIOPIA       | 0 |\n"
+     "| KENYA          | 0 |\n"
+     "| MOROCCO        | 0 |\n"
+     "| MOZAMBIQUE     | 0 |\n"
+     "| ARGENTINA      | 1 |\n"
+     "| BRAZIL         | 1 |\n"
+     "| CANADA         | 1 |\n"
+     "| PERU           | 1 |\n"
+     "| UNITED STATES  | 1 |\n"
+     "| FRANCE         | 3 |\n"
+     "| GERMANY        | 3 |\n"
+     "| ROMANIA        | 3 |\n"
+     "| RUSSIA         | 3 |\n"
+     "| UNITED KINGDOM | 3 |\n"
+     "| EGYPT          | 4 |\n"
+     "| IRAN           | 4 |\n"
+     "| IRAQ           | 4 |\n"
+     "| JORDAN         | 4 |\n"
+     "| SAUDI ARABIA   | 4 |\n"
+     "| CHINA          |   |\n"
+     "| INDIA          |   |\n"
+     "| INDONESIA      |   |\n"
+     "| JAPAN          |   |\n"
+     "| VIETNAM        |   |\n"
+     "+----------------+---+\n"},
+    // null_top_k_desc_nulls_last
+    {"SELECT t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN (SELECT "
+     "r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = n.n_regionkey) AS t "
+     "ORDER BY t.k DESC NULLS LAST LIMIT 6",
+     "Results (6 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "| 4 |\n"
+     "| 4 |\n"
+     "| 4 |\n"
+     "| 4 |\n"
+     "| 4 |\n"
+     "| 3 |\n"
+     "+---+\n"},
+    // null_top_k_desc_nulls_first
+    {"SELECT t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN (SELECT "
+     "r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = n.n_regionkey) AS t "
+     "ORDER BY t.k DESC NULLS FIRST LIMIT 6",
+     "Results (6 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "|   |\n"
+     "|   |\n"
+     "|   |\n"
+     "|   |\n"
+     "|   |\n"
+     "| 4 |\n"
+     "+---+\n"},
+    // null_top_k_asc_nulls_first
+    {"SELECT t.k FROM (SELECT n.n_name, r.r_regionkey AS k FROM nation AS n LEFT JOIN (SELECT "
+     "r_regionkey FROM region WHERE r_regionkey <> 2) AS r ON r.r_regionkey = n.n_regionkey) AS t "
+     "ORDER BY t.k NULLS FIRST LIMIT 6",
+     "Results (6 rows):\n"
+     "+---+\n"
+     "| k |\n"
+     "+---+\n"
+     "|   |\n"
+     "|   |\n"
+     "|   |\n"
+     "|   |\n"
+     "|   |\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // f32_tie_then_sum_desc_nulls_last
+    {"WITH a AS (SELECT c_nationkey AS an, SUM(c_acctbal) AS s1 FROM customer WHERE c_nationkey "
+     "NOT IN (4, 10) GROUP BY c_nationkey), b AS (SELECT c_nationkey AS bn, SUM(c_acctbal) AS s2 "
+     "FROM customer WHERE c_nationkey NOT IN (4, 10) GROUP BY c_nationkey) SELECT n_nationkey, s1, "
+     "COALESCE(s1, 0) - COALESCE(s2, 0) AS net FROM nation LEFT JOIN a ON an = n_nationkey LEFT "
+     "JOIN b ON bn = n_nationkey ORDER BY net DESC, s1 DESC NULLS LAST, n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+-----------+-----+\n"
+     "| n_nationkey | s1        | net |\n"
+     "+-------------+-----------+-----+\n"
+     "| 15          | 394881.83 | 0.0 |\n"
+     "| 20          | 368211.36 | 0.0 |\n"
+     "| 12          | 332485.08 | 0.0 |\n"
+     "| 9           | 328113.13 | 0.0 |\n"
+     "| 18          | 291863.05 | 0.0 |\n"
+     "| 1           | 286203.34 | 0.0 |\n"
+     "| 16          | 284258.05 | 0.0 |\n"
+     "| 3           | 284011.99 | 0.0 |\n"
+     "| 8           | 274001.82 | 0.0 |\n"
+     "| 21          | 273301.81 | 0.0 |\n"
+     "| 11          | 267563.05 | 0.0 |\n"
+     "| 22          | 254970.92 | 0.0 |\n"
+     "| 19          | 252226.32 | 0.0 |\n"
+     "| 0           | 248180.19 | 0.0 |\n"
+     "| 2           | 247200.27 | 0.0 |\n"
+     "| 14          | 245055.5  | 0.0 |\n"
+     "| 7           | 243965.66 | 0.0 |\n"
+     "| 17          | 240871.6  | 0.0 |\n"
+     "| 13          | 226043.98 | 0.0 |\n"
+     "| 23          | 214384.24 | 0.0 |\n"
+     "| 24          | 206281.72 | 0.0 |\n"
+     "| 5           | 201760.97 | 0.0 |\n"
+     "| 6           | 140663.2  | 0.0 |\n"
+     "| 4           |           | 0.0 |\n"
+     "| 10          |           | 0.0 |\n"
+     "+-------------+-----------+-----+\n"},
+    // f32_tie_then_sum_desc_nulls_first
+    {"WITH a AS (SELECT c_nationkey AS an, SUM(c_acctbal) AS s1 FROM customer WHERE c_nationkey "
+     "NOT IN (4, 10) GROUP BY c_nationkey), b AS (SELECT c_nationkey AS bn, SUM(c_acctbal) AS s2 "
+     "FROM customer WHERE c_nationkey NOT IN (4, 10) GROUP BY c_nationkey) SELECT n_nationkey, s1, "
+     "COALESCE(s1, 0) - COALESCE(s2, 0) AS net FROM nation LEFT JOIN a ON an = n_nationkey LEFT "
+     "JOIN b ON bn = n_nationkey ORDER BY net DESC, s1 DESC NULLS FIRST, n_nationkey LIMIT 4",
+     "Results (4 rows):\n"
+     "+-------------+-----------+-----+\n"
+     "| n_nationkey | s1        | net |\n"
+     "+-------------+-----------+-----+\n"
+     "| 4           |           | 0.0 |\n"
+     "| 10          |           | 0.0 |\n"
+     "| 15          | 394881.83 | 0.0 |\n"
+     "| 20          | 368211.36 | 0.0 |\n"
+     "+-------------+-----------+-----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 namespace {
 
 /** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */
