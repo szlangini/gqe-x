@@ -198,7 +198,7 @@ std::unique_ptr<cudf::column> interval_average(
 
 /**
  * @brief The DURATION_MICROSECONDS Interval::GetMicro of every encoded interval, NULL for NULL
- * (one kernel, `interval_micros_kernel`).
+ * (one kernel, `interval_micros_kernel`; the data of a NULL row is not read).
  */
 std::unique_ptr<cudf::column> interval_micros(
   cudf::column_view const& encoded,
