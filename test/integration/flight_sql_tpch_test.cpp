@@ -6353,8 +6353,10 @@ class scoped_parameter {
  * join (LEFT: the lowering gathers them before the probe, so the batch is sliced; INNER,
  * s_inner_indirect_probe, Prod-DS query_71's shape: they reach the probe, which runs unsliced),
  * an empty probe input, an empty LEFT build input and exact COUNT(*) over the full result.
- * Probe rows with more candidates than the bound (about 7,300 on `o_orderstatus`) run unsliced. The
- * expected tables come from test/resource/gqex_tpch_sf0.01/f41_sliced_residual_join_duckdb.py.
+ * Probe rows with more candidates than the bound (about 1,200 on `o_orderstatus` among the orders
+ * below key 10000) run unsliced; build-091: over all orders, the unsliced probe's 107 million
+ * candidate positions exceed the test server's 1 GiB memory pool. The expected tables come from
+ * test/resource/gqex_tpch_sf0.01/f41_sliced_residual_join_duckdb.py.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
 {
@@ -6452,14 +6454,15 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
      "| 25493 | 514768818 | 1023654021 |\n"
      "+-------+-----------+------------+\n"},
     // s_skew
-    {"SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
-     "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey",
+    {"SELECT count(*) AS c FROM (SELECT o_orderstatus, o_orderkey FROM orders WHERE o_orderkey < "
+     "10000) AS o1 JOIN (SELECT o_orderstatus, o_orderkey FROM orders WHERE o_orderkey < 10000) AS "
+     "o2 ON o1.o_orderstatus = o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey",
      "Results (1 rows):\n"
-     "+----------+\n"
-     "| c        |\n"
-     "+----------+\n"
-     "| 53619037 |\n"
-     "+----------+\n"},
+     "+---------+\n"
+     "| c       |\n"
+     "+---------+\n"
+     "| 1483549 |\n"
+     "+---------+\n"},
     // s_empty_build
     {"SELECT count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 LEFT JOIN (SELECT "
      "o_custkey, o_orderkey FROM orders WHERE o_orderkey < 0) AS o2 ON o1.o_custkey = o2.o_custkey "
