@@ -11,10 +11,14 @@
  * cudf::column and failed ("The device_uvector size exceeds the column size limit") before the
  * residual kept 15 of them.
  *
- * GPU: the base allocates about 17 GiB of match positions before it fails. F41 r3 decides on that
- * same unsliced retrieval (its size is the candidate count, so no count is added below the
- * threshold), releases it, and then holds at most `join_probe_max_pairs` (2^28) candidates per
- * slice, about 6 GiB with the residual operands.
+ * GPU memory (F41 r3 follow-up, Codex review-f41-r3): the three tests over 2^31 + 2^16 candidates
+ * first retrieve all match positions unsliced, two 4-byte positions per candidate: 16 GiB
+ * (17.2 GB), on the base before it fails as on the fixed engine, which decides on that retrieval's
+ * size (no count is added below the threshold) and releases it before planning the slices. A slice
+ * then holds at most `join_probe_max_pairs` (2^28) candidates, up to 6.25 GiB with the residual
+ * operands, after the retrieval is freed. The peak is the retrieval: the tests check for
+ * `large_fixture_bytes` (18 GiB) of free device memory and skip with a message naming the
+ * requirement otherwise; CTest runs them serially (RUN_SERIAL, label large_vram).
  *
  * F41 r3 (Codex review-f41-r2): a batch is sliced only above `join_probe_slice_above` candidates
  * (default 2^31 - 1) and only when it can be sliced; every other batch runs unsliced as before. The
@@ -38,6 +42,8 @@
 #include <gqe/storage/parquet.hpp>
 #include <gqe/storage/table_provider.hpp>
 #include <gqe/utility/evidence.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
@@ -265,6 +271,25 @@ std::vector<std::string> checked_trace(event_list const& events, std::string con
   return trace;
 }
 
+/** @brief Free device memory the 2^31 + 2^16 candidate tests need: 16 GiB of unsliced match
+ * positions and 2 GiB of headroom. */
+constexpr std::size_t large_fixture_bytes = std::size_t{18} << 30;
+
+/** @brief Why the device cannot run a 2^31 + 2^16 candidate test, or nothing if it can. */
+std::optional<std::string> missing_device_memory()
+{
+  std::size_t free_bytes  = 0;
+  std::size_t total_bytes = 0;
+  if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+    return "cudaMemGetInfo failed";
+  }
+  if (free_bytes >= large_fixture_bytes) { return std::nullopt; }
+  return "needs " + std::to_string(large_fixture_bytes >> 30) +
+         " GiB of free device memory for 16 GiB of unsliced match positions; the device has " +
+         std::to_string(free_bytes >> 20) + " MiB free of " + std::to_string(total_bytes >> 20) +
+         " MiB";
+}
+
 /** @brief Sets `join_probe_slice_above` where the engine has it (F41 r3); else a no-op. */
 template <typename Parameters>
 void set_slice_above(Parameters& parameters, std::size_t slice_above)
@@ -473,10 +498,27 @@ class QepHashJoinSlicingTest : public QepJoinTaskTestBase {
     auto build       = fold(*build_task, {build_input});
     auto const& stream = gqe::query_stream::default_stream();
     auto const mr      = cudf::get_current_device_resource_ref();
-    auto accumulator   = probe_task->initialize(build, ctx_ref, stream, mr);
+    // The probe input passes the lowering's boundary gather if it has one: a LEFT join with a
+    // residual gathers its streaming input (physical_qep_transformation), so masked or inherited
+    // probe sources reach the probe as an ordinary table, as in production (Codex review-f41-r3).
+    gqe::qep::state_container gathered_probe;
+    auto const* probe_rows = &probe_input;
+    for (auto const* predecessor : lowered.plan.predecessors(probe_task)) {
+      if (auto const* boundary = dynamic_cast<qep::gather_task const*>(predecessor);
+          boundary != nullptr) {
+        auto result = boundary->next(probe_input, ctx_ref);
+        if (!result.has_value()) {
+          ADD_FAILURE() << "the boundary gather returned no result";
+          return {};
+        }
+        gathered_probe = std::move(*result);
+        probe_rows     = &gathered_probe;
+      }
+    }
+    auto accumulator = probe_task->initialize(build, ctx_ref, stream, mr);
     gqe::qep::state_container candidates;
     auto const run_probe = [&] {
-      auto result = probe_task->next(probe_input, accumulator, ctx_ref, stream, mr);
+      auto result = probe_task->next(*probe_rows, accumulator, ctx_ref, stream, mr);
       if (!result.has_value()) {
         ADD_FAILURE() << "join probe task returned no result";
         return;
@@ -524,6 +566,7 @@ class QepHashJoinSlicingTest : public QepJoinTaskTestBase {
 
 TEST_F(QepHashJoinSlicingTest, InnerResidualJoinAboveSizeTypeCandidates)
 {
+  if (auto const missing = missing_device_memory()) { GTEST_SKIP() << *missing; }
   gqe::qep::state_container output;
   ASSERT_NO_THROW(output = run_join(gqe::join_type_type::inner));
   auto const table = gqe::qep::to_table_view(output);
@@ -537,6 +580,7 @@ TEST_F(QepHashJoinSlicingTest, InnerResidualJoinAboveSizeTypeCandidates)
 
 TEST_F(QepHashJoinSlicingTest, LeftResidualJoinAboveSizeTypeCandidates)
 {
+  if (auto const missing = missing_device_memory()) { GTEST_SKIP() << *missing; }
   gqe::qep::state_container output;
   ASSERT_NO_THROW(output = run_join(gqe::join_type_type::left));
   auto const table = gqe::qep::to_table_view(output);
@@ -562,6 +606,7 @@ TEST_F(QepHashJoinSlicingTest, LeftResidualJoinAboveSizeTypeCandidates)
  */
 TEST_F(QepHashJoinSlicingTest, UnsliceableBatchAboveSizeTypeFailsLoudly)
 {
+  if (auto const missing = missing_device_memory()) { GTEST_SKIP() << *missing; }
   bool sliced = false;
   EXPECT_THROW(std::ignore = run_join(gqe::join_type_type::inner,
                                       key_value_columns(build_rows, 0),
@@ -658,9 +703,8 @@ TEST_F(QepHashJoinSlicingTest, SlicedLeftJoinWithoutKeyMatches)
  * count-only, over duplicate keys, NULL keys and NULL residual operands, probe rows whose
  * candidates all fail the residual, and probe rows without a key match; C is 189 INNER and 213
  * LEFT. Every result equals the host reference join, not GQE's unsliced probe. A probe input with
- * a relation mask is checked for INNER (C = 144 over its 40 kept rows); a masked LEFT probe input
- * is not sliced (the lowering gathers a masked LEFT input before the probe, see
- * ExecutesSlicedResidualJoin's s_masked_left).
+ * a relation mask has C = 144 INNER and 157 LEFT over its 40 kept rows; a LEFT join's input passes
+ * the lowering's boundary gather first, as in production.
  */
 TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesReferenceAroundTheThreshold)
 {
@@ -705,7 +749,7 @@ TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesReferenceAroundTheThreshold)
           join_type, build_input, probe_input, std::size_t{1} << 28, std::nullopt, unsliced,
           projection);
         EXPECT_FALSE(unsliced);
-        if (!(masked && left)) { expect_same_result(result_of(unsliced_output), expected); }
+        expect_same_result(result_of(unsliced_output), expected);
         for (std::size_t const slice_above : {candidates - 1, candidates}) {
           for (std::size_t const bound : {std::size_t{6}, std::size_t{7}, std::size_t{64}}) {
             SCOPED_TRACE(::testing::Message() << "slice_above=" << slice_above
@@ -713,8 +757,8 @@ TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesReferenceAroundTheThreshold)
             bool sliced       = false;
             auto const output = run_join(
               join_type, build_input, probe_input, bound, slice_above, sliced, projection);
-            EXPECT_EQ(sliced, slice_above < candidates && !(masked && left));
-            if (!(masked && left)) { expect_same_result(result_of(output), expected); }
+            EXPECT_EQ(sliced, slice_above < candidates);
+            expect_same_result(result_of(output), expected);
           }
         }
       }
@@ -900,10 +944,12 @@ TEST_F(QepHashJoinSlicingTest, ProbeRowAboveTheBoundRunsUnsliced)
 
 /**
  * F41 r3 (Codex review-f41-r2 major 2, Prod-DS query_71's shape): probe columns inherited from an
- * earlier operator (indirect) make a batch unsliceable; below 2^31 - 1 candidates it runs
- * unsliced (r2 failed it at a lowered bound).
+ * earlier operator (indirect, 150 of 300 relation rows). An INNER probe receives them and runs
+ * unsliced below 2^31 - 1 candidates (r2 failed it at a lowered bound); 800 pairs pass. A LEFT
+ * join's input passes the lowering's boundary gather first, so its probe slices (Codex
+ * review-f41-r3): 834 rows (800 pairs and 34 NULL-extended probe rows, DuckDB 1.5.6).
  */
-TEST_F(QepHashJoinSlicingTest, IndirectProbeColumnsRunUnsliced)
+TEST_F(QepHashJoinSlicingTest, IndirectProbeColumnsRunUnslicedOrGathered)
 {
   test_rows build;
   for (int64_t row = 0; row < 40; ++row) {
@@ -927,8 +973,9 @@ TEST_F(QepHashJoinSlicingTest, IndirectProbeColumnsRunUnsliced)
       std::vector<cudf::size_type> const projection =
         count_only ? std::vector<cudf::size_type>{} : std::vector<cudf::size_type>{1, 3};
       auto const [expected, candidates] = reference_join(build, probe, left, count_only);
-      EXPECT_GT(candidates, 64u);
-      bool sliced       = true;
+      EXPECT_EQ(candidates, left ? 1230u : 1200u);
+      if (count_only) { EXPECT_EQ(expected.count, left ? 834 : 800); }
+      bool sliced       = !left;
       auto const output = run_join(join_type,
                                    direct_state(build),
                                    indirect_state(relation, positions),
@@ -936,7 +983,7 @@ TEST_F(QepHashJoinSlicingTest, IndirectProbeColumnsRunUnsliced)
                                    1,
                                    sliced,
                                    projection);
-      EXPECT_FALSE(sliced);
+      EXPECT_EQ(sliced, left);
       expect_same_result(result_of(output), expected);
     }
   }

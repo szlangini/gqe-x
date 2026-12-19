@@ -51,6 +51,12 @@ CASES = [
      "FROM (SELECT o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = "
      "c.c_custkey WHERE c.c_mktsegment = 'BUILDING') AS o1 LEFT JOIN orders AS o2 ON o1.o_custkey = "
      "o2.o_custkey AND o1.o_orderkey < o2.o_orderkey"),
+    # F41 r3 follow-up (Codex review-f41-r3): INNER with probe columns inherited from an earlier
+    # join (no boundary gather for INNER), against a smaller build of one order priority
+    ("s_inner_indirect_probe", "SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS "
+     "s2 FROM (SELECT o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = "
+     "c.c_custkey) AS o1 JOIN (SELECT o_custkey, o_orderkey FROM orders WHERE o_orderpriority = "
+     "'1-URGENT') AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey"),
     # F41 r3: probe rows with more than the bound's candidates: not sliceable, run unsliced
     ("s_skew", "SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
      "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey"),

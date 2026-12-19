@@ -6015,7 +6015,9 @@ class scoped_parameter {
  * partitions of `orders` has about 33,000 candidates on `o_custkey` (at most 32 per row). The cases
  * cover INNER and LEFT joins (probe rows whose candidates all fail the residual, many passing
  * candidates per probe row), a filtered LEFT probe input, probe columns inherited from an earlier
- * join, an empty probe input, an empty LEFT build input and exact COUNT(*) over the full result.
+ * join (LEFT: the lowering gathers them before the probe, so the batch is sliced; INNER,
+ * s_inner_indirect_probe, Prod-DS query_71's shape: they reach the probe, which runs unsliced),
+ * an empty probe input, an empty LEFT build input and exact COUNT(*) over the full result.
  * Probe rows with more candidates than the bound (about 7,300 on `o_orderstatus`) run unsliced. The
  * expected tables come from test/resource/gqex_tpch_sf0.01/f41_sliced_residual_join_duckdb.py.
  */
@@ -6026,7 +6028,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
                                       << slice_above.output;
   scoped_parameter const bound{"join_probe_max_pairs", 1024};
   ASSERT_EQ(bound.exit_code, 0) << "SET join_probe_max_pairs failed. Output:\n" << bound.output;
-  constexpr std::array<exact_case, 9> cases{{
+  constexpr std::array<exact_case, 10> cases{{
     // s_inner
     {"SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS s2 FROM orders AS o1 "
      "JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
@@ -6103,6 +6105,17 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
      "+-------+-------+------------+\n"
      "| 31340 | 31093 | 1245646531 |\n"
      "+-------+-------+------------+\n"},
+    // s_inner_indirect_probe
+    {"SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS s2 FROM (SELECT "
+     "o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = c.c_custkey) "
+     "AS o1 JOIN (SELECT o_custkey, o_orderkey FROM orders WHERE o_orderpriority = '1-URGENT') AS "
+     "o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+-----------+------------+\n"
+     "| c     | s1        | s2         |\n"
+     "+-------+-----------+------------+\n"
+     "| 25493 | 514768818 | 1023654021 |\n"
+     "+-------+-----------+------------+\n"},
     // s_skew
     {"SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
      "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey",

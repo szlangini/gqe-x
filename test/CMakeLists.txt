@@ -477,8 +477,12 @@ add_test(NAME qep_hash_join_evidence COMMAND qep_hash_join_task_test
 set_tests_properties(qep_hash_join_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                      GQE_EVIDENCE=set:1)
 
-# F41: needs about 17 GiB of device memory on the engine before the fix (it fails there), about
-# 6 GiB after it.
+# F41: three tests over 2^31 + 2^16 candidates first retrieve 16 GiB (17.2 GB) of unsliced match
+# positions, on the engine before the fix (which then fails) and after it (which then releases
+# them and slices, at most 6.25 GiB per slice). They check for 18 GiB of free device memory and
+# skip with a message naming it otherwise. RUN_SERIAL keeps every other test from running beside
+# them (the RESOURCE_LOCK serializes them with tests that take the same lock); the label
+# `large_vram` selects or excludes them (ctest -L / -LE).
 add_executable(qep_hash_join_slicing_test qep/operator/hash_join_slicing_test.cpp)
 target_include_directories(qep_hash_join_slicing_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -488,6 +492,8 @@ target_link_libraries(qep_hash_join_slicing_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_hash_join_slicing_test PUBLIC cudf::cudftestutil
                                                         cudf::cudftestutil_impl)
 add_test(NAME qep_hash_join_slicing COMMAND qep_hash_join_slicing_test)
+set_tests_properties(qep_hash_join_slicing PROPERTIES RUN_SERIAL TRUE RESOURCE_LOCK gpu_memory
+                                                     LABELS large_vram)
 # F41 r2: the sliced evidence (disjoint sites and predicate ranges, slice marks).
 add_test(NAME qep_hash_join_slicing_evidence COMMAND qep_hash_join_slicing_test
          --gtest_filter=*SlicedEvidenceHasDisjointSites)
