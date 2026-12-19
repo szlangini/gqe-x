@@ -98,11 +98,15 @@ pub enum Policy {
     Ln,
     /// F19a: STDDEV (STDDEV_SAMP) of a DOUBLE log return of the trading queries, grouped by keys.
     Stddev,
+    /// F34: running SUM, MIN and MAX windows (`UNBOUNDED PRECEDING` to `CURRENT ROW`) of integers,
+    /// of exact DECIMAL sums (crate::rank's lowering) and, for MIN and MAX, of DATE and TIMESTAMP
+    /// values, partitioned and ordered by keys.
+    RunningWindow,
 }
 
 impl Policy {
     /// Every policy.
-    pub const ALL: [Policy; 10] = [
+    pub const ALL: [Policy; 11] = [
         Policy::SortKey,
         Policy::FullJoin,
         Policy::Round,
@@ -113,6 +117,7 @@ impl Policy {
         Policy::OrderedWindow,
         Policy::Ln,
         Policy::Stddev,
+        Policy::RunningWindow,
     ];
 }
 
@@ -121,7 +126,7 @@ impl Policy {
 /// F4'a (partition-only AVG/MIN/MAX windows) WindowArgument and WindowKey, F9 (computed sort keys,
 /// FULL OUTER joins) SortKey and FullJoin, F17 (`MIN`/`MAX(<VARCHAR column>) OVER ()`, `nullif`)
 /// StringWindow and NullIf, F19a (ordered RANK/ROW_NUMBER/LAG windows, `ln`, STDDEV)
-/// OrderedWindow, Ln and Stddev.
+/// OrderedWindow, Ln and Stddev, F34 (running SUM/MIN/MAX windows) RunningWindow.
 const ACTIVE: &[Policy] = &Policy::ALL;
 
 #[cfg(test)]
@@ -146,6 +151,12 @@ fn active(policy: Policy) -> bool {
         return active.contains(&policy);
     }
     ACTIVE.contains(&policy)
+}
+
+/// F34: whether the RunningWindow policy is active (`validate::gqe_plan` then refuses a running
+/// window of a DOUBLE or DECIMAL value that the lowering left).
+pub fn running_windows_active() -> bool {
+    active(Policy::RunningWindow)
 }
 
 /// Whether any policy is active (otherwise `validate::gqe_plan` plans exactly as the base).
@@ -1422,6 +1433,11 @@ impl Tracer {
                 // ordered_window.cpp; Codex F28a r1 m5), whatever DataFusion's UInt64.
                 Ok(Value::integer(INT64))
             }
+            // F34: an admitted running window is a value of its argument's class.
+            Expr::WindowFunction(function) if is_running_window(function) => {
+                verified_running_window(function, plan, phase, self, depth + 1)
+                    .map_err(|why| why!("the window function {}: {why}", render(e)))
+            }
             Expr::WindowFunction(function) => {
                 let params = &function.params;
                 if !matches!(function.fun.name(), "avg" | "min" | "max" | "sum" | "count")
@@ -2048,6 +2064,94 @@ fn is_ordered_window(function: &WindowFunction) -> bool {
         && !function.params.order_by.is_empty()
 }
 
+/// The reason of the RunningWindow policy (F34).
+pub(crate) const RUNNING_WINDOW_SHAPE: &str = "GQE supports running windows only as SUM, MIN or \
+                                               MAX of integers or of exact DECIMAL sums (MIN and \
+                                               MAX also of DATE or TIMESTAMP values), partitioned \
+                                               and ordered by keys, over UNBOUNDED PRECEDING to \
+                                               CURRENT ROW";
+
+/// F34: a candidate running window: SUM, MIN or MAX with an ORDER BY (any frame; the frame is
+/// verified). RANK, ROW_NUMBER and LAG are F19a's; other ordered aggregates keep the base.
+fn is_running_window(function: &WindowFunction) -> bool {
+    matches!(function.fun.name(), "sum" | "min" | "max") && !function.params.order_by.is_empty()
+}
+
+/// F34: the value of the running window `function` over `input`, or why it is outside F34. The
+/// frame is `UNBOUNDED PRECEDING` to `CURRENT ROW` (ROWS or RANGE: the GPU refuses peers, so they
+/// agree), the partition and order keys are keys, and the argument is an exact DECIMAL sum
+/// (crate::rank's lowering computes the window over its K; its GROUP BY keys must be keys) or a
+/// value of the grammar: an integer for SUM (BIGINT), an integer, DATE or TIMESTAMP for MIN and
+/// MAX, without a stored DECIMAL or a DOUBLE aggregate.
+fn verified_running_window(
+    function: &WindowFunction,
+    input: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<Value, String> {
+    use datafusion::logical_expr::{WindowFrameBound, WindowFrameUnits};
+    let params = &function.params;
+    if params.distinct || params.filter.is_some() || params.null_treatment.is_some() {
+        return Err("DISTINCT, FILTER or a null treatment".into());
+    }
+    let frame = &params.window_frame;
+    if !matches!(frame.units, WindowFrameUnits::Rows | WindowFrameUnits::Range)
+        || !matches!(&frame.start_bound, WindowFrameBound::Preceding(v) if v.is_null())
+        || !matches!(frame.end_bound, WindowFrameBound::CurrentRow)
+    {
+        return Err(why!("the frame {frame}"));
+    }
+    let [argument] = params.args.as_slice() else {
+        return Err("not one argument".into());
+    };
+    for key in params
+        .partition_by
+        .iter()
+        .chain(params.order_by.iter().map(|s| &s.expr))
+    {
+        tracer.key(key, input, phase, depth + 1)?;
+    }
+    if crate::rank::running_sum_key(argument, input, phase == Phase::Written) {
+        tracer.lineage_aggregates(
+            argument,
+            input,
+            depth + 1,
+            &mut |tracer, node, input, groups| {
+                tracer.group_keys(node, input, groups, phase, depth + 1)
+            },
+        )?;
+        return Ok(Value::of(Class::Decimal));
+    }
+    // The analyzer widens a SUM's narrower integer argument to BIGINT.
+    let argument = match (phase, argument) {
+        (Phase::Coerced, Expr::Cast(cast))
+            if cast.data_type == DataType::Int64
+                && cast
+                    .expr
+                    .get_type(input.schema())
+                    .is_ok_and(|t| is_narrow(integer_type(&t))) =>
+        {
+            cast.expr.as_ref()
+        }
+        (_, argument) => argument,
+    };
+    let v = tracer.value(argument, input, phase, depth + 1)?;
+    let exact = !v.stored && !v.float_aggregate && !v.distinct_count;
+    match function.fun.name() {
+        "sum" if exact && v.class == Class::Integer => Ok(Value::integer(INT64)),
+        "min" | "max"
+            if exact && matches!(v.class, Class::Integer | Class::Date | Class::Timestamp) =>
+        {
+            Ok(v)
+        }
+        _ => Err(why!(
+            "{}, not a value that the running window computes as DuckDB does",
+            render(argument)
+        )),
+    }
+}
+
 /// F19a: the STDDEV aggregates (DataFusion's `stddev` is STDDEV_SAMP; every variant is a
 /// candidate, only STDDEV_SAMP is admitted).
 fn is_stddev(name: &str) -> bool {
@@ -2553,6 +2657,28 @@ fn decide_node(
     ]
     .map(|p| decisions.is_on(p));
     let depth = depth + 1;
+    // F34: every running SUM, MIN or MAX window.
+    if let LogicalPlan::Window(window) = node
+        && decisions.is_on(Policy::RunningWindow)
+    {
+        for expr in &window.window_expr {
+            let Expr::WindowFunction(function) = strip_alias(expr) else {
+                continue;
+            };
+            if !is_running_window(function) {
+                continue;
+            }
+            if let Err(why) =
+                verified_running_window(function, &window.input, phase, tracer, depth)
+            {
+                off.push((
+                    Policy::RunningWindow,
+                    why!("{RUNNING_WINDOW_SHAPE}: {why} in {}", render(expr)),
+                ));
+                break;
+            }
+        }
+    }
     match node {
         // Every sort key, also a bare column: the optimizer can inline a computed column.
         LogicalPlan::Sort(sort) if sort_key => {
@@ -3085,6 +3211,11 @@ fn shape_failure(node: &LogicalPlan, decisions: &Decisions) -> Option<String> {
             };
             if let Some(why) = decisions.reason(Policy::OrderedWindow)
                 && any(is_ordered_window)
+            {
+                return Some(why.to_string());
+            }
+            if let Some(why) = decisions.reason(Policy::RunningWindow)
+                && any(is_running_window)
             {
                 return Some(why.to_string());
             }

@@ -1390,8 +1390,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
   }
   void visit(physical::user_defined_relation*) override { throw_unsupported("user_defined"); }
   /**
-   * @brief F19a: lower an ordered window (RANK, ROW_NUMBER, LAG) to a merge sort by (partition
-   * keys, order keys) and an `ordered_window_task` on the sorted result.
+   * @brief F19a: lower an ordered window (RANK, ROW_NUMBER, LAG, F34: a running SUM, MIN or MAX)
+   * to a merge sort by (partition keys, order keys) and an `ordered_window_task` on the sorted
+   * result.
    *
    * The physical planner materialized every operand as a bare column after the kept input
    * columns (`plan_window`); a window without PARTITION BY has a constant partition key. The

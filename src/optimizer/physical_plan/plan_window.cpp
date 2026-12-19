@@ -25,6 +25,7 @@
 #include <gqe/physical/join.hpp>
 #include <gqe/physical/project.hpp>
 #include <gqe/physical/window.hpp>
+#include <gqe/types.hpp>
 #include <gqe/utility/error.hpp>
 
 #include <cudf/utilities/traits.hpp>
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
+#include <variant>
 
 namespace gqe {
 
@@ -82,10 +84,28 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
   // (physical_qep_transformation.cpp, qep::ordered_window_task). Their frame does not change them.
   // Without an ORDER BY they keep the base behavior: a frame-only window such as RANK() OVER ()
   // fails with the base refusal at the end of this function (Codex F19a r1 #5).
+  //
+  // F34: a running SUM, MIN or MAX (an ORDER BY and the frame UNBOUNDED PRECEDING to CURRENT
+  // ROW, which the Substrait parser reads as `bounded{0}` for ROWS and RANGE alike) takes the same
+  // path on the qep_task_graph backend only (decision (a)): the legacy backend keeps its base
+  // lowering. The task needs unique (partition, order) tuples, so ROWS and RANGE agree, and refuses
+  // floating, decimal and string arguments (gqe-cli lowers exact DECIMAL sums to integers).
+  bool const is_running_window = [&]() {
+    if (aggr_func != cudf::aggregation::SUM && aggr_func != cudf::aggregation::MIN &&
+        aggr_func != cudf::aggregation::MAX) {
+      return false;
+    }
+    auto const* upper = std::get_if<gqe::window_frame_bound::bounded>(&window_upper_bound);
+    return !order_by.empty() &&
+           std::holds_alternative<gqe::window_frame_bound::unbounded>(window_lower_bound) &&
+           upper != nullptr && upper->get_bound() == 0 && _params != nullptr &&
+           _params->execution_backend == execution_backend_type::qep_task_graph;
+  }();
   bool const is_ordered_window =
-    (aggr_func == cudf::aggregation::RANK || aggr_func == cudf::aggregation::ROW_NUMBER ||
-     aggr_func == cudf::aggregation::LAG) &&
-    !order_by.empty();
+    ((aggr_func == cudf::aggregation::RANK || aggr_func == cudf::aggregation::ROW_NUMBER ||
+      aggr_func == cudf::aggregation::LAG) &&
+     !order_by.empty()) ||
+    is_running_window;
   // A partition-only RANK (every row ranks 1) would reach the partition branch with no measure
   // (Codex F19a r2 #4).
   if (aggr_func == cudf::aggregation::RANK && order_by.empty() && !partition_by.empty()) {
@@ -97,9 +117,10 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
     throw std::runtime_error("GQE supports ROW_NUMBER and LAG windows only with an ORDER BY.");
   }
   if (is_ordered_window) {
-    GQE_EXPECTS(arguments.size() == (aggr_func == cudf::aggregation::LAG ? 1u : 0u),
-                "plan_window: LAG takes one argument, RANK and ROW_NUMBER none",
-                std::invalid_argument);
+    GQE_EXPECTS(
+      arguments.size() == (aggr_func == cudf::aggregation::LAG || is_running_window ? 1u : 0u),
+      "plan_window: LAG, SUM, MIN and MAX take one argument, RANK and ROW_NUMBER none",
+      std::invalid_argument);
     auto const null_placements = node.null_placements();
     GQE_EXPECTS(null_placements.size() == order_by.size() && order_dirs.size() == order_by.size(),
                 "plan_window: an ordered window needs a direction and a NULL placement per order "
@@ -161,10 +182,11 @@ std::shared_ptr<physical::relation> physical_plan_builder::plan_window(
       null_precedences.push_back(nulls_first != descending ? cudf::null_order::BEFORE
                                                            : cudf::null_order::AFTER);
     }
-    // ROW_NUMBER and LAG ordered only by their partition keys order peers arbitrarily.
+    // ROW_NUMBER, LAG and running windows ordered only by their partition keys order peers
+    // arbitrarily.
     GQE_EXPECTS(aggr_func == cudf::aggregation::RANK || !order_columns.empty(),
-                "plan_window: ROW_NUMBER and LAG ordered only by their PARTITION BY keys have no "
-                "defined order",
+                "plan_window: ROW_NUMBER, LAG and running windows ordered only by their PARTITION "
+                "BY keys have no defined order",
                 std::invalid_argument);
     std::vector<std::unique_ptr<expression>> argument_columns;
     for (auto const* argument : arguments) {

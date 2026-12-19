@@ -953,11 +953,13 @@ void task_graph_builder::generate_task_graph_visitor::visit(physical::window_rel
 {
   if (is_cached(relation)) return;
 
-  // F19a: an ordered window (RANK, ROW_NUMBER, LAG on sorted input) is computed only by the QEP
-  // backend (qep::ordered_window_task); this backend's window task needs a row identifier.
+  // F19a: an ordered window (RANK, ROW_NUMBER, LAG, F34: a running SUM, MIN or MAX on sorted
+  // input) is computed only by the QEP backend (qep::ordered_window_task); this backend's window
+  // task needs a row identifier.
   if (relation->kept_columns().has_value()) {
     throw std::invalid_argument(
-      "GQE computes RANK, ROW_NUMBER and LAG windows only with the qep_task_graph backend");
+      "GQE computes RANK, ROW_NUMBER, LAG and running SUM/MIN/MAX windows only with the "
+      "qep_task_graph backend");
   }
 
   // Recursively generate the input tasks

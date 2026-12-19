@@ -87,14 +87,16 @@ class window_relation : public relation {
   }
 
   /**
-   * @brief F19a: construct an ordered window (RANK, ROW_NUMBER or LAG with the offset 1) that the
-   * QEP computes on its sorted input, without a row identifier or a join back.
+   * @brief F19a: construct an ordered window (RANK, ROW_NUMBER, LAG with the offset 1, F34: a
+   * running SUM, MIN or MAX) that the QEP computes on its sorted input, without a row identifier
+   * or a join back.
    *
    * The input's columns are the relation's input columns `[0, kept_columns)` followed by the
    * materialized operands. Every partition key, order key and argument is a bare column reference
    * of the input; a window without PARTITION BY has a constant partition key column. The output
    * is the first `kept_columns` input columns, in the order of the sort by (partition keys, order
-   * keys), and the window column (BIGINT for RANK and ROW_NUMBER, the argument's type for LAG).
+   * keys), and the window column (BIGINT for RANK, ROW_NUMBER and a running SUM, the argument's
+   * type for LAG and a running MIN or MAX).
    *
    * @param[in] null_precedences cuDF's null precedence of each order key (already translated from
    * the SQL placement for the key's direction).

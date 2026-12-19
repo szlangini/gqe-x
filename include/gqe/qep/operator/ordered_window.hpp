@@ -30,8 +30,8 @@ namespace gqe {
 namespace qep {
 
 /**
- * @brief F19a: compute an ordered window (RANK, ROW_NUMBER, or LAG with the offset 1) on its
- * input sorted by (partition keys, order keys).
+ * @brief F19a: compute an ordered window (RANK, ROW_NUMBER, or LAG with the offset 1), or (F34) a
+ * running SUM, MIN or MAX, on its input sorted by (partition keys, order keys).
  *
  * The physical planner lowers an ordered window to a `merge_sort_task` over the partition keys
  * (ascending) and the order keys (their directions and cuDF null precedences), followed by this
@@ -54,6 +54,16 @@ namespace qep {
  * - LAG: the argument of the previous row of the partition, NULL for the first row (a grouped
  *   rolling LAG with the offset 1, preceding window 2 because cuDF's preceding window includes the
  *   current row, #10). The (partition, order) tuples must be unique, as for ROW_NUMBER (#1).
+ * - F34: running SUM, MIN and MAX (frame `UNBOUNDED PRECEDING` to `CURRENT ROW`, ROWS or RANGE):
+ *   the aggregate of the argument over the partition's rows up to the current one, NULL while
+ *   every such argument is NULL. One presorted grouped scan of the argument (SUM or MIN/MAX, with
+ *   a `COUNT_VALID` scan), whose values cuDF computes with NULLs replaced by the identity; the
+ *   validity is rebuilt from the count when the argument holds NULL. The (partition, order) tuples
+ *   must be unique, as for ROW_NUMBER (#1): RANGE peers would share a value. SUM takes integers
+ *   (INT8 to INT64) and returns BIGINT: it scans in DECIMAL128 (no wrap) and fails loudly with
+ *   `std::overflow_error` if a running sum leaves BIGINT (DuckDB's HUGEINT; class B). MIN and MAX
+ *   take integers and timestamps (DATE included) and return the argument's type. Floating,
+ *   decimal and string arguments are refused (gqe-cli lowers exact DECIMAL sums to integers).
  * - A FLOAT64 order key or LAG argument must hold no NaN, no infinity and no -0.0 (#7): DuckDB
  *   orders NaN last and normalizes -0.0 in an ordering column, cuDF does neither. Other floating
  *   types are refused.
@@ -72,11 +82,12 @@ class ordered_window_task : public fold_task {
   /**
    * @brief Construct an ordered-window task.
    *
-   * @param[in] kind `RANK`, `ROW_NUMBER` or `LAG`.
+   * @param[in] kind `RANK`, `ROW_NUMBER`, `LAG`, or (F34) a running `SUM`, `MIN` or `MAX`.
    * @param[in] partition_column_indices The partition key columns (at least one).
-   * @param[in] order_column_indices The order key columns (at least one for LAG and ROW_NUMBER).
+   * @param[in] order_column_indices The order key columns (at least one except for RANK).
    * @param[in] column_orders The direction of each order key.
-   * @param[in] argument_index The argument column of LAG, `std::nullopt` otherwise.
+   * @param[in] argument_index The argument column of LAG, SUM, MIN and MAX, `std::nullopt` for
+   * RANK and ROW_NUMBER.
    * @param[in] kept_columns The number of leading input columns of the output.
    * @param[in] input_data_types The input column types.
    *

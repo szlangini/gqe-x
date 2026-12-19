@@ -26,6 +26,7 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/ast/expressions.hpp>
 #include <cudf/column/column.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/distinct_count.hpp>
@@ -57,16 +58,41 @@ struct ordered_window_accumulator : public task_private_state {
   std::vector<state_container> chunks;  ///< The retained input chunks.
 };
 
+/** @brief F34: a running SUM, MIN or MAX (`UNBOUNDED PRECEDING` to `CURRENT ROW`). */
+[[nodiscard]] bool is_running_kind(cudf::aggregation::Kind kind) noexcept
+{
+  return kind == cudf::aggregation::SUM || kind == cudf::aggregation::MIN ||
+         kind == cudf::aggregation::MAX;
+}
+
 [[nodiscard]] bool is_supported_kind(cudf::aggregation::Kind kind) noexcept
 {
   return kind == cudf::aggregation::RANK || kind == cudf::aggregation::ROW_NUMBER ||
-         kind == cudf::aggregation::LAG;
+         kind == cudf::aggregation::LAG || is_running_kind(kind);
 }
 
-/** @brief Whether the window needs unique (partition, order) tuples (Codex F19 review #1). */
+/** @brief Whether the window takes one argument column (LAG and the running windows). */
+[[nodiscard]] bool takes_argument(cudf::aggregation::Kind kind) noexcept
+{
+  return kind == cudf::aggregation::LAG || is_running_kind(kind);
+}
+
+/**
+ * @brief Whether the window needs unique (partition, order) tuples (Codex F19 review #1; F34:
+ * running windows, whose RANGE peers would share a value and whose ROWS peers have no order).
+ */
 [[nodiscard]] bool needs_unique_keys(cudf::aggregation::Kind kind) noexcept
 {
-  return kind == cudf::aggregation::ROW_NUMBER || kind == cudf::aggregation::LAG;
+  return kind == cudf::aggregation::ROW_NUMBER || kind == cudf::aggregation::LAG ||
+         is_running_kind(kind);
+}
+
+/** @brief A signed integer type (the arguments of a running SUM). */
+[[nodiscard]] bool is_signed_integer(cudf::data_type type) noexcept
+{
+  auto const id = type.id();
+  return id == cudf::type_id::INT8 || id == cudf::type_id::INT16 || id == cudf::type_id::INT32 ||
+         id == cudf::type_id::INT64;
 }
 
 /**
@@ -122,6 +148,108 @@ void check_ordered_float(cudf::column_view const& column,
   }
 }
 
+/**
+ * @brief F34: the running SUM, MIN or MAX (`kind`) of `argument` over the presorted partitions
+ * `partition_keys` (frame `UNBOUNDED PRECEDING` to `CURRENT ROW`, unique keys).
+ *
+ * One presorted grouped scan with two aggregations: the running aggregate and the COUNT_VALID of
+ * the argument. cuDF scans with NULLs replaced by the aggregate's identity, so every row holds the
+ * aggregate of the valid values so far, but it copies the argument's validity (group_scan_util.cuh);
+ * with `rebuild_validity` (the argument holds NULL) the result is NULL exactly where the count is
+ * 0, as in DuckDB 1.5.6 (`compute_column` of `count > 0`, `bools_to_mask`). A SUM scans the
+ * argument cast to DECIMAL128 (scale 0; |sum| < 2^94 for fewer than 2^31 rows of 64-bit values),
+ * checks every running sum against the BIGINT range with one `minmax` over the values without
+ * their mask (masked rows hold the carried sums), and casts it to INT64: outside BIGINT (DuckDB's
+ * HUGEINT) it fails loudly (`std::overflow_error`, class B).
+ */
+std::unique_ptr<cudf::column> running_window(cudf::aggregation::Kind kind,
+                                             cudf::table_view const& partition_keys,
+                                             cudf::column_view const& argument,
+                                             bool rebuild_validity,
+                                             cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr)
+{
+  bool const is_sum = kind == cudf::aggregation::SUM;
+  std::unique_ptr<cudf::column> widened;
+  if (is_sum) {
+    utility::evidence_op_range evidence_widen;
+    if (utility::evidence_op_plan_active()) { evidence_widen.open("cast"); }
+    widened = cudf::cast(argument, cudf::data_type(cudf::type_id::DECIMAL128, 0), stream, mr);
+    evidence_widen.close();
+  }
+
+  cudf::groupby::groupby grouped(partition_keys, cudf::null_policy::INCLUDE, cudf::sorted::YES);
+  std::vector<cudf::groupby::scan_request> requests(1);
+  requests[0].values = is_sum ? widened->view() : argument;
+  if (is_sum) {
+    requests[0].aggregations.push_back(
+      cudf::make_sum_aggregation<cudf::groupby_scan_aggregation>());
+  } else if (kind == cudf::aggregation::MIN) {
+    requests[0].aggregations.push_back(
+      cudf::make_min_aggregation<cudf::groupby_scan_aggregation>());
+  } else {
+    requests[0].aggregations.push_back(
+      cudf::make_max_aggregation<cudf::groupby_scan_aggregation>());
+  }
+  requests[0].aggregations.push_back(
+    cudf::make_count_aggregation<cudf::groupby_scan_aggregation>(cudf::null_policy::EXCLUDE));
+  utility::evidence_op_range evidence_scan;
+  if (utility::evidence_op_plan_active()) { evidence_scan.open("groupby_scan"); }
+  auto scanned = grouped.scan(requests, stream, mr);
+  evidence_scan.close();
+  auto& results = scanned.second.front().results;
+  assert(results.size() == 2);
+  std::unique_ptr<cudf::column> window = std::move(results[0]);
+  std::unique_ptr<cudf::column> const counts = std::move(results[1]);
+
+  if (is_sum) {
+    auto const scanned_view = window->view();
+    cudf::column_view const values(scanned_view.type(),
+                                   scanned_view.size(),
+                                   scanned_view.head(),
+                                   nullptr,
+                                   0,
+                                   scanned_view.offset());
+    utility::evidence_op_range evidence_minmax;
+    if (utility::evidence_op_plan_active()) { evidence_minmax.open("minmax"); }
+    auto const bounds = cudf::minmax(values, stream, mr);
+    evidence_minmax.close();
+    using decimal128_scalar = cudf::fixed_point_scalar<numeric::decimal128>;
+    __int128_t const lowest  = static_cast<decimal128_scalar const&>(*bounds.first).value(stream);
+    __int128_t const highest = static_cast<decimal128_scalar const&>(*bounds.second).value(stream);
+    if (lowest < static_cast<__int128_t>(std::numeric_limits<int64_t>::min()) ||
+        highest > static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
+      throw std::overflow_error(
+        "GQE ordered window: a running SUM leaves BIGINT (DuckDB's HUGEINT), which GQE does not "
+        "represent (F34)");
+    }
+    utility::evidence_op_range evidence_narrow;
+    if (utility::evidence_op_plan_active()) { evidence_narrow.open("cast"); }
+    window = cudf::cast(window->view(), cudf::data_type(cudf::type_id::INT64), stream, mr);
+    evidence_narrow.close();
+  }
+
+  if (rebuild_validity) {
+    using cudf::ast::ast_operator;
+    cudf::numeric_scalar<cudf::size_type> zero(0, true, stream);
+    cudf::ast::tree tree;
+    auto const& count        = tree.push(cudf::ast::column_reference(0));
+    auto const& zero_literal = tree.push(cudf::ast::literal(zero));
+    tree.push(cudf::ast::operation(ast_operator::GREATER, count, zero_literal));
+    utility::evidence_op_range evidence_compute;
+    if (utility::evidence_op_plan_active()) { evidence_compute.open("compute_column"); }
+    auto const valid =
+      cudf::compute_column(cudf::table_view({counts->view()}), tree.back(), stream, mr);
+    evidence_compute.close();
+    utility::evidence_op_range evidence_mask;
+    if (utility::evidence_op_plan_active()) { evidence_mask.open("bools_to_mask"); }
+    auto mask = cudf::bools_to_mask(valid->view(), stream, mr);
+    evidence_mask.close();
+    window->set_null_mask(std::move(*mask.first), mask.second);
+  }
+  return window;
+}
+
 }  // namespace
 
 ordered_window_task::ordered_window_task(cudf::aggregation::Kind kind,
@@ -144,7 +272,8 @@ ordered_window_task::ordered_window_task(cudf::aggregation::Kind kind,
     return index >= 0 && static_cast<std::size_t>(index) < _input_data_types.size();
   };
   GQE_EXPECTS(is_supported_kind(_kind),
-              "qep::ordered_window_task: the window function must be RANK, ROW_NUMBER or LAG",
+              "qep::ordered_window_task: the window function must be RANK, ROW_NUMBER, LAG or a "
+              "running SUM, MIN or MAX",
               std::invalid_argument);
   GQE_EXPECTS(!_partition_column_indices.empty(),
               "qep::ordered_window_task: a window needs a partition key column (a constant one "
@@ -154,10 +283,11 @@ ordered_window_task::ordered_window_task(cudf::aggregation::Kind kind,
               "qep::ordered_window_task: order keys and directions must have equal lengths",
               std::invalid_argument);
   GQE_EXPECTS(_kind == cudf::aggregation::RANK || !_order_column_indices.empty(),
-              "qep::ordered_window_task: ROW_NUMBER and LAG need an order key",
+              "qep::ordered_window_task: ROW_NUMBER, LAG and running windows need an order key",
               std::invalid_argument);
-  GQE_EXPECTS(_argument_index.has_value() == (_kind == cudf::aggregation::LAG),
-              "qep::ordered_window_task: LAG takes one argument, RANK and ROW_NUMBER none",
+  GQE_EXPECTS(_argument_index.has_value() == takes_argument(_kind),
+              "qep::ordered_window_task: LAG, SUM, MIN and MAX take one argument, RANK and "
+              "ROW_NUMBER none",
               std::invalid_argument);
   GQE_EXPECTS(std::ranges::all_of(_partition_column_indices, in_range) &&
                 std::ranges::all_of(_order_column_indices, in_range) &&
@@ -174,10 +304,21 @@ ordered_window_task::ordered_window_task(cudf::aggregation::Kind kind,
                 "qep::ordered_window_task: FLOAT32 order keys are not supported",
                 std::invalid_argument);
   }
-  if (_argument_index.has_value()) {
+  if (_argument_index.has_value() && _kind == cudf::aggregation::LAG) {
     auto const type = _input_data_types[static_cast<std::size_t>(*_argument_index)];
     GQE_EXPECTS(cudf::is_fixed_width(type) && type.id() != cudf::type_id::FLOAT32,
                 "qep::ordered_window_task: LAG supports fixed-width arguments other than FLOAT32",
+                std::invalid_argument);
+  }
+  // F34 (decision (b)): no floating, decimal or string running windows; gqe-cli lowers exact
+  // DECIMAL sums to integers.
+  if (_argument_index.has_value() && is_running_kind(_kind)) {
+    auto const type = _input_data_types[static_cast<std::size_t>(*_argument_index)];
+    GQE_EXPECTS(_kind == cudf::aggregation::SUM
+                  ? is_signed_integer(type)
+                  : is_signed_integer(type) || cudf::is_timestamp(type),
+                "qep::ordered_window_task: a running SUM takes integer arguments, a running MIN "
+                "or MAX integer, DATE or TIMESTAMP arguments",
                 std::invalid_argument);
   }
 }
@@ -186,7 +327,8 @@ std::vector<cudf::data_type> ordered_window_task::output_data_types() const
 {
   std::vector<cudf::data_type> types(_input_data_types.begin(),
                                      _input_data_types.begin() + _kept_columns);
-  types.push_back(_argument_index.has_value()
+  // BIGINT for RANK, ROW_NUMBER and (F34) a running SUM; the argument's type for LAG, MIN, MAX.
+  types.push_back(_argument_index.has_value() && _kind != cudf::aggregation::SUM
                     ? _input_data_types[static_cast<std::size_t>(*_argument_index)]
                     : cudf::data_type(cudf::type_id::INT64));
   return types;
@@ -286,17 +428,26 @@ state_container ordered_window_task::finalize(state_container&& accumulator,
       float_checks.emplace_back(index, "order key");
     }
   }
-  if (_argument_index.has_value() &&
+  if (_kind == cudf::aggregation::LAG &&
       _input_data_types[static_cast<std::size_t>(*_argument_index)].id() ==
         cudf::type_id::FLOAT64) {
     float_checks.emplace_back(*_argument_index, "LAG argument");
   }
   bool const check_unique = needs_unique_keys(_kind);
+  // F34: the validity of a running window is rebuilt from its COUNT_VALID scan only if the
+  // argument holds NULL (the null count is metadata).
+  bool const rebuild_validity =
+    is_running_kind(_kind) && input->column(*_argument_index).null_count() > 0;
   // Opt-in evidence: two sites per float check (`compute_column`, `reduce`), one
   // `distinct_count` site for the uniqueness check, the window's sites (`groupby_scan` and `cast`
-  // for RANK and ROW_NUMBER, `grouped_rolling_window` for LAG) and one copy of the kept columns.
+  // for RANK and ROW_NUMBER, `grouped_rolling_window` for LAG; F34: `cast`, `groupby_scan`,
+  // `minmax` and `cast` for a running SUM, `groupby_scan` for MIN and MAX, plus `compute_column`
+  // and `bools_to_mask` when the validity is rebuilt) and one copy of the kept columns.
   if (utility::evidence_enabled()) {
-    std::size_t const window_sites = _kind == cudf::aggregation::LAG ? 1 : 2;
+    std::size_t window_sites = _kind == cudf::aggregation::LAG ? 1 : 2;
+    if (is_running_kind(_kind)) {
+      window_sites = (_kind == cudf::aggregation::SUM ? 4 : 1) + (rebuild_validity ? 2 : 0);
+    }
     utility::evidence_op_inventory(2 * float_checks.size() + (check_unique ? 1 : 0) + window_sites +
                                    1);
   }
@@ -324,8 +475,8 @@ state_container ordered_window_task::finalize(state_container&& accumulator,
       cudf::distinct_count(input->select(key_indices), cudf::null_equality::EQUAL, stream);
     evidence_distinct.close();
     GQE_EXPECTS(distinct == rows,
-                "GQE ordered window: ROW_NUMBER and LAG need unique (PARTITION BY, ORDER BY) "
-                "values; ties have no defined order (F19a refuses them)",
+                "GQE ordered window: ROW_NUMBER, LAG and running SUM/MIN/MAX need unique "
+                "(PARTITION BY, ORDER BY) values; ties have no defined order (F19a refuses them)",
                 std::invalid_argument);
   }
 
@@ -344,6 +495,9 @@ state_container ordered_window_task::finalize(state_container&& accumulator,
                                           stream,
                                           mr);
     evidence_lag.close();
+  } else if (is_running_kind(_kind)) {
+    window = running_window(
+      _kind, partition_keys, input->column(*_argument_index), rebuild_validity, stream, mr);
   } else {
     // The input is sorted by (partition keys, order keys): a presorted grouped scan. RANK: MIN
     // rank of the order keys (one key, or a struct of them; peers are equal rows, NULLs equal).

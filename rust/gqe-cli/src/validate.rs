@@ -377,10 +377,7 @@ fn plan_for_gqe(
         };
         check_plan(&plan, Pass::Optimized)?;
         crate::semi_anti::check_sources(&written, &plan)?;
-        if attempt.is_base() {
-            return Ok(Some(lower_sort_sums(plan, &written)));
-        }
-        return Ok(Some(plan));
+        return finish(plan, &written, attempt).map(Some);
     }
     let (state, written) = df.into_parts();
     // An EXPLAIN plans its input inside `optimize`; its policies are decided on that input.
@@ -430,10 +427,46 @@ fn plan_for_gqe(
     };
     check_plan(&plan, Pass::Optimized)?;
     crate::semi_anti::check_sources(&query, &plan)?;
-    if attempt.is_base() {
-        return Ok(Some(lower_sort_sums(plan, &query)));
+    finish(plan, &query, attempt).map(Some)
+}
+
+/// The end of one planning: on the base's plan, F34 ([`lower_running_sums`]) or else F32
+/// ([`lower_sort_sums`]); with the RunningWindow policy active, a running window of a DOUBLE or
+/// DECIMAL value that remains is refused (it also declines the F16 and F22a attempts).
+fn finish(plan: LogicalPlan, written: &LogicalPlan, attempt: Attempt) -> Result<LogicalPlan> {
+    let base_plan = match attempt {
+        Attempt::Base => true,
+        Attempt::Decimal(deferral) => !deferral.happened(),
+        Attempt::Rank(_) => false,
+    };
+    if base_plan && let Some(lowered) = lower_running_sums(&plan, written) {
+        return Ok(lowered);
     }
-    Ok(Some(plan))
+    if crate::guard::running_windows_active()
+        && let Some(why) = crate::rank::inexact_running(&plan)
+    {
+        return plan_err!("{}: {why}", crate::guard::RUNNING_WINDOW_SHAPE);
+    }
+    Ok(match attempt.is_base() {
+        true => lower_sort_sums(plan, written),
+        false => plan,
+    })
+}
+
+/// F34 ([`crate::rank::lower_running_sums`]): the base `plan` with its running windows of exact
+/// DECIMAL sums over their K, if it and the `written` plan have the trigger's plan shape and the
+/// lowered plan passes the same checks; otherwise None.
+fn lower_running_sums(plan: &LogicalPlan, written: &LogicalPlan) -> Option<LogicalPlan> {
+    if !crate::rank::written_running_sums(written) {
+        return None;
+    }
+    crate::rank::lower_running_sums(plan.clone())
+        .and_then(|lowered| {
+            check_plan(&lowered, Pass::Optimized)?;
+            crate::semi_anti::check_sources(written, &lowered)?;
+            Ok(lowered)
+        })
+        .ok()
 }
 
 /// F32 ([`crate::rank::lower_sort_sums`]): the base `plan`, checked, with the sums of its final

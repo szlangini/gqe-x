@@ -81,6 +81,19 @@
 //! `gqe_decimal_unscale(K, s)`. Any other consumer of these values fails the lowering, and the
 //! base plan stays byte for byte.
 //!
+//! F34 (experiment/design/F34-Q46-RUNNING-WINDOWS.md, Prod-DS query_46) runs running windows
+//! over exact DECIMAL sums ([`lower_running_sums`]). Its trigger is a semantic plan shape: a
+//! running SUM, MIN or MAX (`UNBOUNDED PRECEDING` to `CURRENT ROW`, [`is_running`]) whose argument
+//! is a column that is a SUM of stored DECIMALs ([`decimal_sum_at`]) or such a running window of
+//! one, reached through bare columns of projections, aliases, filters, sorts, limits, joins of any
+//! type and window inputs ([`running_sum_at`]). Then each such SUM is its checked exact sum K, the
+//! running windows run over K (BIGINT: the sum of K, or the K of a row; the GPU fails loudly if a
+//! running sum leaves BIGINT, DuckDB's HUGEINT), a comparison of two such values of equal scale
+//! compares K, a sort key orders by K and a root output is `gqe_decimal_unscale(K, s)`. A FULL
+//! join's NULL-extended K is NULL, as DuckDB's sum. Any other consumer fails the lowering, and the
+//! statement is refused ([`crate::validate`]) if a running window over a DOUBLE or DECIMAL value
+//! remains.
+//!
 //! NaN, infinities and -0.0 order differently in DuckDB; the GPU's ordered window refuses them in
 //! every FLOAT64 order key. `gqe_decimal_avg` and the unscale never produce them (a zero sum is
 //! +0.0); a quotient can (0 / 0, 0 / negative) and then fails loudly on the GPU.
@@ -1101,6 +1114,8 @@ fn lowered_column(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option
 /// The columns to lower: (node address, output index).
 #[derive(Default)]
 struct Marks {
+    /// F34: also follow running windows of lowered SUMs ([`is_running`]) to their arguments.
+    running: bool,
     /// The output columns in the lineage of a RANK order key or an F31 sort key.
     required: HashSet<(usize, usize)>,
     /// F31: the aggregate outputs (SUMs) that a lowered window AVG averages; their aggregate
@@ -1137,6 +1152,16 @@ fn mark(plan: &LogicalPlan, index: usize, marks: &mut Marks, depth: usize) {
             let inputs = w.input.schema().fields().len();
             if index < inputs {
                 mark(&w.input, index, marks, depth + 1);
+            } else if let Some(arg) = w
+                .window_expr
+                .get(index - inputs)
+                .and_then(|e| running_argument(e))
+                .filter(|_| marks.running)
+            {
+                // F34: a running window of a lowered SUM, computed over its K.
+                if let Some(i) = bare_column(arg, &w.input) {
+                    mark(&w.input, i, marks, depth + 1);
+                }
             } else if let Some(arg) = w.window_expr.get(index - inputs).and_then(window_avg) {
                 // F31: the window AVG of a DECIMAL SUM, computed from the SUM's lowering.
                 if matches!(origin(arg, &w.input, 0, false), Some(Origin::Sum(_))) {
@@ -1257,6 +1282,7 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
         sources: marks.sources,
         counts: std::collections::HashMap::new(),
         sort_sums: false,
+        running: false,
     };
     if lowering.required.is_empty() {
         return refuse("no RANK over an exact value in the optimized plan");
@@ -1630,6 +1656,9 @@ struct Lowering {
     counts: std::collections::HashMap<(usize, usize), (String, i64)>,
     /// F32 ([`lower_sort_sums`]): sums of two lowered SUMs and sort keys over lowered SUMs.
     sort_sums: bool,
+    /// F34 ([`lower_running_sums`]): running windows of lowered SUMs, comparisons of two and sort
+    /// keys over them.
+    running: bool,
 }
 
 impl Lowering {
@@ -1680,6 +1709,10 @@ impl Lowering {
             LogicalPlan::Filter(f) => {
                 let (input, lows) = inputs.pop().unwrap();
                 let predicate = match uses_lowered(&f.predicate, &input, &lows) {
+                    // F34: comparisons of two lowered SUMs of equal scale compare their K.
+                    true if self.running && compares_sums(&f.predicate, &input, &lows) => {
+                        f.predicate.clone()
+                    }
                     true => lower_condition(&f.predicate, &input, &lows)?,
                     false => f.predicate.clone(),
                 };
@@ -1688,6 +1721,9 @@ impl Lowering {
             }
             LogicalPlan::Window(w) => {
                 let (input, lows) = inputs.pop().unwrap();
+                if self.running && w.window_expr.iter().any(|e| uses_lowered(e, &input, &lows)) {
+                    return running_window(w, input, lows);
+                }
                 if w.window_expr
                     .iter()
                     .any(|e| f31_average(e, &input, &lows).is_some())
@@ -1802,14 +1838,16 @@ impl Lowering {
                         continue;
                     }
                     // F32: a lowered SUM or sum of two (as a column or computed here) orders by
-                    // its exact integer.
-                    if self.sort_sums {
+                    // its exact integer; F34: a lowered SUM column too.
+                    if self.sort_sums || self.running {
                         if let Some((_, Low::Sum { .. } | Low::Total { .. })) =
                             lowered_column(&s.expr, &input, &lows)
                         {
                             keys.push(s.expr.clone());
                             continue;
                         }
+                    }
+                    if self.sort_sums {
                         if let Some((value, _)) = exact_total(&s.expr, &input, &lows) {
                             keys.push(value);
                             continue;
@@ -2345,6 +2383,7 @@ pub fn lower_sort_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
         sources: marks.sources,
         counts: std::collections::HashMap::new(),
         sort_sums: true,
+        running: false,
     };
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
@@ -2362,6 +2401,262 @@ pub fn lower_sort_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
         {
             return refuse(format!("the sort key {} is not lowered", key.expr));
         }
+    }
+    Ok(lowered)
+}
+
+/// F34: whether `function` is a running SUM, MIN or MAX: one argument, an ORDER BY, the frame
+/// `UNBOUNDED PRECEDING` to `CURRENT ROW` in ROWS or RANGE units, without DISTINCT, FILTER or a
+/// null treatment.
+pub(crate) fn is_running(function: &WindowFunction) -> bool {
+    use datafusion::logical_expr::{WindowFrameBound, WindowFrameUnits};
+    let params = &function.params;
+    let frame = &params.window_frame;
+    matches!(function.fun.name(), "sum" | "min" | "max")
+        && params.args.len() == 1
+        && !params.order_by.is_empty()
+        && !params.distinct
+        && params.filter.is_none()
+        && params.null_treatment.is_none()
+        && matches!(frame.units, WindowFrameUnits::Rows | WindowFrameUnits::Range)
+        && matches!(&frame.start_bound, WindowFrameBound::Preceding(v) if v.is_null())
+        && matches!(frame.end_bound, WindowFrameBound::CurrentRow)
+}
+
+/// F34: the argument of the running window `e` ([`is_running`]).
+fn running_argument(e: &Expr) -> Option<&Expr> {
+    match strip_alias(e) {
+        Expr::WindowFunction(function) if is_running(function) => function.params.args.first(),
+        _ => None,
+    }
+}
+
+/// F34: the scale s if output column `index` of `plan` is an exact DECIMAL sum: a plain SUM of a
+/// stored DECIMAL of scale s ([`decimal_sum_at`]), or a running window ([`is_running`]) of a bare
+/// column that is one, of type DECIMAL(p, s), reached through bare columns of projections,
+/// aliases, filters, sorts, limits, joins of any type (a NULL-extended row's sum is NULL) and
+/// window inputs.
+fn running_sum_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> Option<u32> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => {
+            let i = bare_column(p.expr.get(index)?, &p.input)?;
+            running_sum_at(&p.input, i, depth + 1, written)
+        }
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => running_sum_at(plan.inputs()[0], index, depth + 1, written),
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return None;
+            }
+            match index < left {
+                true => running_sum_at(&j.left, index, depth + 1, written),
+                false => running_sum_at(&j.right, index - left, depth + 1, written),
+            }
+        }
+        LogicalPlan::Window(w) => {
+            let inputs = w.input.schema().fields().len();
+            if index < inputs {
+                return running_sum_at(&w.input, index, depth + 1, written);
+            }
+            let argument = running_argument(w.window_expr.get(index - inputs)?)?;
+            let s = running_sum_at(
+                &w.input,
+                bare_column(argument, &w.input)?,
+                depth + 1,
+                written,
+            )?;
+            match plan.schema().field(index).data_type() {
+                DataType::Decimal128(_, t) if i64::from(*t) == i64::from(s) => Some(s),
+                _ => None,
+            }
+        }
+        LogicalPlan::Aggregate(_) => decimal_sum_at(plan, index, depth + 1, written),
+        _ => None,
+    }
+}
+
+/// F34: whether the argument `e` of a running window over `input` is a bare column that is an
+/// exact DECIMAL sum ([`running_sum_at`]); in the `written` plan without casts.
+pub(crate) fn running_sum_key(e: &Expr, input: &LogicalPlan, written: bool) -> bool {
+    matches!(strip_alias(e), Expr::Column(_))
+        && bare_column(e, input).is_some_and(|i| running_sum_at(input, i, 0, written).is_some())
+}
+
+/// F34's trigger on `plan`: a running window of an exact DECIMAL sum ([`running_sum_key`]). The
+/// lineage of these arguments, or None.
+fn running_marks(plan: &LogicalPlan, written: bool) -> Option<Marks> {
+    let mut marks = Marks {
+        running: true,
+        ..Marks::default()
+    };
+    let mut found = false;
+    plan.apply(|node| {
+        if let LogicalPlan::Window(w) = node {
+            for e in &w.window_expr {
+                let Some(argument) = running_argument(e) else {
+                    continue;
+                };
+                if running_sum_key(argument, &w.input, written) {
+                    let i = bare_column(argument, &w.input).expect("a running sum is a column");
+                    mark(&w.input, i, &mut marks, 0);
+                    found = true;
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    found.then_some(marks)
+}
+
+/// F34: whether every conjunct of `predicate` over `input` that reads a lowered column compares
+/// two bare lowered SUM columns of equal scale (=, <>, <, <=, >, >=): K1 op K2 is DuckDB's
+/// comparison of the two DECIMAL values.
+fn compares_sums(predicate: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> bool {
+    match predicate {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => compares_sums(left, input, lows) && compares_sums(right, input, lows),
+        e if !uses_lowered(e, input, lows) => true,
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) =>
+        {
+            let sum = |e: &Expr| match (e, lowered_column(e, input, lows)) {
+                (Expr::Column(_), Some((_, Low::Sum { scale }))) => Some(scale),
+                _ => None,
+            };
+            matches!((sum(left), sum(right)), (Some(l), Some(r)) if l == r)
+        }
+        _ => false,
+    }
+}
+
+/// F34: the window `w` over its lowered `input`: each window expression that reads a lowered
+/// column is a running SUM, MIN or MAX ([`is_running`]) of a bare lowered SUM column, partitioned
+/// and ordered by unlowered keys, and is itself that SUM's K lowered (the sum of K, or the K of a
+/// row; BIGINT). The expressions stay as written: their names do not change, their type becomes
+/// BIGINT.
+fn running_window(
+    w: &Window,
+    input: LogicalPlan,
+    lows: Vec<Option<Low>>,
+) -> Result<(LogicalPlan, Vec<Option<Low>>)> {
+    if lows.contains(&Some(Low::Count)) {
+        return refuse("a running window over the hidden count of a lowered SUM");
+    }
+    let mut window_lows = vec![];
+    for e in &w.window_expr {
+        if !uses_lowered(e, &input, &lows) {
+            window_lows.push(None);
+            continue;
+        }
+        let Expr::WindowFunction(function) = strip_alias(e) else {
+            return refuse("a window expression over a lowered value");
+        };
+        let params = &function.params;
+        if !is_running(function)
+            || params
+                .partition_by
+                .iter()
+                .chain(params.order_by.iter().map(|s| &s.expr))
+                .any(|k| uses_lowered(k, &input, &lows))
+        {
+            return refuse("a window over a lowered value other than a running SUM, MIN or MAX");
+        }
+        let argument = &params.args[0];
+        match (argument, lowered_column(argument, &input, &lows)) {
+            (Expr::Column(_), Some((_, Low::Sum { scale }))) => {
+                window_lows.push(Some(Low::Sum { scale }))
+            }
+            _ => return refuse("a running window of a lowered value other than a SUM column"),
+        }
+    }
+    let new = Window::try_new(w.window_expr.clone(), Arc::new(input))?;
+    let mut lows = lows;
+    lows.extend(window_lows);
+    if lows.len() != new.schema.fields().len() {
+        return refuse("a window of another width");
+    }
+    Ok((LogicalPlan::Window(new), lows))
+}
+
+/// F34: why a running SUM, MIN or MAX (any frame, as [`is_running`] or not) of `plan` or its
+/// subqueries reads a DOUBLE or DECIMAL value, which GQE does not compute as DuckDB, or None.
+pub fn inexact_running(plan: &LogicalPlan) -> Option<String> {
+    let mut found: Option<String> = None;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Window(w) = node {
+            for e in &w.window_expr {
+                let Expr::WindowFunction(function) = strip_alias(e) else {
+                    continue;
+                };
+                if !matches!(function.fun.name(), "sum" | "min" | "max")
+                    || function.params.order_by.is_empty()
+                {
+                    continue;
+                }
+                let inexact = function.params.args.iter().any(|a| {
+                    a.get_type(w.input.schema())
+                        .map_or(true, |t| t.is_floating() || t.is_decimal())
+                });
+                if inexact {
+                    found = Some(format!("the window {e} over a DOUBLE or DECIMAL value"));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// F34's trigger on the `written` plan of the statement (before type coercion): written casts of
+/// the summands change DuckDB's sums, as for F32 ([`written_sort_sums`]).
+pub fn written_running_sums(written: &LogicalPlan) -> bool {
+    let written = match written {
+        LogicalPlan::Explain(explain) => explain.plan.as_ref(),
+        written => written,
+    };
+    running_marks(written, true).is_some()
+}
+
+/// F34: lowers the running windows of exact DECIMAL sums of the optimized `plan`
+/// ([`running_marks`]); an error leaves them unlowered. The caller also checks the written plan
+/// ([`written_running_sums`]).
+pub fn lower_running_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let Some(marks) = running_marks(&plan, false) else {
+        return refuse("no running window over a DECIMAL sum");
+    };
+    let mut lowering = Lowering {
+        names: 0,
+        required: marks.required,
+        sources: marks.sources,
+        counts: std::collections::HashMap::new(),
+        sort_sums: false,
+        running: true,
+    };
+    let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    let lowered = lowered_root(&plan, lowered, &lows)?;
+    check_lowered_keys(&lowered)?;
+    check_lowered_sorts(&lowered)?;
+    if let Some(why) = inexact_running(&lowered) {
+        return refuse(why);
     }
     Ok(lowered)
 }
