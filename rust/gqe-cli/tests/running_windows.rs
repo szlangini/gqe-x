@@ -673,6 +673,22 @@ fn running_windows_over_aggregates_and_other_consumers_are_refused() {
                  (PARTITION BY n_g, n_d) AS d FROM nums) AS x"
             ),
         ),
+        // r3b (Codex review-f34r3-f35-r2): the same partition-only SUM as an ORDER BY key (the
+        // wrapped day sums reverse the order of a running MIN(watchid)), and a grouped SUM.
+        (
+            "a running MIN ordered by a partition-only integer SUM window",
+            format!(
+                "SELECT n_k, min(n_k) OVER (PARTITION BY n_g ORDER BY d, n_k {FRAME}) AS lo FROM \
+                 (SELECT n_g, n_k, sum(n_v) OVER (PARTITION BY n_g, n_d) AS d FROM nums) AS x"
+            ),
+        ),
+        (
+            "a running MIN ordered by a grouped integer SUM",
+            format!(
+                "SELECT n_g, n_d, min(n_d) OVER (PARTITION BY n_g ORDER BY sum(n_v), n_d {FRAME}) \
+                 AS lo FROM nums GROUP BY n_g, n_d"
+            ),
+        ),
         (
             "a running MAX of a RANK",
             format!(
