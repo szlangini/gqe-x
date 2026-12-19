@@ -20,6 +20,7 @@
 #include "../../executor/join_predicate.hpp"
 
 #include <gqe/executor/eval.hpp>
+#include <gqe/executor/spatial_temporal.hpp>
 #include <gqe/expression/expression.hpp>
 #include <gqe/expression/utility.hpp>
 #include <gqe/qep/column_materialization.hpp>
@@ -31,16 +32,28 @@
 #include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -205,6 +218,13 @@ std::optional<state_container> filter_join_indices_task::next(
   rmm::device_async_resource_ref mr) const
 {
   utility::nvtx_scoped_range range{"qep::filter_join_indices_task::next"};
+
+  // F41: the deferred slices of a probe batch above `join_probe_max_pairs`.
+  if (auto const* sliced = try_join_probe_slices(inputs); sliced != nullptr) {
+    auto output = filter_slices(*sliced, stream_handle, mr);
+    order_deallocation_after_stream_use(inputs, stream_handle);
+    return output;
+  }
 
   if (auto const plain = to_table_view(inputs); plain.has_value()) {
     GQE_EXPECTS(_join_type == join_type_type::inner,
@@ -372,9 +392,41 @@ state_container filter_join_indices_task::filter_with_source_positions(
   query_stream const& stream_handle,
   rmm::device_async_resource_ref mr) const
 {
-  auto const stream = stream_handle.ref();
   // Opt-in evidence: every dispatch stays in the `gqe_join_pred` range; positions are reused.
   utility::evidence_op_inventory(0, "join_pred_only");
+  auto [filtered_left_positions, filtered_right_positions] = filter_source_positions(
+    candidates,
+    left_source,
+    right_source,
+    _join_type == join_type_type::left ? cudf::join_kind::LEFT_JOIN : cudf::join_kind::INNER_JOIN,
+    "filter_join_indices_sources",
+    stream_handle,
+    mr);
+
+  if (_layout.output_indices.empty()) {
+    order_deallocation_after_stream_use(inputs, stream_handle);
+    return make_row_count_container(filtered_left_positions->column().size());
+  } else {
+    auto output = source_positions_output(candidates,
+                                          left_source,
+                                          right_source,
+                                          std::move(filtered_left_positions),
+                                          std::move(filtered_right_positions));
+    order_deallocation_after_stream_use(inputs, stream_handle);
+    return output;
+  }
+}
+
+std::pair<position_list_handle, position_list_handle>
+filter_join_indices_task::filter_source_positions(indirect_table_view const& candidates,
+                                                  indirect_gather_source const& left_source,
+                                                  indirect_gather_source const& right_source,
+                                                  cudf::join_kind kind,
+                                                  char const* site,
+                                                  query_stream const& stream_handle,
+                                                  rmm::device_async_resource_ref mr) const
+{
+  auto const stream         = stream_handle.ref();
   auto const left_relation  = left_source->relation_source()->contiguous_table_view();
   auto const right_relation = right_source->relation_source()->contiguous_table_view();
   for (std::size_t candidate_index = 0; candidate_index < _layout.logical_candidate_indices.size();
@@ -426,62 +478,283 @@ state_container filter_join_indices_task::filter_with_source_positions(
   expression_input const right_input(right_table, _right_binding, right_table.num_rows());
   // Opt-in evidence: the range spans predicate construction and the predicate-evaluating filter.
   gqe::utility::evidence_range evidence_predicate{
-    "gqe_join_pred", gqe::utility::evidence_current_task_label(), "filter_join_indices_sources"};
+    "gqe_join_pred", gqe::utility::evidence_current_task_label(), site};
   if (left_positions->column().size() == 0) {
     // Opt-in evidence: without candidate pairs cuDF evaluates no predicate row.
-    gqe::utility::evidence_mark("join_pred_outcome",
-                                gqe::utility::evidence_current_task_label(),
-                                "filter_join_indices_sources",
-                                "skipped_empty");
+    gqe::utility::evidence_mark(
+      "join_pred_outcome", gqe::utility::evidence_current_task_label(), site, "skipped_empty");
   }
   auto const predicate = gqe::detail::make_join_predicate(
     *_residual, _left_column_count, left_input, right_input, stream, mr);
-  auto [filtered_left, filtered_right] = cudf::filter_join_indices(
-    left_table,
-    right_table,
-    position_span(left_positions),
-    position_span(right_positions),
-    predicate.root(),
-    _join_type == join_type_type::left ? cudf::join_kind::LEFT_JOIN : cudf::join_kind::INNER_JOIN,
-    std::nullopt,
-    stream,
-    mr);
+  auto [filtered_left, filtered_right] = cudf::filter_join_indices(left_table,
+                                                                   right_table,
+                                                                   position_span(left_positions),
+                                                                   position_span(right_positions),
+                                                                   predicate.root(),
+                                                                   kind,
+                                                                   std::nullopt,
+                                                                   stream,
+                                                                   mr);
   evidence_predicate.close();
 
   auto filtered_left_positions  = make_filtered_positions(std::move(filtered_left), stream_handle);
   auto filtered_right_positions = make_filtered_positions(std::move(filtered_right), stream_handle);
   GQE_EXPECTS(filtered_left_positions->column().size() == filtered_right_positions->column().size(),
               "filter_join_indices_task: filtered position-list sizes differ");
+  return {std::move(filtered_left_positions), std::move(filtered_right_positions)};
+}
 
-  if (_layout.output_indices.empty()) {
-    order_deallocation_after_stream_use(inputs, stream_handle);
-    return make_row_count_container(filtered_left_positions->column().size());
-  } else {
-    auto const rebuild_source = [](logical_side_source const& source,
-                                   position_list_handle positions) {
-      return indirect_gather_source_state::make(source.gather_source->relation_source(),
-                                                std::move(positions),
-                                                source.gather_source->bounds_policy());
-    };
-    auto left_output_source  = rebuild_source(left, std::move(filtered_left_positions));
-    auto right_output_source = rebuild_source(right, std::move(filtered_right_positions));
+state_container filter_join_indices_task::source_positions_output(
+  indirect_table_view const& candidates,
+  indirect_gather_source const& left_source,
+  indirect_gather_source const& right_source,
+  position_list_handle left_positions,
+  position_list_handle right_positions) const
+{
+  auto const rebuild_source = [](indirect_gather_source const& source,
+                                 position_list_handle positions) {
+    return indirect_gather_source_state::make(
+      source->relation_source(), std::move(positions), source->bounds_policy());
+  };
+  auto left_output_source  = rebuild_source(left_source, std::move(left_positions));
+  auto right_output_source = rebuild_source(right_source, std::move(right_positions));
 
-    state_container output;
-    output.reserve(_layout.output_indices.size());
-    for (auto const candidate_index : _layout.output_indices) {
-      auto const index = static_cast<std::size_t>(candidate_index);
-      auto const& candidate =
-        *std::get<state_kind::indirect_column>(*candidates.columns[index]).state();
-      auto source = _layout.logical_candidate_indices[index] < _left_column_count
-                      ? left_output_source
-                      : right_output_source;
-      output.push_back(
-        indirect_column_state::make(std::move(source), candidate.source_column_index()));
-    }
-
-    order_deallocation_after_stream_use(inputs, stream_handle);
-    return output;
+  state_container output;
+  output.reserve(_layout.output_indices.size());
+  for (auto const candidate_index : _layout.output_indices) {
+    auto const index = static_cast<std::size_t>(candidate_index);
+    auto const& candidate =
+      *std::get<state_kind::indirect_column>(*candidates.columns[index]).state();
+    auto source = _layout.logical_candidate_indices[index] < _left_column_count
+                    ? left_output_source
+                    : right_output_source;
+    output.push_back(
+      indirect_column_state::make(std::move(source), candidate.source_column_index()));
   }
+  return output;
+}
+
+namespace {
+
+constexpr auto size_type_max = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+
+/**
+ * @brief The concatenation of the nonempty `lists` as one position list, in one `concatenate`
+ * site; a lone nonempty list is returned as it is (`single_chunk`), no nonempty list gives an empty
+ * one (`skipped_empty`).
+ */
+[[nodiscard]] position_list_handle concatenate_positions(std::vector<position_list_handle> const& lists,
+                                                         query_stream const& stream_handle,
+                                                         rmm::device_async_resource_ref mr)
+{
+  std::vector<cudf::column_view> views;
+  for (auto const& list : lists) {
+    if (list->column().size() > 0) { views.push_back(list->column().view()); }
+  }
+  utility::evidence_op_range evidence_concatenate;
+  if (utility::evidence_op_plan_active()) {
+    evidence_concatenate.open(
+      "concatenate", views.size() < 2, views.empty() ? "skipped_empty" : "single_chunk");
+  }
+  if (views.empty()) {
+    return make_position_list(cudf::make_empty_column(cudf::type_to_id<cudf::size_type>()),
+                              stream_handle);
+  }
+  if (views.size() == 1) {
+    for (auto const& list : lists) {
+      if (list->column().size() > 0) { return list; }
+    }
+  }
+  auto concatenated = cudf::concatenate(views, stream_handle.ref(), mr);
+  evidence_concatenate.close();
+  return make_position_list(std::move(concatenated), stream_handle);
+}
+
+}  // namespace
+
+join_probe_slices_state const* try_join_probe_slices(state_container_view inputs)
+{
+  if (inputs.size() != 1 || inputs.front() == nullptr) { return nullptr; }
+  auto const* private_state = std::get_if<state_kind::task_private>(inputs.front().get());
+  if (private_state == nullptr) { return nullptr; }
+  return dynamic_cast<join_probe_slices_state const*>(private_state->data.get());
+}
+
+state_container filter_join_indices_task::filter_slices(join_probe_slices_state const& sliced,
+                                                        query_stream const& stream_handle,
+                                                        rmm::device_async_resource_ref mr) const
+{
+  auto const stream = stream_handle.ref();
+  GQE_EXPECTS(!sliced.slices.empty() && sliced.probe_slice != nullptr,
+              "filter_join_indices_task: a sliced probe batch has no slices");
+  auto const template_view = indirect_table_view::try_from(sliced.template_candidates);
+  GQE_EXPECTS(template_view.has_value() && template_view->mask == std::nullopt &&
+                template_view->columns.size() == _layout.logical_candidate_indices.size() &&
+                template_view->indirect_columns.size() == template_view->columns.size(),
+              "filter_join_indices_task: sliced candidates must be unmasked indirect columns");
+  // One source per logical side, as the source-position path requires.
+  indirect_gather_source left_source;
+  indirect_gather_source right_source;
+  for (std::size_t candidate_index = 0; candidate_index < _layout.logical_candidate_indices.size();
+       ++candidate_index) {
+    auto const& candidate =
+      *std::get<state_kind::indirect_column>(*template_view->columns[candidate_index]).state();
+    auto& source = _layout.logical_candidate_indices[candidate_index] < _left_column_count
+                     ? left_source
+                     : right_source;
+    if (!source) { source = candidate.gather_source(); }
+    GQE_EXPECTS(source == candidate.gather_source(),
+                "filter_join_indices_task: sliced candidates need one source per logical side");
+  }
+  GQE_EXPECTS(left_source != nullptr && right_source != nullptr,
+              "filter_join_indices_task: each logical side needs a candidate source");
+
+  bool const left        = _join_type == join_type_type::left;
+  bool const count_only  = _layout.output_indices.empty();
+  auto const& slices     = sliced.slices;
+  auto const& site_kinds = sliced.slice_site_kinds;
+  // Opt-in evidence: per slice its probe sites (skipped for a slice without pairs) and its
+  // `gqe_join_pred` range, then the recombination: INNER two concatenations (none for a count);
+  // LEFT the concatenation of the passing left rows (and for an output of the right ones), the
+  // typed memset of the row marks and `left_join_extend` (gqe::spatial::extend_left_join marks
+  // its stages: mark, select, append).
+  utility::evidence_op_inventory(slices.size() * site_kinds.size() +
+                                 (left ? (count_only ? 3 : 4) : (count_only ? 0 : 2)));
+
+  std::vector<position_list_handle> passing_left;
+  std::vector<position_list_handle> passing_right;
+  passing_left.reserve(slices.size());
+  passing_right.reserve(slices.size());
+  std::size_t survivors = 0;
+  for (std::size_t i = 0; i < slices.size(); ++i) {
+    auto const& slice = slices[i];
+    gqe::utility::evidence_mark("join_slice",
+                                gqe::utility::evidence_current_task_label(),
+                                gqe::utility::evidence_number(i),
+                                gqe::utility::evidence_number(slice.begin),
+                                gqe::utility::evidence_number(slice.end),
+                                gqe::utility::evidence_number(slice.pairs));
+    if (slice.pairs == 0) {
+      // Opt-in evidence: a slice without pairs is neither probed nor filtered.
+      for (auto const* kind : site_kinds) {
+        utility::evidence_op_outcome(kind, "skipped_empty");
+      }
+      gqe::utility::evidence_mark("join_pred_outcome",
+                                  gqe::utility::evidence_current_task_label(),
+                                  "filter_join_indices_slice",
+                                  "skipped_empty");
+      continue;
+    }
+    auto candidates = sliced.probe_slice(slice, stream_handle, mr);
+    auto const view = indirect_table_view::try_from(candidates);
+    GQE_EXPECTS(view.has_value() &&
+                  view->columns.size() == _layout.logical_candidate_indices.size(),
+                "filter_join_indices_task: a slice's candidates have the wrong shape");
+    indirect_gather_source slice_left;
+    indirect_gather_source slice_right;
+    for (std::size_t candidate_index = 0;
+         candidate_index < _layout.logical_candidate_indices.size();
+         ++candidate_index) {
+      auto const& candidate =
+        *std::get<state_kind::indirect_column>(*view->columns[candidate_index]).state();
+      bool const is_left = _layout.logical_candidate_indices[candidate_index] < _left_column_count;
+      auto& source       = is_left ? slice_left : slice_right;
+      if (!source) { source = candidate.gather_source(); }
+      GQE_EXPECTS(source == candidate.gather_source() &&
+                    source->relation_source() ==
+                      (is_left ? left_source : right_source)->relation_source(),
+                  "filter_join_indices_task: a slice's candidates have other sources");
+    }
+    // Every slice keeps its passing pairs (INNER); a LEFT join's unmatched rows follow below.
+    auto [kept_left, kept_right] = filter_source_positions(*view,
+                                                           slice_left,
+                                                           slice_right,
+                                                           cudf::join_kind::INNER_JOIN,
+                                                           "filter_join_indices_slice",
+                                                           stream_handle,
+                                                           mr);
+    order_deallocation_after_stream_use(candidates, stream_handle);
+    candidates.clear();
+    auto const kept = static_cast<std::size_t>(kept_left->column().size());
+    survivors += kept;
+    GQE_EXPECTS(survivors <= size_type_max,
+                "filter_join_indices_task: the residual keeps more than 2^31 - 1 rows of one probe "
+                "batch",
+                std::overflow_error);
+    // F41 r3 (Codex review-f41-r2): keep only the lists the recombination reads, and no empty
+    // ones: an INNER count needs none, a LEFT count the left positions only.
+    if (kept > 0 && (left || !count_only)) { passing_left.push_back(std::move(kept_left)); }
+    if (kept > 0 && !count_only) { passing_right.push_back(std::move(kept_right)); }
+  }
+
+  if (!left) {
+    if (count_only) {
+      // Opt-in evidence: the count is the host sum of the slices' survivor list sizes.
+      gqe::utility::evidence_mark(
+        "host_count", "join_slices_sum", gqe::utility::evidence_number(survivors));
+      return make_row_count_container(static_cast<cudf::size_type>(survivors));
+    }
+    auto left_positions  = concatenate_positions(passing_left, stream_handle, mr);
+    auto right_positions = concatenate_positions(passing_right, stream_handle, mr);
+    return source_positions_output(*template_view,
+                                   left_source,
+                                   right_source,
+                                   std::move(left_positions),
+                                   std::move(right_positions));
+  }
+
+  // LEFT: every row of the logical-left relation that no surviving pair names, once, with a
+  // JoinNoMatch right position, as cuDF's LEFT filter_join_indices emits for one batch. The rows
+  // are marked by an atomic OR per surviving pair's left position (a row may be in many pairs;
+  // no scatter of repeated positions, Codex review-f41-r2), then selected in order.
+  auto const passing_left_positions = concatenate_positions(passing_left, stream_handle, mr);
+  passing_left.clear();
+  position_list_handle passing_right_positions;
+  if (!count_only) {
+    passing_right_positions = concatenate_positions(passing_right, stream_handle, mr);
+    passing_right.clear();
+  }
+  auto const relation_rows = left_source->relation_source()->contiguous_table_view().num_rows();
+  GQE_EXPECTS(relation_rows > 0,
+              "filter_join_indices_task: a sliced LEFT probe batch has probe rows");
+  auto const matches = static_cast<std::size_t>(passing_left_positions->column().size());
+  auto const bytes   = spatial::left_join_words(relation_rows) * sizeof(int);
+  rmm::device_uvector<int> words(
+    spatial::left_join_words(relation_rows), stream, cudf::get_current_device_resource_ref());
+  {
+    utility::evidence_op_range evidence_zero;
+    evidence_zero.open_memset(static_cast<std::uint64_t>(bytes));
+    CUDF_CUDA_TRY(cudaMemsetAsync(words.data(), 0, bytes, stream.get()));
+  }
+  utility::evidence_op_range evidence_extend;
+  evidence_extend.open("left_join_extend");
+  auto extended = spatial::extend_left_join(
+    passing_left_positions->column().view().data<cudf::size_type>(),
+    count_only ? nullptr : passing_right_positions->column().view().data<cudf::size_type>(),
+    matches,
+    relation_rows,
+    words.data(),
+    count_only,
+    stream,
+    mr);
+  evidence_extend.close();
+  if (count_only) {
+    // Opt-in evidence: the count is the survivors plus the selected unmatched rows.
+    gqe::utility::evidence_mark(
+      "host_count", "join_slices_left_extend", gqe::utility::evidence_number(extended.rows));
+    return make_row_count_container(static_cast<cudf::size_type>(extended.rows));
+  }
+  auto left_positions = make_position_list(
+    std::make_unique<cudf::column>(std::move(extended.left), rmm::device_buffer{}, 0),
+    stream_handle);
+  auto right_positions = make_position_list(
+    std::make_unique<cudf::column>(std::move(extended.right), rmm::device_buffer{}, 0),
+    stream_handle);
+  return source_positions_output(*template_view,
+                                 left_source,
+                                 right_source,
+                                 std::move(left_positions),
+                                 std::move(right_positions));
 }
 
 }  // namespace gqe::qep

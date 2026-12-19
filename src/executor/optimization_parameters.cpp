@@ -26,6 +26,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -276,6 +277,23 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.join_use_perfect_hash =
       parse_env_variable("GQE_JOIN_USE_PERFECT_HASH", p.join_use_perfect_hash);
 
+    // F41 r2 (Codex review-f41-r1): the whole value must be a decimal number ("1024junk" and
+    // "1e6" are rejected rather than read as a prefix).
+    auto const parse_count = [](char const* name, std::size_t& field) {
+      if (auto const* value = std::getenv(name); value != nullptr) {
+        std::string const text{value};
+        GQE_EXPECTS(!text.empty() && text.size() <= 19 &&
+                      std::all_of(text.begin(),
+                                  text.end(),
+                                  [](unsigned char c) { return std::isdigit(c) != 0; }),
+                    std::string{name} + " must be a decimal number, not '" + text + "'",
+                    std::invalid_argument);
+        field = std::stoull(text);
+      }
+    };
+    parse_count("GQE_JOIN_PROBE_MAX_PAIRS", p.join_probe_max_pairs);
+    parse_count("GQE_JOIN_PROBE_SLICE_ABOVE", p.join_probe_slice_above);
+
     p.aggregation_use_perfect_hash =
       parse_env_variable("GQE_AGGREGATION_USE_PERFECT_HASH", p.aggregation_use_perfect_hash);
 
@@ -426,6 +444,17 @@ void validate_optimization_parameters(optimization_parameters const& parameters)
       parameters.join_materialization_threshold <= 1.0,
     "optimization_parameters: join_materialization_threshold must be finite and in [0, 1]",
     std::invalid_argument);
+
+  GQE_EXPECTS(parameters.join_probe_max_pairs >= 1 &&
+                parameters.join_probe_max_pairs <=
+                  static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+              "optimization_parameters: join_probe_max_pairs must be in [1, 2^31 - 1]",
+              std::invalid_argument);
+  GQE_EXPECTS(parameters.join_probe_slice_above >= 1 &&
+                parameters.join_probe_slice_above <=
+                  static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+              "optimization_parameters: join_probe_slice_above must be in [1, 2^31 - 1]",
+              std::invalid_argument);
 
   GQE_EXPECTS(!(parameters.serialize_tables_to_disk && parameters.deserialize_tables_from_disk),
               "optimization_parameters: serialize_tables_to_disk and deserialize_tables_from_disk "

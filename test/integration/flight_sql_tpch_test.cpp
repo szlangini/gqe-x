@@ -6114,6 +6114,201 @@ TEST_F(QepFlightSqlTpchTest, ExecutesInnerJoinsWithNonAstResiduals)
   expect_exact_results(cases);
 }
 
+/** @brief The value row of `name` in the output of `gqe-cli SHOW <name>`. */
+[[nodiscard]] std::optional<std::string> parse_shown_value(std::string_view output,
+                                                           std::string_view name)
+{
+  for (std::size_t line_start = 0; line_start < output.size();) {
+    auto const line_end = output.find('\n', line_start);
+    auto const line     = output.substr(line_start, line_end - line_start);
+    auto const first    = line.find('|');
+    auto const second   = first == std::string_view::npos ? first : line.find('|', first + 1);
+    auto const third    = second == std::string_view::npos ? second : line.find('|', second + 1);
+    if (third != std::string_view::npos &&
+        trim_ascii_whitespace(line.substr(first + 1, second - first - 1)) == name) {
+      auto const value = trim_ascii_whitespace(line.substr(second + 1, third - second - 1));
+      if (!value.empty()) { return std::string(value); }
+    }
+    if (line_end == std::string_view::npos) { break; }
+    line_start = line_end + 1;
+  }
+  return std::nullopt;
+}
+
+/**
+ * @brief Sets an optimization parameter for one scope and restores the server's previous value
+ * afterwards (F41 r2, Codex review-f41-r1: SET changes the shared node-manager configuration, so
+ * later tests must see the value the server had). The previous value is read with SHOW before the
+ * SET; the restore is checked with SHOW.
+ */
+class scoped_parameter {
+ public:
+  scoped_parameter(std::string name, std::size_t value) : name{std::move(name)}
+  {
+    auto [show_code, show_output] =
+      run_sql(g_config.client_bin, g_server.port(), "SHOW " + this->name);
+    previous = parse_shown_value(show_output, this->name);
+    if (show_code != 0 || !previous.has_value()) {
+      output = "SHOW " + this->name + " failed:\n" + show_output;
+      return;
+    }
+    std::tie(exit_code, output) = run_sql(
+      g_config.client_bin, g_server.port(), std::format("SET {} TO {}", this->name, value));
+  }
+  ~scoped_parameter()
+  {
+    if (!previous.has_value()) { return; }
+    auto [set_code, set_output] =
+      run_sql(g_config.client_bin, g_server.port(), "SET " + name + " TO " + *previous);
+    EXPECT_EQ(set_code, 0) << "restoring " << name << " failed:\n" << set_output;
+    auto [show_code, show_output] = run_sql(g_config.client_bin, g_server.port(), "SHOW " + name);
+    EXPECT_EQ(show_code, 0) << show_output;
+    EXPECT_EQ(parse_shown_value(show_output, name), previous) << show_output;
+  }
+  scoped_parameter(scoped_parameter const&)            = delete;
+  scoped_parameter& operator=(scoped_parameter const&) = delete;
+
+  std::string name;                     ///< The parameter.
+  int exit_code = -1;                   ///< Exit code of the SET statement (-1: not run).
+  std::string output;                   ///< Output of the SET statement or the failed SHOW.
+  std::optional<std::string> previous;  ///< The server's value before the scope.
+};
+
+/**
+ * @brief Equi-joins with a residual whose candidate pairs exceed cudf::size_type in one probe batch
+ * (F41, Prod-DS query_87: 2.9e9 candidates per probe partition before the residual keeps 2.0e8).
+ * The probe slices such a batch by its rows, at most `join_probe_max_pairs` candidates per slice,
+ * and applies the residual per slice. It slices only above `join_probe_slice_above` candidates
+ * (default 2^31 - 1, where the unsliced probe fails; F41 r3), and only a batch it can slice (a
+ * nonempty build, direct probe columns, no probe row above `join_probe_max_pairs`); any other
+ * batch runs unsliced as before. The test lowers both values to 1024: each of the 8 probe
+ * partitions of `orders` has about 33,000 candidates on `o_custkey` (at most 32 per row). The cases
+ * cover INNER and LEFT joins (probe rows whose candidates all fail the residual, many passing
+ * candidates per probe row), a filtered LEFT probe input, probe columns inherited from an earlier
+ * join (LEFT: the lowering gathers them before the probe, so the batch is sliced; INNER,
+ * s_inner_indirect_probe, Prod-DS query_71's shape: they reach the probe, which runs unsliced),
+ * an empty probe input, an empty LEFT build input and exact COUNT(*) over the full result.
+ * Probe rows with more candidates than the bound (about 7,300 on `o_orderstatus`) run unsliced. The
+ * expected tables come from test/resource/gqex_tpch_sf0.01/f41_sliced_residual_join_duckdb.py.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
+{
+  scoped_parameter const slice_above{"join_probe_slice_above", 1024};
+  ASSERT_EQ(slice_above.exit_code, 0) << "SET join_probe_slice_above failed. Output:\n"
+                                      << slice_above.output;
+  scoped_parameter const bound{"join_probe_max_pairs", 1024};
+  ASSERT_EQ(bound.exit_code, 0) << "SET join_probe_max_pairs failed. Output:\n" << bound.output;
+  constexpr std::array<exact_case, 10> cases{{
+    // s_inner
+    {"SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS s2 FROM orders AS o1 "
+     "JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+--------+------------+------------+\n"
+     "| c      | s1         | s2         |\n"
+     "+--------+------------+------------+\n"
+     "| 124210 | 2477769556 | 4954912476 |\n"
+     "+--------+------------+------------+\n"},
+    // s_inner_groups
+    {"SELECT o1.o_orderpriority AS p, count(*) AS c, sum(o2.o_orderkey - o1.o_orderkey) AS d FROM "
+     "orders AS o1 JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < "
+     "o2.o_orderkey GROUP BY o1.o_orderpriority ORDER BY p",
+     "Results (5 rows):\n"
+     "+-----------------+-------+-----------+\n"
+     "| p               | c     | d         |\n"
+     "+-----------------+-------+-----------+\n"
+     "| 1-URGENT        | 24901 | 499404028 |\n"
+     "| 2-HIGH          | 25215 | 500604248 |\n"
+     "| 3-MEDIUM        | 24180 | 479428944 |\n"
+     "| 4-NOT SPECIFIED | 25345 | 508509342 |\n"
+     "| 5-LOW           | 24569 | 489196358 |\n"
+     "+-----------------+-------+-----------+\n"},
+    // s_left
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM orders AS o1 "
+     "LEFT JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+--------+--------+------------+\n"
+     "| c      | m      | s2         |\n"
+     "+--------+--------+------------+\n"
+     "| 125210 | 124210 | 4954912476 |\n"
+     "+--------+--------+------------+\n"},
+    // s_left_groups
+    {"SELECT o1.o_orderpriority AS p, count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 "
+     "LEFT JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey + 40000 < "
+     "o2.o_orderkey GROUP BY o1.o_orderpriority ORDER BY p",
+     "Results (5 rows):\n"
+     "+-----------------+------+------+\n"
+     "| p               | c    | m    |\n"
+     "+-----------------+------+------+\n"
+     "| 1-URGENT        | 5032 | 2834 |\n"
+     "| 2-HIGH          | 5004 | 2735 |\n"
+     "| 3-MEDIUM        | 4821 | 2667 |\n"
+     "| 4-NOT SPECIFIED | 5068 | 2893 |\n"
+     "| 5-LOW           | 4897 | 2749 |\n"
+     "+-----------------+------+------+\n"},
+    // s_empty_probe
+    {"SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND "
+     "o1.o_orderkey < o2.o_orderkey WHERE o1.o_orderkey < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // s_masked_left
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM (SELECT "
+     "o_custkey, o_orderkey FROM orders WHERE o_orderdate < DATE '1995-01-01') AS o1 LEFT JOIN "
+     "orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+-------+------------+\n"
+     "| c     | m     | s2         |\n"
+     "+-------+-------+------------+\n"
+     "| 57214 | 56740 | 2265078590 |\n"
+     "+-------+-------+------------+\n"},
+    // s_indirect_probe
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM (SELECT "
+     "o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = c.c_custkey "
+     "WHERE c.c_mktsegment = 'BUILDING') AS o1 LEFT JOIN orders AS o2 ON o1.o_custkey = "
+     "o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+-------+------------+\n"
+     "| c     | m     | s2         |\n"
+     "+-------+-------+------------+\n"
+     "| 31340 | 31093 | 1245646531 |\n"
+     "+-------+-------+------------+\n"},
+    // s_inner_indirect_probe
+    {"SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS s2 FROM (SELECT "
+     "o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = c.c_custkey) "
+     "AS o1 JOIN (SELECT o_custkey, o_orderkey FROM orders WHERE o_orderpriority = '1-URGENT') AS "
+     "o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+-----------+------------+\n"
+     "| c     | s1        | s2         |\n"
+     "+-------+-----------+------------+\n"
+     "| 25493 | 514768818 | 1023654021 |\n"
+     "+-------+-----------+------------+\n"},
+    // s_skew
+    {"SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
+     "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+----------+\n"
+     "| c        |\n"
+     "+----------+\n"
+     "| 53619037 |\n"
+     "+----------+\n"},
+    // s_empty_build
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 LEFT JOIN (SELECT "
+     "o_custkey, o_orderkey FROM orders WHERE o_orderkey < 0) AS o2 ON o1.o_custkey = o2.o_custkey "
+     "AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+---+\n"
+     "| c     | m |\n"
+     "+-------+---+\n"
+     "| 15000 | 0 |\n"
+     "+-------+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 /**
  * @brief Joins without a join condition (F6): cross joins, `ON TRUE` and uncorrelated scalar
  * subqueries, which DataFusion plans as JoinRels without an expression.
