@@ -141,6 +141,67 @@ const AVG_DIVISOR_LIMIT: i64 = 1 << 53;
 /// [`crate::validate::gqe_plan`]).
 const REFUSAL: &str = "GQE does not support this DOUBLE ranking key";
 
+/// F35 r3: whether each of `casts` (projection address, output index) under `plan` is in the set
+/// `only` of its node's output columns that reach the output unread ([`Lowering::check_dropped`]);
+/// `found` counts the casts met.
+fn output_only(
+    plan: &LogicalPlan,
+    only: &HashSet<usize>,
+    casts: &[(usize, usize)],
+    found: &mut usize,
+    depth: usize,
+) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    for (node, index) in casts {
+        if *node == address(plan) {
+            *found += 1;
+            if !only.contains(index) {
+                return false;
+            }
+        }
+    }
+    let index_of = |input: &LogicalPlan, c: &Column| input.schema().index_of_column(c).ok();
+    let below: HashSet<usize> = match plan {
+        LogicalPlan::Projection(p) => {
+            let mut passed = HashSet::new();
+            let mut read = HashSet::new();
+            for (k, e) in p.expr.iter().enumerate() {
+                match bare_column(e, &p.input) {
+                    Some(j) if only.contains(&k) => {
+                        passed.insert(j);
+                    }
+                    _ => read.extend(e.column_refs().into_iter().filter_map(|c| index_of(&p.input, c))),
+                }
+            }
+            passed.difference(&read).copied().collect()
+        }
+        LogicalPlan::Sort(s) => {
+            let mut set = only.clone();
+            for e in &s.expr {
+                for c in e.expr.column_refs() {
+                    if let Some(j) = index_of(&s.input, c) {
+                        set.remove(&j);
+                    }
+                }
+            }
+            set
+        }
+        LogicalPlan::Limit(_) | LogicalPlan::SubqueryAlias(_) => only.clone(),
+        _ => HashSet::new(),
+    };
+    plan.inputs()
+        .into_iter()
+        .all(|input| output_only(input, &below, casts, found, depth + 1))
+}
+
+/// F35 r2/r3: the refusal of [`Lowering::check_dropped`], which `validate::lower_sort_sums` passes
+/// on instead of falling back to the FLOAT64 sums (Codex review-f34r3-f35-r2).
+pub const DROPPED_ABOVE_SEMI_ANTI: &str = "GQE does not support a DOUBLE quotient or condition \
+     over exact sums whose lineage passes a semi or anti join: DuckDB compares 0 / 0 = NaN above \
+     every number, cuDF's comparison does not";
+
 fn refuse<T>(why: impl std::fmt::Display) -> Result<T> {
     plan_err!("{REFUSAL} (F22a: {why})")
 }
@@ -1300,12 +1361,14 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
         sort_sums: false,
         running: false,
         dropped: false,
+        casts: vec![],
+        node: 0,
     };
     if lowering.required.is_empty() {
         return refuse("no RANK over an exact value in the optimized plan");
     }
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
-    lowering.check_dropped()?;
+    lowering.check_dropped(&plan)?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
     check_lowered_keys(&lowered)?;
     check_lowered_sorts(&lowered)?;
@@ -1680,6 +1743,11 @@ struct Lowering {
     /// F35 r2: a projection read a lowered value into a column without lowering (a DOUBLE
     /// quotient of two SUMs, an F31 condition), whose later consumers nothing checks.
     dropped: bool,
+    /// F35 r3: the (projection address, output index) of each DOUBLE cast chain of one lowered
+    /// SUM, which [`Lowering::check_dropped`] admits as output only.
+    casts: Vec<(usize, usize)>,
+    /// The address of the original node that [`Lowering::rewrite`] rewrites.
+    node: usize,
 }
 
 impl Lowering {
@@ -1687,11 +1755,19 @@ impl Lowering {
     /// only consumers whose lowering is checked (as F34 r2 for running values): a DOUBLE quotient
     /// of two zero SUMs is NaN, which DuckDB's comparison orders above every number and cuDF's
     /// does not.
-    fn check_dropped(&self) -> Result<()> {
-        if self.dropped && crate::semi_anti::passed_semi_anti() {
-            return refuse(
-                "a projection over a lowered value whose lineage passes a semi or anti join",
-            );
+    /// F35 r3: a DOUBLE cast of one lowered SUM ([`Lowering::casts`]) counts as dropped unless
+    /// its column reaches the output of `plan` (the original plan) through bare columns of
+    /// projections, sorts that do not order by it, limits and aliases, read by nothing else.
+    fn check_dropped(&self, plan: &LogicalPlan) -> Result<()> {
+        if !crate::semi_anti::passed_semi_anti() {
+            return Ok(());
+        }
+        let all: HashSet<usize> = (0..plan.schema().fields().len()).collect();
+        let mut found = 0;
+        if self.dropped || !output_only(plan, &all, &self.casts, &mut found, 0)
+            || found != self.casts.len()
+        {
+            return plan_err!("{DROPPED_ABOVE_SEMI_ANTI}");
         }
         Ok(())
     }
@@ -1731,6 +1807,7 @@ impl Lowering {
         {
             return refuse("a subquery expression over a lowered value");
         }
+        self.node = address(plan);
         match plan {
             LogicalPlan::Projection(p) => {
                 let (input, lows) = inputs.pop().unwrap();
@@ -2062,7 +2139,16 @@ impl Lowering {
             }
             exprs.push(named(value));
             out.push(None);
-            self.dropped = true;
+            // F35 r3 (Codex review-f34r3-f35-r2): the DOUBLE cast chain of one lowered SUM is
+            // RN(K / 10^s), DuckDB's own cast; it is not dropped if nothing but the output reads
+            // it ([`Lowering::check_dropped`]). A quotient of two always is (0 / 0 = NaN).
+            match strip_alias(e) {
+                Expr::BinaryExpr(BinaryExpr {
+                    op: Operator::Divide,
+                    ..
+                }) => self.dropped = true,
+                _ => self.casts.push((self.node, i)),
+            }
         }
         // F31: the hidden counts pass to the window AVGs above.
         for (i, low) in lows.iter().enumerate() {
@@ -2441,9 +2527,11 @@ pub fn lower_sort_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
         sort_sums: true,
         running: false,
         dropped: false,
+        casts: vec![],
+        node: 0,
     };
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
-    lowering.check_dropped()?;
+    lowering.check_dropped(&plan)?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
     check_lowered_keys(&lowered)?;
     check_lowered_sorts(&lowered)?;
@@ -2709,9 +2797,11 @@ pub fn lower_running_sums(plan: LogicalPlan) -> Result<LogicalPlan> {
         sort_sums: false,
         running: true,
         dropped: false,
+        casts: vec![],
+        node: 0,
     };
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
-    lowering.check_dropped()?;
+    lowering.check_dropped(&plan)?;
     let lowered = lowered_root(&plan, lowered, &lows)?;
     check_lowered_keys(&lowered)?;
     check_lowered_sorts(&lowered)?;

@@ -450,7 +450,7 @@ fn finish(plan: LogicalPlan, written: &LogicalPlan, attempt: Attempt) -> Result<
         return plan_err!("{}: {why}", crate::guard::RUNNING_WINDOW_SHAPE);
     }
     Ok(match attempt.is_base() {
-        true => lower_sort_sums(plan, written),
+        true => lower_sort_sums(plan, written)?,
         false => plan,
     })
 }
@@ -475,17 +475,24 @@ fn lower_running_sums(plan: &LogicalPlan, written: &LogicalPlan) -> Option<Logic
 /// sort exact if it has the trigger's plan shape and the lowered plan passes the same checks;
 /// otherwise the base `plan` itself, byte for byte. The base plan is planned without F16 and
 /// F22a, so the lowering starts from the plan that the base would send.
-fn lower_sort_sums(plan: LogicalPlan, written: &LogicalPlan) -> LogicalPlan {
+fn lower_sort_sums(plan: LogicalPlan, written: &LogicalPlan) -> Result<LogicalPlan> {
     // The trigger holds on the written plan too (written defaults and casts).
     if !crate::rank::written_sort_sums(written) {
-        return plan;
+        return Ok(plan);
     }
     let lowered = crate::rank::lower_sort_sums(plan.clone()).and_then(|lowered| {
         check_plan(&lowered, Pass::Optimized)?;
         crate::semi_anti::check_sources(written, &lowered)?;
         Ok(lowered)
     });
-    lowered.unwrap_or(plan)
+    match lowered {
+        Ok(lowered) => Ok(lowered),
+        // F35 r3 (Codex review-f34r3-f35-r2): a lowering that passed a semi or anti join and
+        // refused an unchecked consumer is refused loudly; the base's FLOAT64 sums would sort
+        // other rows than DuckDB's (before F35 this lowering stopped at the join).
+        Err(e) if e.to_string().contains(crate::rank::DROPPED_ABOVE_SEMI_ANTI) => Err(e),
+        Err(_) => Ok(plan),
+    }
 }
 
 /// F22a ([`crate::rank`]): if the guard admitted or a planning rule deferred a key, the optimized
