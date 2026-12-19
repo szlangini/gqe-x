@@ -506,8 +506,8 @@ fn computed_rank_key_next_to_window_avg() {
 }
 
 /// Codex F31 r1 M3: the optimizer folds a computed threshold or guard (`1/10`, DuckDB 0.1,
-/// DataFusion's integer 0) before the lowering sees it; a comparison of an AVG's value with a
-/// constant that is not a literal is refused.
+/// DataFusion's integer 0) before the lowering sees it; a written division of two integers is
+/// refused ([`integer_divisions_are_refused`]).
 #[test]
 fn folded_constants_are_refused() {
     let ctx = context(Types::Server);

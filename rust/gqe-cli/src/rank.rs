@@ -2372,149 +2372,50 @@ fn lower_condition(condition: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) 
     lower(false)
 }
 
-/// Codex F31 r1 M3: the optimizer folds constant expressions before the lowering, which then
-/// compares an AVG's value with the folded literal (`1/10`: DuckDB's 0.1, DataFusion's integer
-/// division 0). In the coerced plan (as written, before the optimizer), every comparison (also
-/// BETWEEN and IN) of a value that reads an AVG (an AVG aggregate or window function, or a column
-/// that carries one) with a constant must compare with a literal (under casts or a negation).
-pub fn check_written_constants(coerced: &LogicalPlan) -> Result<()> {
-    avg_lineage(coerced).map(|_| ())
-}
-
-/// Whether `e` calls AVG (an aggregate or a window function).
-fn calls_avg(e: &Expr) -> bool {
-    e.exists(|x| {
-        Ok(match x {
-            Expr::AggregateFunction(f) => f.func.name() == "avg",
-            Expr::WindowFunction(w) => w.fun.name() == "avg",
-            _ => false,
-        })
-    })
-    .unwrap_or(true)
-}
-
-/// Whether `e` is a constant that the optimizer may fold, and not a literal (under casts or a
-/// negation).
-fn folded_constant(e: &Expr) -> bool {
-    let mut x = e;
-    loop {
-        x = match x {
-            Expr::Alias(a) => &a.expr,
-            Expr::Cast(c) => &c.expr,
-            Expr::TryCast(c) => &c.expr,
-            Expr::Negative(n) => n,
-            Expr::Literal(..) => return false,
-            _ => break,
+/// Codex F31 r1 M3, r2 majors 1-2: the optimizer folds constant expressions before the lowering,
+/// and DataFusion's division of two integers is an integer division (`1/10` = 0) where DuckDB's
+/// `/` is a DOUBLE division (0.1). A folded threshold cannot be told from a written one (through
+/// aliases, COALESCE, BETWEEN, IN, ...), so a coerced plan (as written, before the optimizer) with
+/// a division of two integer-typed operands anywhere declines the F22a/F31 attempt. An operand of
+/// unknown type counts as an integer.
+pub fn check_integer_divisions(coerced: &LogicalPlan) -> Result<()> {
+    let mut found: Option<String> = None;
+    coerced.apply_with_subqueries(|node| {
+        let inputs = node.inputs();
+        let schema = match inputs.as_slice() {
+            [] => node.schema().as_ref().clone(),
+            [first, rest @ ..] => {
+                let mut schema = first.schema().as_ref().clone();
+                for input in rest {
+                    schema.merge(input.schema());
+                }
+                schema
+            }
         };
-    }
-    let opaque = e
-        .exists(|x| {
-            Ok(matches!(
-                x,
-                Expr::Column(_)
-                    | Expr::OuterReferenceColumn(..)
-                    | Expr::AggregateFunction(_)
-                    | Expr::WindowFunction(_)
-                    | Expr::ScalarSubquery(_)
-                    | Expr::Exists(_)
-                    | Expr::InSubquery(_)
-                    | Expr::Placeholder(_)
-            ))
-        })
-        .unwrap_or(true);
-    !opaque && !e.is_volatile()
-}
-
-/// The fields of `plan` that read an AVG ([`check_written_constants`]), checking its comparisons.
-fn avg_lineage(plan: &LogicalPlan) -> Result<Vec<bool>> {
-    let inputs = plan.inputs();
-    let flags: Vec<Vec<bool>> = inputs
-        .iter()
-        .map(|i| avg_lineage(i))
-        .collect::<Result<_>>()?;
-    let reads = |e: &Expr| {
-        calls_avg(e)
-            || e.column_refs().iter().any(|c| {
-                inputs.iter().zip(&flags).any(|(i, f)| {
-                    i.schema()
-                        .index_of_column(c)
-                        .is_ok_and(|k| f.get(k).copied().unwrap_or(false))
-                })
-            })
-    };
-    let mut failure: Option<String> = None;
-    for expr in plan.expressions() {
-        let _ = expr.apply(|e| {
-            let folded = match e {
-                Expr::BinaryExpr(BinaryExpr { left, op, right })
-                    if matches!(
-                        op,
-                        Operator::Eq
-                            | Operator::NotEq
-                            | Operator::Lt
-                            | Operator::LtEq
-                            | Operator::Gt
-                            | Operator::GtEq
-                            | Operator::IsDistinctFrom
-                            | Operator::IsNotDistinctFrom
-                    ) =>
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Expr::BinaryExpr(BinaryExpr {
+                    left,
+                    op: Operator::Divide,
+                    right,
+                }) = e
                 {
-                    (reads(left) && folded_constant(right))
-                        || (reads(right) && folded_constant(left))
+                    let integer = |e: &Expr| e.get_type(&schema).map_or(true, |t| t.is_integer());
+                    if integer(left) && integer(right) {
+                        found = Some(e.to_string());
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
                 }
-                Expr::Between(b) => {
-                    reads(&b.expr) && (folded_constant(&b.low) || folded_constant(&b.high))
-                }
-                Expr::InList(l) => reads(&l.expr) && l.list.iter().any(folded_constant),
-                _ => false,
-            };
-            if folded {
-                failure = Some(format!("{e}"));
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            // The comparisons inside a subquery.
-            let subquery = match e {
-                Expr::ScalarSubquery(s) => Some(&s.subquery),
-                Expr::Exists(x) => Some(&x.subquery.subquery),
-                Expr::InSubquery(x) => Some(&x.subquery.subquery),
-                _ => None,
-            };
-            if let Some(subquery) = subquery
-                && let Err(error) = avg_lineage(subquery)
-            {
-                failure = Some(error.to_string());
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-        if let Some(comparison) = failure {
-            return refuse(format!(
-                "a comparison of an AVG's value with a computed constant: {comparison}"
-            ));
-        }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    match found {
+        Some(division) => refuse(format!(
+            "a division of two integers ({division}): DataFusion divides integers, DuckDB in DOUBLE"
+        )),
+        None => Ok(()),
     }
-    let width = plan.schema().fields().len();
-    let any = flags.iter().flatten().any(|f| *f);
-    let out = match plan {
-        LogicalPlan::Projection(p) => p.expr.iter().map(reads).collect(),
-        LogicalPlan::Window(w) => {
-            let mut out = flags[0].clone();
-            out.extend(w.window_expr.iter().map(reads));
-            out
-        }
-        LogicalPlan::Aggregate(a) => a.group_expr.iter().chain(&a.aggr_expr).map(reads).collect(),
-        LogicalPlan::Union(_) => (0..width)
-            .map(|k| flags.iter().any(|f| f.get(k).copied().unwrap_or(true)))
-            .collect(),
-        _ => match flags.as_slice() {
-            [only] => only.clone(),
-            _ => flags.concat(),
-        },
-    };
-    Ok(match out.len() == width {
-        true => out,
-        false => vec![any; width],
-    })
 }
 
 impl Lowering {

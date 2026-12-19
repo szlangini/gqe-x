@@ -389,9 +389,9 @@ fn plan_for_gqe(
 }
 
 /// F22a ([`crate::rank`]): if the guard admitted or a planning rule deferred a key, the optimized
-/// `plan` is lowered (None if the lowering fails: the base planning follows), and the comparisons
-/// of AVGs in the `coerced` plan must have literal constants
-/// ([`crate::rank::check_written_constants`], None otherwise). Otherwise F22a declines.
+/// `plan` is lowered (None if the lowering fails: the base planning follows), and the `coerced`
+/// plan must not divide two integers ([`crate::rank::check_integer_divisions`], None otherwise).
+/// Otherwise F22a declines.
 fn lower_ranks(
     plan: LogicalPlan,
     mode: &crate::rank::Mode,
@@ -403,8 +403,9 @@ fn lower_ranks(
     let Ok(lowered) = crate::rank::lower_ranks(plan) else {
         return Ok(None);
     };
-    // Codex F31 r1 M3: the comparisons of AVGs as written (before the optimizer folds them).
-    match coerced().and_then(|coerced| crate::rank::check_written_constants(&coerced)) {
+    // Codex F31 r2: no division of two integers as written (the optimizer folds it as DataFusion
+    // divides, not as DuckDB).
+    match coerced().and_then(|coerced| crate::rank::check_integer_divisions(&coerced)) {
         Ok(()) => Ok(Some(lowered)),
         Err(_) => Ok(None),
     }
