@@ -2341,6 +2341,41 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksAboveSemiAntiJoins)
 }
 
 /**
+ * F35 r2 (Codex review-f34r2-f35-r1): the ranked exact sums pass a semi or anti join only in a
+ * query whose semi/anti joins GQE runs with their SQL semantics. NOT IN and a negated IN become an
+ * anti join without NULL awareness, a correlated EXISTS over an ungrouped aggregate loses the row
+ * of COUNT(*) = 0 in decorrelation, and a DOUBLE quotient of the ranked sums read by a later filter
+ * is NaN for 0 / 0 (DuckDB's `> 0` keeps it, cuDF's comparison does not). Each keeps the base
+ * refusal of the FLOAT64 RANK key; the positive IN of ExecutesRanksAboveSemiAntiJoins runs.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRanksAboveUnsoundSemiAntiJoins)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::string_view message = "GQE supports ordered windows only";
+  constexpr std::array<std::string_view, 4> cases{{
+    "SELECT p_container, p_mfgr, sum(p_retailprice) AS total, rank() OVER (ORDER BY "
+    "sum(p_retailprice) DESC) AS r FROM part WHERE p_partkey NOT IN (SELECT o_custkey FROM orders "
+    "WHERE o_orderpriority = '4-NOT SPECIFIED') GROUP BY p_container, p_mfgr",
+    "SELECT p_container, p_mfgr, sum(p_retailprice) AS total, rank() OVER (ORDER BY "
+    "sum(p_retailprice) DESC) AS r FROM part WHERE (p_partkey IN (SELECT o_custkey FROM orders "
+    "WHERE o_orderpriority = '4-NOT SPECIFIED')) = FALSE GROUP BY p_container, p_mfgr",
+    "SELECT p_container, p_mfgr, sum(p_retailprice) AS total, rank() OVER (ORDER BY "
+    "sum(p_retailprice) DESC) AS r FROM part WHERE EXISTS (SELECT count(*) FROM orders WHERE "
+    "o_custkey = p_partkey HAVING count(*) = 0) GROUP BY p_container, p_mfgr",
+    "SELECT p_container FROM (SELECT p_container, rank() OVER (ORDER BY sum(p_retailprice)) AS r, "
+    "CAST(sum(p_retailprice) AS DOUBLE) / CAST(sum(p_retailprice) AS DOUBLE) AS v FROM part WHERE "
+    "p_partkey IN (SELECT o_custkey FROM orders) GROUP BY p_container ORDER BY r, p_container "
+    "LIMIT 10) AS x WHERE v > 0",
+  }};
+  for (auto const sql : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F34: every other running window is refused loudly: ties of the ORDER BY (no defined order, the
  * engine's uniqueness check), a running SUM or MAX of a DECIMAL value that is no SUM of stored
  * DECIMALs (decision (b): no FLOAT64 running windows), a frame other than UNBOUNDED PRECEDING to
@@ -4374,7 +4409,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsInexactWindowDomains)
      "outside the reviewed grammar of constant expressions"},
   }};
   for (auto const& [sql, error] : cases) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
   }
@@ -4488,7 +4523,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsFrameOnlyWindowsOutsideTheShape)
      argument_error},
   }};
   for (auto const& [sql, error] : cases) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
   }
@@ -4575,7 +4610,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsNullIfOutsideTheShape)
     "SELECT CAST(NULLIF(CAST(c_acctbal AS DOUBLE), 0) AS DOUBLE) AS b FROM customer",
   }};
   for (auto const sql : cases) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
   }
