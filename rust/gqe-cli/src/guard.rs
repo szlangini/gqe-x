@@ -2568,6 +2568,33 @@ fn decide_node(
                         )),
                         true => Ok(()),
                     });
+                // F31 (crate::rank): in the F22a attempt, `S - A` (a DECIMAL SUM minus the
+                // partition-only window AVG of DECIMAL SUMs) or A itself, which the lowering
+                // computes as DuckDB; the GROUP BY keys of every aggregate in its lineage must be
+                // grammar keys (Codex F28a r3).
+                let checked = match checked {
+                    Err(why)
+                        if crate::rank::enabled()
+                            && crate::rank::f31_key(
+                                &key.expr,
+                                &sort.input,
+                                phase == Phase::Written,
+                            ) =>
+                    {
+                        tracer
+                            .lineage_aggregates(
+                                &key.expr,
+                                &sort.input,
+                                depth + 1,
+                                &mut |tracer, node, input, groups| {
+                                    tracer.group_keys(node, input, groups, phase, depth + 1)
+                                },
+                            )
+                            .map(|()| crate::rank::note())
+                            .map_err(|_| why)
+                    }
+                    checked => checked,
+                };
                 if let Err(why) = checked {
                     off.push((
                         Policy::SortKey,

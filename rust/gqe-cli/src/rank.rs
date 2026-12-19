@@ -47,6 +47,17 @@
 //!   the distinct keys, `__grouping_id`, then the measures); after F12's expansion each UNION ALL
 //!   branch lowers its own sums, and every branch must lower the same columns.
 //!
+//! F31 (experiment/design/F31-SUM-MINUS-WINDOW-AVG.md, Prod-DS query_42, query_56, query_70)
+//! adds the sort key **`S - A`** (and A itself): S a SUM of a stored DECIMAL of an ordinary
+//! aggregate, A `AVG(S') OVER (PARTITION BY ..)` of such a SUM over the whole partition. DuckDB
+//! computes DECIMAL minus DOUBLE in DOUBLE: RN(K / 10^s) minus its AVG of the non-NULL sums. The
+//! aggregate below A's window also outputs the count of each averaged SUM's values (a hidden
+//! column, [`Low::Count`]); the window becomes three SUM windows (of K, of the counts, of the
+//! non-NULL sums) and A is `gqe_decimal_avg(gqe_decimal_checked_sum(..), groups, s)`. `S - A`,
+//! its `abs`, its DOUBLE cast and its quotient by A are computed in DOUBLE in sort keys,
+//! projections and conditions (compared with literals); [`check_lowered_sorts`] requires every
+//! computed DOUBLE or DECIMAL sort key of the final plan to be such a lowered value.
+//!
 //! Only the lineage of RANK order keys (not ROW_NUMBER, not PARTITION BY) is lowered; the other
 //! consumers of a lowered AVG are pass-through columns, comparisons with an integer, integral
 //! DECIMAL or finite DOUBLE literal, bare sort keys, the RANK order key itself and the root
@@ -881,6 +892,161 @@ pub(crate) fn deferrable_key(key: &Expr, input: &LogicalPlan) -> bool {
 }
 
 // ------------------------------------------------------------------------------------------------
+// F31: a DECIMAL SUM minus the partition-only window AVG of DECIMAL SUMs (Prod-DS query_42,
+// query_56, query_70; experiment/design/F31-SUM-MINUS-WINDOW-AVG.md).
+
+/// The origin of an output column for F31.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// The SUM of a stored DECIMAL (no default, no integer) of an ordinary aggregate, of the scale.
+    Sum(u32),
+    /// The partition-only window AVG of such a SUM.
+    WindowAvg(u32),
+}
+
+/// The window AVG of F31: `avg(c)` of one bare column, a PARTITION BY, no ORDER BY, FILTER,
+/// DISTINCT or null treatment, its frame the whole partition.
+fn window_avg(e: &Expr) -> Option<&Expr> {
+    use datafusion::logical_expr::{WindowFrameBound, WindowFrameUnits};
+    let Expr::WindowFunction(function) = strip_alias(e) else {
+        return None;
+    };
+    let p = &function.params;
+    let frame = &p.window_frame;
+    let whole = matches!(frame.start_bound, WindowFrameBound::Preceding(_))
+        && frame.start_bound.is_unbounded()
+        && match &frame.end_bound {
+            WindowFrameBound::Following(_) => frame.end_bound.is_unbounded(),
+            // Without ORDER BY every row of the partition is a peer of the current row.
+            WindowFrameBound::CurrentRow => frame.units == WindowFrameUnits::Range,
+            WindowFrameBound::Preceding(_) => false,
+        };
+    let plain = function.fun.name() == "avg"
+        && p.args.len() == 1
+        && !p.partition_by.is_empty()
+        && p.order_by.is_empty()
+        && p.filter.is_none()
+        && p.null_treatment.is_none()
+        && !p.distinct
+        && whole;
+    match strip_alias(p.args.first()?) {
+        arg @ Expr::Column(_) if plain => Some(arg),
+        _ => None,
+    }
+}
+
+/// The F31 origin of the bare column `e` over `input`.
+fn origin(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> Option<Origin> {
+    let index = bare_column(e, input)?;
+    origin_at(input, index, depth + 1, written)
+}
+
+/// The F31 origin of output column `index` of `plan`: through projections of bare columns,
+/// row-preserving pass-through nodes, joins that keep both sides and the input columns of windows.
+fn origin_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> Option<Origin> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => origin(p.expr.get(index)?, &p.input, depth + 1, written),
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => origin_at(plan.inputs()[0], index, depth + 1, written),
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return None;
+            }
+            match index < left {
+                true => origin_at(&j.left, index, depth + 1, written),
+                false => origin_at(&j.right, index - left, depth + 1, written),
+            }
+        }
+        LogicalPlan::Window(w) => {
+            let inputs = w.input.schema().fields().len();
+            if index < inputs {
+                return origin_at(&w.input, index, depth + 1, written);
+            }
+            let arg = window_avg(w.window_expr.get(index - inputs)?)?;
+            match origin(arg, &w.input, depth + 1, written)? {
+                Origin::Sum(s) => Some(Origin::WindowAvg(s)),
+                Origin::WindowAvg(_) => None,
+            }
+        }
+        LogicalPlan::Aggregate(a) => {
+            let a = ordinary(a)?;
+            let Expr::AggregateFunction(f) =
+                strip_alias(a.aggr_expr.get(measure_index(a, index)?)?)
+            else {
+                return None;
+            };
+            if !is_plain_sum(f) {
+                return None;
+            }
+            match summand_parts(&f.params.args[0], &a.input, depth + 1, written)? {
+                (Input::Decimal(s), None) => Some(Origin::Sum(s.scale)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// F31: whether the sort key `key` over `input` is `S - A` (S the SUM of a stored DECIMAL of an
+/// ordinary aggregate, A the partition-only window AVG of such a SUM, both columns) or A itself.
+/// DuckDB 1.5.6 computes `S - A` in DOUBLE: RN(K / 10^s) of the exact sum K minus its AVG, which
+/// the lowering computes from the exact sums ([`lower_ranks`]).
+pub(crate) fn f31_key(key: &Expr, input: &LogicalPlan, written: bool) -> bool {
+    match strip_alias(key) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Minus,
+            right,
+        }) => {
+            matches!(origin(left, input, 0, written), Some(Origin::Sum(_)))
+                && matches!(origin(right, input, 0, written), Some(Origin::WindowAvg(_)))
+        }
+        e @ Expr::Column(_) => matches!(origin(e, input, 0, written), Some(Origin::WindowAvg(_))),
+        _ => false,
+    }
+}
+
+/// The aggregate output (node address, index) that output column `index` of `plan` passes
+/// through from (the [`origin_at`] path).
+fn aggregate_source(plan: &LogicalPlan, index: usize, depth: usize) -> Option<(usize, usize)> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => {
+            let i = bare_column(p.expr.get(index)?, &p.input)?;
+            aggregate_source(&p.input, i, depth + 1)
+        }
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => aggregate_source(plan.inputs()[0], index, depth + 1),
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return None;
+            }
+            match index < left {
+                true => aggregate_source(&j.left, index, depth + 1),
+                false => aggregate_source(&j.right, index - left, depth + 1),
+            }
+        }
+        LogicalPlan::Window(w) => match index < w.input.schema().fields().len() {
+            true => aggregate_source(&w.input, index, depth + 1),
+            false => None,
+        },
+        LogicalPlan::Aggregate(_) => Some((address(plan), index)),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Lowering (the optimized plan).
 
 /// A lowered output column.
@@ -890,6 +1056,9 @@ enum Low {
     Avg,
     /// The checked exact sum K (BIGINT) of integers of scale `scale` (was the SUM).
     Sum { scale: u32 },
+    /// F31: the count of the values of a lowered SUM (BIGINT), a hidden column after the
+    /// aggregate's outputs for the window AVG of the SUM ([`Lowering::f31_window`]).
+    Count,
 }
 
 /// Whether `e` refers to an input column that is lowered.
@@ -908,22 +1077,32 @@ fn lowered_column(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option
     Some((index, lows.get(index).copied().flatten()?))
 }
 
+/// The columns to lower: (node address, output index).
+#[derive(Default)]
+struct Marks {
+    /// The output columns in the lineage of a RANK order key or an F31 sort key.
+    required: HashSet<(usize, usize)>,
+    /// F31: the aggregate outputs (SUMs) that a lowered window AVG averages; their aggregate
+    /// also outputs the count of their values ([`Low::Count`]).
+    sources: HashSet<(usize, usize)>,
+}
+
 /// Marks output column `index` of `plan` and the columns that it is computed from.
-fn mark(plan: &LogicalPlan, index: usize, required: &mut HashSet<(usize, usize)>, depth: usize) {
-    if depth > MAX_DEPTH || !required.insert((address(plan), index)) {
+fn mark(plan: &LogicalPlan, index: usize, marks: &mut Marks, depth: usize) {
+    if depth > MAX_DEPTH || !marks.required.insert((address(plan), index)) {
         return;
     }
-    let mark_refs = |e: &Expr, input: &LogicalPlan, required: &mut _| {
+    let mark_refs = |e: &Expr, input: &LogicalPlan, marks: &mut _| {
         for c in e.column_refs() {
             if let Ok(i) = input.schema().index_of_column(c) {
-                mark(input, i, required, depth + 1);
+                mark(input, i, marks, depth + 1);
             }
         }
     };
     match plan {
         LogicalPlan::Projection(p) => {
             if let Some(e) = p.expr.get(index) {
-                mark_refs(e, &p.input, required);
+                mark_refs(e, &p.input, marks);
             }
         }
         LogicalPlan::SubqueryAlias(_)
@@ -931,25 +1110,35 @@ fn mark(plan: &LogicalPlan, index: usize, required: &mut HashSet<(usize, usize)>
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
         | LogicalPlan::Distinct(Distinct::All(_)) => {
-            mark(plan.inputs()[0], index, required, depth + 1)
+            mark(plan.inputs()[0], index, marks, depth + 1)
         }
         LogicalPlan::Window(w) => {
-            if index < w.input.schema().fields().len() {
-                mark(&w.input, index, required, depth + 1);
+            let inputs = w.input.schema().fields().len();
+            if index < inputs {
+                mark(&w.input, index, marks, depth + 1);
+            } else if let Some(arg) = w.window_expr.get(index - inputs).and_then(window_avg) {
+                // F31: the window AVG of a DECIMAL SUM, computed from the SUM's lowering.
+                if matches!(origin(arg, &w.input, 0, false), Some(Origin::Sum(_))) {
+                    let i = bare_column(arg, &w.input).expect("an origin is a column");
+                    if let Some(source) = aggregate_source(&w.input, i, depth + 1) {
+                        marks.sources.insert(source);
+                        mark(&w.input, i, marks, depth + 1);
+                    }
+                }
             }
         }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
             if j.schema.fields().len() == left + j.right.schema().fields().len() {
                 match index < left {
-                    true => mark(&j.left, index, required, depth + 1),
-                    false => mark(&j.right, index - left, required, depth + 1),
+                    true => mark(&j.left, index, marks, depth + 1),
+                    false => mark(&j.right, index - left, marks, depth + 1),
                 }
             }
         }
         LogicalPlan::Union(u) => {
             for input in &u.inputs {
-                mark(input, index, required, depth + 1);
+                mark(input, index, marks, depth + 1);
             }
         }
         // An aggregate output is marked itself: the aggregate lowers it.
@@ -979,10 +1168,23 @@ fn is_rank(function: &WindowFunction) -> bool {
     function.fun.name() == "rank" && function.params.args.is_empty()
 }
 
-/// The lineage of the bare RANK order keys of `plan` (subqueries are not lowered).
-fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
-    let mut required = HashSet::new();
+/// The lineage of the bare RANK order keys and (F31) of the sort keys `S - A` and `A` of `plan`
+/// (subqueries are not lowered).
+fn required_columns(plan: &LogicalPlan) -> Result<Marks> {
+    let mut marks = Marks::default();
+    let required = &mut marks;
     plan.apply(|node| {
+        if let LogicalPlan::Sort(sort) = node {
+            for key in &sort.expr {
+                if f31_key(&key.expr, &sort.input, false) {
+                    for c in key.expr.column_refs() {
+                        if let Ok(i) = sort.input.schema().index_of_column(c) {
+                            mark(&sort.input, i, required, 0);
+                        }
+                    }
+                }
+            }
+        }
         if let LogicalPlan::Window(w) = node {
             for e in &w.window_expr {
                 let Expr::WindowFunction(function) = strip_alias(e) else {
@@ -1003,7 +1205,7 @@ fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
                     }
                     if let Some(index) = bare_column(&sort.expr, &w.input) {
                         if exact_at(&w.input, index, 0, false, true) {
-                            mark(&w.input, index, &mut required, 0);
+                            mark(&w.input, index, required, 0);
                         }
                         continue;
                     }
@@ -1012,7 +1214,7 @@ fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
                     if exact(&sort.expr, &w.input, 0, false, false) {
                         for operand in cast_chain_operands(&sort.expr) {
                             if let Some(index) = bare_column(operand, &w.input) {
-                                mark(&w.input, index, &mut required, 0);
+                                mark(&w.input, index, required, 0);
                             }
                         }
                     }
@@ -1021,20 +1223,27 @@ fn required_columns(plan: &LogicalPlan) -> Result<HashSet<(usize, usize)>> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(required)
+    Ok(marks)
 }
 
 /// Lowers the exact RANK keys of the optimized `plan` (module documentation). Any error makes
 /// `validate::gqe_plan` plan the statement again without F22a, as the base does.
 pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let marks = required_columns(&plan)?;
     let mut lowering = Lowering {
         names: 0,
-        required: required_columns(&plan)?,
+        required: marks.required,
+        sources: marks.sources,
+        counts: std::collections::HashMap::new(),
     };
     if lowering.required.is_empty() {
         return refuse("no RANK over an exact value in the optimized plan");
     }
     let (lowered, lows) = lowering.rewrite(&plan, 0)?;
+    // F31: the hidden counts end at the window AVGs that read them.
+    if lows.len() != plan.schema().fields().len() || lows.contains(&Some(Low::Count)) {
+        return refuse("a count of a lowered SUM outside its window AVG");
+    }
     // F28 (Prod-DS query_11): a SUM ranked by its K is also an output. A DOUBLE output (a stored
     // DECIMAL's SUM) is K / 10^s (`gqe_decimal_unscale` fails loudly above 2^53), DuckDB's DECIMAL
     // rounded once; an integer output is K itself.
@@ -1055,7 +1264,62 @@ pub fn lower_ranks(plan: LogicalPlan) -> Result<LogicalPlan> {
         }
     };
     check_lowered_keys(&lowered)?;
+    check_lowered_sorts(&lowered)?;
     Ok(lowered)
+}
+
+/// F31: every computed sort key of type DOUBLE or DECIMAL in `plan` is a lowered F31 value (the
+/// guard admitted `S - A` on the written and coerced plans, so the lowering of the optimized plan
+/// must have computed it exactly).
+fn check_lowered_sorts(plan: &LogicalPlan) -> Result<()> {
+    let mut failure: Option<String> = None;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Sort(sort) = node {
+            for key in &sort.expr {
+                if matches!(strip_alias(&key.expr), Expr::Column(_)) {
+                    continue;
+                }
+                let floating = key
+                    .expr
+                    .get_type(sort.input.schema())
+                    .map_or(true, |t| t.is_floating() || t.is_decimal());
+                if floating && !lowered_f31(&key.expr, &sort.input) {
+                    failure = Some(format!("the sort key {} is not lowered", key.expr));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match failure {
+        Some(why) => refuse(why),
+        None => Ok(()),
+    }
+}
+
+/// Whether `e` over `plan` is a lowered F31 value: `unscale(range(K), s) - A`, its `abs`, or
+/// either divided by A, with A a column defined by `gqe_decimal_avg`.
+fn lowered_f31(e: &Expr, plan: &LogicalPlan) -> bool {
+    let avg = |e: &Expr| {
+        matches!(strip_alias(e), Expr::Column(_))
+            && bare_column(e, plan).is_some_and(|i| lowered_at(plan, i, 0))
+    };
+    match strip_alias(e) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Minus,
+            right,
+        }) => unscaled_range(left) && avg(right),
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Divide,
+            right,
+        }) => lowered_f31(left, plan) && avg(right),
+        Expr::ScalarFunction(f) if f.name() == "abs" && f.args.len() == 1 => {
+            lowered_f31(&f.args[0], plan)
+        }
+        _ => false,
+    }
 }
 
 /// Every RANK or ROW_NUMBER order key of type DOUBLE or DECIMAL in `plan` is a lowered F22a value
@@ -1321,8 +1585,14 @@ fn unscale_sums(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Result<E
 
 struct Lowering {
     names: usize,
-    /// The output columns (node address, index) in the lineage of a RANK order key.
+    /// The output columns (node address, index) in the lineage of a RANK order key or an F31 sort
+    /// key.
     required: HashSet<(usize, usize)>,
+    /// F31: the aggregate outputs whose count of values the aggregate also outputs.
+    sources: HashSet<(usize, usize)>,
+    /// F31: per source (aggregate address, output index), (the name of its hidden count column,
+    /// the limit of the checked sum of its values).
+    counts: std::collections::HashMap<(usize, usize), (String, i64)>,
 }
 
 impl Lowering {
@@ -1373,16 +1643,7 @@ impl Lowering {
             LogicalPlan::Filter(f) => {
                 let (input, lows) = inputs.pop().unwrap();
                 let predicate = match uses_lowered(&f.predicate, &input, &lows) {
-                    true => {
-                        let p = compare_averages(&f.predicate, &input, &lows)?;
-                        if uses_lowered_outside_comparisons(&p, &input, &lows) {
-                            return refuse(
-                                "a filter on a lowered value other than a comparison \
-                                           of an AVG with a literal",
-                            );
-                        }
-                        p
-                    }
+                    true => lower_condition(&f.predicate, &input, &lows)?,
                     false => f.predicate.clone(),
                 };
                 let new = Filter::try_new(predicate, Arc::new(input))?;
@@ -1390,6 +1651,12 @@ impl Lowering {
             }
             LogicalPlan::Window(w) => {
                 let (input, lows) = inputs.pop().unwrap();
+                if w.window_expr
+                    .iter()
+                    .any(|e| f31_average(e, &input, &lows).is_some())
+                {
+                    return self.f31_window(w, input, lows);
+                }
                 let mut window_expr = vec![];
                 // F28: the order keys computed from lowered SUMs, in a projection below the window.
                 let mut keys = vec![];
@@ -1486,14 +1753,26 @@ impl Lowering {
             }
             LogicalPlan::Sort(sort) => {
                 let (input, lows) = inputs.pop().unwrap();
+                let mut keys = vec![];
                 for s in &sort.expr {
-                    if uses_lowered(&s.expr, &input, &lows)
-                        && lowered_column(&s.expr, &input, &lows).map(|(_, l)| l) != Some(Low::Avg)
+                    if !uses_lowered(&s.expr, &input, &lows)
+                        || lowered_column(&s.expr, &input, &lows).map(|(_, l)| l) == Some(Low::Avg)
                     {
-                        return refuse("a sort key over a lowered value other than an AVG column");
+                        keys.push(s.expr.clone());
+                        continue;
+                    }
+                    // F31: `S - A` (or its abs, or a ratio) in DOUBLE.
+                    match f31_value(&s.expr, &input, &lows) {
+                        Some((value, _)) => keys.push(value),
+                        None => {
+                            return refuse(
+                                "a sort key over a lowered value other than an AVG column or \
+                                 S - A",
+                            );
+                        }
                     }
                 }
-                let new = plan.with_new_exprs(plan.expressions(), vec![input])?;
+                let new = plan.with_new_exprs(keys, vec![input])?;
                 Ok((new, lows))
             }
             LogicalPlan::Limit(_) => {
@@ -1603,7 +1882,15 @@ impl Lowering {
                 e => cast_chain(e).is_some(),
             };
             if !admitted {
-                return refuse("an expression over a lowered value");
+                // F31: `S - A` (or its abs, or a ratio) in DOUBLE, or a condition over it and over
+                // comparisons of an AVG with a literal.
+                let value = match f31_value(e, &input, lows) {
+                    Some((value, _)) => value,
+                    None => lower_condition(strip_alias(e), &input, lows)?,
+                };
+                exprs.push(named(value));
+                out.push(None);
+                continue;
             }
             let value = unscale_sums(strip_alias(e), &input, lows)?;
             // A lowered SUM is read only as the K of its range check, a lowered AVG not at all.
@@ -1618,6 +1905,13 @@ impl Lowering {
             }
             exprs.push(named(value));
             out.push(None);
+        }
+        // F31: the hidden counts pass to the window AVGs above.
+        for (i, low) in lows.iter().enumerate() {
+            if *low == Some(Low::Count) {
+                exprs.push(column_at(&input, i));
+                out.push(Some(Low::Count));
+            }
         }
         let new = Projection::try_new(exprs, Arc::new(input))?;
         Ok((LogicalPlan::Projection(new), out))
@@ -1705,11 +1999,25 @@ impl Lowering {
                     match low {
                         Low::Avg => (call(AVG, vec![checked, n, lit(i64::from(s))]), Some(low)),
                         Low::Sum { .. } => (checked, Some(low)),
+                        Low::Count => return refuse("a count as an aggregate output"),
                     }
                 }
             };
             exprs.push(value.alias_qualified(qualifier.cloned(), field.name()));
             out.push(low);
+        }
+        // F31: the count of the values of each SUM that a window AVG averages, after the outputs.
+        for i in groups..a.schema.fields().len() {
+            let Output::Lowered(_, n, limit, _, Low::Sum { .. }) = outputs[i - groups] else {
+                continue;
+            };
+            if !self.sources.contains(&(node, i)) {
+                continue;
+            }
+            let name = self.name("f31_n");
+            exprs.push(column_at(&aggregate, groups + kept + n).alias(name.clone()));
+            out.push(Some(Low::Count));
+            self.counts.insert((node, i), (name, limit));
         }
         let projection = Projection::try_new(exprs, Arc::new(aggregate))?;
         Ok((LogicalPlan::Projection(projection), out))
@@ -1810,6 +2118,235 @@ fn uses_lowered_outside_comparisons(
         Ok(TreeNodeRecursion::Continue)
     });
     outside
+}
+
+/// F31: the lowering of `e` over `input` if it is `S - A`, `abs(..)` of it, `CAST(.. AS DOUBLE)` of
+/// either, or one of these divided by A or `CAST(A AS DOUBLE)` (S a lowered SUM column, A a
+/// lowered AVG column): (the DOUBLE value as DuckDB computes it, whether `e` was DOUBLE). DuckDB
+/// computes DECIMAL minus DOUBLE in DOUBLE: RN(K / 10^s) (exact below 2^53 units, else the range
+/// check fails loudly) minus the AVG, one IEEE subtraction; ABS, a DOUBLE cast of a DOUBLE and the
+/// division by A are exact or one IEEE operation each, as in DuckDB.
+fn f31_value(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(Expr, bool)> {
+    let avg = |e: &Expr| match lowered_column(e, input, lows) {
+        Some((index, Low::Avg)) if matches!(strip_alias(e), Expr::Column(_)) => {
+            Some(column_at(input, index))
+        }
+        _ => None,
+    };
+    let double_cast = |e: &Expr| match strip_alias(e) {
+        Expr::Cast(cast) if cast.data_type == DataType::Float64 => Some(cast.expr.as_ref().clone()),
+        _ => None,
+    };
+    match strip_alias(e) {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Minus,
+            right,
+        }) => {
+            let Some((k, Low::Sum { scale: s })) = lowered_column(left, input, lows) else {
+                return None;
+            };
+            if !matches!(strip_alias(left), Expr::Column(_)) {
+                return None;
+            }
+            let k = call(RANGE, vec![column_at(input, k), lit(1i64 << 53)]);
+            Some((unscale(k, s) - avg(right)?, false))
+        }
+        Expr::ScalarFunction(f) if f.name() == "abs" && f.args.len() == 1 => {
+            let (inner, double) = f31_value(&f.args[0], input, lows)?;
+            let abs =
+                Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+                    f.func.clone(),
+                    vec![inner],
+                ));
+            Some((abs, double))
+        }
+        Expr::Cast(_) => {
+            let (inner, _) = f31_value(&double_cast(e)?, input, lows)?;
+            Some((inner, true))
+        }
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Divide,
+            right,
+        }) => {
+            let (dividend, left_double) = f31_value(left, input, lows)?;
+            let (divisor, right_double) = match double_cast(right) {
+                Some(a) => (avg(&a)?, true),
+                None => (avg(right)?, false),
+            };
+            // DataFusion divides in DOUBLE if an operand is DOUBLE (its analyzer casts the other).
+            Some((dividend / divisor, left_double && right_double))
+        }
+        _ => None,
+    }
+}
+
+/// F31: the window AVG `e` over `input` of a lowered SUM column: (its argument's index, scale).
+fn f31_average(e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<(usize, u32)> {
+    match lowered_column(window_avg(e)?, input, lows)? {
+        (index, Low::Sum { scale }) => Some((index, scale)),
+        _ => None,
+    }
+}
+
+/// `condition` over `input` with each F31 value lowered ([`f31_value`]: a DOUBLE one anywhere, a
+/// DECIMAL one only compared with a literal, which is compared in DOUBLE) and each comparison of a
+/// lowered AVG with a literal compared in DOUBLE ([`compare_averages`]). Any other use of a
+/// lowered column is refused.
+fn lower_condition(condition: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Result<Expr> {
+    let lower = |placeholders: bool| -> Result<Expr> {
+        let lowered = condition.clone().transform_down(|e| {
+            if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
+                && matches!(
+                    op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                )
+            {
+                let pair = match (f31_value(left, input, lows), f31_value(right, input, lows)) {
+                    (Some((l, _)), None) => double_literal(right).map(|r| (l, r)),
+                    (None, Some((r, _))) => double_literal(left).map(|l| (l, r)),
+                    _ => None,
+                };
+                if let Some((l, r)) = pair {
+                    let compared = match placeholders {
+                        true => lit(true),
+                        false => Expr::BinaryExpr(BinaryExpr::new(Box::new(l), *op, Box::new(r))),
+                    };
+                    return Ok(Transformed::new(compared, true, TreeNodeRecursion::Jump));
+                }
+            }
+            match f31_value(&e, input, lows) {
+                Some((value, true)) => {
+                    let value = match placeholders {
+                        true => lit(0f64),
+                        false => value,
+                    };
+                    Ok(Transformed::new(value, true, TreeNodeRecursion::Jump))
+                }
+                _ => Ok(Transformed::no(e)),
+            }
+        })?;
+        compare_averages(&lowered.data, input, lows)
+    };
+    let residual = lower(true)?;
+    if uses_lowered_outside_comparisons(&residual, input, lows) {
+        return refuse(
+            "a condition on a lowered value other than a comparison of an AVG with a literal or \
+             S - A in DOUBLE",
+        );
+    }
+    lower(false)
+}
+
+impl Lowering {
+    /// F31: the window `w` over the lowered `input` with each window AVG of a lowered SUM S of
+    /// scale s computed from the exact sums: three SUM windows over the same partition, of K, of
+    /// the count of S's values and of the count of non-NULL K, and above them DuckDB's AVG of the
+    /// non-NULL sums, `gqe_decimal_avg(gqe_decimal_checked_sum(sum K, count, limit), groups, s)`
+    /// (an all-NULL partition: a NULL sum, a NULL AVG). The other window functions must not read a
+    /// lowered value.
+    fn f31_window(
+        &mut self,
+        w: &Window,
+        input: LogicalPlan,
+        lows: Vec<Option<Low>>,
+    ) -> Result<(LogicalPlan, Vec<Option<Low>>)> {
+        use datafusion::logical_expr::expr::WindowFunctionDefinition;
+        let inputs = input.schema().fields().len();
+        let mut window_expr = vec![];
+        // Per window expression: its index in the new window, or (the indexes of the three SUMs,
+        // the limit of the checked sum, the scale).
+        let mut outputs: Vec<std::result::Result<usize, ([usize; 3], i64, u32)>> = vec![];
+        let mut consumed: HashSet<usize> = HashSet::new();
+        for (j, e) in w.window_expr.iter().enumerate() {
+            let Some((k, s)) = f31_average(e, &input, &lows) else {
+                if uses_lowered(e, &input, &lows) {
+                    return refuse("a window over a lowered value next to an F31 window AVG");
+                }
+                outputs.push(Ok(window_expr.len()));
+                window_expr.push(e.clone());
+                continue;
+            };
+            // The SUM's aggregate output in the original plan, and its hidden count in `input`.
+            let source = window_avg(&w.window_expr[j])
+                .and_then(|arg| bare_column(arg, &w.input))
+                .and_then(|i| aggregate_source(&w.input, i, 0));
+            let counted =
+                source
+                    .and_then(|source| self.counts.get(&source))
+                    .and_then(|(count, limit)| {
+                        let fields = input.schema().fields();
+                        let n = (0..fields.len()).find(|&n| {
+                            fields[n].name() == count
+                                && lows.get(n).copied().flatten() == Some(Low::Count)
+                        })?;
+                        Some((n, *limit))
+                    });
+            let Some((n, limit)) = counted else {
+                return refuse("an F31 window AVG without the count of its SUM");
+            };
+            consumed.insert(n);
+            let Expr::WindowFunction(function) = strip_alias(e) else {
+                return refuse("an F31 window AVG that is no window function");
+            };
+            let k = column_at(&input, k);
+            let present = datafusion::logical_expr::when(k.clone().is_null(), lit(0i64))
+                .otherwise(lit(1i64))?;
+            let mut sums = [0; 3];
+            for (slot, arg) in [k, column_at(&input, n), present].into_iter().enumerate() {
+                let mut sum = function.as_ref().clone();
+                sum.fun = WindowFunctionDefinition::AggregateUDF(
+                    datafusion::functions_aggregate::sum::sum_udaf(),
+                );
+                sum.params.args = vec![arg];
+                sums[slot] = window_expr.len();
+                window_expr.push(Expr::WindowFunction(Box::new(sum)));
+            }
+            outputs.push(Err((sums, limit, s)));
+        }
+        let window = LogicalPlan::Window(Window::try_new(window_expr, Arc::new(input))?);
+        let mut above = vec![];
+        let mut out = vec![];
+        for (i, low) in lows.iter().enumerate() {
+            if !consumed.contains(&i) {
+                above.push(column_at(&window, i));
+                out.push(*low);
+            }
+        }
+        for (j, output) in outputs.into_iter().enumerate() {
+            let (qualifier, field) = w
+                .schema
+                .qualified_field(w.input.schema().fields().len() + j);
+            let (value, low) = match output {
+                Ok(position) => (column_at(&window, inputs + position), None),
+                Err(([k, n, groups], limit, s)) => {
+                    let checked = call(
+                        CHECKED_SUM,
+                        vec![
+                            column_at(&window, inputs + k),
+                            column_at(&window, inputs + n),
+                            lit(limit),
+                        ],
+                    );
+                    let groups = column_at(&window, inputs + groups);
+                    (
+                        call(AVG, vec![checked, groups, lit(i64::from(s))]),
+                        Some(Low::Avg),
+                    )
+                }
+            };
+            above.push(value.alias_qualified(qualifier.cloned(), field.name()));
+            out.push(low);
+        }
+        let new = Projection::try_new(above, Arc::new(window))?;
+        Ok((LogicalPlan::Projection(new), out))
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

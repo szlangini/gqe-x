@@ -463,11 +463,12 @@ const CASES: &[(&str, &str, Expect)] = &[
          c_name, c_nationkey",
         Plans,
     ),
-    // query_56's sort key: arithmetic of stored DECIMAL sums (with the server's types).
+    // query_56's sort key: arithmetic of stored DECIMAL sums (with the server's types). F31
+    // lowers `s - a` itself (`query_56_sort_key_is_lowered`); any other arithmetic stays refused.
     (
         "Prod-DS query_56",
         "SELECT s, a FROM (SELECT c_name, SUM(c_acctbal) AS s, AVG(SUM(c_acctbal)) OVER \
-         (PARTITION BY c_name) AS a FROM customer GROUP BY c_name, c_nationkey) q ORDER BY s - a, \
+         (PARTITION BY c_name) AS a FROM customer GROUP BY c_name, c_nationkey) q ORDER BY s + a, \
          c_name",
         Fails(SORT),
     ),
@@ -1880,6 +1881,24 @@ fn codex_counterexamples_and_p1_cases() {
         CASES.len(),
         failures.join("\n\n")
     );
+}
+
+/// F31: query_56's sort key `s - a` (the former Fails case above) plans with every policy active,
+/// lowered to the exact sums (tests/window_avg.rs checks the rows); it is not a Plans case, whose
+/// plan must equal the plan without policies.
+#[test]
+fn query_56_sort_key_is_lowered() {
+    let sql = "SELECT s, a FROM (SELECT c_name, SUM(c_acctbal) AS s, AVG(SUM(c_acctbal)) OVER \
+               (PARTITION BY c_name) AS a FROM customer GROUP BY c_name, c_nationkey) q ORDER BY \
+               s - a, c_name";
+    let planned = plan(&context(), sql, &Policy::ALL).unwrap_or_else(|e| panic!("{e}"));
+    for function in [
+        "gqe_decimal_avg",
+        "gqe_decimal_checked_sum",
+        "gqe_decimal_range",
+    ] {
+        assert!(planned.contains(function), "{function} missing:\n{planned}");
+    }
 }
 
 /// With no policy active (the framework alone): every control (a case that plans with every
