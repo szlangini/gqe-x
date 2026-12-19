@@ -417,6 +417,13 @@ join_result result_of(gqe::qep::state_container const& output)
   return {std::nullopt, cudf::sort(*table)};
 }
 
+/**
+ * @brief Expects the same rows: the same values and the same NULLs. build-091: the reference
+ * columns always carry a validity mask (`nullable_int64`), while the engine's INNER join output of
+ * NULL-free rows has none (cuDF allocates a mask only where it needs one), so the comparison is
+ * cuDF's equivalence, which compares every NULL position but not whether a NULL-free column has a
+ * mask.
+ */
 void expect_same_result(join_result const& actual, join_result const& expected)
 {
   ASSERT_EQ(actual.count.has_value(), expected.count.has_value());
@@ -425,7 +432,7 @@ void expect_same_result(join_result const& actual, join_result const& expected)
     return;
   }
   ASSERT_TRUE(actual.rows != nullptr && expected.rows != nullptr);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(actual.rows->view(), expected.rows->view());
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(actual.rows->view(), expected.rows->view());
 }
 
 }  // namespace
