@@ -337,9 +337,23 @@ async fn constants_outside_the_reviewed_grammar_are_refused() {
     assert_refused(&[("SELECT 1.0 / 7.0 AS r FROM u", reason)], &[true]).await;
 }
 
+/// F38b r2 (Codex review-f38b-r1): EXTRACT is BIGINT as in DuckDB 1.5.6, so Codex's G-CF r2
+/// counterexample `2147483647::INTEGER + EXTRACT(MONTH FROM DATE '2000-01-01')` no longer overflows
+/// DataFusion's Int32: it folds to DuckDB's BIGINT 2147483648 (it was refused before F38b r2).
+#[tokio::test]
+async fn bigint_extract_folds_to_duckdb_sum() {
+    let sql =
+        "SELECT i FROM u WHERE b < 2147483647::INTEGER + EXTRACT(MONTH FROM DATE '2000-01-01')";
+    for &decimal in BOTH {
+        let plan = outcome(sql, decimal).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(plan.contains("u.b < Int64(2147483648)"), "{sql}\n{plan}");
+    }
+}
+
 /// G-CF r3 (Codex review-gcf-f32 r2): the reviewed grammar holds only the forms of the campaign's
 /// constants. Codex's counterexamples: integer arithmetic that overflows DataFusion's Int32
-/// although DuckDB computes it in BIGINT (2147483648 for DuckDB, Int32(-2147483648) folded), a
+/// although DuckDB computes it in BIGINT (2147483648 for DuckDB, Int32(-2147483648) folded; since
+/// F38b r2 EXTRACT is BIGINT and the sum DuckDB's, `bigint_extract_folds_to_duckdb_sum`), a
 /// character class that the two regex engines read differently ('[^0-9--0-]' keeps 30 in
 /// DuckDB, DataFusion folds 3), a fractional timestamp cast to TIMESTAMP(3) or TIMESTAMP(0)
 /// (DuckDB rounds to midnight, DataFusion truncates), integral DOUBLE literals in exact DECIMAL
@@ -351,11 +365,6 @@ async fn codex_review_gcf_f32_r2_counterexamples_are_refused() {
     let reason = "outside the reviewed grammar";
     assert_refused(
         &[
-            (
-                "SELECT i FROM u WHERE b < 2147483647::INTEGER + EXTRACT(MONTH FROM DATE \
-                 '2000-01-01')",
-                reason,
-            ),
             (
                 "SELECT i FROM u WHERE b > CAST(regexp_replace(CAST(30 AS TEXT), '[^0-9--0-]', '', \
                  'g') AS BIGINT)",

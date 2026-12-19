@@ -188,7 +188,8 @@ TEST_P(EvalExpressionsTest, LogicalBindingResolvesFallbackReference)
 
   auto evaluated = gqe::evaluate_expressions(optimization_params, input, expressions);
 
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int16_t>{1970, 2023},
+  // F38b r2: every date part is BIGINT (INT64) as in DuckDB 1.5.6.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>{1970, 2023},
                                  evaluated.evaluated_result[0]);
 }
 
@@ -2981,7 +2982,8 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepart)
     gqe::datepart_expression(std::make_shared<gqe::column_reference_expression>(0), dt_component);
   std::vector<gqe::expression const*> expressions = {&dp_expr};
 
-  auto expected = column_wrapper<int16_t>{1970, 2023};
+  // F38b r2: every date part is BIGINT (INT64) as in DuckDB 1.5.6.
+  auto expected = column_wrapper<int64_t>{1970, 2023};
   auto evaluated =
     gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
 
