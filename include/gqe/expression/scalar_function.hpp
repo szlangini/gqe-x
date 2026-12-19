@@ -191,8 +191,9 @@ class datepart_expression : public scalar_function_expression {
   [[nodiscard]] cudf::data_type data_type(
     std::vector<cudf::data_type> const& column_types) const final
   {
-    // All `extract_<datatime_component>()` functions in cudf (v23.06) return INT16
-    return cudf::data_type(cudf::type_id::INT16);
+    // F38b r2 (Codex review-f38b-r1): every date part is BIGINT in DuckDB 1.5.6, and gqe-cli plans
+    // it as Int64 before type coercion; cuDF's INT16 components are widened by the evaluator.
+    return cudf::data_type(cudf::type_id::INT64);
   }
 
   /**

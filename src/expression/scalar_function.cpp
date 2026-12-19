@@ -54,9 +54,12 @@ std::string datetime_component_str(cudf::datetime::datetime_component component)
 {
   auto child_exprs = children();
   assert(child_exprs.size() == 1);
-  // F38b: DuckDB's DOW, the weekday from Sunday = 0.
-  return "date_part(" + child_exprs[0]->to_string() + ", " +
-         (_sunday_zero ? std::string{"DOW"} : datetime_component_str(_component)) + ")";
+  // F38b: DuckDB's DOW, the weekday from Sunday = 0, and ISODOW, cuDF's weekday from Monday = 1
+  // to Sunday = 7 (the substrait parser maps `isodow` to it, F38b r2).
+  auto const part = _component != cudf::datetime::datetime_component::WEEKDAY
+                      ? datetime_component_str(_component)
+                      : std::string{_sunday_zero ? "DOW" : "ISODOW"};
+  return "date_part(" + child_exprs[0]->to_string() + ", " + part + ")";
 }
 
 [[nodiscard]] std::string gqe::like_expression::to_string() const noexcept
@@ -71,39 +74,45 @@ std::string datetime_component_str(cudf::datetime::datetime_component component)
 bool gqe::datepart_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }
-  auto other_datepart_expr = dynamic_cast<const datepart_expression&>(other);
+  // F38b r2 (Codex review-f38b-r1): another scalar function is unequal, not a std::bad_cast.
+  auto const* other_datepart_expr = dynamic_cast<const datepart_expression*>(&other);
   // Compare attributes
-  if (this->fn_kind() != other_datepart_expr.fn_kind() ||
-      this->component() != other_datepart_expr.component() ||
-      this->sunday_zero() != other_datepart_expr.sunday_zero()) {
+  if (other_datepart_expr == nullptr || this->fn_kind() != other_datepart_expr->fn_kind() ||
+      this->component() != other_datepart_expr->component() ||
+      this->sunday_zero() != other_datepart_expr->sunday_zero()) {
     return false;
   }
   // Recuresively compare children
-  return utility::compare_pointer_vectors(this->children(), other_datepart_expr.children());
+  return utility::compare_pointer_vectors(this->children(), other_datepart_expr->children());
 }
 
 bool gqe::like_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }
-  auto other_like_expr = dynamic_cast<const like_expression&>(other);
+  // F38b r2: another scalar function is unequal, not a std::bad_cast.
+  auto const* other_like_expr = dynamic_cast<const like_expression*>(&other);
   // Compare attributes
-  if (this->pattern() != other_like_expr.pattern() ||
-      this->escape_character() != other_like_expr.escape_character() ||
-      this->ignore_case() != other_like_expr.ignore_case()) {
+  if (other_like_expr == nullptr || this->pattern() != other_like_expr->pattern() ||
+      this->escape_character() != other_like_expr->escape_character() ||
+      this->ignore_case() != other_like_expr->ignore_case()) {
     return false;
   }
   // Recuresively compare children
-  return utility::compare_pointer_vectors(this->children(), other_like_expr.children());
+  return utility::compare_pointer_vectors(this->children(), other_like_expr->children());
 }
 
 bool gqe::round_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }
-  auto other_round_expr = dynamic_cast<const round_expression&>(other);
+  // F38b r2: another scalar function is unequal, not a std::bad_cast.
+  auto const* other_round_expr = dynamic_cast<const round_expression*>(&other);
   // Compare attributes
-  if (this->decimal_places() != other_round_expr.decimal_places()) { return false; }
+  if (other_round_expr == nullptr ||
+      this->decimal_places() != other_round_expr->decimal_places()) {
+    return false;
+  }
   // Recuresively compare children
-  return utility::compare_pointer_vectors(this->children(), other_round_expr.children());
+  return utility::compare_pointer_vectors(this->children(), other_round_expr->children());
 }
 
 bool gqe::decimal_function_expression::operator==(const expression& other) const
@@ -128,13 +137,15 @@ bool gqe::date_add_days_expression::operator==(const expression& other) const
 bool gqe::substr_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }
-  auto other_substr_expr = dynamic_cast<const substr_expression&>(other);
+  // F38b r2: another scalar function is unequal, not a std::bad_cast.
+  auto const* other_substr_expr = dynamic_cast<const substr_expression*>(&other);
   // Compare attributes
-  if (this->start() != other_substr_expr.start() || this->length() != other_substr_expr.length()) {
+  if (other_substr_expr == nullptr || this->start() != other_substr_expr->start() ||
+      this->length() != other_substr_expr->length()) {
     return false;
   }
   // Recuresively compare children
-  return utility::compare_pointer_vectors(this->children(), other_substr_expr.children());
+  return utility::compare_pointer_vectors(this->children(), other_substr_expr->children());
 }
 
 bool gqe::str_concat_expression::operator==(const expression& other) const
