@@ -17,6 +17,8 @@
 
 #include "../../src/executor/masked_ast.hpp"
 
+#include "like_cases.hpp"
+
 #include <gqe/executor/decimal_avg.hpp>
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
@@ -2547,6 +2549,39 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikePrefix)
     gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
+}
+
+/**
+ * F40 (Prod-DS query_13): LIKE through the evaluator (shift-and or cuDF) matches DuckDB 1.5.6 on
+ * every case of like_cases.hpp, among them '0-500' LIKE '>10000%' (false; the shift-and kernel
+ * skipped a prefix longer than the string), patterns without '%', the empty pattern, escapes and
+ * '_' over multi-byte UTF-8 characters.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionLikeMatchesDuckDb)
+{
+  std::vector<std::string> values;
+  std::vector<bool> valid;
+  for (auto const* s : gqe_test::like_strings) {
+    values.emplace_back(s == nullptr ? "" : s);
+    valid.push_back(s != nullptr);
+  }
+  auto c_0   = cudf::test::strings_column_wrapper(values.begin(), values.end(), valid.begin());
+  auto table = cudf::table_view{{c_0}};
+  for (auto const& c : gqe_test::like_cases) {
+    SCOPED_TRACE(std::string{"pattern '"} + c.pattern + "' escape '" + c.escape + "'");
+    auto like_expr = gqe::like_expression(
+      std::make_shared<gqe::column_reference_expression>(0), c.pattern, c.escape);
+    std::vector<gqe::expression const*> expressions = {&like_expr};
+    std::vector<bool> expected_values;
+    for (auto const* e = c.expected; *e != '\0'; ++e) {
+      expected_values.push_back(*e == 'T');
+    }
+    auto expected =
+      column_wrapper<bool>(expected_values.begin(), expected_values.end(), valid.begin());
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
+  }
 }
 
 TEST_P(EvalExpressionsTest, ScalarFunctionSubstr)

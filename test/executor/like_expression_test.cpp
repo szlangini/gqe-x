@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+#include "like_cases.hpp"
+
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/like.hpp>
 
@@ -25,7 +27,10 @@
 
 #include <cuda/std/chrono>
 #include <cudf/column/column.hpp>
+#include <cudf/strings/contains.hpp>
 #include <cudf/table/table_view.hpp>
+
+#include <algorithm>
 
 #include <memory>
 #include <string>
@@ -365,4 +370,75 @@ TEST(LikeExpressionTest, ScalarLikeUtf8EscapedVsWildcardUnderscore)
   auto evaluated_result = gqe::like_utf8(table.column(0), like_expr.pattern(), escape_char);
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated_result->view());
+}
+
+namespace {
+
+/** @brief Whether `s` has only ASCII bytes. */
+bool is_ascii(char const* s)
+{
+  return std::all_of(s, s + std::char_traits<char>::length(s), [](char c) {
+    return static_cast<unsigned char>(c) < 0x80;
+  });
+}
+
+/**
+ * @brief The entries of `gqe_test::like_strings` (all, or the ASCII ones and NULL) as a strings
+ * column, and the indices they come from.
+ */
+std::pair<cudf::test::strings_column_wrapper, std::vector<std::size_t>> like_inputs(bool ascii_only)
+{
+  std::vector<std::string> values;
+  std::vector<bool> valid;
+  std::vector<std::size_t> indices;
+  for (std::size_t i = 0; i < gqe_test::like_strings.size(); ++i) {
+    auto const* s = gqe_test::like_strings[i];
+    if (s != nullptr && ascii_only && !is_ascii(s)) { continue; }
+    values.emplace_back(s == nullptr ? "" : s);
+    valid.push_back(s != nullptr);
+    indices.push_back(i);
+  }
+  return {cudf::test::strings_column_wrapper(values.begin(), values.end(), valid.begin()),
+          indices};
+}
+
+/** @brief DuckDB's results of `c` at `indices`. */
+column_wrapper<bool> like_expected(gqe_test::like_case const& c,
+                                   std::vector<std::size_t> const& indices)
+{
+  std::vector<bool> values;
+  std::vector<bool> valid;
+  for (auto i : indices) {
+    values.push_back(c.expected[i] == 'T');
+    valid.push_back(c.expected[i] != 'N');
+  }
+  return column_wrapper<bool>(values.begin(), values.end(), valid.begin());
+}
+
+}  // namespace
+
+/**
+ * F40 (Prod-DS query_13): the shift-and LIKE matches DuckDB 1.5.6 (like_cases.hpp): a prefix
+ * longer than the string ('0-500' LIKE '>10000%' is false), a suffix that does not fit, no '%'
+ * (the whole string), the empty pattern, overlapping prefix and suffix, escaped wildcards and
+ * escaped escapes, and '_' over multi-byte UTF-8 characters. `like_utf8_bytewise` (the evaluator's
+ * path) over every string; `gqe::like`, which reads '_' as one byte, over the ASCII ones;
+ * cuDF's `like` as the reference.
+ */
+TEST(LikeExpressionTest, MatchesDuckDbCases)
+{
+  auto const [all, all_indices]     = like_inputs(false);
+  auto const [ascii, ascii_indices] = like_inputs(true);
+  for (auto const& c : gqe_test::like_cases) {
+    SCOPED_TRACE(std::string{"pattern '"} + c.pattern + "' escape '" + c.escape + "'");
+    cudf::string_scalar const escape{c.escape};
+    auto const expected = like_expected(c, all_indices);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      expected, gqe::like_utf8_bytewise(cudf::column_view{all}, c.pattern, escape)->view());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      expected,
+      cudf::strings::like(cudf::column_view{all}, std::string_view{c.pattern}, c.escape)->view());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(like_expected(c, ascii_indices),
+                                   gqe::like(cudf::column_view{ascii}, c.pattern, escape)->view());
+  }
 }
