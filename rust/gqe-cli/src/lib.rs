@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod client;
+pub mod collate;
 pub mod data_bounds;
 pub mod date_days;
 pub mod decimal;

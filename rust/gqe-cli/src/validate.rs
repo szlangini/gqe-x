@@ -142,6 +142,9 @@ pub async fn plan_statement(
     ctx: &datafusion::prelude::SessionContext,
     statement: &datafusion::sql::sqlparser::ast::Statement,
 ) -> Result<datafusion::prelude::DataFrame> {
+    // F38 (MLFE uc08): `<column> COLLATE "C"` as an ORDER BY item is the column's byte order.
+    let collated = crate::collate::strip_c(statement)?;
+    let statement = collated.as_ref().map_or(statement, |c| &c.stripped);
     check_statement_literals(std::slice::from_ref(statement))?;
     crate::grouping_sets::check_written_set_count(statement)?;
     // F19 (MLFE): the manifest's two-part table names (`train."order"` -> `train_order`), on
@@ -161,6 +164,22 @@ pub async fn plan_statement(
             return Err(error);
         }
     };
+    if let Some(collated) = &collated {
+        // Resolve each marked key after the analyzer (type coercion), in a copy of the session
+        // that knows the marker function.
+        let mut state = ctx.state();
+        datafusion::execution::FunctionRegistry::register_udf(
+            &mut state,
+            std::sync::Arc::new(crate::collate::marker_udf()),
+        )?;
+        let marked = state
+            .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
+                collated.marked.clone(),
+            )))
+            .await?;
+        let analyzed = state.analyzer().execute_and_check(marked, state.config_options(), |_, _| {})?;
+        crate::collate::check_marked(&analyzed, collated.count)?;
+    }
     if crate::sql_dialect::uses_interval_name(statement) {
         check_interval_scope(&plan)?;
     }
