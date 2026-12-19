@@ -50,9 +50,9 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::expr::{AggregateFunction, Case, ScalarFunction};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, ExprSchemable, Filter, LogicalPlan,
-    Operator, Projection, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SubqueryAlias,
-    Union, Volatility, lit,
+    Aggregate, BinaryExpr, ColumnarValue, Distinct, Expr, ExprSchemable, Filter, JoinType,
+    LogicalPlan, Operator, Projection, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    SubqueryAlias, Union, Volatility, lit,
 };
 
 use crate::guard::{GQE_TYPE_KEY, LOAD_RULE_KEY, SOURCE_TYPE_KEY};
@@ -489,6 +489,10 @@ fn source_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Source> {
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_) => source_at(plan.inputs()[0], index, depth + 1),
+        // A semi or anti join outputs rows of its left input, with its columns (F35).
+        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti) => {
+            source_at(&j.left, index, depth + 1)
+        }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
             if j.schema.fields().len() != left + j.right.schema().fields().len() {

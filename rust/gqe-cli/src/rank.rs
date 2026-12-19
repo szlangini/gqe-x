@@ -275,6 +275,10 @@ fn integer_source_at(plan: &LogicalPlan, index: usize, depth: usize, written: bo
         | LogicalPlan::Distinct(Distinct::All(_)) => {
             integer_source_at(plan.inputs()[0], index, depth + 1, written)
         }
+        // A semi or anti join outputs rows of its left input, with its columns (F35).
+        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti) => {
+            integer_source_at(&j.left, index, depth + 1, written)
+        }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
             if j.schema.fields().len() != left + j.right.schema().fields().len() {
@@ -360,6 +364,10 @@ fn plain_source_at(plan: &LogicalPlan, index: usize, depth: usize) -> Option<Sou
         | LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_) => plain_source_at(plan.inputs()[0], index, depth + 1),
+        // A semi or anti join outputs rows of its left input, with its columns (F35).
+        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::LeftAnti) => {
+            plain_source_at(&j.left, index, depth + 1)
+        }
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
             if j.schema.fields().len() != left + j.right.schema().fields().len() {
