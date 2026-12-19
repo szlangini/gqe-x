@@ -37,12 +37,15 @@ CASES = [
      "ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, c_nationkey, c_mktsegment"),
     # Prod-DS query_42/70's shape: the CTE read three times, its RANK (a VARCHAR order key) joined
     # with rn + 1 and rn - 1, the filters on avg > 0 and the ratio, the keys sum - avg and avg.
+    # The neighbours' segments stand for query_42's psum and nsum: those SUMs are not in an F31
+    # key's lineage, so GQE sums them in FLOAT64 (compared with a tolerance, not bit for bit).
     ("f31_query42_shape",
      "WITH v1 AS (SELECT c_nationkey, c_mktsegment, SUM(c_acctbal) AS sum_sales, "
      "AVG(SUM(c_acctbal)) OVER (PARTITION BY c_nationkey) AS avg_monthly_sales, RANK() OVER "
      "(PARTITION BY c_nationkey ORDER BY c_mktsegment) AS rn FROM customer GROUP BY c_nationkey, "
      "c_mktsegment), v2 AS (SELECT v1.c_nationkey, v1.c_mktsegment, v1.avg_monthly_sales, "
-     "v1.sum_sales, v1_lag.sum_sales AS psum, v1_lead.sum_sales AS nsum FROM v1, v1 AS v1_lag, v1 "
+     "v1.sum_sales, v1_lag.c_mktsegment AS pseg, v1_lead.c_mktsegment AS nseg FROM v1, v1 AS "
+     "v1_lag, v1 "
      "AS v1_lead WHERE v1.c_nationkey = v1_lag.c_nationkey AND v1.c_nationkey = "
      "v1_lead.c_nationkey AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * FROM v2 "
      "WHERE avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN "
