@@ -1228,6 +1228,73 @@ impl Tracer {
         }
     }
 
+    /// F34 r2 (Codex review-f34-r1): whether an aggregate computes `e` over `plan` or any value
+    /// in its lineage. A GROUP BY key is followed to its input, a window output to the columns
+    /// of its arguments and keys (a verified running SUM over plain integers fails loudly outside
+    /// BIGINT; corpus P1 stacks a running MAX on it); an aggregate function (a measure, a COUNT)
+    /// ends the walk with true. Each plan column is decided once.
+    fn aggregated(&mut self, e: &Expr, plan: &LogicalPlan, depth: usize) -> Result<bool, String> {
+        let mut seen = HashSet::new();
+        self.aggregated_expr(e, plan, depth, &mut seen)
+    }
+
+    /// [`Self::aggregated`] of `e` over `plan`, skipping the columns in `seen`.
+    fn aggregated_expr(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+        seen: &mut HashSet<(*const LogicalPlan, usize)>,
+    ) -> Result<bool, String> {
+        self.visit(depth)?;
+        let computed = e
+            .exists(|e| Ok(matches!(e, Expr::AggregateFunction(_))))
+            .unwrap_or(true);
+        if computed {
+            return Ok(true);
+        }
+        for c in e.column_refs() {
+            let index = self
+                .index_of_column(plan.schema(), c)?
+                .ok_or_else(|| why!("the column {c}, not in its input"))?;
+            if self.aggregated_column(plan, index, depth + 1, seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Self::aggregated`] of output column `index` of `plan`.
+    fn aggregated_column(
+        &mut self,
+        plan: &LogicalPlan,
+        index: usize,
+        depth: usize,
+        seen: &mut HashSet<(*const LogicalPlan, usize)>,
+    ) -> Result<bool, String> {
+        if !seen.insert((plan as *const LogicalPlan, index)) {
+            return Ok(false);
+        }
+        self.visit(depth)?;
+        match Self::definition(plan, index)? {
+            Definition::Source(_) => Ok(false),
+            Definition::Expr(e, input) | Definition::Aggregate(e, input, _, _) => {
+                self.aggregated_expr(e, input, depth + 1, seen)
+            }
+            Definition::Column(input, i) | Definition::Distinct(_, input, i) => {
+                self.aggregated_column(input, i, depth + 1, seen)
+            }
+            Definition::Union(inputs, i) => {
+                for input in inputs {
+                    if self.aggregated_column(input, i, depth + 1, seen)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     /// F28 (G3): whether `e` over `plan` is a GROUPING() value: `GROUPING(k..)` of an aggregate
     /// over an expanded grouping set (an output column, through projections and pass-through
     /// nodes) or a sum or difference of such values, each plan column decided once (Codex F28a
@@ -2138,6 +2205,14 @@ fn verified_running_window(
     };
     let v = tracer.value(argument, input, phase, depth + 1)?;
     let exact = !v.stored && !v.float_aggregate && !v.distinct_count;
+    // F34 r2: an integer is read before any aggregate could wrap it in INT64 (an unchecked
+    // grouped SUM(BIGINT) wraps silently); the exact DECIMAL sums are lowered above.
+    if v.class == Class::Integer && tracer.aggregated(argument, input, depth + 1)? {
+        return Err(why!(
+            "{}, an integer computed by an aggregate",
+            render(argument)
+        ));
+    }
     match function.fun.name() {
         "sum" if exact && v.class == Class::Integer => Ok(Value::integer(INT64)),
         "min" | "max"

@@ -231,7 +231,7 @@ std::unique_ptr<cudf::column> running_window(cudf::aggregation::Kind kind,
 
   if (rebuild_validity) {
     using cudf::ast::ast_operator;
-    cudf::numeric_scalar<cudf::size_type> zero(0, true, stream);
+    cudf::numeric_scalar<cudf::size_type> zero(0, true, stream, mr);
     cudf::ast::tree tree;
     auto const& count        = tree.push(cudf::ast::column_reference(0));
     auto const& zero_literal = tree.push(cudf::ast::literal(zero));

@@ -1713,6 +1713,10 @@ impl Lowering {
                     true if self.running && compares_sums(&f.predicate, &input, &lows) => {
                         f.predicate.clone()
                     }
+                    // F34 r2: no other condition over a running or lowered value.
+                    true if self.running => {
+                        return refuse("a condition over a running or lowered value");
+                    }
                     true => lower_condition(&f.predicate, &input, &lows)?,
                     false => f.predicate.clone(),
                 };
@@ -1831,6 +1835,16 @@ impl Lowering {
                 let (input, lows) = inputs.pop().unwrap();
                 let mut keys = vec![];
                 for s in &sort.expr {
+                    // F34 r2: only the lowered SUM column itself orders the rows.
+                    if self.running
+                        && uses_lowered(&s.expr, &input, &lows)
+                        && !matches!(
+                            lowered_column(&s.expr, &input, &lows),
+                            Some((_, Low::Sum { .. }))
+                        )
+                    {
+                        return refuse("a sort key over a running or lowered value");
+                    }
                     if !uses_lowered(&s.expr, &input, &lows)
                         || lowered_column(&s.expr, &input, &lows).map(|(_, l)| l) == Some(Low::Avg)
                     {
@@ -1963,6 +1977,12 @@ impl Lowering {
                 exprs.push(e.clone());
                 out.push(None);
                 continue;
+            }
+            // F34 r2 (Codex review-f34-r1): a lowered or running value is read only by a running
+            // window, an equal-scale comparison of two, a sort key or the output, never by
+            // another projection (F28's DOUBLE quotients would drop its lineage).
+            if self.running {
+                return refuse("a projection over a running or lowered value");
             }
             // F32: the sum or difference of two lowered SUMs with the default 0.
             if self.sort_sums {
