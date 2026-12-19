@@ -33,7 +33,9 @@
 #include <algorithm>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 template <typename T>
@@ -44,12 +46,10 @@ TEST(LikeExpressionTest, ScalarLikeInvalidPatternSingleEscapeAtEnd)
   auto c_0   = cudf::test::strings_column_wrapper{"test", "hello", "world"};
   auto table = cudf::table_view{{c_0}};
 
-  // Pattern ending with single backslash = invalid
+  // Pattern ending with a single unescaped escape: refused loudly (F40 r2; DuckDB fails when a
+  // string reaches it, gqe-cli refuses such a constant pattern).
   cudf::string_scalar const escape_char{"^"};
-  auto expected         = column_wrapper<bool>{false, false, false};
-  auto evaluated_result = gqe::like(table.column(0), "%test^", escape_char);
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated_result->view());
+  EXPECT_THROW(gqe::like(table.column(0), "%test^", escape_char), std::invalid_argument);
 }
 
 TEST(LikeExpressionTest, ScalarLikeValidPatternDoubleEscapeAtEndInputEscaped)
@@ -70,12 +70,9 @@ TEST(LikeExpressionTest, ScalarLikeInvalidPatternTripleEscapeAtEnd)
   auto c_0   = cudf::test::strings_column_wrapper{"test", "hello", "world"};
   auto table = cudf::table_view{{c_0}};
 
-  // Pattern ending with triple escape = invalid (two escaped, last unescaped)
+  // Pattern ending with triple escape (two escaped, last unescaped): refused loudly (F40 r2)
   cudf::string_scalar const escape_char{"\\"};
-  auto expected         = column_wrapper<bool>{false, false, false};
-  auto evaluated_result = gqe::like(table.column(0), "%test\\\\\\", escape_char);
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated_result->view());
+  EXPECT_THROW(gqe::like(table.column(0), "%test\\\\\\", escape_char), std::invalid_argument);
 }
 
 TEST(LikeExpressionTest, ScalarLikeValidPatternQuadrupleEscapeAtEndInputEscaped)
@@ -206,10 +203,9 @@ TEST(LikeExpressionTest, ScalarLikeInvalidSuffixEscapeChar)
     gqe::like_expression(std::make_shared<gqe::column_reference_expression>(0), "%a__a%^", "^");
   cudf::string_scalar const escape_char{like_expr.escape_character()};
 
-  auto expected         = column_wrapper<bool>{false, false, false};
-  auto evaluated_result = gqe::like(table.column(0), like_expr.pattern(), escape_char);
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated_result->view());
+  // Refused loudly (F40 r2): the pattern ends with an unescaped escape.
+  EXPECT_THROW(gqe::like(table.column(0), like_expr.pattern(), escape_char),
+               std::invalid_argument);
 }
 
 TEST(LikeExpressionTest, ScalarLikeEscapedVsWildcard)
@@ -440,5 +436,89 @@ TEST(LikeExpressionTest, MatchesDuckDbCases)
       cudf::strings::like(cudf::column_view{all}, std::string_view{c.pattern}, c.escape)->view());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(like_expected(c, ascii_indices),
                                    gqe::like(cudf::column_view{ascii}, c.pattern, escape)->view());
+  }
+}
+
+/**
+ * F40 r2 (Codex review-f40-r1): a pattern that ends in an unescaped escape (DuckDB 1.5.6 fails
+ * only when a string reaches it: '0-50!' ESCAPE '!') and ESCAPE '%' or '_' (DuckDB's matching
+ * does not follow the escape rule: '0-500%%' ESCAPE '%' is true for '0-500') are refused loudly,
+ * never answered with a result; gqe-cli refuses them when planning.
+ */
+TEST(LikeExpressionTest, RejectsUnsupportedEscapes)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"0-500", "0-50", "a_b"};
+  std::vector<std::pair<std::string, std::string>> const cases{
+    {"0-50!", "!"}, {"!", "!"}, {"a!!!", "!"}, {"0-500%%", "%"}, {"a_b", "_"}, {"abc", "%"}};
+  for (auto const& [pattern, escape] : cases) {
+    SCOPED_TRACE(pattern + " ESCAPE " + escape);
+    cudf::string_scalar const esc{escape};
+    EXPECT_THROW(gqe::like_utf8_bytewise(cudf::column_view{strings}, pattern, esc),
+                 std::invalid_argument);
+    EXPECT_THROW(gqe::like(cudf::column_view{strings}, pattern, esc), std::invalid_argument);
+  }
+}
+
+namespace {
+
+/** 24 middle segments, the longest 33 bytes (64-bit masks): 24 * 8 * 256 + 24 * 8 = 49,344 bytes
+ * of shared memory, above the 48 KiB default per block (Codex: a ClickBench q20 variant). */
+std::string twenty_four_segments(std::string const& longest)
+{
+  std::string p = "%" + longest + "%";
+  for (int i = 0; i < 11; ++i) {
+    p += "=%&%";
+  }
+  return p + "=%";
+}
+
+/** 120 segments, the first `longest` (33 bytes, 64-bit masks), then 'a' and 'b' alternating:
+ * 120 * 8 * 256 + 120 * 8 = 246,720 bytes of shared memory, above every device's opt-in limit
+ * (227 KiB). */
+std::string hundred_twenty_segments(std::string const& longest)
+{
+  std::string p = "%" + longest + "%";
+  for (int i = 0; i < 119; ++i) {
+    p += (i % 2 == 0) ? "a%" : "b%";
+  }
+  return p;
+}
+
+}  // namespace
+
+/**
+ * F40 r2: patterns whose masks exceed the shared memory of a block are matched exactly (cuDF's
+ * LIKE when the kernel cannot run; the launch is checked).
+ */
+TEST(LikeExpressionTest, ManySegmentsMatchDuckDb)
+{
+  std::string const longest = "http://example.com/a/b/c/d/e/f/g/";  // 33 bytes
+  ASSERT_EQ(longest.size(), 33u);
+  std::string full = "x" + longest;
+  for (int i = 0; i < 11; ++i) {
+    full += "=1&2";
+  }
+  full += "=3";
+  std::string ab;
+  for (int i = 0; i < 60; ++i) {
+    ab += "ab";
+  }
+  auto const strings = cudf::test::strings_column_wrapper(
+    {full, full.substr(0, full.size() - 2), longest + "=&=&", "", longest + ab, ab, "zz" + ab},
+    {1, 1, 1, 1, 1, 1, 0});
+  cudf::string_scalar const esc{""};
+  std::vector<std::pair<std::string, column_wrapper<bool>>> cases;
+  cases.emplace_back(twenty_four_segments(longest),
+                     column_wrapper<bool>({1, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 0}));
+  cases.emplace_back(hundred_twenty_segments(longest),
+                     column_wrapper<bool>({0, 0, 0, 0, 1, 0, 0}, {1, 1, 1, 1, 1, 1, 0}));
+  for (auto const& [pattern, expected] : cases) {
+    SCOPED_TRACE(pattern);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      expected, gqe::like_utf8_bytewise(cudf::column_view{strings}, pattern, esc)->view());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected,
+                                   gqe::like(cudf::column_view{strings}, pattern, esc)->view());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      expected, cudf::strings::like(cudf::column_view{strings}, std::string_view{pattern}, "")->view());
   }
 }

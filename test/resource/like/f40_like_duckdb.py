@@ -16,6 +16,8 @@ STRINGS = [
     ">10000", "0-500", "1001-5000", "5001-10000", "501-1000", "Unknown", "", "a", "ab", "abc",
     "abcabc", "ba", "a%b", "a_b", "axb", "x>10000", ">1000", "héllo", "hello", "h€llo",
     "100%", "50% off", "a\\b", "a\\%b", "ab\\", "%", "_", "abcd", None,
+    # F40 r2 (Codex review-f40-r1): escape forms and a four-byte character
+    "a!bc", "bc", "a__", "100%%", "100%!", "!", "0-500%", "0-50", "0-5000", "\U0001F600x",
 ]
 
 # (pattern, escape or None)
@@ -61,6 +63,22 @@ CASES = [
     ("ab\\\\%", "\\"),   # an escaped escape before a wildcard '%'
     ("%\\%", "\\"),      # ends with an escaped '%': suffix '%'
     ("a\\\\%", "\\"),
+    # F40 r2: an escaped ordinary character is that character (also with a letter as the escape)
+    ("a!bc", "!"),
+    ("!a%", "!"),
+    ("abc", "a"),
+    ("aabc", "a"),
+    # escaped and unescaped '_' mixed, trailing escaped '%' pairs, an escaped escape at the end
+    ("a!__", "!"),
+    ("a!_!_", "!"),
+    ("100!%!%", "!"),
+    ("100!%%", "!"),
+    ("%!!", "!"),
+    ("", "!"),
+    ("_x", None),        # '_' over a four-byte character
+    # Not here: ESCAPE '%' or '_' and a pattern that ends in an unescaped escape, which gqe-cli
+    # refuses (DuckDB: '0-500%%' ESCAPE '%' is true for '0-500'; '0-50!' ESCAPE '!' fails only for
+    # strings that reach the dangling escape).
 ]
 
 

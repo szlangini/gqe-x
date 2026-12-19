@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -50,20 +51,23 @@ bool kernel_result(gqe::detail::like_pattern const& p, std::string const& s)
     lengths.push_back(m.size());
     total += m.size();
   }
-  // The kernel reads the flags as bool.
-  std::vector<char> prefix_flags(p.prefix_wildcard_flags.begin(), p.prefix_wildcard_flags.end());
-  std::vector<char> suffix_flags(p.suffix_wildcard_flags.begin(), p.suffix_wildcard_flags.end());
-  auto const as_bools = [](std::vector<char> const& v) {
-    return reinterpret_cast<bool const*>(v.data());
+  // The kernel reads the flags as bool: genuine bool storage (Codex review-f40-r1 minor 7: no
+  // access of char storage through bool).
+  auto const as_bools = [](auto const& flags) {
+    auto copy = std::make_unique<bool[]>(flags.size() + 1);
+    std::copy(flags.begin(), flags.end(), copy.get());
+    return copy;
   };
+  auto const prefix_flags = as_bools(p.prefix_wildcard_flags);
+  auto const suffix_flags = as_bools(p.suffix_wildcard_flags);
   return gqe::detail::like_match(s.data(),
                                  s.size(),
                                  p.exact,
                                  p.prefix.data(),
-                                 as_bools(prefix_flags),
+                                 prefix_flags.get(),
                                  p.prefix.size(),
                                  p.suffix.data(),
-                                 as_bools(suffix_flags),
+                                 suffix_flags.get(),
                                  p.suffix.size(),
                                  masks.data(),
                                  lengths.data(),
