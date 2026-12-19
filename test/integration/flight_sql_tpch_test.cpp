@@ -4773,6 +4773,74 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
 }
 
 /**
+ * F38 (MLFE uc08): `ROW_NUMBER() OVER (ORDER BY department COLLATE "C")`. DuckDB 1.5.6 orders a
+ * VARCHAR under the collation C by its bytes, as GQE sorts strings, so gqe-cli plans the ORDER BY
+ * item `<column> COLLATE "C"` as `<column>`. The cases mix upper and lower case, which NOCASE
+ * orders differently (f38_collate_c_duckdb.py, DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCollateC)
+{
+  constexpr std::array<exact_case, 2> cases{{
+    // c_ranks
+    {"SELECT s, row_number() OVER (ORDER BY s COLLATE \"C\") AS r FROM (SELECT DISTINCT s FROM "
+     "(SELECT r_name AS s FROM region UNION ALL SELECT p_mfgr AS s FROM part) AS a) AS u ORDER BY "
+     "r",
+     "Results (10 rows):\n"
+     "+----------------+----+\n"
+     "| s              | r  |\n"
+     "+----------------+----+\n"
+     "| AFRICA         | 1  |\n"
+     "| AMERICA        | 2  |\n"
+     "| ASIA           | 3  |\n"
+     "| EUROPE         | 4  |\n"
+     "| MIDDLE EAST    | 5  |\n"
+     "| Manufacturer#1 | 6  |\n"
+     "| Manufacturer#2 | 7  |\n"
+     "| Manufacturer#3 | 8  |\n"
+     "| Manufacturer#4 | 9  |\n"
+     "| Manufacturer#5 | 10 |\n"
+     "+----------------+----+\n"},
+    // c_desc
+    {"SELECT s FROM (SELECT n_nationkey, CASE WHEN n_nationkey % 3 = 0 THEN lower(n_name) ELSE "
+     "n_name END AS s FROM nation) AS t ORDER BY s COLLATE \"C\" DESC LIMIT 6",
+     "Results (6 rows):\n"
+     "+---------------+\n"
+     "| s             |\n"
+     "+---------------+\n"
+     "| vietnam       |\n"
+     "| united states |\n"
+     "| morocco       |\n"
+     "| japan         |\n"
+     "| indonesia     |\n"
+     "| france        |\n"
+     "+---------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F38: other collations and positions stay refused, as does COLLATE "C" on a value that is not a
+ * VARCHAR (DuckDB: "COLLATE can only be applied to varchar columns").
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsOtherCollations)
+{
+  constexpr std::string_view collate = "Unsupported ast node in sqltorel: Collate";
+  constexpr std::string_view varchar = "COLLATE \"C\" applies only to a VARCHAR column";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+    {"SELECT n_name FROM nation ORDER BY n_name COLLATE NOCASE", collate},
+    {"SELECT n_name FROM nation WHERE n_name COLLATE \"C\" < 'B' ORDER BY n_name", collate},
+    {"SELECT n_name, count(*) AS n FROM nation GROUP BY n_name COLLATE \"C\"", collate},
+    {"SELECT n_nationkey FROM nation ORDER BY n_nationkey COLLATE \"C\"", varchar},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F17: `nullif` (Prod-DS query_40: "SubstraitParser cannot parse binary scalar function
  * \"nullif\""), DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`, in query_40's shape
  * only: an integer COUNT cast to DECIMAL, compared with a zero, read at once as DOUBLE. A NULLIF of
