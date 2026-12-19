@@ -401,6 +401,88 @@
      "rule": "L3"
     }
    ]
+  },
+  {
+   "gqe_name": "trip",
+   "duckdb_ident": "trip",
+   "columns": [
+    {
+     "name": "t_tripkey",
+     "source_name": "t_tripkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"t_tripkey\"",
+     "rule": null
+    },
+    {
+     "name": "t_tip",
+     "source_name": "t_tip",
+     "duckdb_type": "DOUBLE",
+     "gqe_type": "DOUBLE",
+     "export_expr": "\"t_tip\"",
+     "rule": null
+    },
+    {
+     "name": "t_pickuploc",
+     "source_name": "t_pickuploc",
+     "duckdb_type": "BLOB",
+     "gqe_type": "VARCHAR",
+     "export_expr": "CAST(\"t_pickuploc\" AS VARCHAR)",
+     "rule": "L3"
+    }
+   ]
+  },
+  {
+   "gqe_name": "zone",
+   "duckdb_ident": "zone",
+   "columns": [
+    {
+     "name": "z_zonekey",
+     "source_name": "z_zonekey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"z_zonekey\"",
+     "rule": null
+    },
+    {
+     "name": "z_name",
+     "source_name": "z_name",
+     "duckdb_type": "VARCHAR",
+     "gqe_type": "VARCHAR",
+     "export_expr": "\"z_name\"",
+     "rule": null
+    },
+    {
+     "name": "z_boundary",
+     "source_name": "z_boundary",
+     "duckdb_type": "BLOB",
+     "gqe_type": "VARCHAR",
+     "export_expr": "CAST(\"z_boundary\" AS VARCHAR)",
+     "rule": "L3"
+    }
+   ]
+  },
+  {
+   "gqe_name": "gqex_spatial_badzone",
+   "duckdb_ident": "gqex_spatial_badzone",
+   "columns": [
+    {
+     "name": "k",
+     "source_name": "k",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "export_expr": "\"k\"",
+     "rule": null
+    },
+    {
+     "name": "g",
+     "source_name": "g",
+     "duckdb_type": "BLOB",
+     "gqe_type": "VARCHAR",
+     "export_expr": "CAST(\"g\" AS VARCHAR)",
+     "rule": "L3"
+    }
+   ]
   }
  ]
 }
