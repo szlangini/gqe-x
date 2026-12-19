@@ -2189,6 +2189,20 @@ fn verified_running_window(
     {
         tracer.key(key, input, phase, depth + 1)?;
     }
+    // r3b (Codex review-f34r3-f35-r2): an integer ORDER BY key is read before any aggregate or
+    // non-running window could wrap it in INT64 (a wrapped partition-only SUM reverses the order
+    // the running window follows), as the argument below.
+    for key in params.order_by.iter().map(|s| &s.expr) {
+        let integer = key
+            .get_type(input.schema())
+            .map_or(true, |t| t.is_integer());
+        if integer && tracer.aggregated(key, input, depth + 1)? {
+            return Err(why!(
+                "the ORDER BY key {}, an integer computed by an aggregate",
+                render(key)
+            ));
+        }
+    }
     if crate::rank::running_sum_key(argument, input, phase == Phase::Written) {
         tracer.lineage_aggregates(
             argument,
