@@ -32,8 +32,13 @@ namespace gqe {
  *
  * The pattern may include:
  * - `%` (multi-character wildcard)
- * - `_` (single-character wildcard)
+ * - `_` (single-character wildcard; here one byte, so only ASCII inputs match as in SQL: the
+ *   evaluator uses `like_utf8_bytewise`, F40)
  * - An optional escape character
+ *
+ * The whole string must match (SQL LIKE, DuckDB 1.5.6): a pattern without an unescaped `%`
+ * matches strings of exactly its length, the empty pattern only the empty string, and a string
+ * shorter than the pattern's prefix and suffix does not match.
  *
  * The implementation uses a GPU-optimized Shift-And bitmask algorithm to efficiently
  * handle multiple wildcard segments, making it suitable for large-scale string matching.
@@ -64,22 +69,22 @@ std::unique_ptr<cudf::column> like(
  * cudf::strings_column_view with bytewise comparison (optimized for patterns without '_').
  *
  * This function provides efficient bytewise pattern matching for UTF-8 strings:
- * - Patterns must not contain '_' wildcard, otherwise it will fall back to `like_utf8()`
+ * - Patterns with an unescaped '_' wildcard fall back to `cudf::strings::like()`
  * - Literal UTF-8 characters in patterns are matched byte-by-byte (works correctly)
  * - The `%` wildcard matches any sequence of bytes
  * - Maximum pattern length of 64 bytes
  *
  * **Wildcard Handling**:
  * - Patterns WITHOUT `_` wildcards: Fast bytewise matching using 256-entry lookup table
- * - Patterns WITH `_` wildcards: Automatically falls back to `like_utf8()` for correct
- *   UTF-8 character-aware matching
+ * - Patterns WITH `_` wildcards: Automatically falls back to `cudf::strings::like()` for
+ *   correct UTF-8 character-aware matching
  *
  * **Performance**: For patterns without `_`, this is the fastest option. For patterns
- * with `_`, it transparently uses `like_utf8()` which has hash map overhead but ensures
- * correct UTF-8 character matching.
+ * with `_`, it transparently uses `cudf::strings::like()`, which ensures correct UTF-8
+ * character matching.
  *
  * @param input The column of strings to evaluate.
- * @param pattern The LIKE pattern string (must start and end with '%').
+ * @param pattern The LIKE pattern string (anchored like `like()`).
  * @param escape_character A string scalar representing the escape character.
  * @param stream CUDA stream on which to perform the operation.
  * @param mr Device memory resource used to allocate the result.

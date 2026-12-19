@@ -1659,13 +1659,15 @@ expression_evaluator::evaluate(bool use_like_shift_and,
 
               if (use_like_shift_and) {
                 // if filter_use_like_shift_and is true,
-                // we use the like_shift_and kernel for better performance
+                // we use the like_shift_and kernel for better performance. F40: the bytewise
+                // UTF-8 variant: it falls back to cuDF's character-aware LIKE for '_', which
+                // matches one character (DuckDB), not one byte.
                 utility::evidence_expr_dispatch("like_shift_and");
-                append_result(gqe::like(table.column(col_ref->column_idx()),
-                                        like_expr->pattern(),
-                                        escape_char,
-                                        _stream,
-                                        output_mr));
+                append_result(gqe::like_utf8_bytewise(table.column(col_ref->column_idx()),
+                                                      like_expr->pattern(),
+                                                      escape_char,
+                                                      _stream,
+                                                      output_mr));
               } else {
                 utility::evidence_expr_dispatch("like");
                 append_result(cudf::strings::like(table.column(col_ref->column_idx()),

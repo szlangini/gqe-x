@@ -896,6 +896,11 @@ target_link_libraries(like_expression_test PUBLIC cudf::cudftestutil
                                                   cudf::cudftestutil_impl)
 add_test(NAME like_expression COMMAND like_expression_test)
 
+# F40: the shift-and LIKE's pattern analysis and per-string match on the host (no GPU).
+add_executable(like_match_test executor/like_match_test.cpp)
+target_link_libraries(like_match_test PUBLIC GTest::gtest_main)
+add_test(NAME like_match COMMAND like_match_test)
+
 add_executable(window_task_test executor/window_task_test.cpp)
 target_include_directories(window_task_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
