@@ -20,6 +20,7 @@ pub mod data_bounds;
 pub mod decimal;
 pub mod distinct;
 pub mod flight_ext;
+pub mod folding;
 pub mod functions;
 pub mod grouping_sets;
 pub mod guard;

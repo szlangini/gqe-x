@@ -298,21 +298,23 @@ fn plan_for_gqe(
     if !crate::guard::any_active() {
         let written = df.logical_plan().clone();
         let (state, _) = df.clone().into_parts();
+        let query = match &written {
+            LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
+            query => query.clone(),
+        };
+        // The analyzer's own reasons come first; G-CF refuses before DataFusion folds.
+        let coerced =
+            state
+                .analyzer()
+                .execute_and_check(query, state.config_options(), |_, _| {})?;
+        crate::folding::check(&coerced)?;
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
         let plan = crate::timestamps::lower_timestamps(optimized)?;
         // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
         let plan = crate::regexp::lower_regexp_replace(plan)?;
         // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
-        let plan = crate::left_mark::lower_left_marks(plan, || {
-            let query = match &written {
-                LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
-                query => query.clone(),
-            };
-            state
-                .analyzer()
-                .execute_and_check(query, state.config_options(), |_, _| {})
-        })?;
+        let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
         let plan = match attempt {
             Attempt::Decimal(deferral) => {
                 match lower_decimal_keys(plan, &state, &written, None, deferral)? {
@@ -321,16 +323,7 @@ fn plan_for_gqe(
                 }
             }
             Attempt::Rank(mode) => {
-                let coerced = || {
-                    let query = match &written {
-                        LogicalPlan::Explain(explain) => explain.plan.as_ref().clone(),
-                        query => query.clone(),
-                    };
-                    state
-                        .analyzer()
-                        .execute_and_check(query, state.config_options(), |_, _| {})
-                };
-                match lower_ranks(plan, mode, coerced)? {
+                match lower_ranks(plan, mode, || Ok(coerced.clone()))? {
                     Some(plan) => plan,
                     None => return Ok(None),
                 }
@@ -351,6 +344,8 @@ fn plan_for_gqe(
         state
             .analyzer()
             .execute_and_check(query.clone(), state.config_options(), |_, _| {})?;
+    // G-CF: before DataFusion folds (crate::folding).
+    crate::folding::check(&coerced)?;
     let intervals = state
         .config()
         .get_extension::<crate::guard::WrittenIntervals>()
