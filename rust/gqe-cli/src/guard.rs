@@ -793,15 +793,18 @@ fn date_days(value: &Expr, phase: Phase, intervals: WrittenIntervals) -> bool {
 /// A window function that F4'a added: AVG, MIN or MAX over whole partitions (no ORDER BY). SUM,
 /// COUNT and ordered windows keep the base behavior (Codex F4'a r5).
 fn is_new_window(function: &WindowFunction) -> bool {
-    matches!(function.fun.name(), "avg" | "min" | "max") && function.params.order_by.is_empty()
+    (matches!(function.fun.name(), "avg" | "min" | "max") && function.params.order_by.is_empty())
+        || (function.fun.name() == "any_value" && whole_input_min_max(function))
 }
 
 /// F17: `MIN`/`MAX` of one bare column without PARTITION BY and ORDER BY, over the whole input:
 /// the only window shape that GQE's plan_window lowers on a constant key (Codex F17 design review
 /// #5: RANK, SUM, computed arguments and partitioned VARCHAR windows keep the base behavior).
-fn whole_input_min_max(function: &WindowFunction) -> bool {
+/// F37: also `ANY_VALUE` (Prod-DS query_62), which GQE's Substrait parser reads as the window MIN
+/// of this shape only: one value of the input, the same on every row, as DuckDB allows.
+pub(crate) fn whole_input_min_max(function: &WindowFunction) -> bool {
     let params = &function.params;
-    matches!(function.fun.name(), "min" | "max")
+    matches!(function.fun.name(), "min" | "max" | "any_value")
         && params.partition_by.is_empty()
         && params.order_by.is_empty()
         && whole_partition(function)
@@ -1517,7 +1520,12 @@ impl Tracer {
             }
             Expr::WindowFunction(function) => {
                 let params = &function.params;
-                if !matches!(function.fun.name(), "avg" | "min" | "max" | "sum" | "count")
+                // F37: a whole-input ANY_VALUE is the window MIN (GQE's Substrait parser).
+                let name = match function.fun.name() {
+                    "any_value" if whole_input_min_max(function) => "min",
+                    name => name,
+                };
+                if !matches!(name, "avg" | "min" | "max" | "sum" | "count")
                     || !params.order_by.is_empty()
                     || !whole_partition(function)
                     || params.distinct
@@ -1530,7 +1538,7 @@ impl Tracer {
                 for key in &params.partition_by {
                     self.key(key, plan, phase, depth + 1)?;
                 }
-                self.aggregate(function.fun.name(), &params.args, e, plan, phase, depth)
+                self.aggregate(name, &params.args, e, plan, phase, depth)
             }
             _ => Err(why!("{}, outside the verified grammar", render(e))),
         }
@@ -2982,7 +2990,12 @@ fn decide_partition_windows(
                 )),
                 Ok(v) if name == "avg" && v.class == Class::Decimal => None,
                 // No DOUBLE: NaN is the largest value in DuckDB (r4).
-                Ok(v) if name != "avg" && matches!(v.class, Class::Integer | Class::Decimal) => {
+                // F37: ANY_VALUE only of a VARCHAR (below); GQE's plan_window refuses other
+                // frame-only windows.
+                Ok(v)
+                    if !matches!(name, "avg" | "any_value")
+                        && matches!(v.class, Class::Integer | Class::Decimal) =>
+                {
                     None
                 }
                 // F17: a bare VARCHAR column over the whole input; DuckDB compares

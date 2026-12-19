@@ -1397,6 +1397,26 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_window_func
                                          : cudf::aggregation::Kind::MAX;
     arguments.push_back(
       parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
+  } else if (function_name == "any_value") {
+    // F37 (Prod-DS query_62): `ANY_VALUE(x) OVER ()` returns one non-null value of `x` of the
+    // whole input, or NULL if it has none, the same on every row (DuckDB 1.5.6). The window MIN is
+    // such a value; plan_window.cpp computes it once on a constant key and joins it back to every
+    // row (F17). A partitioned, ordered or bounded ANY_VALUE window keeps the base refusal: an
+    // ordered or bounded frame changes the value from row to row, and gqe-cli admits `OVER ()`
+    // only. DISTINCT does not change the value.
+    bool const whole_input =
+      window_function_expression.partitions_size() == 0 &&
+      window_function_expression.sorts_size() == 0 &&
+      std::holds_alternative<window_frame_bound::unbounded>(window_lower_bound) &&
+      std::holds_alternative<window_frame_bound::unbounded>(window_upper_bound);
+    if (nargs != 1 || !whole_input) {
+      throw std::invalid_argument(
+        "SubstraitParser supports window function \"any_value\" only over the whole input "
+        "(OVER ())");
+    }
+    aggr_func = cudf::aggregation::Kind::MIN;
+    arguments.push_back(
+      parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
   } else {
     throw std::invalid_argument("SubstraitParser cannot parse aggr/window function \"" +
                                 function_name + "\"");

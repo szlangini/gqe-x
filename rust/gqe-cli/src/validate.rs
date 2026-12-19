@@ -2170,7 +2170,10 @@ fn is_widening_decimal_cast(from: &DataType, to: &DataType) -> bool {
 
 fn check_window(window: &WindowFunction) -> Result<()> {
     let name = window.fun.name();
-    if name == "any_value" {
+    // F37 (Prod-DS query_62): `ANY_VALUE(x) OVER ()` of a bare column runs as the window MIN on
+    // F17's constant key (one value of the input, the same on every row). Any other ANY_VALUE
+    // window keeps the refusal; the guard's WindowArgument policy admits VARCHAR columns only.
+    if name == "any_value" && !crate::guard::whole_input_min_max(window) {
         return plan_err!("GQE does not support ANY_VALUE as a window function");
     }
     if window.params.distinct {
