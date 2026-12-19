@@ -2278,7 +2278,8 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRunningWindows)
  * DECIMALs (decision (b): no FLOAT64 running windows), a frame other than UNBOUNDED PRECEDING to
  * CURRENT ROW (gqe-cli's RunningWindow policy), and a running AVG, which keeps the base route that
  * the QEP lowering does not support. r2 (Codex review-f34-r1): an integer argument computed by an
- * aggregate, and a running DECIMAL sum read by a projection (a DOUBLE quotient).
+ * aggregate, and a running DECIMAL sum read by a projection (a DOUBLE quotient). r3: an integer
+ * argument computed by a partition-only SUM window.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsRunningWindowsOutsideTheShape)
 {
@@ -2286,7 +2287,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsRunningWindowsOutsideTheShape)
   // lowered before r2; the other cases are refused under either manifest).
   scoped_f22_manifest const manifest;
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 7> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
     {"SELECT n_name, sum(n_nationkey) OVER (ORDER BY n_regionkey ROWS BETWEEN UNBOUNDED PRECEDING "
      "AND CURRENT ROW) AS s FROM nation",
      "need unique (PARTITION BY, ORDER BY) values"},
@@ -2306,6 +2307,12 @@ TEST_F(QepFlightSqlTpchTest, RejectsRunningWindowsOutsideTheShape)
     {"SELECT o_custkey, o_orderdate, min(sum(o_orderkey)) OVER (PARTITION BY o_custkey ORDER BY "
      "o_orderdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m FROM orders WHERE "
      "o_custkey < 5 GROUP BY o_custkey, o_orderdate",
+     "GQE supports running windows only"},
+    // r3: an integer from a partition-only SUM window (an unchecked INT64 aggregate)
+    {"SELECT o_orderkey, min(d) OVER (PARTITION BY o_custkey ORDER BY o_orderkey ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS lo FROM (SELECT o_custkey, o_orderkey, "
+     "sum(o_orderkey) OVER (PARTITION BY o_custkey, o_orderdate) AS d FROM orders WHERE o_custkey "
+     "< 5) AS x",
      "GQE supports running windows only"},
     // r2: a DOUBLE quotient of running DECIMAL sums (DuckDB keeps 0 / 0 = NaN for > 0)
     {"SELECT d FROM (SELECT o_orderdate AS d, CAST(sum(sum(o_totalprice)) OVER (PARTITION BY "

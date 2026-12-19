@@ -626,7 +626,8 @@ fn running_avg_and_count_keep_the_base_plan() {
 
 /// F34 r2 (Codex review-f34-r1): an integer running window reads only values without an
 /// aggregate in their lineage (an unchecked grouped SUM(BIGINT) wraps in INT64 before the window
-/// sees it; a COUNT is refused alike; windows are followed to their arguments), and a lowered or running value is
+/// sees it; a COUNT is refused alike; r3: every window but a running SUM, MIN or MAX counts as an
+/// aggregate, those are followed to their arguments), and a lowered or running value is
 /// read only by a running window, an equal-scale comparison of two, a sort key or the output
 /// (a DOUBLE cast or quotient of running sums keeps NaN and rounding semantics that GQE does not
 /// share with DuckDB). DATE running windows over a grouped MAX stay admitted.
@@ -661,6 +662,22 @@ fn running_windows_over_aggregates_and_other_consumers_are_refused() {
             format!(
                 "SELECT n_g, n_k, max(s) {window} AS m FROM (SELECT n_g, n_k, sum(sum(n_v)) \
                  {window} AS s FROM nums GROUP BY n_g, n_k) AS x"
+            ),
+        ),
+        // r3 (Codex review-f34r2-f35-r1): a partition-only SUM window is an unchecked INT64
+        // aggregate (ClickBench min(daily) over sum(watchid) OVER (PARTITION BY userid, date)).
+        (
+            "a running MIN of a partition-only integer SUM window",
+            format!(
+                "SELECT n_k, min(d) {window} AS lo FROM (SELECT n_g, n_k, sum(n_v) OVER \
+                 (PARTITION BY n_g, n_d) AS d FROM nums) AS x"
+            ),
+        ),
+        (
+            "a running MAX of a RANK",
+            format!(
+                "SELECT n_k, max(r) {window} AS hi FROM (SELECT n_g, n_k, rank() OVER (PARTITION \
+                 BY n_g ORDER BY n_v) AS r FROM nums) AS x"
             ),
         ),
         (
