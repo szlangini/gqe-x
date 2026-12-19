@@ -4855,6 +4855,134 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
 }
 
 /**
+ * F38b (MLFE uc08, uc03: `EXTRACT(DOW FROM date)`, "Unsupported datetime component string: dow").
+ * DuckDB 1.5.6 numbers the days of the week from Sunday = 0 to Saturday = 6 for DOW and its alias
+ * WEEKDAY, and from Monday = 1 to Sunday = 7 for ISODOW, for a DATE and a TIMESTAMP alike. Before
+ * F38b GQE rejected DOW and ISODOW and computed WEEKDAY as ISODOW. The cases cover all seven days
+ * over every partition of orders with exact counts, a TIMESTAMP, uc08's weekday_number, a
+ * filter and an empty input (f38b_extract_dow_duckdb.py, DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeek)
+{
+  constexpr std::array<exact_case, 7> cases{{
+    // e_dow
+    {"SELECT EXTRACT(DOW FROM o_orderdate) AS d, count(*) AS n, min(o_orderdate) AS f FROM orders "
+     "GROUP BY d ORDER BY d",
+     "Results (7 rows):\n"
+     "+---+------+------------+\n"
+     "| d | n    | f          |\n"
+     "+---+------+------------+\n"
+     "| 0 | 2115 | 1992-01-05 |\n"
+     "| 1 | 2226 | 1992-01-06 |\n"
+     "| 2 | 2067 | 1992-01-07 |\n"
+     "| 3 | 2145 | 1992-01-01 |\n"
+     "| 4 | 2165 | 1992-01-02 |\n"
+     "| 5 | 2084 | 1992-01-03 |\n"
+     "| 6 | 2198 | 1992-01-04 |\n"
+     "+---+------+------------+\n"},
+    // e_dow_ts
+    {"SELECT EXTRACT(DOW FROM CAST(o_orderdate AS TIMESTAMP)) AS d, count(*) AS n FROM orders "
+     "GROUP BY d ORDER BY d",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| d | n    |\n"
+     "+---+------+\n"
+     "| 0 | 2115 |\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "+---+------+\n"},
+    // e_uc08
+    {"SELECT CASE WHEN EXTRACT(DOW FROM o_orderdate) = 0 THEN 7 ELSE EXTRACT(DOW FROM o_orderdate) "
+     "END AS w, count(*) AS n FROM orders GROUP BY w ORDER BY w",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| w | n    |\n"
+     "+---+------+\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "| 7 | 2115 |\n"
+     "+---+------+\n"},
+    // e_weekday
+    {"SELECT EXTRACT(WEEKDAY FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP BY d ORDER BY "
+     "d",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| d | n    |\n"
+     "+---+------+\n"
+     "| 0 | 2115 |\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "+---+------+\n"},
+    // e_isodow
+    {"SELECT EXTRACT(ISODOW FROM o_orderdate) AS d, count(*) AS n FROM orders GROUP BY d ORDER BY "
+     "d",
+     "Results (7 rows):\n"
+     "+---+------+\n"
+     "| d | n    |\n"
+     "+---+------+\n"
+     "| 1 | 2226 |\n"
+     "| 2 | 2067 |\n"
+     "| 3 | 2145 |\n"
+     "| 4 | 2165 |\n"
+     "| 5 | 2084 |\n"
+     "| 6 | 2198 |\n"
+     "| 7 | 2115 |\n"
+     "+---+------+\n"},
+    // e_sunday
+    {"SELECT o_orderkey, o_orderdate FROM orders WHERE EXTRACT(DOW FROM o_orderdate) = 0 ORDER BY "
+     "o_orderkey LIMIT 5",
+     "Results (5 rows):\n"
+     "+------------+-------------+\n"
+     "| o_orderkey | o_orderdate |\n"
+     "+------------+-------------+\n"
+     "| 2          | 1996-12-01  |\n"
+     "| 32         | 1995-07-16  |\n"
+     "| 96         | 1994-04-17  |\n"
+     "| 98         | 1994-09-25  |\n"
+     "| 99         | 1994-03-13  |\n"
+     "+------------+-------------+\n"},
+    // e_empty
+    {"SELECT EXTRACT(DOW FROM o_orderdate) AS d, count(*) AS n FROM orders WHERE o_orderkey < 0 "
+     "GROUP BY d",
+     "Results (0 rows):\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F38b: DuckDB's EXTRACT(MILLISECOND) and EXTRACT(NANOSECOND) count the seconds in (12.345 s is
+ * 12345 milliseconds), cuDF's components only the fraction, so GQE refuses them.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsExtractOfSubsecondParts)
+{
+  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
+  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
+  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
+  for (auto const* sql :
+       {"SELECT EXTRACT(MILLISECOND FROM CAST(o_orderdate AS TIMESTAMP)) AS m FROM orders LIMIT 1",
+        "SELECT EXTRACT(NANOSECOND FROM CAST(o_orderdate AS TIMESTAMP)) AS m FROM orders LIMIT 1"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("counts the seconds in"), std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
  * F17: `nullif` (Prod-DS query_40: "SubstraitParser cannot parse binary scalar function
  * \"nullif\""), DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`, in query_40's shape
  * only: an integer COUNT cast to DECIMAL, compared with a zero, read at once as DOUBLE. A NULLIF of
@@ -7035,6 +7163,90 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPointFunctions)
      "| CANADA    | 34.6    |\n"
      "| EGYPT     | 34.8697 |\n"
      "+-----------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F38b: EXTRACT(DOW | WEEKDAY | ISODOW) of a TIMESTAMP column (Int64 microseconds, rule L2) as
+ * DuckDB 1.5.6 computes it, Sunday = 0 (ISODOW Sunday = 7), for every Int64 including values
+ * before 1970, -1 and 0; and DOW of a DATE column of the same table. The cases cover all seven
+ * days and NULLs (f38b_extract_dow_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 3> cases{{
+    // t_rows
+    {"SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(WEEKDAY FROM a) AS wd, EXTRACT(ISODOW FROM a) "
+     "AS iso, EXTRACT(DOW FROM d) AS ddow FROM gqex_temporal ORDER BY k",
+     "Results (29 rows):\n"
+     "+----+-----+----+-----+------+\n"
+     "| k  | dow | wd | iso | ddow |\n"
+     "+----+-----+----+-----+------+\n"
+     "| 1  | 5   | 5  | 5   | 5    |\n"
+     "| 2  | 5   | 5  | 5   | 5    |\n"
+     "| 3  | 5   | 5  | 5   | 5    |\n"
+     "| 4  | 2   | 2  | 2   | 2    |\n"
+     "| 5  | 2   | 2  | 2   | 2    |\n"
+     "| 6  | 1   | 1  | 1   | 1    |\n"
+     "| 7  | 2   | 2  | 2   | 2    |\n"
+     "| 8  | 6   | 6  | 6   | 6    |\n"
+     "| 9  | 1   | 1  | 1   | 1    |\n"
+     "| 10 | 3   | 3  | 3   | 3    |\n"
+     "| 11 | 3   | 3  | 3   | 3    |\n"
+     "| 12 | 2   | 2  | 2   | 2    |\n"
+     "| 13 |     |    |     |      |\n"
+     "| 14 | 2   | 2  | 2   | 2    |\n"
+     "| 15 |     |    |     |      |\n"
+     "| 16 | 2   | 2  | 2   | 2    |\n"
+     "| 17 | 4   | 4  | 4   | 4    |\n"
+     "| 18 | 5   | 5  | 5   | 5    |\n"
+     "| 19 | 6   | 6  | 6   | 6    |\n"
+     "| 20 | 4   | 4  | 4   | 4    |\n"
+     "| 21 | 6   | 6  | 6   | 6    |\n"
+     "| 22 | 0   | 0  | 7   | 0    |\n"
+     "| 23 | 2   | 2  | 2   | 2    |\n"
+     "| 24 | 3   | 3  | 3   | 3    |\n"
+     "| 25 | 4   | 4  | 4   | 4    |\n"
+     "| 26 | 3   | 3  | 3   | 3    |\n"
+     "| 27 | 4   | 4  | 4   | 4    |\n"
+     "| 28 | 2   | 2  | 2   | 2    |\n"
+     "| 29 | 2   | 2  | 2   | 2    |\n"
+     "+----+-----+----+-----+------+\n"},
+    // t_trip
+    {"SELECT EXTRACT(DOW FROM t_pickuptime) AS d, count(*) AS n FROM trip GROUP BY d ORDER BY d "
+     "NULLS LAST",
+     "Results (8 rows):\n"
+     "+---+-----+\n"
+     "| d | n   |\n"
+     "+---+-----+\n"
+     "| 0 | 175 |\n"
+     "| 1 | 181 |\n"
+     "| 2 | 157 |\n"
+     "| 3 | 142 |\n"
+     "| 4 | 163 |\n"
+     "| 5 | 169 |\n"
+     "| 6 | 163 |\n"
+     "|   | 14  |\n"
+     "+---+-----+\n"},
+    // t_uc08
+    {"SELECT CASE WHEN EXTRACT(DOW FROM t_pickuptime) = 0 THEN 7 ELSE EXTRACT(DOW FROM "
+     "t_pickuptime) END AS w, count(*) AS n FROM trip GROUP BY w ORDER BY w NULLS LAST",
+     "Results (8 rows):\n"
+     "+---+-----+\n"
+     "| w | n   |\n"
+     "+---+-----+\n"
+     "| 1 | 181 |\n"
+     "| 2 | 157 |\n"
+     "| 3 | 142 |\n"
+     "| 4 | 163 |\n"
+     "| 5 | 169 |\n"
+     "| 6 | 163 |\n"
+     "| 7 | 175 |\n"
+     "|   | 14  |\n"
+     "+---+-----+\n"},
   }};
   expect_exact_results(cases);
 }

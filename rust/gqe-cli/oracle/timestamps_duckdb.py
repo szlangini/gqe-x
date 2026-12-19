@@ -236,26 +236,24 @@ REJECTIONS = {
         "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
     "SELECT k, date_trunc('day', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'":
         "GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co",
-    "SELECT k, extract(dow FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DOW'",
     "SELECT k, extract(second FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'SECOND'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'SECOND'",
     "SELECT k, extract(epoch FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'EPOCH'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'EPOCH'",
     "SELECT k, extract(microsecond FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'MICROSECOND'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'MICROSECOND'",
     "SELECT k, extract(quarter FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'QUARTER'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'QUARTER'",
     "SELECT k, extract(week FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'WEEK'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'WEEK'",
     "SELECT k, extract(day FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DAY'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'DAY'",
     "SELECT k, extract(doy FROM ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DOY'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'DOY'",
     "SELECT k, date_part('years', ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'years'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'years'",
     "SELECT k, date_part('y', ts) FROM t":
-        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'y'",
+        "GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'y'",
     "SELECT k, extract(year FROM tz) FROM t":
         "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
     "SELECT k, extract(month FROM tz) FROM t":
@@ -477,8 +475,14 @@ for unit in ["year", "week"]:
     reject(f"SELECT k, date_trunc('{unit}', ts) FROM t WHERE {IN_RANGE}")
 for unit in ["second", "minute", "hour", "day"]:
     reject(f"SELECT k, date_trunc('{unit}', tz) FROM t WHERE {TZ_IN_RANGE}")
-for part in ["dow", "second", "epoch", "microsecond", "quarter", "week", "day", "doy"]:
+for part in ["second", "epoch", "microsecond", "quarter", "week", "day", "doy"]:
     reject(f"SELECT k, extract({part} FROM ts) FROM t")
+# F38b (MLFE uc08, uc03): the day of the week of every Int64, Sunday = 0 (DOW, WEEKDAY) or 7
+# (ISODOW), BIGINT as in DuckDB.
+ok("SELECT k, extract(dow FROM ts), extract(weekday FROM ts), extract(isodow FROM ts), "
+   "date_part('dow', ts), date_part('isodow', ts) FROM t")
+ok("SELECT extract(dow FROM ts) AS d, count(*) FROM t GROUP BY d ORDER BY d NULLS LAST")
+ok("SELECT k FROM t WHERE extract(dow FROM ts) = 0")
 # F20a: YEAR and MONTH only of a TIMESTAMP column, with their own unit names.
 reject("SELECT k, date_part('years', ts) FROM t")
 reject("SELECT k, date_part('y', ts) FROM t")

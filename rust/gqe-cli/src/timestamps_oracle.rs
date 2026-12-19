@@ -613,26 +613,45 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     ("SELECT k, date_trunc('hour', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'", Err("GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co")),
     // DuckDB ['BIGINT', 'TIMESTAMP WITH TIME ZONE']: ['0|-3600000000', '10|946771200000000', '11|946857600000000', '12|946771200000000', '13|946771200000000', '14|-3600000000', '15|-3600000000', '16|82800000000', '17|82800000000', '18|1451520000000000', '19|1451606400000000', '1|-3600000000', '20|1451606400000000', '21|1451692800000000', '22|1451692800000000', '23|1655506800000000', '24|1655506800000000', '25|1656630000000000', '26|1656630000000000', '27|1658098800000000', '2|-3600000000', '30|951782400000000', '31|951868800000000', '32|-2203891200000000', '7|-3600000000', '8|-950054400000000', '9|946857600000000']
     ("SELECT k, date_trunc('day', tz) FROM t WHERE tz >= '1678-01-01 00:00:00+00' AND tz < '2261-12-31 00:00:00+00'", Err("GQE does not support date_trunc of a TIMESTAMP WITH TIME ZONE: DuckDB co")),
-    // DuckDB ['BIGINT', 'BIGINT']: ['0|4', '10|0', '11|1', '12|0', '13|0', '14|4', '15|4', '16|4', '17|5', '18|4', '19|5', '1|3', '20|5', '21|6', '22|6', '23|6', '24|6', '25|4', '26|5', '27|0', '28|0', '29|1', '2|4', '30|2', '31|3', '32|4', '33|NULL', '3|0', '4|0', '5|1', '6|0', '7|3', '8|5', '9|1']
-    ("SELECT k, extract(dow FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DOW'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|0', '10|59', '11|0', '12|0', '13|59', '14|59', '15|0', '16|59', '17|0', '18|59', '19|0', '1|59', '20|0', '21|40', '22|40', '23|0', '24|0', '25|59', '26|0', '27|59', '28|59', '29|0', '2|0', '30|0', '31|0', '32|0', '33|NULL', '3|5', '4|59', '5|0', '6|54', '7|59', '8|43', '9|0']
-    ("SELECT k, extract(second FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'SECOND'")),
+    ("SELECT k, extract(second FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'SECOND'")),
     // DuckDB ['BIGINT', 'DOUBLE']: ['0|0.0', '10|946857599.999999', '11|946857600.000001', '12|946843200.0', '13|946856339.999995', '14|3599.999999', '15|3600.0', '16|86399.999999', '17|86400.0', '18|1451606399.999999', '19|1451606400.0', '1|-1e-06', '20|1451606400.000001', '21|1451733760.646325', '22|1451776960.646325', '23|1655510400.0', '24|1655510400.123456', '25|1656633599.999999', '26|1656633600.0', '27|1658102399.999999', '28|-62135596800.0', '29|-62135596800.0', '2|1e-06', '30|951782400.0', '31|951868800.0', '32|-2203891200.0', '33|NULL', '3|-9223372036854.775', '4|-9223372022400.0', '5|-9223372022400.0', '6|9223372036854.775', '7|-60.000001', '8|-949999876.543211', '9|946857600.0']
-    ("SELECT k, extract(epoch FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'EPOCH'")),
+    ("SELECT k, extract(epoch FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'EPOCH'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|0', '10|59999999', '11|1', '12|0', '13|59999995', '14|59999999', '15|0', '16|59999999', '17|0', '18|59999999', '19|0', '1|59999999', '20|1', '21|40646325', '22|40646325', '23|0', '24|123456', '25|59999999', '26|0', '27|59999999', '28|59999999', '29|0', '2|1', '30|0', '31|0', '32|0', '33|NULL', '3|5224194', '4|59999999', '5|0', '6|54775806', '7|59999999', '8|43456789', '9|0']
-    ("SELECT k, extract(microsecond FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'MICROSECOND'")),
+    ("SELECT k, extract(microsecond FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'MICROSECOND'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|1', '11|1', '12|1', '13|1', '14|1', '15|1', '16|1', '17|1', '18|4', '19|1', '1|4', '20|1', '21|1', '22|1', '23|2', '24|2', '25|2', '26|3', '27|3', '28|4', '29|1', '2|1', '30|1', '31|1', '32|1', '33|NULL', '3|4', '4|4', '5|4', '6|1', '7|4', '8|4', '9|1']
-    ("SELECT k, extract(quarter FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'QUARTER'")),
+    ("SELECT k, extract(quarter FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'QUARTER'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|52', '11|1', '12|52', '13|52', '14|1', '15|1', '16|1', '17|1', '18|53', '19|53', '1|1', '20|53', '21|53', '22|53', '23|24', '24|24', '25|26', '26|26', '27|28', '28|52', '29|1', '2|1', '30|9', '31|9', '32|9', '33|NULL', '3|51', '4|51', '5|52', '6|1', '7|1', '8|47', '9|1']
-    ("SELECT k, extract(week FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'WEEK'")),
+    ("SELECT k, extract(week FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'WEEK'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|2', '11|3', '12|2', '13|2', '14|1', '15|1', '16|1', '17|2', '18|31', '19|1', '1|31', '20|1', '21|2', '22|2', '23|18', '24|18', '25|30', '26|1', '27|17', '28|31', '29|1', '2|1', '30|29', '31|1', '32|1', '33|NULL', '3|21', '4|21', '5|22', '6|10', '7|31', '8|24', '9|3']
-    ("SELECT k, extract(day FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DAY'")),
+    ("SELECT k, extract(day FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'DAY'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|2', '11|3', '12|2', '13|2', '14|1', '15|1', '16|1', '17|2', '18|365', '19|1', '1|365', '20|1', '21|2', '22|2', '23|169', '24|169', '25|181', '26|182', '27|198', '28|366', '29|1', '2|1', '30|60', '31|61', '32|60', '33|NULL', '3|356', '4|356', '5|357', '6|10', '7|365', '8|328', '9|3']
-    ("SELECT k, extract(doy FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'DOY'")),
+    ("SELECT k, extract(doy FROM ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'DOY'")),
+    // DuckDB types ['BIGINT', 'BIGINT', 'BIGINT', 'BIGINT', 'BIGINT', 'BIGINT']
+    ("SELECT k, extract(dow FROM ts), extract(weekday FROM ts), extract(isodow FROM ts), date_part('dow', ts), date_part('isodow', ts) FROM t", Ok(Expected {
+        types: &["Int64", "Int64", "Int64", "Int64", "Int64", "Int64"],
+        ordered: false,
+        rows: &["0|4|4|4|4|4", "10|0|0|7|0|7", "11|1|1|1|1|1", "12|0|0|7|0|7", "13|0|0|7|0|7", "14|4|4|4|4|4", "15|4|4|4|4|4", "16|4|4|4|4|4", "17|5|5|5|5|5", "18|4|4|4|4|4", "19|5|5|5|5|5", "1|3|3|3|3|3", "20|5|5|5|5|5", "21|6|6|6|6|6", "22|6|6|6|6|6", "23|6|6|6|6|6", "24|6|6|6|6|6", "25|4|4|4|4|4", "26|5|5|5|5|5", "27|0|0|7|0|7", "28|0|0|7|0|7", "29|1|1|1|1|1", "2|4|4|4|4|4", "30|2|2|2|2|2", "31|3|3|3|3|3", "32|4|4|4|4|4", "33|NULL|NULL|NULL|NULL|NULL", "3|0|0|7|0|7", "4|0|0|7|0|7", "5|1|1|1|1|1", "6|0|0|7|0|7", "7|3|3|3|3|3", "8|5|5|5|5|5", "9|1|1|1|1|1"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT', 'BIGINT']
+    ("SELECT extract(dow FROM ts) AS d, count(*) FROM t GROUP BY d ORDER BY d NULLS LAST", Ok(Expected {
+        types: &["Int64", "Int64"],
+        ordered: true,
+        rows: &["0|8", "1|4", "2|1", "3|3", "4|8", "5|5", "6|4", "NULL|1"],
+        divergence: None,
+    })),
+    // DuckDB types ['BIGINT']
+    ("SELECT k FROM t WHERE extract(dow FROM ts) = 0", Ok(Expected {
+        types: &["Int64"],
+        ordered: false,
+        rows: &["10", "12", "13", "27", "28", "3", "4", "6"],
+        divergence: None,
+    })),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1970', '10|2000', '11|2000', '12|2000', '13|2000', '14|1970', '15|1970', '16|1970', '17|1970', '18|2015', '19|2016', '1|1969', '20|2016', '21|2016', '22|2016', '23|2022', '24|2022', '25|2022', '26|2022', '27|2022', '28|0', '29|1', '2|1970', '30|2000', '31|2000', '32|1900', '33|NULL', '3|-290308', '4|-290308', '5|-290308', '6|294247', '7|1969', '8|1939', '9|2000']
-    ("SELECT k, date_part('years', ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'years'")),
+    ("SELECT k, date_part('years', ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'years'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1970', '10|2000', '11|2000', '12|2000', '13|2000', '14|1970', '15|1970', '16|1970', '17|1970', '18|2015', '19|2016', '1|1969', '20|2016', '21|2016', '22|2016', '23|2022', '24|2022', '25|2022', '26|2022', '27|2022', '28|0', '29|1', '2|1970', '30|2000', '31|2000', '32|1900', '33|NULL', '3|-290308', '4|-290308', '5|-290308', '6|294247', '7|1969', '8|1939', '9|2000']
-    ("SELECT k, date_part('y', ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\"], not 'y'")),
+    ("SELECT k, date_part('y', ts) FROM t", Err("GQE supports date_part only with the units [\"minute\", \"hour\", \"year\", \"month\", \"dow\", \"weekday\", \"isodow\"], not 'y'")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1970', '10|2000', '11|2000', '12|2000', '13|2000', '14|1970', '15|1970', '16|1970', '17|1970', '18|2015', '19|2016', '1|1970', '20|2016', '21|2016', '22|2016', '23|2022', '24|2022', '25|2022', '26|2022', '27|2022', '28|1', '29|1', '2|1970', '30|2000', '31|2000', '32|1900', '33|NULL', '3|290309', '4|290309', '5|290309', '6|294247', '7|1970', '8|1939', '9|2000']
     ("SELECT k, extract(year FROM tz) FROM t", Err("GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com")),
     // DuckDB ['BIGINT', 'BIGINT']: ['0|1', '10|1', '11|1', '12|1', '13|1', '14|1', '15|1', '16|1', '17|1', '18|12', '19|1', '1|1', '20|1', '21|1', '22|1', '23|6', '24|6', '25|7', '26|7', '27|7', '28|12', '29|12', '2|1', '30|2', '31|3', '32|3', '33|NULL', '3|12', '4|12', '5|12', '6|1', '7|1', '8|11', '9|1']
