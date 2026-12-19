@@ -578,9 +578,32 @@ fn lower_decimal_keys(
     coerced: Option<LogicalPlan>,
     deferral: &crate::decimal::Deferral,
 ) -> Result<Option<LogicalPlan>> {
+    // F36: G-CF let query_81's DOUBLE-to-INT casts through in this attempt only; each must be
+    // lowered to its exact key, or the base planning refuses it.
+    let segments = |plan: &LogicalPlan| {
+        let mut found = false;
+        let _ = plan.apply_with_subqueries(|node| {
+            let _ = node.apply_expressions(|e| {
+                e.apply(|e| {
+                    found |= crate::decimal::segment_operands(e).is_some();
+                    Ok(if found {
+                        TreeNodeRecursion::Stop
+                    } else {
+                        TreeNodeRecursion::Continue
+                    })
+                })
+            });
+            Ok(if found {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        });
+        found
+    };
     if !deferral.happened() {
         // No rule deferred a key: the plan is the base's.
-        return Ok(Some(plan));
+        return Ok((!segments(&plan)).then_some(plan));
     }
     let numerics = state
         .config()
@@ -606,8 +629,10 @@ fn lower_decimal_keys(
         return Ok(None);
     }
     // F35 r4: a failure after a semi/anti traversal is a loud refusal, otherwise F16 declines.
+    // F36: a lowered plan that keeps a DOUBLE-to-INT cast of query_81's shape declines (the base
+    // refuses the cast, G-CF).
     match crate::decimal::lower_decimal_keys(plan) {
-        Ok(lowered) => Ok(Some(lowered)),
+        Ok(lowered) => Ok((!segments(&lowered)).then_some(lowered)),
         Err(e) => match crate::semi_anti::refuse_after_semi_anti(&e) {
             Some(refusal) => Err(refusal),
             None => Ok(None),

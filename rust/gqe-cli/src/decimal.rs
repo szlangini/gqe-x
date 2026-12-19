@@ -182,6 +182,17 @@ impl WrittenNumerics {
                 .iter()
                 .any(|name| t.contains(name))
         };
+        // F36 (Prod-DS query_81): the two DOUBLE casts of `CAST((CAST(x AS DOUBLE) / CAST(<integer>
+        // AS DOUBLE)) AS INT)`; the plan decides whether x is a SUM that F16 computes exactly.
+        let mut segment_casts: std::collections::HashSet<*const SqlExpr> =
+            std::collections::HashSet::new();
+        let _ = visit_expressions(statement, |expr| {
+            if let Some((numerator, divisor)) = written_segment(expr) {
+                segment_casts.insert(numerator as *const SqlExpr);
+                segment_casts.insert(divisor as *const SqlExpr);
+            }
+            ControlFlow::<()>::Continue(())
+        });
         let mut zero_scale = 0;
         let found = visit_expressions(statement, |expr| match expr {
             SqlExpr::Value(value) => match &value.value {
@@ -200,7 +211,11 @@ impl WrittenNumerics {
                 }
                 _ => ControlFlow::Continue(()),
             },
-            SqlExpr::Cast { data_type, .. } if typed(data_type) => ControlFlow::Break(()),
+            SqlExpr::Cast { data_type, .. }
+                if typed(data_type) && !segment_casts.contains(&(expr as *const SqlExpr)) =>
+            {
+                ControlFlow::Break(())
+            }
             SqlExpr::TypedString(t) if typed(&t.data_type) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         });
@@ -212,6 +227,48 @@ impl WrittenNumerics {
             zero_scale,
         }
     }
+}
+
+/// F36: the casts `CAST(x AS DOUBLE)` and `CAST(<integer> AS DOUBLE)` of a written
+/// `CAST((CAST(x AS DOUBLE) / CAST(<integer> AS DOUBLE)) AS INT | INTEGER)`.
+fn written_segment(
+    expr: &datafusion::sql::sqlparser::ast::Expr,
+) -> Option<(
+    &datafusion::sql::sqlparser::ast::Expr,
+    &datafusion::sql::sqlparser::ast::Expr,
+)> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, DataType as SqlType, Expr as SqlExpr, Value};
+    fn strip(mut e: &datafusion::sql::sqlparser::ast::Expr) -> &datafusion::sql::sqlparser::ast::Expr {
+        while let datafusion::sql::sqlparser::ast::Expr::Nested(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    let double = |e: &SqlExpr| matches!(e, SqlExpr::Cast { data_type: SqlType::Double(_), .. });
+    let SqlExpr::Cast {
+        expr: quotient,
+        data_type: SqlType::Int(None) | SqlType::Integer(None),
+        format: None,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let SqlExpr::BinaryOp {
+        left,
+        op: BinaryOperator::Divide,
+        right,
+    } = strip(quotient)
+    else {
+        return None;
+    };
+    let (left, right) = (strip(left), strip(right));
+    let SqlExpr::Cast { expr: divisor, .. } = right else {
+        return None;
+    };
+    let integer = matches!(strip(divisor), SqlExpr::Value(v)
+        if matches!(&v.value, Value::Number(text, _) if text.bytes().all(|b| b.is_ascii_digit())));
+    (double(left) && double(right) && integer).then_some((left, right))
 }
 
 /// The F16 gate on the analyzed (coerced) plan, before the optimizer simplifies anything (Codex
@@ -411,6 +468,102 @@ enum Class {
         row_bound: u128,
         nested: bool,
     },
+    /// F36 (Prod-DS query_81): `CAST(CAST(S AS DOUBLE) / CAST(L AS DOUBLE) AS INT)` of a SUM S of
+    /// scale `scale` ([`segment_operands`]), an INT32 computed exactly from K ([`segment_key`]).
+    Segment,
+}
+
+/// F36: the largest divisor D = L * 10^s of [`segment_key`] (narrowness; the proof needs only
+/// [`SEGMENT_SUM_LIMIT`]). DuckDB 1.5.6 computes `CAST(S AS DOUBLE) / CAST(L AS DOUBLE)` as
+/// q = RN(RN(RN(K) / 10^s) / L). For |K| < 2^50, RN(K) = K and |q - K / D| <= (2u + u^2) |K / D|
+/// (u = 2^-53) < 1 / (2D): less than the distance 1 / (2D) or more of K / D to every half-integer
+/// it does not equal. An exact half-integer K / D makes K / 10^s a multiple of 1/2 below 2^52, so
+/// q is exact. Hence DuckDB's rounding of q (half to even, `nearbyint`) is the rounding of K / D.
+const SEGMENT_DIVISOR_LIMIT: i64 = 1 << 20;
+
+/// F36: the limit of |K| for [`segment_key`] (`gqe_decimal_range` fails loudly beyond it, where
+/// DuckDB returns a value: class B).
+const SEGMENT_SUM_LIMIT: i64 = 1 << 50;
+
+/// F36: the operands of `CAST(CAST(x AS DOUBLE) / CAST(L AS DOUBLE) AS INT)` (INT32): x and the
+/// integer L >= 1 (a FLOAT64 literal of an integer, or the cast of an integer literal), or None.
+/// `CAST(CAST(x AS DOUBLE) AS INT)` is L = 1.
+pub(crate) fn segment_operands(e: &Expr) -> Option<(&Expr, i64)> {
+    let Expr::Cast(cast) = strip_alias(e) else {
+        return None;
+    };
+    if cast.data_type != DataType::Int32 {
+        return None;
+    }
+    // The optimizer removes a division by 1 (the written gate requires the division).
+    if let Expr::Cast(numerator) = strip_alias(&cast.expr)
+        && numerator.data_type == DataType::Float64
+    {
+        return Some((numerator.expr.as_ref(), 1));
+    }
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Divide,
+        right,
+    }) = strip_alias(&cast.expr)
+    else {
+        return None;
+    };
+    let Expr::Cast(numerator) = strip_alias(left) else {
+        return None;
+    };
+    if numerator.data_type != DataType::Float64 {
+        return None;
+    }
+    let divisor = match strip_alias(right) {
+        Expr::Literal(ScalarValue::Float64(Some(x)), _)
+            if x.is_finite() && x.fract() == 0.0 && *x >= 1.0 && *x < 9.0e15 =>
+        {
+            *x as i64
+        }
+        Expr::Cast(c) if c.data_type == DataType::Float64 => match strip_alias(&c.expr) {
+            Expr::Literal(v, _) if v.data_type().is_integer() && !v.is_null() => {
+                match v.cast_to(&DataType::Int64).ok()? {
+                    ScalarValue::Int64(Some(v)) => v,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (divisor >= 1).then_some((numerator.expr.as_ref(), divisor))
+}
+
+/// F36: D = L * 10^s if it is at most [`SEGMENT_DIVISOR_LIMIT`].
+fn segment_divisor(l: i64, scale: u32) -> Option<i64> {
+    let d = l.checked_mul(10i64.checked_pow(scale)?)?;
+    (d <= SEGMENT_DIVISOR_LIMIT).then_some(d)
+}
+
+/// F36: DuckDB's `CAST(CAST(S AS DOUBLE) / CAST(L AS DOUBLE) AS INT)` from the checked sum K of
+/// S (|K| < [`SEGMENT_SUM_LIMIT`], checked), D = L * 10^s ([`SEGMENT_DIVISOR_LIMIT`]): the
+/// quotient K / D rounded half to even in INT64
+/// (q = K / D and r = K % D truncate; |r| < D <= 2^20), then `gqe_decimal_range(n, 2^31)` (fails
+/// loudly for |n| >= 2^31: DuckDB fails below -2^31 and wraps from 2^31 - 0.5 on) and the cast of
+/// the INT64 n to INT32. A NULL K gives NULL.
+fn segment_key(k: Expr, d: i64) -> Expr {
+    use datafusion::logical_expr::when;
+    let k = call(crate::rank::RANGE, vec![k, lit(SEGMENT_SUM_LIMIT)]);
+    let q = k.clone() / lit(d);
+    let r2 = (k % lit(d)) * lit(2i64);
+    let odd = (q.clone() % lit(2i64)).not_eq(lit(0i64));
+    let up = r2.clone().gt(lit(d)).or(r2.clone().eq(lit(d)).and(odd.clone()));
+    let down = r2.clone().lt(lit(-d)).or(r2.eq(lit(-d)).and(odd));
+    let adjust = when(up, lit(1i64))
+        .when(down, lit(-1i64))
+        .otherwise(lit(0i64))
+        .expect("a CASE of literals");
+    let n = q + adjust;
+    Expr::Cast(datafusion::logical_expr::Cast::new(
+        Box::new(call(crate::rank::RANGE, vec![n, lit(1i64 << 31)])),
+        DataType::Int32,
+    ))
 }
 
 /// The deepest plan that recognition follows.
@@ -627,7 +780,16 @@ fn class_of(e: &Expr, input: &LogicalPlan, depth: usize) -> Option<Class> {
                     row_bound,
                     nested: true,
                 }),
-                Class::Sum { nested: true, .. } => None,
+                Class::Sum { nested: true, .. } | Class::Segment => None,
+            }
+        }
+        e @ Expr::Cast(_) => {
+            let (numerator, l) = segment_operands(e)?;
+            match class_of(numerator, input, depth + 1)? {
+                Class::Sum { scale, .. } if segment_divisor(l, scale).is_some() => {
+                    Some(Class::Segment)
+                }
+                _ => None,
             }
         }
         e => row_value(e, input, depth).map(|(_, _, _, scale, bound)| Class::Row { scale, bound }),
@@ -1035,6 +1197,21 @@ impl Lowering {
         ))
     }
 
+    /// F36: the INT32 [`segment_key`] of `e` over `input`, if `e` is a [`segment_operands`] cast
+    /// of a lowered checked SUM column.
+    fn segment(&self, e: &Expr, input: &LogicalPlan, lows: &[Option<Low>]) -> Option<Expr> {
+        let (numerator, l) = segment_operands(e)?;
+        let index = bare_column(numerator, input)?;
+        let Low {
+            scale,
+            kind: Kind::Checked { .. },
+        } = lows.get(index).copied().flatten()?
+        else {
+            return None;
+        };
+        Some(segment_key(column_at(input, index), segment_divisor(l, scale)?))
+    }
+
     /// Rewrites `plan`: the new plan and the lowering of each of its output columns.
     fn rewrite(
         &mut self,
@@ -1277,6 +1454,12 @@ impl Lowering {
                 counts.push((index, i));
                 continue;
             }
+            // F36: query_81's INT key of a checked SUM, an exact INT32 (not lowered above).
+            if let Some(key) = self.segment(e, &input, lows) {
+                exprs.push(named(key));
+                out.push(None);
+                continue;
+            }
             if let Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Operator::Minus,
@@ -1395,6 +1578,13 @@ impl Lowering {
                     out.push(Some(low));
                     continue;
                 }
+            }
+            // F36: query_81's INT key of a checked SUM as the key itself.
+            if let Some(lowered) = self.segment(key, &input, lows) {
+                let (qualifier, field) = a.schema.qualified_field(i);
+                group_expr.push(lowered.alias_qualified(qualifier.cloned(), field.name()));
+                out.push(None);
+                continue;
             }
             if uses_lowered(key, &input, lows) {
                 return refuse("a computed key over a lowered value");

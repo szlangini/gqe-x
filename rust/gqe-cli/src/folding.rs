@@ -414,7 +414,13 @@ fn check_cast(e: &Expr, inner: &Expr, to: &DataType, schema: &DFSchema) -> Resul
             Some(_) => false,
             None => true,
         };
-        if rounds {
+        // F36: query_81's INT key of a SUM, which only the F16 attempt may lower exactly
+        // (`decimal::segment_key`); a cast that it does not lower is refused there
+        // (`validate::lower_decimal_keys`) and here by every other planning.
+        if rounds
+            && !(crate::decimal::deferral_enabled()
+                && crate::decimal::segment_operands(e).is_some())
+        {
             let from =
                 from.map_or_else(|| "a value of unknown type".to_string(), |t| t.to_string());
             return plan_err!(
