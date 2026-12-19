@@ -287,6 +287,23 @@ pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
                              not in {e}"
                         );
                     }
+                    // Spatial T: likewise date_trunc (GQE has no date_trunc of its own; a DATE
+                    // reaches it cast to a timestamp).
+                    if matches!(f.func.name(), "date_trunc" | "datetrunc") {
+                        let month = f.args.first().and_then(string_literal).is_some_and(|u| {
+                            u.eq_ignore_ascii_case("month")
+                        });
+                        return match month {
+                            true => plan_err!(
+                                "GQE supports date_trunc('month') only of a TIMESTAMP column \
+                                 (loader rule L2), not in {e}"
+                            ),
+                            false => plan_err!(
+                                "GQE supports date_trunc only of a loader rule L2 timestamp \
+                                 column, not in {e}"
+                            ),
+                        };
+                    }
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
@@ -589,6 +606,14 @@ fn check_typed_expr(e: &Expr, schema: &DFSchema, compared: &Compared) -> Result<
                     | Operator::Or
             );
             if arithmetic && (is_temporal(&lt) || is_temporal(&rt)) {
+                // Spatial T: TIMESTAMP - TIMESTAMP is an INTERVAL; crate::intervals rewrites the
+                // admitted positions before this check.
+                if *op == Operator::Minus
+                    && matches!(lt, DataType::Timestamp(_, _))
+                    && matches!(rt, DataType::Timestamp(_, _))
+                {
+                    return plan_err!("{} ({e})", crate::intervals::SCOPE);
+                }
                 let whole_days = |x: &Expr| {
                     matches!(
                         strip_alias(x),
@@ -750,6 +775,19 @@ fn check_typed_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Resu
             }
             timestamp_column(t, &arg_types[1], name, true)?;
         }
+        crate::intervals::TS_DIFF => {
+            // Spatial T (crate::intervals): of two TIMESTAMP columns, as the rule writes it.
+            let [a, b, _] = f.args.as_slice() else {
+                return plan_err!("GQE plans {name} only for TIMESTAMP - TIMESTAMP");
+            };
+            for (t, t_type) in [(a, &arg_types[0]), (b, &arg_types[1])] {
+                if !matches!(strip_alias(t), Expr::Column(_))
+                    || *t_type != DataType::Timestamp(TimeUnit::Microsecond, None)
+                {
+                    return plan_err!("{} ({e})", crate::intervals::SCOPE);
+                }
+            }
+        }
         "date_trunc" | "datetrunc" | "date_part" | "datepart" => {
             let trunc = name == "date_trunc" || name == "datetrunc";
             let ([unit, t], [_, t_type]) = (f.args.as_slice(), arg_types.as_slice()) else {
@@ -758,6 +796,19 @@ fn check_typed_function(e: &Expr, f: &ScalarFunction, schema: &DFSchema) -> Resu
             let Some(unit) = string_literal(unit) else {
                 return plan_err!("GQE supports {name} only with a constant unit");
             };
+            // Spatial T (q03): the month of a TIMESTAMP column (not a DATE, which DataFusion
+            // casts, nor a TIMESTAMP WITH TIME ZONE); DuckDB returns a TIMESTAMP.
+            if trunc && unit.eq_ignore_ascii_case("month") {
+                let plain = matches!(strip_alias(t), Expr::Column(_))
+                    && matches!(t_type, DataType::Timestamp(_, None));
+                if !plain {
+                    return plan_err!(
+                        "GQE supports date_trunc('month') only of a TIMESTAMP column, not of {t} \
+                         ({t_type})"
+                    );
+                }
+                return Ok(());
+            }
             let allowed: &[&str] =
                 if trunc { &["second", "minute", "hour", "day"] } else { &["minute", "hour", "year", "month"] };
             if !allowed.contains(&unit.to_ascii_lowercase().as_str()) {
@@ -1687,6 +1738,12 @@ fn lower_scalar_function(
                      session time zone"
                 );
             }
+            if unit == "month" {
+                // Spatial T (q03): the first microsecond of the civil month, as DuckDB's
+                // date_trunc('month', TIMESTAMP); the data bounds keep the arithmetic exact.
+                let t = bounded_column(t, schema, input, name)?;
+                return Ok(month_start(t));
+            }
             let width = match unit.as_str() {
                 "second" => MICROS_PER_SECOND,
                 "minute" => 60 * MICROS_PER_SECOND,
@@ -1734,6 +1791,8 @@ fn lower_scalar_function(
             let t = lower_expr(&Expr::Column(column.clone()), schema, input)?;
             Ok(div(pmod_shifted(t, period, 0), unit_micros))
         }
+        // Spatial T: the differences of the lowered L2 columns (crate::intervals).
+        crate::intervals::TS_DIFF => lower_children(e, schema, input),
         _ if arg_types.iter().any(is_unlowered) || is_unlowered(&result_type) => {
             if VALUE_SCALARS.contains(&name) {
                 lower_children(e, schema, input)
@@ -2130,6 +2189,35 @@ fn civil_part(t: Expr, year: bool) -> Expr {
     }
 }
 
+/// Spatial T: DuckDB's `date_trunc('month', t)` of Int64 microseconds `t` (proleptic Gregorian
+/// calendar): the day of `t` minus its day of the month, times a day. The steps are those of
+/// [`civil_part`]: `doy` is the day of the March-based year and `(153 mp + 2) / 5` the first day
+/// of its month `mp`. `t` is within the data bounds of [`bounded_column`], so the product cannot
+/// overflow.
+fn month_start(t: Expr) -> Expr {
+    const SHIFT_ERAS: i64 = 800;
+    let n = |v: i64| lit(ScalarValue::Int64(Some(v)));
+    let add = |a: Expr, b: Expr| binary(a, Operator::Plus, b);
+    let mul = |a: Expr, k: i64| binary(a, Operator::Multiply, n(k));
+    let q = div(t.clone(), MICROS_PER_DAY);
+    let r = sub(t, mul(q.clone(), MICROS_PER_DAY));
+    let days = sub(add(q, div(add(r, n(MICROS_PER_DAY)), MICROS_PER_DAY)), n(1));
+    let z = add(days.clone(), n(719_468 + SHIFT_ERAS * 146_097));
+    let era = div(z.clone(), 146_097);
+    let doe = sub(z, mul(era, 146_097));
+    let yoe = div(
+        add(
+            sub(doe.clone(), div(doe.clone(), 1460)),
+            sub(div(doe.clone(), 36_524), div(doe.clone(), 146_096)),
+        ),
+        365,
+    );
+    let doy = sub(doe, add(mul(yoe.clone(), 365), sub(div(yoe.clone(), 4), div(yoe, 100))));
+    let mp = div(add(mul(doy.clone(), 5), n(2)), 153);
+    let day_of_month = sub(doy, div(add(mul(mp, 153), n(2)), 5));
+    mul(sub(days, day_of_month), MICROS_PER_DAY)
+}
+
 fn binary(l: Expr, op: Operator, r: Expr) -> Expr {
     Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))
 }
@@ -2384,8 +2472,9 @@ mod tests {
             }
             // Known divergences: DuckDB fails these on the whole table (statistics of the
             // extremes) and returns these rows once the extremes are gone; GQE filters first.
+            // Spatial T/S2b: date_trunc('month') adds two (a projection and a GROUP BY).
             eprintln!("{} known divergences:\n{}", divergences.len(), divergences.join("\n"));
-            assert_eq!(divergences.len(), 4, "{divergences:?}");
+            assert_eq!(divergences.len(), 6, "{divergences:?}");
             assert!(failures.is_empty(), "{} of {} cases:\n{}", failures.len(), CASES.len(), failures.join("\n"));
         });
     }

@@ -290,6 +290,23 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
     case gqe::scalar_function_expression::function_kind::st_intersects:
       add_expression_type_key_value_pair("st_intersects_expression");
       break;
+    case gqe::scalar_function_expression::function_kind::ts_diff:
+    case gqe::scalar_function_expression::function_kind::interval_avg:
+    case gqe::scalar_function_expression::function_kind::interval_micros: {
+      using kind = gqe::scalar_function_expression::function_kind;
+      add_expression_type_key_value_pair(
+        expression->fn_kind() == kind::ts_diff        ? "ts_diff_expression"
+        : expression->fn_kind() == kind::interval_avg ? "interval_avg_expression"
+                                                      : "interval_micros_expression");
+      if (expression->fn_kind() == kind::ts_diff) {
+        auto const* interval = dynamic_cast<gqe::interval_function_expression const*>(expression);
+        if (interval != nullptr) { add_key_value_pair("part", std::to_string(interval->part())); }
+      }
+    } break;
+    case gqe::scalar_function_expression::function_kind::st_polygon_dwithin:
+      add_expression_type_key_value_pair("st_polygon_dwithin_expression");
+      add_key_value_pair("polygon", expression->to_string());
+      break;
     default: expression_visitor::visit(expression);
   }
   const auto children = expression->children();

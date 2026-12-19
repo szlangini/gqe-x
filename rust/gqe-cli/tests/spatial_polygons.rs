@@ -365,11 +365,12 @@ async fn refuses_spatial_predicates_outside_s2() {
             "SELECT count(*) AS c FROM trip AS t WHERE ST_Within(ST_GeomFromWKB(t.t_pickuploc), \
              ST_GeomFromText('POLYGON ((0 0, 1 0, 1 1, 0 0))'))"
                 .to_string(),
-            "GQE does not support the constant expression",
+            // S2b folds a POLYGON literal (for ST_DWithin), never a constant of ST_Within.
+            "GQE supports ST_Within and ST_Intersects only of two geometry columns",
         ),
         (
             format!(
-                "SELECT count(*) AS c FROM zone AS z LEFT JOIN trip AS t ON {within}"
+                "SELECT count(*) AS c FROM zone AS z RIGHT JOIN trip AS t ON {within}"
             ),
             "in a join condition",
         ),

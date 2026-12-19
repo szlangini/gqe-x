@@ -7045,7 +7045,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsSpatialPolygonsOutsideTheScope)
     {"SELECT count(*) AS c FROM trip AS t WHERE ST_Within(ST_GeomFromText('POINT (1 1)'), "
      "ST_GeomFromWKB(t.t_pickuploc))",
      "GQE supports ST_Within and ST_Intersects only of two geometry columns"},
-    {"SELECT count(*) AS c FROM zone AS z LEFT JOIN trip AS t ON " + within, "in a join condition"},
+    {"SELECT count(*) AS c FROM zone AS z RIGHT JOIN trip AS t ON " + within, "in a join condition"},
     {"SELECT count(*) AS c FROM zone AS z JOIN trip AS t ON " + within +
        " AND z.z_zonekey = t.t_tripkey",
      "in a join condition"},

@@ -23,6 +23,7 @@
 #include <gqe/executor/like.hpp>
 #include <gqe/executor/spatial_points.hpp>
 #include <gqe/executor/spatial_polygons.hpp>
+#include <gqe/executor/spatial_temporal.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
@@ -668,10 +669,27 @@ constexpr std::array<char const*, 2> date_add_days_dispatches{"minmax", "binary_
     case fn::st_geomfromwkb: return "st_geometry_check";
     case fn::st_within:
     case fn::st_intersects: return "st_point_in_polygon";
+    case fn::st_polygon_dwithin: return "st_polygon_dwithin";
     case fn::st_x: return "st_point_x";
     case fn::st_y: return "st_point_y";
     case fn::st_distance: return "st_point_distance";
     default: return "st_point_dwithin";
+  }
+}
+
+/**
+ * @brief Spatial T: each interval function is one launch of its kernel (`ts_diff_kernel`,
+ * `interval_avg_kernel`, `interval_micros_kernel`; the first two also write the null mask and
+ * check the range) and the copies of the error flag and the NULL count. Spatial S2b:
+ * `st_polygon_dwithin` is one launch of `polygon_dwithin_kernel` (see `spatial_point_dispatch`).
+ */
+[[nodiscard]] char const* interval_dispatch(gqe::scalar_function_expression::function_kind kind)
+{
+  using fn = gqe::scalar_function_expression::function_kind;
+  switch (kind) {
+    case fn::ts_diff: return "ts_diff";
+    case fn::interval_avg: return "interval_avg";
+    default: return "interval_micros";
   }
 }
 
@@ -1887,6 +1905,60 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::st_polygon_dwithin: {
+              auto const* polygon_expr =
+                dynamic_cast<gqe::spatial_polygon_dwithin_expression const*>(scalar_func);
+              GQE_EXPECTS(polygon_expr != nullptr,
+                          "st_polygon_dwithin must be a `spatial_polygon_dwithin_expression`",
+                          std::logic_error);
+              utility::evidence_expr_dispatch(spatial_point_dispatch(scalar_func->fn_kind()));
+              append_result(spatial::point_polygon_dwithin(
+                table.column(col_ref->column_idx()),
+                spatial::constant_polygon{
+                  polygon_expr->ring_ends(), polygon_expr->x(), polygon_expr->y()},
+                polygon_expr->limit(),
+                _stream,
+                output_mr));
+              break;
+            }
+            case gqe::scalar_function_expression::function_kind::ts_diff:
+            case gqe::scalar_function_expression::function_kind::interval_avg:
+            case gqe::scalar_function_expression::function_kind::interval_micros: {
+              using kind = gqe::scalar_function_expression::function_kind;
+              auto const* interval_expr =
+                dynamic_cast<gqe::interval_function_expression const*>(scalar_func);
+              GQE_EXPECTS(interval_expr != nullptr,
+                          "An interval function must be an `interval_function_expression`",
+                          std::logic_error);
+              std::vector<cudf::column_view> inputs;
+              for (auto const* child : children) {
+                auto const* argument = dynamic_cast<gqe::column_reference_expression const*>(child);
+                GQE_EXPECTS(argument != nullptr,
+                            "The arguments of " + scalar_func->to_string() +
+                              " must be column references but one is " + child->to_string(),
+                            std::logic_error);
+                inputs.push_back(table.column(argument->column_idx()));
+              }
+              utility::evidence_expr_dispatch(interval_dispatch(scalar_func->fn_kind()));
+              switch (scalar_func->fn_kind()) {
+                case kind::ts_diff:
+                  append_result(temporal::timestamp_difference(
+                    inputs[0],
+                    inputs[1],
+                    static_cast<temporal::difference_part>(interval_expr->part()),
+                    _stream,
+                    output_mr));
+                  break;
+                case kind::interval_avg:
+                  append_result(temporal::interval_average(
+                    inputs[0], inputs[1], inputs[2], inputs[3], _stream, output_mr));
+                  break;
+                default:
+                  append_result(temporal::interval_micros(inputs[0], _stream, output_mr));
+                  break;
+              }
+              break;
+            }
             case gqe::scalar_function_expression::function_kind::character_length: {
               utility::evidence_expr_dispatch("count_characters");
               // cuDF counts in INT32; the expression is INT64 (BIGINT, DuckDB).
@@ -2087,7 +2159,13 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::st_dwithin:
             case gqe::scalar_function_expression::function_kind::st_within:
             case gqe::scalar_function_expression::function_kind::st_intersects:
+            case gqe::scalar_function_expression::function_kind::st_polygon_dwithin:
               plan.push_back(spatial_point_dispatch(scalar_func->fn_kind()));
+              break;
+            case gqe::scalar_function_expression::function_kind::ts_diff:
+            case gqe::scalar_function_expression::function_kind::interval_avg:
+            case gqe::scalar_function_expression::function_kind::interval_micros:
+              plan.push_back(interval_dispatch(scalar_func->fn_kind()));
               break;
             default: plan.push_back("unsupported"); break;
           }

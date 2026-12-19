@@ -242,6 +242,28 @@ class serialize_expression_visitor : public expression_visitor {
       case scalar_function_expression::function_kind::st_intersects:
         // No parameters besides the point and the polygonal geometry.
         break;
+      case scalar_function_expression::function_kind::ts_diff:
+      case scalar_function_expression::function_kind::interval_avg:
+      case scalar_function_expression::function_kind::interval_micros: {
+        auto const* iv = static_cast<interval_function_expression const*>(expr);
+        msg->set_int64_parameter(iv->part());
+        break;
+      }
+      case scalar_function_expression::function_kind::st_polygon_dwithin: {
+        auto const* pd = static_cast<spatial_polygon_dwithin_expression const*>(expr);
+        msg->add_double_parameters(pd->limit());
+        msg->add_double_parameters(static_cast<double>(pd->ring_ends().size()));
+        for (auto const end : pd->ring_ends()) {
+          msg->add_double_parameters(static_cast<double>(end));
+        }
+        for (auto const v : pd->x()) {
+          msg->add_double_parameters(v);
+        }
+        for (auto const v : pd->y()) {
+          msg->add_double_parameters(v);
+        }
+        break;
+      }
       case scalar_function_expression::function_kind::st_distance:
       case scalar_function_expression::function_kind::st_dwithin: {
         auto const* sp = static_cast<spatial_point_expression const*>(expr);

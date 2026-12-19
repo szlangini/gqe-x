@@ -310,6 +310,53 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
           return std::make_unique<spatial_predicate_expression>(
             fn_kind, std::move(point), std::move(polygonal));
         }
+        case scalar_function_expression::function_kind::ts_diff:
+        case scalar_function_expression::function_kind::interval_avg:
+        case scalar_function_expression::function_kind::interval_micros: {
+          // The constructor checks the arity and the part.
+          std::vector<std::shared_ptr<expression>> arguments;
+          for (auto const& argument : msg.arguments()) {
+            arguments.push_back(deserialize_expression_shared(argument));
+          }
+          return std::make_unique<interval_function_expression>(
+            fn_kind, std::move(arguments), msg.int64_parameter());
+        }
+        case scalar_function_expression::function_kind::st_polygon_dwithin: {
+          // double_parameters: the distance, the ring count k, the k ring ends, then x and y of
+          // every vertex.
+          auto const size = msg.double_parameters_size();
+          GQE_EXPECTS(msg.arguments_size() == 1 && size >= 2,
+                      "st_polygon_dwithin expects 1 argument and at least 2 double parameters",
+                      std::invalid_argument);
+          double const limit = msg.double_parameters(0);
+          double const rings = msg.double_parameters(1);
+          GQE_EXPECTS(rings >= 1 && rings <= 16 && rings == static_cast<int>(rings) &&
+                        size >= 2 + static_cast<int>(rings),
+                      "st_polygon_dwithin: invalid ring count",
+                      std::invalid_argument);
+          std::vector<std::int32_t> ends;
+          for (int k = 0; k < static_cast<int>(rings); ++k) {
+            ends.push_back(static_cast<std::int32_t>(msg.double_parameters(2 + k)));
+          }
+          int const first    = 2 + static_cast<int>(rings);
+          int const vertices = (size - first) / 2;
+          GQE_EXPECTS((size - first) % 2 == 0,
+                      "st_polygon_dwithin: unpaired coordinates",
+                      std::invalid_argument);
+          std::vector<double> x;
+          std::vector<double> y;
+          for (int i = 0; i < vertices; ++i) {
+            x.push_back(msg.double_parameters(first + i));
+            y.push_back(msg.double_parameters(first + vertices + i));
+          }
+          // The constructor checks the polygon.
+          return std::make_unique<spatial_polygon_dwithin_expression>(
+            deserialize_expression_shared(msg.arguments(0)),
+            std::move(ends),
+            std::move(x),
+            std::move(y),
+            limit);
+        }
         default:
           throw std::logic_error("Unknown scalar function kind: " +
                                  std::to_string(msg.function_kind()));

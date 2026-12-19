@@ -28,6 +28,7 @@
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/expression.hpp>
+#include <gqe/expression/scalar_function.hpp>
 #include <gqe/expression/subquery.hpp>
 #include <gqe/expression/utility.hpp>
 #include <gqe/physical/aggregate.hpp>
@@ -896,10 +897,18 @@ class qep_lowering_visitor : public physical::relation_visitor {
     }
 
     if (condition_analysis->keys.left.empty()) {
+      // S2b: a LEFT join whose whole condition is a spatial predicate (q10), the right input
+      // built (plan_join broadcasts the right input of every LEFT join).
+      bool const left_outer = rel->join_type() == join_type_type::left &&
+                              dynamic_cast<spatial_predicate_expression const*>(
+                                condition_analysis->residual.get()) != nullptr;
       GQE_EXPECTS(
-        rel->join_type() == join_type_type::inner && condition_analysis->residual != nullptr,
-        "keyless broadcast joins require an inner predicate");
+        (rel->join_type() == join_type_type::inner || left_outer) &&
+          condition_analysis->residual != nullptr,
+        "keyless broadcast joins require an inner predicate (or a LEFT spatial predicate)");
       bool const is_build_left      = rel->policy() == physical::broadcast_policy::left;
+      GQE_EXPECTS(!left_outer || !is_build_left,
+                  "a LEFT spatial join must build its right input");
       auto const right_column_count = static_cast<cudf::size_type>(right_column_count_size);
       auto operands                 = gqe::detail::try_collect_join_predicate_columns(
         *condition_analysis->residual, left_column_count, right_column_count);
@@ -933,7 +942,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
                                                             std::move(condition_analysis->residual),
                                                             is_build_left,
                                                             rel->projection_indices(),
-                                                            output_types);
+                                                            output_types,
+                                                            left_outer);
       auto const build_input = lower(children[is_build_left ? 0 : 1]);
       auto const probe_input = lower(children[is_build_left ? 1 : 0]);
       auto* build_ptr        = add_task(

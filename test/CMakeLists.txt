@@ -914,6 +914,21 @@ target_link_libraries(spatial_polygons_test PUBLIC cudf::cudftestutil
                                                    cudf::cudftestutil_impl)
 add_test(NAME spatial_polygons COMMAND spatial_polygons_test)
 
+# Spatial T/S2b: TIMESTAMP - TIMESTAMP, AVG of intervals and ST_DWithin of a constant POLYGON
+# against DuckDB 1.5.6 (spatial_temporal_duckdb.py). -ffp-contract=off as above.
+add_executable(spatial_temporal_test executor/spatial_temporal_test.cpp)
+target_include_directories(spatial_temporal_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_compile_options(spatial_temporal_test
+                       PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
+target_compile_definitions(spatial_temporal_test
+                           PRIVATE TEST_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resource/")
+target_link_libraries(spatial_temporal_test PUBLIC gqe)
+target_link_libraries(spatial_temporal_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(spatial_temporal_test PUBLIC cudf::cudftestutil
+                                                   cudf::cudftestutil_impl)
+add_test(NAME spatial_temporal COMMAND spatial_temporal_test)
+
 add_executable(like_expression_test executor/like_expression_test.cpp)
 target_include_directories(like_expression_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

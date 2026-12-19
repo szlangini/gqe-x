@@ -211,6 +211,10 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udf(crate::regexp::regexp_replace_udf());
     // F33: DATE ± INTEGER days (crate::date_days); SQL cannot call it.
     ctx.register_udf(crate::date_days::date_add_days_udf());
+    // Spatial T: TIMESTAMP - TIMESTAMP and its AVG (crate::intervals); SQL cannot call them.
+    for udf in crate::intervals::interval_udfs() {
+        ctx.register_udf(udf);
+    }
     // Spatial S0/S1: the point functions and their lowered forms (crate::spatial); SQL cannot
     // call the lowered ones.
     for udf in crate::spatial::spatial_udfs() {
@@ -250,6 +254,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.add_analyzer_rule(Arc::new(crate::string_case::StringCaseOfEquals));
     // F26: CAST(<TIMESTAMP> AS DATE) comparisons as ranges, before the coerced-plan check.
     ctx.add_analyzer_rule(Arc::new(crate::timestamps::TimestampDateRanges));
+    // Spatial T: AVG(TIMESTAMP - TIMESTAMP) as integer sums, before the coerced-plan check.
+    ctx.add_analyzer_rule(Arc::new(crate::intervals::IntervalAverages));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));

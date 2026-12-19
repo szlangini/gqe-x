@@ -101,7 +101,21 @@ class scalar_function_expression : public expression {
     // ST_Within / ST_Intersects of a 2D POINT p and a POLYGON or MULTIPOLYGON g, both STRING
     // rule-L3 texts (`spatial_predicate_expression`)
     st_within,
-    st_intersects
+    st_intersects,
+    // Spatial T (gqe-cli `intervals.rs`, `interval_function_expression`): DuckDB's INTERVAL of
+    // TIMESTAMP - TIMESTAMP and its AVG, carried as the INT64 order encoding E.
+    // ts_diff(a, b; part): INT64 part of a - b of two INT64 (rule L2) microsecond columns: the days,
+    // the micros, the positive days, the negative days or E; fails as DuckDB if a - b overflows
+    ts_diff,
+    // interval_avg(p, n, u, count): INT64 E of DuckDB's AVG of the differences of a group from the
+    // sums of their positive days, negative days and micros and their count; NULL for count 0
+    interval_avg,
+    // interval_micros(e): DURATION_MICROSECONDS Interval::GetMicro of E (DuckDB's client value)
+    interval_micros,
+    // Spatial S2b (gqe-cli `spatial.rs`, `spatial_polygon_dwithin_expression`):
+    // st_polygon_dwithin(g; polygon, r): BOOL8 DuckDB ST_DWithin of a 2D POINT g (STRING rule-L3
+    // text) and a constant POLYGON with the constant distance r
+    st_polygon_dwithin
   };
 
   /**
@@ -864,6 +878,109 @@ class spatial_predicate_expression : public scalar_function_expression {
   }
 
   bool operator==(const expression& other) const override;
+};
+
+/**
+ * @brief Spatial T (experiment/design/SPATIAL-T-INTERVAL.md, gqe-cli `intervals.rs`): the
+ * INTERVAL functions `ts_diff(a, b; part)`, `interval_avg(p, n, u, count)` and
+ * `interval_micros(e)` (`gqe/executor/spatial_temporal.hpp`). Every child is an INT64 column.
+ */
+class interval_function_expression : public scalar_function_expression {
+ public:
+  /**
+   * @param fn_kind `ts_diff`, `interval_avg` or `interval_micros`
+   * @param arguments 2, 4 or 1 children, not null
+   * @param part The part of `ts_diff` (`gqe::temporal::difference_part`, 0 to 4); 0 otherwise
+   * @throw std::invalid_argument for another kind, arity, part or a null argument
+   */
+  interval_function_expression(function_kind fn_kind,
+                               std::vector<std::shared_ptr<expression>> arguments,
+                               std::int64_t part = 0);
+
+  [[nodiscard]] std::int64_t part() const noexcept { return _part; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return fn_kind() == function_kind::interval_micros
+             ? cudf::data_type(cudf::type_id::DURATION_MICROSECONDS)
+             : cudf::data_type(cudf::type_id::INT64);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<interval_function_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  std::int64_t _part;
+};
+
+/**
+ * @brief Spatial S2b (gqe-cli `spatial.rs`): DuckDB's `ST_DWithin(g, polygon, r)` of a 2D POINT
+ * `g` (the STRING rule-L3 text of its WKB, the only child) and a constant POLYGON with a constant
+ * distance (`gqe::spatial::point_polygon_dwithin`). Ring k of the polygon holds the vertices
+ * [ring_ends[k - 1], ring_ends[k]) of `x` and `y`; ring 0 is the shell.
+ */
+class spatial_polygon_dwithin_expression : public scalar_function_expression {
+ public:
+  /**
+   * @throw std::invalid_argument for a null geometry or a polygon outside
+   * `gqe::spatial::constant_polygon`'s limits
+   */
+  spatial_polygon_dwithin_expression(std::shared_ptr<expression> geometry,
+                                     std::vector<std::int32_t> ring_ends,
+                                     std::vector<double> x,
+                                     std::vector<double> y,
+                                     double limit);
+
+  [[nodiscard]] std::vector<std::int32_t> const& ring_ends() const noexcept { return _ring_ends; }
+  [[nodiscard]] std::vector<double> const& x() const noexcept { return _x; }
+  [[nodiscard]] std::vector<double> const& y() const noexcept { return _y; }
+  [[nodiscard]] double limit() const noexcept { return _limit; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    return cudf::data_type(cudf::type_id::BOOL8);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<spatial_polygon_dwithin_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  std::vector<std::int32_t> _ring_ends;
+  std::vector<double> _x;
+  std::vector<double> _y;
+  double _limit;
 };
 
 }  // namespace gqe

@@ -110,6 +110,12 @@ class conditional_inner_join_build_task : public fold_task {
  * `gqe::spatial::spatial_join` instead of `cudf::conditional_inner_join` (envelope candidates, then
  * the exact GEOS predicate); its `gqe_join_pred` range and outcome marks are labelled
  * `spatial_inner_join`. Everything else is unchanged.
+ *
+ * Spatial S2b: with `left_outer` (a LEFT join whose whole condition is such a predicate, the right
+ * input built), the probe rows of a batch without a match are appended with the build position
+ * `cudf::JoinNoMatch` and gathered with `out_of_bounds_policy::NULLIFY`, so their right columns
+ * are NULL; a count-only probe counts them. The label is `spatial_left_join`. A LEFT join against
+ * a build without a schema-bearing input fails loudly (as the hash join does).
  */
 class conditional_inner_join_probe_task : public stateful_transform_task {
  public:
@@ -121,6 +127,8 @@ class conditional_inner_join_probe_task : public stateful_transform_task {
    * @param[in] is_build_left Whether the retained input is logical left.
    * @param[in] projection_indices Logical combined output indices, including repetitions.
    * @param[in] output_data_types Output types in projection order.
+   * @param[in] left_outer S2b: a LEFT join (only with a spatial residual, the right input built):
+   * every probe row without a match is emitted once with NULL right columns.
    * @throws std::invalid_argument If the mode, indices, predicate, or metadata is unsupported.
    */
   conditional_inner_join_probe_task(cudf::size_type left_column_count,
@@ -128,7 +136,8 @@ class conditional_inner_join_probe_task : public stateful_transform_task {
                                     std::unique_ptr<expression> residual,
                                     bool is_build_left,
                                     std::vector<cudf::size_type> projection_indices,
-                                    std::vector<cudf::data_type> output_data_types);
+                                    std::vector<cudf::data_type> output_data_types,
+                                    bool left_outer = false);
 
   /** @copydoc stateful_transform_task::initialize */
   [[nodiscard]] state_container initialize(
@@ -166,6 +175,8 @@ class conditional_inner_join_probe_task : public stateful_transform_task {
     cudf::size_type polygonal;
   };
   std::optional<spatial_operands> _spatial;
+  /** @brief S2b: a LEFT spatial join (probe = logical left). */
+  bool _left_outer = false;
 
   detail::join_materialized_column_layout _probe_layout;
   expression_binding _probe_binding;  ///< Immutable mapping shared across probe batches.

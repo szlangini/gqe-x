@@ -269,6 +269,202 @@ pub fn dwithin(a: Point, b: Point, limit: f64) -> bool {
     }
 }
 
+/// S2b: the rings and vertices of a constant POLYGON (`ST_GeomFromText`), which GQE passes to its
+/// kernel as parameters.
+pub const MAX_POLYGON_RINGS: usize = 16;
+pub const MAX_POLYGON_VERTICES: usize = 64;
+
+/// S2b: the rings of a WKT `POLYGON ((x y, ...), ...)` (the module documentation's whitespace,
+/// case and numbers), each closed (its last point equals its first) with at least 4 points, at
+/// most [`MAX_POLYGON_RINGS`] rings and [`MAX_POLYGON_VERTICES`] points; None otherwise (also for
+/// POLYGON EMPTY, Z or M).
+pub fn wkt_polygon(text: &str) -> Option<Vec<Vec<(f64, f64)>>> {
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
+    let text = text.trim_matches(space);
+    let keyword = "POLYGON";
+    if text.len() < keyword.len()
+        || !text.as_bytes()[..keyword.len()].eq_ignore_ascii_case(keyword.as_bytes())
+    {
+        return None;
+    }
+    let body = text[keyword.len()..].trim_start_matches(space);
+    let body = body
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .trim_matches(space);
+    let mut rings = vec![];
+    let mut rest = body;
+    loop {
+        let inner_start = rest.strip_prefix('(')?;
+        let end = inner_start.find(')')?;
+        let ring_text = &inner_start[..end];
+        let mut ring = vec![];
+        for vertex in ring_text.split(',') {
+            let mut numbers = vertex.split(space).filter(|s| !s.is_empty());
+            let (x, y) = (number(numbers.next()?)?, number(numbers.next()?)?);
+            if numbers.next().is_some() {
+                return None;
+            }
+            ring.push((x, y));
+        }
+        let closed = ring
+            .first()
+            .zip(ring.last())
+            .is_some_and(|(f, l)| f.0.to_bits() == l.0.to_bits() && f.1.to_bits() == l.1.to_bits());
+        if ring.len() < 4 || !closed {
+            return None;
+        }
+        rings.push(ring);
+        rest = inner_start[end + 1..].trim_start_matches(space);
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(space);
+    }
+    let vertices: usize = rings.iter().map(Vec::len).sum();
+    (rings.len() <= MAX_POLYGON_RINGS && vertices <= MAX_POLYGON_VERTICES).then_some(rings)
+}
+
+/// DuckDB's WKB of a POLYGON: little endian.
+pub fn polygon_wkb(rings: &[Vec<(f64, f64)>]) -> Vec<u8> {
+    let mut bytes = vec![1u8, 3, 0, 0, 0];
+    bytes.extend_from_slice(&(rings.len() as u32).to_le_bytes());
+    for ring in rings {
+        bytes.extend_from_slice(&(ring.len() as u32).to_le_bytes());
+        for (x, y) in ring {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// The WKB of a WKT POINT ([`wkt_point`]) or POLYGON ([`wkt_polygon`]) of the grammar.
+pub fn wkt_geometry(text: &str) -> Option<Vec<u8>> {
+    match wkt_point(text) {
+        Some(point) => Some(point_wkb(point)),
+        None => wkt_polygon(text).map(|rings| polygon_wkb(&rings)),
+    }
+}
+
+/// The rings of a constant POLYGON's WKB ([`polygon_wkb`] of [`wkt_polygon`]); None otherwise.
+pub fn constant_polygon(bytes: &[u8]) -> Option<Vec<Vec<(f64, f64)>>> {
+    let polygonal = crate::spatial_polygons::wkb_polygonal(bytes).ok()?;
+    let [rings] = polygonal.polygons.as_slice() else {
+        return None;
+    };
+    let vertices: usize = rings.iter().map(Vec::len).sum();
+    let valid = !polygonal.multi
+        && !rings.is_empty()
+        && rings.len() <= MAX_POLYGON_RINGS
+        && vertices <= MAX_POLYGON_VERTICES
+        && rings.iter().all(|r| r.len() >= 4 && r.first() == r.last());
+    valid.then(|| rings.clone())
+}
+
+/// sgl's `orient2d_fast` sign.
+fn orient(p: (f64, f64), q: (f64, f64), r: (f64, f64)) -> i32 {
+    let det = (p.0 - r.0) * (q.1 - r.1) - (p.1 - r.1) * (q.0 - r.0);
+    (det > 0.0) as i32 - (det < 0.0) as i32
+}
+
+/// sgl's `raycast_fast` of the segment `prev`-`next` and the vertex `v`: 0 none, 1 a crossing,
+/// 2 the boundary.
+fn raycast(prev: (f64, f64), next: (f64, f64), v: (f64, f64)) -> u32 {
+    if prev.0 < v.0 && next.0 < v.0 {
+        return 0;
+    }
+    if next.0 == v.0 && next.1 == v.1 {
+        return 2;
+    }
+    if prev.1 == v.1 && next.1 == v.1 {
+        let (lo, hi) = if prev.0 > next.0 {
+            (next.0, prev.0)
+        } else {
+            (prev.0, next.0)
+        };
+        return if lo <= v.0 && v.0 <= hi { 2 } else { 0 };
+    }
+    if (prev.1 > v.1 && next.1 <= v.1) || (next.1 > v.1 && prev.1 <= v.1) {
+        let mut side = orient(prev, next, v);
+        if side == 0 {
+            return 2;
+        }
+        if next.1 < prev.1 {
+            side = -side;
+        }
+        if side > 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+/// sgl's `vertex_in_ring`: 0 exterior, 1 interior, 2 boundary.
+fn in_ring(v: (f64, f64), ring: &[(f64, f64)]) -> u32 {
+    let mut crossings = 0u32;
+    for pair in ring.windows(2) {
+        match raycast(pair[0], pair[1], v) {
+            2 => return 2,
+            c => crossings += c,
+        }
+    }
+    crossings % 2
+}
+
+/// sgl's `vertex_segment_distance`.
+fn segment_distance(p: (f64, f64), v: (f64, f64), w: (f64, f64)) -> f64 {
+    let (dx, dy) = (v.0 - w.0, v.1 - w.1);
+    let l2 = dx * dx + dy * dy;
+    if l2 == 0.0 {
+        let (a, b) = (p.0 - v.0, p.1 - v.1);
+        return (a * a + b * b).sqrt();
+    }
+    let t = ((p.0 - v.0) * (w.0 - v.0) + (p.1 - v.1) * (w.1 - v.1)) / l2;
+    // sgl math::min / math::max: `a < b ? a : b`, `a > b ? a : b`.
+    let t = if 1.0 < t { 1.0 } else { t };
+    let t = if 0.0 > t { 0.0 } else { t };
+    let x = v.0 + t * (w.0 - v.0);
+    let y = v.1 + t * (w.1 - v.1);
+    let (a, b) = (p.0 - x, p.1 - y);
+    (a * a + b * b).sqrt()
+}
+
+/// sgl's `distance_point_lines`: the smallest segment distance, `e < d ? e : d` from +infinity.
+fn lines_distance(p: (f64, f64), ring: &[(f64, f64)]) -> f64 {
+    let mut d = f64::INFINITY;
+    for pair in ring.windows(2) {
+        let e = segment_distance(p, pair[0], pair[1]);
+        if e < d {
+            d = e;
+        }
+    }
+    d
+}
+
+/// S2b: DuckDB's `ST_Distance` of a point and a POLYGON (sgl `distance_point_polyg`): outside the
+/// shell the distance to it; inside, the distance to the first hole that does not leave the
+/// point outside; otherwise (inside, or on the shell) 0.
+pub fn polygon_distance(p: (f64, f64), rings: &[Vec<(f64, f64)>]) -> f64 {
+    match in_ring(p, &rings[0]) {
+        0 => lines_distance(p, &rings[0]),
+        1 => rings[1..]
+            .iter()
+            .find(|hole| in_ring(p, hole) != 0)
+            .map_or(0.0, |hole| lines_distance(p, hole)),
+        _ => 0.0,
+    }
+}
+
+/// S2b: DuckDB's `ST_DWithin(point, polygon, limit)` (a constant distance): the distance of
+/// [`polygon_distance`] at most `limit`; false for POINT EMPTY.
+pub fn polygon_dwithin(point: Point, rings: &[Vec<(f64, f64)>], limit: f64) -> bool {
+    match point {
+        Point::Empty => false,
+        Point::At(x, y) => polygon_distance((x, y), rings) <= limit,
+    }
+}
+
 /// A spatial function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
@@ -526,12 +722,12 @@ impl ScalarUDFImpl for SpatialFunction {
                 for row in 0..rows {
                     match text_at(&arrays[0], row)? {
                         None => out.append_null(),
-                        Some(text) => match wkt_point(&text) {
-                            Some(point) => out.append_value(point_wkb(point)),
+                        Some(text) => match wkt_geometry(&text) {
+                            Some(wkb) => out.append_value(wkb),
                             None => {
                                 return exec_err!(
-                                    "GQE supports ST_GeomFromText only of a POINT literal, not \
-                                     '{text}'"
+                                    "GQE supports ST_GeomFromText only of a POINT or POLYGON \
+                                     literal, not '{text}'"
                                 );
                             }
                         },
@@ -565,14 +761,31 @@ impl ScalarUDFImpl for SpatialFunction {
                 let limits = arrays[2].as_primitive::<datafusion::arrow::datatypes::Float64Type>();
                 let mut out = BooleanBuilder::new();
                 for row in 0..rows {
-                    match (
-                        geometry_at(&arrays[0], row)?,
-                        geometry_at(&arrays[1], row)?,
-                        limits.is_valid(row).then(|| limits.value(row)),
-                    ) {
-                        (Some(a), Some(b), Some(limit)) => out.append_value(dwithin(a, b, limit)),
-                        _ => out.append_null(),
-                    }
+                    // S2b: a constant POLYGON with a point (either order).
+                    let polygon = |array: &ArrayRef| -> Result<Option<Vec<Vec<(f64, f64)>>>> {
+                        Ok(wkb_at(array, row)?.and_then(|bytes| constant_polygon(&bytes)))
+                    };
+                    let limit = limits.is_valid(row).then(|| limits.value(row));
+                    let value = match (polygon(&arrays[0])?, polygon(&arrays[1])?) {
+                        (Some(rings), None) => geometry_at(&arrays[1], row)?
+                            .zip(limit)
+                            .map(|(p, limit)| polygon_dwithin(p, &rings, limit)),
+                        (None, Some(rings)) => geometry_at(&arrays[0], row)?
+                            .zip(limit)
+                            .map(|(p, limit)| polygon_dwithin(p, &rings, limit)),
+                        (Some(_), Some(_)) => {
+                            return exec_err!("GQE supports ST_DWithin of at most one POLYGON");
+                        }
+                        (None, None) => match (
+                            geometry_at(&arrays[0], row)?,
+                            geometry_at(&arrays[1], row)?,
+                            limit,
+                        ) {
+                            (Some(a), Some(b), Some(limit)) => Some(dwithin(a, b, limit)),
+                            _ => None,
+                        },
+                    };
+                    out.append_option(value);
                 }
                 Arc::new(out.finish())
             }
@@ -1019,12 +1232,16 @@ pub fn check_coerced(plan: &LogicalPlan) -> Result<()> {
                 ),
             },
             Kind::GeomFromText => match args.iter().map(strip_alias).collect::<Vec<_>>()[..] {
-                [Expr::Literal(ScalarValue::Utf8(Some(text)), _)] if wkt_point(text).is_some() => {
+                [Expr::Literal(ScalarValue::Utf8(Some(text)), _)]
+                    if wkt_geometry(text).is_some() =>
+                {
                     Ok(())
                 }
                 _ => plan_err!(
-                    "GQE supports ST_GeomFromText only of a literal 'POINT (x y)' or 'POINT \
-                     EMPTY' with plain decimal coordinates, not {e}"
+                    "GQE supports ST_GeomFromText only of a literal 'POINT (x y)', 'POINT EMPTY' \
+                     or 'POLYGON ((x y, ...), ...)' (closed rings, at most \
+                     {MAX_POLYGON_RINGS} rings and {MAX_POLYGON_VERTICES} points) with plain \
+                     decimal coordinates, not {e}"
                 ),
             },
             _ => {
@@ -1196,14 +1413,18 @@ fn spatial_join_predicate(join: &datafusion::logical_expr::Join) -> Result<Optio
     if !matches!(kind, Kind::Within | Kind::Intersects) {
         return Ok(None);
     }
-    if join.join_type != datafusion::logical_expr::JoinType::Inner
-        || !join.on.is_empty()
+    // S2b (q10): also a LEFT join, whose unmatched left rows GQE extends with NULLs.
+    let join_type = join.join_type;
+    if !matches!(
+        join_type,
+        datafusion::logical_expr::JoinType::Inner | datafusion::logical_expr::JoinType::Left
+    ) || !join.on.is_empty()
         || !one_of_each_side(join, args)
     {
         return plan_err!(
-            "GQE supports {} in a join condition only as the whole condition of an inner join \
-             without equality keys, of a geometry column of each side, not {} join on [{}] with \
-             {filter}",
+            "GQE supports {} in a join condition only as the whole condition of an inner or \
+             LEFT join without equality keys, of a geometry column of each side, not {} join on \
+             [{}] with {filter}",
             kind.written(),
             join.join_type,
             join.on
@@ -1263,6 +1484,17 @@ fn check_position(e: &Expr, top: bool, schema: &DFSchema, join: bool) -> Result<
             .iter()
             .filter(|a| wkb_literal(a).is_some())
             .count();
+        // S2b: a constant POLYGON only in ST_DWithin (with a point).
+        let polygons = geometries
+            .iter()
+            .filter(|a| wkb_literal(a).is_some_and(|bytes| constant_polygon(bytes).is_some()))
+            .count();
+        if polygons > 0 && kind == Kind::Distance {
+            return plan_err!(
+                "GQE supports ST_Distance only between a geometry and a constant POINT (a \
+                 constant POLYGON only in ST_DWithin), not {e}"
+            );
+        }
         match kind {
             Kind::X | Kind::Y if constants > 0 => {
                 return plan_err!("GQE does not support {e} of a constant geometry");
