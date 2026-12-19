@@ -242,15 +242,19 @@ pub async fn plan_sql(
 /// optimizer run as in `DataFrame::into_optimized_plan`, and the policies are decided between them
 /// on the written and the analyzed plan; a new shape of a policy that the query turned off fails.
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
+    crate::semi_anti::take_refused();
     // F16 (crate::decimal): plan with the deferral of computed DECIMAL keys. If a key was deferred
     // and the statement fails the gate, or the lowering or any later check fails, the statement
     // is planned again exactly as the base plans it, so a refused query keeps the base's reason.
+    // F35 r4: unless the failed lowering passed a semi or anti join (a loud refusal).
     let attempt = {
         let deferral = crate::decimal::Deferral::enable();
         plan_for_gqe(with_alias_copy(df.clone()), Attempt::Decimal(&deferral))
     };
-    if let Ok(Some(plan)) = attempt {
-        return Ok(plan);
+    match attempt {
+        Ok(Some(plan)) => return Ok(plan),
+        Err(e) if crate::semi_anti::take_refused() => return Err(e),
+        _ => {}
     }
     // F22a (crate::rank): plan with the exact DOUBLE ranking keys admitted. If none was admitted
     // or deferred, or the lowering or any later check fails, the base planning follows.
@@ -258,8 +262,10 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
         let mode = crate::rank::Mode::enable();
         plan_for_gqe(with_alias_copy(df.clone()), Attempt::Rank(&mode))
     };
-    if let Ok(Some(plan)) = attempt {
-        return Ok(plan);
+    match attempt {
+        Ok(Some(plan)) => return Ok(plan),
+        Err(e) if crate::semi_anti::take_refused() => return Err(e),
+        _ => {}
     }
     plan_for_gqe(df, Attempt::Base).map(|plan| plan.expect("planned without F16 and F22a"))
 }
@@ -294,6 +300,16 @@ impl Attempt<'_> {
     /// Whether the attempt planned the base's plan: the base planning, or the F16 attempt in which
     /// no rule deferred a key (its plan is the base's, [`lower_decimal_keys`]). F32 starts from it
     /// (unless [`gqe_plan_without_sort_sums`] turned F32 off).
+    /// F35 r4: whether the attempt lowered the plan (F22a, or F16 with a deferred key): a failed
+    /// check of its plan is a failed lowering (`crate::semi_anti::refuse_after_semi_anti`).
+    fn lowered(&self) -> bool {
+        match self {
+            Attempt::Base => false,
+            Attempt::Decimal(deferral) => deferral.happened(),
+            Attempt::Rank(_) => true,
+        }
+    }
+
     fn is_base(&self) -> bool {
         match self {
             Attempt::Base => SORT_SUMS.with(|on| on.get()),
@@ -377,8 +393,7 @@ fn plan_for_gqe(
             }
             Attempt::Base => plan,
         };
-        check_plan(&plan, Pass::Optimized)?;
-        crate::semi_anti::check_sources(&written, &plan)?;
+        check_lowered(&plan, &written, attempt)?;
         return finish(plan, &written, attempt).map(Some);
     }
     let (state, written) = df.into_parts();
@@ -427,9 +442,21 @@ fn plan_for_gqe(
         },
         Attempt::Base => plan,
     };
-    check_plan(&plan, Pass::Optimized)?;
-    crate::semi_anti::check_sources(&query, &plan)?;
+    check_lowered(&plan, &query, attempt)?;
     finish(plan, &query, attempt).map(Some)
+}
+
+/// The final checks of one planning's `plan`; F35 r4: their failure after a lowering that passed
+/// a semi or anti join is a loud refusal (`crate::semi_anti::refuse_after_semi_anti`).
+fn check_lowered(plan: &LogicalPlan, written: &LogicalPlan, attempt: Attempt) -> Result<()> {
+    let checked = check_plan(plan, Pass::Optimized)
+        .and_then(|()| crate::semi_anti::check_sources(written, plan));
+    match checked {
+        Err(e) if attempt.lowered() => {
+            Err(crate::semi_anti::refuse_after_semi_anti(&e).unwrap_or(e))
+        }
+        other => other,
+    }
 }
 
 /// The end of one planning: on the base's plan, F34 ([`lower_running_sums`]) or else F32
@@ -441,7 +468,7 @@ fn finish(plan: LogicalPlan, written: &LogicalPlan, attempt: Attempt) -> Result<
         Attempt::Decimal(deferral) => !deferral.happened(),
         Attempt::Rank(_) => false,
     };
-    if base_plan && let Some(lowered) = lower_running_sums(&plan, written) {
+    if base_plan && let Some(lowered) = lower_running_sums(&plan, written)? {
         return Ok(lowered);
     }
     if crate::guard::running_windows_active()
@@ -458,17 +485,23 @@ fn finish(plan: LogicalPlan, written: &LogicalPlan, attempt: Attempt) -> Result<
 /// F34 ([`crate::rank::lower_running_sums`]): the base `plan` with its running windows of exact
 /// DECIMAL sums over their K, if it and the `written` plan have the trigger's plan shape and the
 /// lowered plan passes the same checks; otherwise None.
-fn lower_running_sums(plan: &LogicalPlan, written: &LogicalPlan) -> Option<LogicalPlan> {
-    if !crate::rank::written_running_sums(written) {
-        return None;
+fn lower_running_sums(plan: &LogicalPlan, written: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    if !crate::rank::written_running_sums(written) || !crate::rank::has_running_sums(plan) {
+        return Ok(None);
     }
-    crate::rank::lower_running_sums(plan.clone())
-        .and_then(|lowered| {
-            check_plan(&lowered, Pass::Optimized)?;
-            crate::semi_anti::check_sources(written, &lowered)?;
-            Ok(lowered)
-        })
-        .ok()
+    let lowered = crate::rank::lower_running_sums(plan.clone()).and_then(|lowered| {
+        check_plan(&lowered, Pass::Optimized)?;
+        crate::semi_anti::check_sources(written, &lowered)?;
+        Ok(lowered)
+    });
+    match lowered {
+        Ok(lowered) => Ok(Some(lowered)),
+        // F35 r4: loud after a semi/anti traversal; otherwise the base plan, as before.
+        Err(e) => match crate::semi_anti::refuse_after_semi_anti(&e) {
+            Some(refusal) => Err(refusal),
+            None => Ok(None),
+        },
+    }
 }
 
 /// F32 ([`crate::rank::lower_sort_sums`]): the base `plan`, checked, with the sums of its final
@@ -477,7 +510,7 @@ fn lower_running_sums(plan: &LogicalPlan, written: &LogicalPlan) -> Option<Logic
 /// F22a, so the lowering starts from the plan that the base would send.
 fn lower_sort_sums(plan: LogicalPlan, written: &LogicalPlan) -> Result<LogicalPlan> {
     // The trigger holds on the written plan too (written defaults and casts).
-    if !crate::rank::written_sort_sums(written) {
+    if !crate::rank::written_sort_sums(written) || !crate::rank::has_sort_sums(&plan) {
         return Ok(plan);
     }
     let lowered = crate::rank::lower_sort_sums(plan.clone()).and_then(|lowered| {
@@ -487,11 +520,14 @@ fn lower_sort_sums(plan: LogicalPlan, written: &LogicalPlan) -> Result<LogicalPl
     });
     match lowered {
         Ok(lowered) => Ok(lowered),
-        // F35 r3 (Codex review-f34r3-f35-r2): a lowering that passed a semi or anti join and
-        // refused an unchecked consumer is refused loudly; the base's FLOAT64 sums would sort
-        // other rows than DuckDB's (before F35 this lowering stopped at the join).
-        Err(e) if e.to_string().contains(crate::rank::DROPPED_ABOVE_SEMI_ANTI) => Err(e),
-        Err(_) => Ok(plan),
+        // F35 r3/r4 (Codex review-f34r3-f35-r2, review-f35-r3): every failure of a lowering that
+        // passed a semi or anti join is refused loudly; the base's FLOAT64 sums would sort other
+        // rows than DuckDB's (before F35 this lowering stopped at the join). Otherwise the base
+        // plan, as before F35.
+        Err(e) => match crate::semi_anti::refuse_after_semi_anti(&e) {
+            Some(refusal) => Err(refusal),
+            None => Ok(plan),
+        },
     }
 }
 
@@ -507,14 +543,27 @@ fn lower_ranks(
     if !mode.happened() {
         return Ok(None);
     }
-    let Ok(lowered) = crate::rank::lower_ranks(plan) else {
-        return Ok(None);
+    // F35 r4: a failure after a semi/anti traversal is a loud refusal, otherwise F22a declines.
+    let failed = |e: datafusion::error::DataFusionError| {
+        match crate::semi_anti::refuse_after_semi_anti(&e) {
+            Some(refusal) => Err(refusal),
+            None => Ok(None),
+        }
+    };
+    match crate::rank::has_rank_keys(&plan) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => return failed(e),
+    }
+    let lowered = match crate::rank::lower_ranks(plan) {
+        Ok(lowered) => lowered,
+        Err(e) => return failed(e),
     };
     // Codex F31 r2: no division of two integers as written (the optimizer folds it as DataFusion
     // divides, not as DuckDB).
     match coerced().and_then(|coerced| crate::rank::check_integer_divisions(&coerced)) {
         Ok(()) => Ok(Some(lowered)),
-        Err(_) => Ok(None),
+        Err(e) => failed(e),
     }
 }
 
@@ -556,7 +605,14 @@ fn lower_decimal_keys(
     if !crate::decimal::gate(numerics, &coerced) {
         return Ok(None);
     }
-    Ok(crate::decimal::lower_decimal_keys(plan).ok())
+    // F35 r4: a failure after a semi/anti traversal is a loud refusal, otherwise F16 declines.
+    match crate::decimal::lower_decimal_keys(plan) {
+        Ok(lowered) => Ok(Some(lowered)),
+        Err(e) => match crate::semi_anti::refuse_after_semi_anti(&e) {
+            Some(refusal) => Err(refusal),
+            None => Ok(None),
+        },
+    }
 }
 
 /// The encoded Substrait plan of `sql`: `datafusion_substrait::serializer::serialize_bytes`, with

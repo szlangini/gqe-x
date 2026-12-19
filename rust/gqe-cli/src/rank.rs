@@ -196,6 +196,22 @@ fn output_only(
         .all(|input| output_only(input, &below, casts, found, depth + 1))
 }
 
+/// F35 r4: whether the optimized `plan` has a RANK over an exact value that [`lower_ranks`]
+/// lowers (its trigger; without it F22a declines).
+pub fn has_rank_keys(plan: &LogicalPlan) -> Result<bool> {
+    required_columns(plan).map(|marks| !marks.required.is_empty())
+}
+
+/// F35 r4: whether `plan` has F32's trigger ([`lower_sort_sums`]).
+pub fn has_sort_sums(plan: &LogicalPlan) -> bool {
+    sort_sum_marks(plan, false).is_some()
+}
+
+/// F35 r4: whether `plan` has F34's trigger ([`lower_running_sums`]).
+pub fn has_running_sums(plan: &LogicalPlan) -> bool {
+    running_marks(plan, false).is_some()
+}
+
 /// F35 r2/r3: the refusal of [`Lowering::check_dropped`], which `validate::lower_sort_sums` passes
 /// on instead of falling back to the FLOAT64 sums (Codex review-f34r3-f35-r2).
 pub const DROPPED_ABOVE_SEMI_ANTI: &str = "GQE does not support a DOUBLE quotient or condition \
@@ -2139,15 +2155,16 @@ impl Lowering {
             }
             exprs.push(named(value));
             out.push(None);
-            // F35 r3 (Codex review-f34r3-f35-r2): the DOUBLE cast chain of one lowered SUM is
-            // RN(K / 10^s), DuckDB's own cast; it is not dropped if nothing but the output reads
-            // it ([`Lowering::check_dropped`]). A quotient of two always is (0 / 0 = NaN).
-            match strip_alias(e) {
-                Expr::BinaryExpr(BinaryExpr {
-                    op: Operator::Divide,
-                    ..
-                }) => self.dropped = true,
-                _ => self.casts.push((self.node, i)),
+            // F35 r3 (Codex review-f34r3-f35-r2): the DOUBLE cast chain of a bare lowered SUM
+            // column is RN(K / 10^s), DuckDB's own cast; it is not dropped if nothing but the
+            // output reads it ([`Lowering::check_dropped`]). r4 (Codex review-f35-r3): any other
+            // inner operand (a CASE, arithmetic, a quotient: 0 / 0 = NaN) is dropped.
+            let bare_sum = cast_chain(strip_alias(e))
+                .and_then(|(inner, _)| bare_column(inner, &input))
+                .is_some_and(|j| matches!(lows.get(j).copied().flatten(), Some(Low::Sum { .. })));
+            match bare_sum {
+                true => self.casts.push((self.node, i)),
+                false => self.dropped = true,
             }
         }
         // F31: the hidden counts pass to the window AVGs above.

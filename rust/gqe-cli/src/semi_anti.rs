@@ -153,6 +153,33 @@ pub(crate) fn passed_semi_anti() -> bool {
     PASS_THROUGH.with(|p| p.get().1)
 }
 
+thread_local! {
+    /// Whether [`refuse_after_semi_anti`] refused a lowering since [`take_refused`].
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// F35 r4 (Codex review-f35-r3): the refusal of a failed F16/F22a/F32/F34 lowering (whose trigger
+/// holds, `error` its reason) if a lineage tracer followed a semi or anti join in the current
+/// planning: no fallback to another plan (`validate::gqe_plan` stops at [`take_refused`]).
+/// Without such a traversal None: the caller's fallback stays as before F35.
+pub(crate) fn refuse_after_semi_anti(
+    error: &datafusion::error::DataFusionError,
+) -> Option<datafusion::error::DataFusionError> {
+    if !passed_semi_anti() {
+        return None;
+    }
+    REFUSED.with(|r| r.set(true));
+    Some(datafusion::error::DataFusionError::Plan(format!(
+        "GQE does not support this use of exact sums whose lineage passes a semi or anti join \
+         (a lowering failed, and the FLOAT64 sums of another plan are not DuckDB's): {error}"
+    )))
+}
+
+/// Whether [`refuse_after_semi_anti`] refused a lowering since the last call; resets.
+pub(crate) fn take_refused() -> bool {
+    REFUSED.with(|r| r.replace(false))
+}
+
 /// Whether `e` contains a subquery expression.
 fn has_subquery(e: &Expr) -> bool {
     let mut found = false;
