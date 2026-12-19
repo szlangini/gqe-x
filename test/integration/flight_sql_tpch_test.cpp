@@ -4855,6 +4855,75 @@ TEST_F(QepFlightSqlTpchTest, RejectsAnyValueWindowsOutsideTheShape)
 }
 
 /**
+ * F37b (tgt085, build-089: Prod-DS query_62 failed with "Visiting a generic literal_expression<T>
+ * is not implemented"). DataFusion decorrelates a scalar COUNT subquery into a LEFT join whose
+ * right side projects `Boolean(true) AS __always_true` (`CASE WHEN __always_true IS NULL THEN 0
+ * ELSE cnt END`), so the plan carries a BOOLEAN literal, which the server's plan serialization and
+ * the evaluator did not handle. query_62's shape, the COUNT > 0 filter alone, the COUNT as an
+ * output (0 through the IS NULL branch) and TRUE and FALSE projected
+ * (f37b_boolean_literals_duckdb.py, DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesBooleanLiterals)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // b_q62
+    {"SELECT DISTINCT (p_mfgr), max(p_brand) OVER () AS max_brand, any_value(p_container) OVER () "
+     "AS any_container FROM part AS p1 WHERE p_size <= 4 AND p_container = 'LG BOX' AND (SELECT "
+     "count(*) AS c FROM part AS p2 WHERE p2.p_mfgr = p1.p_mfgr AND p2.p_container = 'SM BOX' AND "
+     "p2.p_size > 45) > 0 ORDER BY p_mfgr",
+     "Results (2 rows):\n"
+     "+----------------+-----------+---------------+\n"
+     "| p_mfgr         | max_brand | any_container |\n"
+     "+----------------+-----------+---------------+\n"
+     "| Manufacturer#3 | Brand#54  | LG BOX        |\n"
+     "| Manufacturer#5 | Brand#54  | LG BOX        |\n"
+     "+----------------+-----------+---------------+\n"},
+    // b_filter
+    {"SELECT n_name FROM nation AS n1 WHERE (SELECT count(*) AS c FROM nation AS n2 WHERE "
+     "n2.n_regionkey = n1.n_regionkey AND n2.n_name < 'C') > 0 ORDER BY n_name",
+     "Results (10 rows):\n"
+     "+---------------+\n"
+     "| n_name        |\n"
+     "+---------------+\n"
+     "| ALGERIA       |\n"
+     "| ARGENTINA     |\n"
+     "| BRAZIL        |\n"
+     "| CANADA        |\n"
+     "| ETHIOPIA      |\n"
+     "| KENYA         |\n"
+     "| MOROCCO       |\n"
+     "| MOZAMBIQUE    |\n"
+     "| PERU          |\n"
+     "| UNITED STATES |\n"
+     "+---------------+\n"},
+    // b_count
+    {"SELECT r_name, (SELECT count(*) AS c FROM nation AS n WHERE n.n_regionkey = r.r_regionkey "
+     "AND n.n_name < 'C') AS c FROM region AS r ORDER BY r_name",
+     "Results (5 rows):\n"
+     "+-------------+---+\n"
+     "| r_name      | c |\n"
+     "+-------------+---+\n"
+     "| AFRICA      | 1 |\n"
+     "| AMERICA     | 2 |\n"
+     "| ASIA        | 0 |\n"
+     "| EUROPE      | 0 |\n"
+     "| MIDDLE EAST | 0 |\n"
+     "+-------------+---+\n"},
+    // b_project
+    {"SELECT n_name, true AS t, false AS f FROM nation WHERE n_nationkey < 3 ORDER BY n_name",
+     "Results (3 rows):\n"
+     "+-----------+------+-------+\n"
+     "| n_name    | t    | f     |\n"
+     "+-----------+------+-------+\n"
+     "| ALGERIA   | true | false |\n"
+     "| ARGENTINA | true | false |\n"
+     "| BRAZIL    | true | false |\n"
+     "+-----------+------+-------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * F17: `nullif` (Prod-DS query_40: "SubstraitParser cannot parse binary scalar function
  * \"nullif\""), DuckDB 1.5.6's macro `CASE WHEN a = b THEN NULL ELSE a END`, in query_40's shape
  * only: an integer COUNT cast to DECIMAL, compared with a zero, read at once as DOUBLE. A NULLIF of
