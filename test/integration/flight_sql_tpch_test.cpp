@@ -24,11 +24,14 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -36,6 +39,8 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace gqe_test {
 
@@ -223,6 +228,83 @@ void expect_exact_results(
       << "Expected:\n"
       << query.expected << "for: " << query.sql << "\nOutput:\n"
       << output;
+  }
+}
+
+/**
+ * @brief The cells of the printed table that starts at `text` (from "Results (" on): one vector
+ * per line between the borders, each cell trimmed; the first line is the header.
+ */
+std::vector<std::vector<std::string>> printed_cells(std::string_view text, std::size_t lines)
+{
+  std::vector<std::vector<std::string>> rows;
+  std::size_t at = 0;
+  for (std::size_t line = 0; line < lines && at < text.size(); ++line) {
+    auto const end   = std::min(text.find('\n', at), text.size());
+    auto const whole = text.substr(at, end - at);
+    at               = end + 1;
+    if (whole.empty() || whole.front() != '|') { continue; }
+    std::vector<std::string> cells;
+    std::size_t from = 1;
+    while (from < whole.size()) {
+      auto const bar = whole.find('|', from);
+      if (bar == std::string_view::npos) { break; }
+      auto cell        = whole.substr(from, bar - from);
+      auto const first = cell.find_first_not_of(' ');
+      auto const last  = cell.find_last_not_of(' ');
+      cells.emplace_back(first == std::string_view::npos ? std::string_view{}
+                                                         : cell.substr(first, last - first + 1));
+      from = bar + 1;
+    }
+    rows.push_back(std::move(cells));
+  }
+  return rows;
+}
+
+/**
+ * @brief As `expect_exact_results`, but a DOUBLE cell (with a decimal point) matches within the
+ * comparator's tolerance (relative 1e-6 or absolute 1e-9): DuckDB averages DECIMAL columns
+ * exactly, GQE their loaded DOUBLEs (rule L1).
+ */
+template <std::size_t N>
+void expect_close_results(std::array<exact_case, N> const& cases)
+{
+  auto const close = [](std::string const& got, std::string const& want) {
+    if (got == want) { return true; }
+    if (got.find('.') == std::string::npos || want.find('.') == std::string::npos) {
+      return false;
+    }
+    char* got_end  = nullptr;
+    char* want_end = nullptr;
+    double const g = std::strtod(got.c_str(), &got_end);
+    double const w = std::strtod(want.c_str(), &want_end);
+    if (*got_end != '\0' || *want_end != '\0') { return false; }
+    return std::abs(g - w) <= 1e-9 || std::abs(g - w) <= 1e-6 * std::abs(w);
+  };
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+    if (exit_code != 0) { continue; }
+    auto const expected_view = std::string_view(query.expected);
+    auto const lines =
+      static_cast<std::size_t>(std::count(expected_view.begin(), expected_view.end(), '\n')) + 1;
+    auto const start = output.find("Results (");
+    ASSERT_NE(start, std::string::npos) << query.sql << "\nOutput:\n" << output;
+    auto const title_end = expected_view.find('\n');
+    EXPECT_EQ(std::string_view(output).substr(start, title_end), expected_view.substr(0, title_end))
+      << query.sql << "\nOutput:\n" << output;
+    auto const got  = printed_cells(std::string_view(output).substr(start), lines);
+    auto const want = printed_cells(expected_view, lines);
+    bool same       = got.size() == want.size();
+    for (std::size_t r = 0; same && r < got.size(); ++r) {
+      same = got[r].size() == want[r].size();
+      for (std::size_t c = 0; same && c < got[r].size(); ++c) {
+        same = close(got[r][c], want[r][c]);
+      }
+    }
+    EXPECT_TRUE(same) << "Expected:\n"
+                      << query.expected << "for: " << query.sql << "\nOutput:\n"
+                      << output;
   }
 }
 
@@ -6495,15 +6577,32 @@ class scoped_spatial_tables {
   scoped_spatial_tables()
   {
     if (auto const* previous = std::getenv("GQEX_LOAD_MANIFEST")) { _previous = previous; }
-    auto const manifest =
+    // The manifest lists the parts of trip, gqex_temporal and gqex_temporal_bad under @DATA@
+    // (their data bounds prove DATE_TRUNC's range, rust/gqe-cli/src/data_bounds.rs): a copy with
+    // the data directory.
+    auto const source =
       std::filesystem::path(g_config.data_path) / "load_manifest_spatial.json";
-    setenv("GQEX_LOAD_MANIFEST", manifest.c_str(), 1);
-    constexpr std::array<std::pair<char const*, char const*>, 5> tables{{
+    std::ifstream in(source);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto const data = std::filesystem::canonical(g_config.data_path).string();
+    for (auto at = text.find("@DATA@"); at != std::string::npos; at = text.find("@DATA@", at)) {
+      text.replace(at, 6, data);
+      at += data.size();
+    }
+    _manifest = std::filesystem::temp_directory_path() /
+                std::format("gqex_spatial_manifest_{}.json", static_cast<long>(getpid()));
+    std::ofstream(_manifest) << text;
+    setenv("GQEX_LOAD_MANIFEST", _manifest.c_str(), 1);
+    constexpr std::array<std::pair<char const*, char const*>, 7> tables{{
       {"gqex_spatial_points", "k BIGINT NOT NULL, g VARCHAR"},
       {"gqex_spatial_line", "k BIGINT NOT NULL, g VARCHAR"},
       {"gqex_spatial_badzone", "k BIGINT NOT NULL, g VARCHAR"},
-      {"trip", "t_tripkey BIGINT NOT NULL, t_tip DOUBLE, t_pickuploc VARCHAR"},
+      {"trip",
+       "t_tripkey BIGINT NOT NULL, t_tip DOUBLE, t_pickuploc VARCHAR, t_pickuptime BIGINT, "
+       "t_dropofftime BIGINT, t_distance DOUBLE, t_fare DOUBLE"},
       {"zone", "z_zonekey BIGINT NOT NULL, z_name VARCHAR, z_boundary VARCHAR"},
+      {"gqex_temporal", "k BIGINT NOT NULL, g BIGINT, a BIGINT, b BIGINT, z BIGINT, d DATE"},
+      {"gqex_temporal_bad", "k BIGINT NOT NULL, a BIGINT, b BIGINT"},
     }};
     for (auto const& [table, columns] : tables) {
       auto [create_code, create_output] =
@@ -6521,6 +6620,8 @@ class scoped_spatial_tables {
   ~scoped_spatial_tables()
   {
     g_server.stop();
+    std::error_code ignored;
+    std::filesystem::remove(_manifest, ignored);
     if (_previous.has_value()) {
       setenv("GQEX_LOAD_MANIFEST", _previous->c_str(), 1);
     } else {
@@ -6532,6 +6633,7 @@ class scoped_spatial_tables {
 
  private:
   std::optional<std::string> _previous;
+  std::filesystem::path _manifest;
 };
 
 /**
@@ -6980,6 +7082,312 @@ TEST_F(QepFlightSqlTpchTest, RejectsSpatialPolygonsOutsideTheScope)
                                  k),
                      "only of a 2D POINT and a POLYGON or MULTIPOLYGON"});
   }
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * Spatial T and S2b (experiment/design/SPATIAL-T-INTERVAL.md): SpatialBench q03 and q10.
+ * DATE_TRUNC('month', TIMESTAMP) on the L2 microseconds; AVG(TIMESTAMP - TIMESTAMP) as DuckDB's
+ * AVG of an INTERVAL (avg.cpp:181-212: parts summed apart, the micros remainder added undivided),
+ * ordered as DuckDB orders intervals and returned as a Duration(Microsecond) (DuckDB's client
+ * gives Interval::GetMicro); ST_DWithin of a point and a constant POLYGON (DuckDB's sgl
+ * distance); LEFT joins on ST_Within and ST_Intersects with the unmatched rows NULL-extended.
+ * The expected tables are DuckDB 1.5.6's (spatial_temporal_duckdb.py; spatial 04270fe).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSpatialTemporal)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 14> cases{{
+    // SpatialBench q03 (verbatim): ST_DWithin of the pickups and a constant POLYGON, per pickup
+    // month (NULL pickups last) the AVG of the trip durations (an INTERVAL, returned as a
+    // duration)
+    {"SELECT DATE_TRUNC('month', t.t_pickuptime) AS pickup_month, COUNT(t.t_tripkey) AS "
+     "total_trips, AVG(t.t_distance) AS avg_distance, AVG(t.t_dropofftime - t.t_pickuptime) AS "
+     "avg_duration, AVG(t.t_fare) AS avg_fare FROM trip AS t WHERE "
+     "ST_DWithin(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromText('POLYGON((-111.9060 34.7347, "
+     "-111.6160 34.7347, -111.6160 35.0047, -111.9060 35.0047, -111.9060 34.7347))'), 0.045) GROUP "
+     "BY pickup_month ORDER BY pickup_month",
+     "Results (6 rows):\n"
+     "+------------------+-------------+--------------------+-----------------+--------------------+\n"
+     "| pickup_month     | total_trips | avg_distance       | avg_duration    | avg_fare           |\n"
+     "+------------------+-------------+--------------------+-----------------+--------------------+\n"
+     "| 1572566400000000 | 4           | 27.4436325         | PT11390.816967S | 60.991325          |\n"
+     "| 1575158400000000 | 3           | 42.012526666666666 | PT8891.929105S  | 45.392633333333336 |\n"
+     "| 1577836800000000 | 7           | 22.897031428571427 | PT9570.335337S  | 48.05621571428571  |\n"
+     "| 1580515200000000 | 9           | 27.16178111111111  | PT6841.855489S  | 51.39887777777778  |\n"
+     "| 1583020800000000 | 9           | 23.564024444444446 | PT4225.901013S  | 46.17704555555556  |\n"
+     "| 1585699200000000 | 2           | 9.10836            | PT4274.891806S  | 71.95073           |\n"
+     "+------------------+-------------+--------------------+-----------------+--------------------+\n"},
+    // SpatialBench q10 (verbatim): every zone with the trips within it (LEFT join on
+    // ST_Within), zones without trips NULL-extended (AVG NULL, COUNT 0, last)
+    {"SELECT z.z_zonekey, z.z_name AS pickup_zone, AVG(t.t_dropofftime - t.t_pickuptime) AS "
+     "avg_duration, AVG(t.t_distance) AS avg_distance, COUNT(t.t_tripkey) AS num_trips FROM zone "
+     "AS z LEFT JOIN trip AS t ON ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromWKB(z.z_boundary)) GROUP BY z.z_zonekey, z.z_name ORDER BY avg_duration DESC "
+     "NULLS LAST, z.z_zonekey ASC",
+     "Results (13 rows):\n"
+     "+-----------+--------------------+-----------------+--------------------+-----------+\n"
+     "| z_zonekey | pickup_zone        | avg_duration    | avg_distance       | num_trips |\n"
+     "+-----------+--------------------+-----------------+--------------------+-----------+\n"
+     "| 434037    | Coconino County    | PT10081.012926S | 25.017756365461846 | 498       |\n"
+     "| 5         | L shape            | PT9916.948445S  | 15.32103           | 1         |\n"
+     "| 4         | Multi              | PT9800.164488S  | 27.312816666666667 | 3         |\n"
+     "| 2         | Rectangle          | PT9760.411611S  | 26.759874666666665 | 270       |\n"
+     "| 7         | Triangle           | PT5501.858303S  | 32.2983            | 6         |\n"
+     "| 6         | Diamond            | PT5348.035422S  | 8.380405           | 2         |\n"
+     "| 13        | Square rectangle   | PT3867.809259S  | 29.7491075         | 4         |\n"
+     "| 9         | Touching hole      | PT2739.921446S  | 44.84539           | 1         |\n"
+     "| 3         | Square with hole   | PT2354.687805S  | 30.05908           | 1         |\n"
+     "| 8         | Sliver             |                 |                    | 0         |\n"
+     "| 10        | Polygon empty      |                 |                    | 0         |\n"
+     "| 11        | Multipolygon empty |                 |                    | 0         |\n"
+     "| 12        | No boundary        |                 |                    | 0         |\n"
+     "+-----------+--------------------+-----------------+--------------------+-----------+\n"},
+    // AVG(TIMESTAMP - TIMESTAMP) per group, ordered by it as DuckDB orders intervals
+    // (normalized months, days, micros: group 3 above group 4), NULL last
+    {"SELECT g, AVG(a - b) AS m, COUNT(a - b) AS n FROM gqex_temporal GROUP BY g ORDER BY m DESC "
+     "NULLS LAST, g",
+     "Results (10 rows):\n"
+     "+----+------------------+---+\n"
+     "| g  | m                | n |\n"
+     "+----+------------------+---+\n"
+     "| 8  | PT2646000S       | 2 |\n"
+     "| 1  | PT196200.000032S | 4 |\n"
+     "| 3  | PT129600S        | 2 |\n"
+     "| 4  | PT133200S        | 1 |\n"
+     "| 5  | PT129600S        | 1 |\n"
+     "| 6  | PT90S            | 1 |\n"
+     "| 10 | PT0.000001S      | 9 |\n"
+     "| 2  | -PT30000.000003S | 3 |\n"
+     "| 9  | -PT43199.999996S | 2 |\n"
+     "| 7  |                  | 0 |\n"
+     "+----+------------------+---+\n"},
+    // The same ascending: the order is not the order of the totals
+    {"SELECT g, AVG(a - b) AS m FROM gqex_temporal WHERE g <> 7 GROUP BY g ORDER BY m, g",
+     "Results (9 rows):\n"
+     "+----+------------------+\n"
+     "| g  | m                |\n"
+     "+----+------------------+\n"
+     "| 9  | -PT43199.999996S |\n"
+     "| 2  | -PT30000.000003S |\n"
+     "| 10 | PT0.000001S      |\n"
+     "| 6  | PT90S            |\n"
+     "| 5  | PT129600S        |\n"
+     "| 4  | PT133200S        |\n"
+     "| 3  | PT129600S        |\n"
+     "| 1  | PT196200.000032S |\n"
+     "| 8  | PT2646000S       |\n"
+     "+----+------------------+\n"},
+    // AVG over all rows (one group)
+    {"SELECT AVG(a - b) AS m, COUNT(*) AS n FROM gqex_temporal",
+     "Results (1 rows):\n"
+     "+------------------+----+\n"
+     "| m                | n  |\n"
+     "+------------------+----+\n"
+     "| PT256899.600018S | 29 |\n"
+     "+------------------+----+\n"},
+    // AVG over no rows: NULL
+    {"SELECT AVG(a - b) AS m FROM gqex_temporal WHERE k < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| m |\n"
+     "+---+\n"
+     "|   |\n"
+     "+---+\n"},
+    // No groups
+    {"SELECT g, AVG(a - b) AS m FROM gqex_temporal WHERE k < 0 GROUP BY g",
+     "Results (0 rows):\n"
+     "++\n"
+     "++\n"
+     "++\n"},
+    // TIMESTAMP - TIMESTAMP as an output and an ORDER BY key
+    {"SELECT k, a - b AS d FROM gqex_temporal WHERE g IN (2, 3, 8, 9) ORDER BY d DESC, k",
+     "Results (9 rows):\n"
+     "+----+------------------+\n"
+     "| k  | d                |\n"
+     "+----+------------------+\n"
+     "| 18 | PT2678400S       |\n"
+     "| 17 | PT2613600S       |\n"
+     "| 8  | PT345600S        |\n"
+     "| 20 | PT172800.000007S |\n"
+     "| 5  | -PT0.000005S     |\n"
+     "| 7  | -PT3600.000001S  |\n"
+     "| 9  | -PT86399.999999S |\n"
+     "| 6  | -PT86400.000001S |\n"
+     "| 19 | -PT259200S       |\n"
+     "+----+------------------+\n"},
+    // DATE_TRUNC('month', TIMESTAMP): month boundaries, leap days, dates before 1970
+    {"SELECT k, DATE_TRUNC('month', a) AS mo FROM gqex_temporal WHERE g = 10 ORDER BY k",
+     "Results (9 rows):\n"
+     "+----+--------------------+\n"
+     "| k  | mo                 |\n"
+     "+----+--------------------+\n"
+     "| 21 | 1580515200000000   |\n"
+     "| 22 | 1583020800000000   |\n"
+     "| 23 | 949363200000000    |\n"
+     "| 24 | -2206310400000000  |\n"
+     "| 25 | -2203891200000000  |\n"
+     "| 26 | -2678400000000     |\n"
+     "| 27 | 0                  |\n"
+     "| 28 | 1733011200000000   |\n"
+     "| 29 | -11673417600000000 |\n"
+     "+----+--------------------+\n"},
+    // DATE_TRUNC('month', TIMESTAMP) as a grouping key, NULL first
+    {"SELECT DATE_TRUNC('month', a) AS mo, COUNT(*) AS n FROM gqex_temporal GROUP BY mo ORDER BY "
+     "mo NULLS FIRST",
+     "Results (12 rows):\n"
+     "+--------------------+----+\n"
+     "| mo                 | n  |\n"
+     "+--------------------+----+\n"
+     "|                    | 2  |\n"
+     "| -11673417600000000 | 1  |\n"
+     "| -2206310400000000  | 1  |\n"
+     "| -2203891200000000  | 1  |\n"
+     "| -2678400000000     | 1  |\n"
+     "| 0                  | 1  |\n"
+     "| 949363200000000    | 1  |\n"
+     "| 1580515200000000   | 1  |\n"
+     "| 1583020800000000   | 1  |\n"
+     "| 1622505600000000   | 16 |\n"
+     "| 1625097600000000   | 2  |\n"
+     "| 1733011200000000   | 1  |\n"
+     "+--------------------+----+\n"},
+    // ST_DWithin(point, constant POLYGON) as a value; the polygon as the first argument
+    {"SELECT t.t_tripkey, ST_DWithin(ST_GeomFromText('POLYGON((-111.9060 34.7347, -111.6160 "
+     "34.7347, -111.6160 35.0047, -111.9060 35.0047, -111.9060 34.7347))'), "
+     "ST_GeomFromWKB(t.t_pickuploc), 0.02) AS w FROM trip AS t WHERE t.t_tripkey <= 12 ORDER BY "
+     "t.t_tripkey",
+     "Results (12 rows):\n"
+     "+-----------+-------+\n"
+     "| t_tripkey | w     |\n"
+     "+-----------+-------+\n"
+     "| 1         | false |\n"
+     "| 2         | false |\n"
+     "| 3         | false |\n"
+     "| 4         | false |\n"
+     "| 5         | false |\n"
+     "| 6         | false |\n"
+     "| 7         | false |\n"
+     "| 8         | false |\n"
+     "| 9         | true  |\n"
+     "| 10        | false |\n"
+     "| 11        | false |\n"
+     "| 12        | false |\n"
+     "+-----------+-------+\n"},
+    // ST_DWithin with a POLYGON with a hole: inside the hole only within the distance of its
+    // ring
+    {"SELECT COUNT(*) AS n FROM trip AS t WHERE ST_DWithin(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromText('POLYGON ((-112.3 34.9, -111.3 34.9, -111.3 35.7, -112.3 35.7, -112.3 34.9), "
+     "(-112.0 35.1, -111.6 35.1, -111.6 35.5, -112.0 35.5, -112.0 35.1))'), 0.01)",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| n   |\n"
+     "+-----+\n"
+     "| 243 |\n"
+     "+-----+\n"},
+    // A LEFT join on ST_Within with the points preserved: points outside every zone NULL-
+    // extended
+    {"SELECT t.t_tripkey, z.z_zonekey FROM trip AS t LEFT JOIN zone AS z ON "
+     "ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) WHERE t.t_tripkey <= "
+     "20 ORDER BY t.t_tripkey, z.z_zonekey",
+     "Results (23 rows):\n"
+     "+-----------+-----------+\n"
+     "| t_tripkey | z_zonekey |\n"
+     "+-----------+-----------+\n"
+     "| 1         | 2         |\n"
+     "| 1         | 434037    |\n"
+     "| 2         | 2         |\n"
+     "| 2         | 434037    |\n"
+     "| 3         |           |\n"
+     "| 4         |           |\n"
+     "| 5         |           |\n"
+     "| 6         |           |\n"
+     "| 7         |           |\n"
+     "| 8         |           |\n"
+     "| 9         | 434037    |\n"
+     "| 10        | 434037    |\n"
+     "| 11        | 2         |\n"
+     "| 12        | 2         |\n"
+     "| 13        | 2         |\n"
+     "| 14        | 2         |\n"
+     "| 14        | 434037    |\n"
+     "| 15        |           |\n"
+     "| 16        |           |\n"
+     "| 17        |           |\n"
+     "| 18        |           |\n"
+     "| 19        |           |\n"
+     "| 20        | 434037    |\n"
+     "+-----------+-----------+\n"},
+    // A LEFT join on ST_Intersects of the zones with no trip: every zone NULL-extended
+    {"SELECT z.z_zonekey, COUNT(t.t_tripkey) AS n FROM zone AS z LEFT JOIN (SELECT * FROM trip "
+     "WHERE t_tripkey < 0) AS t ON ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromWKB(z.z_boundary)) GROUP BY z.z_zonekey ORDER BY z.z_zonekey",
+     "Results (13 rows):\n"
+     "+-----------+---+\n"
+     "| z_zonekey | n |\n"
+     "+-----------+---+\n"
+     "| 2         | 0 |\n"
+     "| 3         | 0 |\n"
+     "| 4         | 0 |\n"
+     "| 5         | 0 |\n"
+     "| 6         | 0 |\n"
+     "| 7         | 0 |\n"
+     "| 8         | 0 |\n"
+     "| 9         | 0 |\n"
+     "| 10        | 0 |\n"
+     "| 11        | 0 |\n"
+     "| 12        | 0 |\n"
+     "| 13        | 0 |\n"
+     "| 434037    | 0 |\n"
+     "+-----------+---+\n"},
+  }};
+  expect_close_results(cases);
+}
+
+/**
+ * Spatial T and S2b outside the scope: refused at planning (DuckDB returns a value for most), or
+ * failing at execution as DuckDB fails ("Timestamp difference is out of bounds"; the INT32 sum of
+ * the days, "Overflow in addition of INT32").
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsSpatialTemporalOutsideTheScope)
+{
+  scoped_spatial_tables const tables;
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string sql;
+    std::string error;
+  };
+  std::string const interval =
+    "(an INTERVAL) only as an output column, an ORDER BY key or the argument of AVG";
+  std::string const trunc = "GQE supports date_trunc('month') only of a TIMESTAMP";
+  std::vector<rejected_case> const cases{
+    {"SELECT DATE_TRUNC('month', z) AS mo FROM gqex_temporal", trunc},
+    {"SELECT DATE_TRUNC('month', d) AS mo FROM gqex_temporal", trunc},
+    {"SELECT AVG(z - z) AS m FROM gqex_temporal", interval},
+    {"SELECT AVG(DISTINCT a - b) AS m FROM gqex_temporal", interval},
+    {"SELECT a - b AS iv, COUNT(*) AS n FROM gqex_temporal GROUP BY iv", interval},
+    {"SELECT MIN(a - b) AS m FROM gqex_temporal", interval},
+    {"SELECT COUNT(*) AS n FROM trip AS t WHERE ST_DWithin(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromText('MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)))'), 1.0)",
+     "GQE does not support the constant expression"},
+    {"SELECT COUNT(*) AS n FROM trip AS t WHERE ST_Within(ST_GeomFromWKB(t.t_pickuploc), "
+     "ST_GeomFromText('POLYGON((-111.9060 34.7347, -111.6160 34.7347, -111.6160 35.0047, "
+     "-111.9060 35.0047, -111.9060 34.7347))'))",
+     "GQE supports ST_Within and ST_Intersects only of two geometry columns"},
+    {"SELECT COUNT(*) AS n FROM zone AS z LEFT JOIN trip AS t ON "
+     "ST_Within(ST_GeomFromWKB(t.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) AND z.z_zonekey > 2",
+     "in a join condition"},
+    {"SELECT AVG(a - b) AS m FROM gqex_temporal_bad WHERE k = 1",
+     "Timestamp difference is out of bounds"},
+    {"SELECT AVG(a - b) AS m FROM gqex_temporal_bad WHERE k > 1", "Overflow in addition of INT32"},
+    {"SELECT k, a - b AS d FROM gqex_temporal_bad ORDER BY k",
+     "Timestamp difference is out of bounds"},
+  };
   for (auto const& [sql, error] : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
     EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
