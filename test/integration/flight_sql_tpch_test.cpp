@@ -2459,11 +2459,12 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDateDays)
  * a column, a count beyond 106751 days, a fractional interval count (G-CF r2) and a written call of
  * the internal function. F33 r1 (Codex review-f33-r1): also a BIGINT cast of an INTEGER count in
  * query_87's join residual, and a CASE or COALESCE that merges DATE + 5 with a DATE + INTERVAL
- * (a TIMESTAMP in DuckDB).
+ * (a TIMESTAMP in DuckDB). F33 r2 (Codex review-f33-r2): a constant DATE + INTERVAL anywhere but as
+ * a comparison operand, also beneath the DATE operand of a shift.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsDateArithmeticOutsideDays)
 {
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 9> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 10> cases{{
     {"SELECT o_orderkey, o_orderdate + INTERVAL '5 days' AS p FROM orders WHERE o_orderkey < 5",
      "DuckDB's DATE ± INTERVAL is a TIMESTAMP"},
     // F33 r1 (Codex review-f33-r1): a BIGINT cast of an INTEGER count is a BIGINT in DuckDB.
@@ -2473,10 +2474,14 @@ TEST_F(QepFlightSqlTpchTest, RejectsDateArithmeticOutsideDays)
     // F33 r1: DuckDB's CASE and COALESCE of DATE + 5 and DATE + INTERVAL are TIMESTAMPs.
     {"SELECT o_orderkey, CASE WHEN o_orderkey = 1 THEN o_orderdate + 5 ELSE DATE '1999-01-01' + "
      "INTERVAL '1 day' END AS p FROM orders WHERE o_orderkey < 5",
-     "merged with DATE ± INTERVAL"},
+     "DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP"},
     {"SELECT o_orderkey, COALESCE(o_orderdate + 5, DATE '1999-01-01' + INTERVAL '1 day') AS p "
      "FROM orders WHERE o_orderkey < 5",
-     "merged with DATE ± INTERVAL"},
+     "DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP"},
+    // F33 r2 (Codex review-f33-r2): a TIMESTAMP in DuckDB beneath the shifted DATE operand.
+    {"SELECT o_orderkey, COALESCE(o_orderdate, DATE '1999-01-01' + INTERVAL '1 day') + 5 AS p FROM "
+     "orders WHERE o_orderkey < 5",
+     "DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP"},
     {"SELECT o_orderkey, o_orderdate + CAST(5 AS BIGINT) AS p FROM orders WHERE o_orderkey < 5",
      "DuckDB adds only an INTEGER number of days to a DATE"},
     {"SELECT o_orderkey, o_orderdate + o_shippriority AS p FROM orders WHERE o_orderkey < 5",

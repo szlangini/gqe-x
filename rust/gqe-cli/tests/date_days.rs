@@ -371,7 +371,8 @@ fn bigint_counts_are_refused_behind_narrower_casts() {
 #[test]
 fn merges_with_a_timestamp_in_duckdb_are_refused() {
     let ctx = context();
-    let merged = "merged with DATE ± INTERVAL";
+    // F33 r2 (Codex review-f33-r2): refused by the local rule on constant DATE ± INTERVAL.
+    let merged = "DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP";
     for sql in [
         "SELECT k, CASE WHEN k = 1 THEN d + 5 ELSE DATE '1999-01-01' + INTERVAL '1 day' END AS x \
          FROM t",
@@ -412,6 +413,77 @@ fn merges_with_a_timestamp_in_duckdb_are_refused() {
             "SELECT k, CASE WHEN k = 1 THEN d + 5 ELSE DATE '1999-01-01' + 1 END AS x FROM t \
              ORDER BY k",
             &["1|1995-02-05", "2|1999-01-02", "3|1999-01-02", "4|1999-01-02", "5|1999-01-02"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(rows(&ctx, sql), expected, "{sql}");
+    }
+}
+
+/// F33 r2 (Codex review-f33-r2, both majors): a merge's type is lost through casts, aggregates,
+/// GROUP BY, CTE projections and UNION, so a constant DATE ± INTERVAL (DuckDB 1.5.6: a TIMESTAMP;
+/// DataFusion folds it to a DATE) is admitted only as a direct operand (under a cast) of a
+/// comparison, BETWEEN or IN list, where DuckDB compares the TIMESTAMP at midnight alike.
+/// Everywhere else it is refused on the analyzed plan, before the folding: in particular beneath
+/// the DATE operand of a day shift (`COALESCE(d, DATE + INTERVAL) + 5`, which DuckDB rejects as
+/// +(TIMESTAMP, INTEGER_LITERAL)). An explicit CAST to DATE is refused too (fail closed).
+#[test]
+fn date_interval_constants_only_in_comparisons() {
+    let ctx = context();
+    let typed = "DuckDB 1.5.6 types DATE ± INTERVAL as TIMESTAMP";
+    for sql in [
+        // Major 1: through MAX, a CAST to DATE in a CASE, GROUP BY, a CTE and UNION ALL.
+        "SELECT COALESCE(MAX(d + 5), DATE '1999-01-01' + INTERVAL '1 day') AS p FROM t",
+        "SELECT CASE WHEN k = 1 THEN CAST(d + 5 AS DATE) ELSE DATE '1999-01-01' + INTERVAL '1 day' \
+         END AS p FROM t",
+        "SELECT COALESCE(m, DATE '1999-01-01' + INTERVAL '1 day') AS p FROM (SELECT g, MAX(d + 5) \
+         AS m FROM t GROUP BY g) AS s",
+        "SELECT x, count(*) AS c FROM (SELECT DATE '1999-01-01' + INTERVAL '1 day' AS x FROM t) AS s \
+         GROUP BY x",
+        "WITH c AS (SELECT DATE '1999-01-01' + INTERVAL '1 day' AS x) SELECT d + 5 AS x FROM t \
+         UNION ALL SELECT x FROM c",
+        "WITH c AS (SELECT CAST(d + 5 AS DATE) AS x FROM t) SELECT x FROM c UNION ALL \
+         SELECT DATE '1999-01-01' - INTERVAL '1 day' AS x",
+        // Major 2: beneath the DATE operand of the shift (query_87's residual too).
+        "SELECT k, COALESCE(d, DATE '1999-01-01' + INTERVAL '1 day') + 5 AS p FROM t",
+        "SELECT a.k AS ak FROM t a JOIN t b ON a.g = b.g AND \
+         b.d > COALESCE(a.d, DATE '1999-01-01' + INTERVAL '1 day') + 5",
+        "SELECT k, CASE WHEN k = 1 THEN d ELSE DATE '1999-01-01' + INTERVAL '1 day' END - 5 AS p \
+         FROM t",
+        // Plain outputs, inside other expressions, and an explicit CAST to DATE (fail closed).
+        "SELECT DATE '1999-01-01' + INTERVAL '1 day' AS x",
+        "SELECT k, DATE '1999-01-01' + INTERVAL '1 day' AS x FROM t",
+        "SELECT k FROM t ORDER BY DATE '1999-01-01' + INTERVAL '1 day', k",
+        "SELECT k FROM t WHERE COALESCE(d, DATE '1999-01-01' + INTERVAL '1 day') > DATE '1996-01-01'",
+        "SELECT k, CAST(DATE '1999-01-01' + INTERVAL '1 day' AS DATE) AS x FROM t",
+    ] {
+        let error = refusal(&ctx, sql);
+        assert!(error.contains(typed), "{sql}: refused for another reason:\n{error}");
+    }
+    // Direct comparison operands (=, <>, <, <=, >, >=, BETWEEN, IN, NOT), also of a shift and
+    // through a coercion cast, keep their plans; DuckDB 1.5.6's rows.
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "SELECT k FROM t WHERE d + 5 >= DATE '1996-03-02' - INTERVAL '1 day' ORDER BY k",
+            &["2", "5"],
+        ),
+        (
+            "SELECT k FROM t WHERE d + 5 <> DATE '1995-02-04' + INTERVAL '1 day' AND \
+             d + 5 <= DATE '1996-03-02' + INTERVAL '1 day' ORDER BY k",
+            &["2", "4"],
+        ),
+        (
+            "SELECT k FROM t WHERE d + 5 NOT BETWEEN DATE '1995-01-01' + INTERVAL '1 day' AND \
+             DATE '1997-01-01' - INTERVAL '1 day' ORDER BY k",
+            &["4", "5"],
+        ),
+        (
+            "SELECT k FROM t WHERE d + 5 NOT IN (DATE '1995-02-04' + INTERVAL '1 day') ORDER BY k",
+            &["2", "4", "5"],
+        ),
+        (
+            "SELECT k FROM t WHERE d + 5 = DATE '1995-02-04' + INTERVAL '1 day' ORDER BY k",
+            &["1"],
         ),
     ];
     for (sql, expected) in cases {
