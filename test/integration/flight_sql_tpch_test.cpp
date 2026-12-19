@@ -6962,6 +6962,16 @@ TEST_F(QepFlightSqlTpchTest, RejectsSpatialPolygonsOutsideTheScope)
     {"SELECT k, ST_Within(ST_GeomFromWKB(g), ST_GeomFromWKB(g)) AS w FROM gqex_spatial_badzone "
      "WHERE k = 3",
      "only of a 2D POINT and a POLYGON or MULTIPOLYGON"},
+    // Codex review-spatial-r1 F2: DuckDB 1.5.6 fails ("More than one row returned by a subquery
+    // used as an expression"); without a proof of at most one row GQE refuses.
+    {"SELECT COUNT(*) AS n FROM trip AS t WHERE ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), "
+     "(SELECT ST_GeomFromWKB(z.z_boundary) FROM zone AS z WHERE z.z_zonekey < 5 LIMIT 2))",
+     "GQE supports a scalar subquery of a geometry only when it returns at most one row"},
+    // F4: DuckDB returns the 21-byte BLOB; GQE holds its L3 text.
+    {"SELECT t_pickuploc FROM trip WHERE t_tripkey = 1",
+     "only as the argument of ST_GeomFromWKB"},
+    {"SELECT octet_length(p) AS n FROM (SELECT t_pickuploc AS p FROM trip) AS x",
+     "only as the argument of ST_GeomFromWKB"},
   };
   for (int k = 1; k <= 12; ++k) {
     cases.push_back({std::format("SELECT COUNT(*) AS n FROM trip AS t JOIN gqex_spatial_badzone AS "

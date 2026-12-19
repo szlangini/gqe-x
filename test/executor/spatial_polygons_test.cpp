@@ -303,8 +303,9 @@ TEST(SpatialOrientationTest, DoubleDoubleSignsAsGeos)
 TEST(SpatialOrientationTest, AFusedMultiplyAddWouldChangeTheDoubleDoubleDeterminant)
 {
   // GEOS (DD::selfMultiply) splits the factors and adds the partial products, each operation
-  // rounded on its own. Fusing `hx * hy - C` (what a contracting compiler emits) changes the
-  // low word of some determinants of the samples.
+  // rounded on its own. Fusing `hx * hy - C` with C = a.hi * y.hi (what a contracting compiler
+  // may emit: C's product unrounded) changes the determinants of the samples. (Codex
+  // review-spatial-r1 F3: fusing hx * hy instead changes nothing, hx * hy being exact.)
   int changed = 0;
   for (auto const& s : orientation_samples) {
     double const p1x = from_bits(s.p1x), p1y = from_bits(s.p1y), p2x = from_bits(s.p2x),
@@ -320,7 +321,7 @@ TEST(SpatialOrientationTest, AFusedMultiplyAddWouldChangeTheDoubleDoubleDetermin
       C               = a.hi * y.hi;
       hy              = c - hy;
       double const ty = y.hi - hy;
-      c = ((((std::fma(hx, hy, -C)) + hx * ty) + tx * hy) + tx * ty) + (a.hi * y.lo + a.lo * y.hi);
+      c = (((std::fma(-a.hi, y.hi, hx * hy) + hx * ty) + tx * hy) + tx * ty) + (a.hi * y.lo + a.lo * y.hi);
       double const zhi = C + c;
       hx               = C - zhi;
       return gqe::spatial::dd{zhi, c + hx};
@@ -499,6 +500,77 @@ TEST(SpatialPolygonsKernelTest, EmptyAndSlicedColumns)
     gqe::spatial::spatial_point_polygon_predicate(p, g, polygon_predicate::intersects);
   EXPECT_EQ(host_bools(within->view()), (std::vector<std::optional<bool>>{true, false, false}));
   EXPECT_EQ(host_bools(intersects->view()), (std::vector<std::optional<bool>>{true, true, false}));
+}
+
+TEST(SpatialPolygonsKernelTest, RowsAcrossBlocksDecodeIndependently)
+{
+  // Codex review-spatial-r1 F1: the decoder read the next row's first part and ring offsets
+  // before that row's thread had written them (a square followed by empty MULTIPOLYGONs could
+  // lose its match). 64 blocks of 256 rows: a square at the last lane of each block, empty rows
+  // at the first lane of the next, mixed kinds in between and a long run of empty rows before a
+  // last square; decoded repeatedly (fresh allocations).
+  std::vector<std::pair<double, double>> const hole{
+    {0.5, 0.5}, {2.0, 0.5}, {2.0, 2.0}, {0.5, 2.0}, {0.5, 0.5}};
+  std::string const kinds[] = {
+    square_text(),                                                              // A
+    wkb{}.u8(1).u32(6).u32(0).text(),                                           // B
+    wkb{}.u8(1).u32(3).u32(0).text(),                                           // C
+    wkb{}.u8(1).u32(6).u32(2).u8(1).u32(3).u32(0).u8(1).u32(3).u32(1).ring(square).text(),  // D
+    wkb{}.u8(1).u32(3).u32(2).ring(square).ring(hole).text(),                   // E
+  };
+  // DuckDB 1.5.6 (ST_Within, ST_Intersects) of POINT(1 1), POINT(0 5), POINT(50 50) and the
+  // kinds A..E: A TT FT FF, B FF FF FF, C FF FF FF, D TT FT FF, E FF FT FF.
+  constexpr char const* duckdb[3] = {"TTFFFFTTFF", "FTFFFFFTFT", "FFFFFFFFFF"};
+  std::vector<std::optional<std::string>> polygons;
+  std::vector<int> kind_of;
+  int constexpr rows = 64 * 256;
+  for (int i = 0; i < rows; ++i) {
+    int kind = (i * 7 + i / 13) % 6;  // 5: NULL
+    if (i % 256 == 255) { kind = 0; }
+    if (i % 256 == 0) { kind = 1; }
+    if (i >= rows - 3000) { kind = i == rows - 1 ? 0 : 1 + i % 2; }
+    kind_of.push_back(kind);
+    polygons.push_back(kind == 5 ? std::nullopt : std::optional<std::string>(kinds[kind]));
+  }
+  std::vector<std::optional<std::string>> const probes{
+    point_text(1.0, 1.0), point_text(0.0, 5.0), point_text(50.0, 50.0)};
+  auto const polygon_column = strings_column(polygons);
+  for (int repeat = 0; repeat < 4; ++repeat) {
+    for (std::size_t p = 0; p < probes.size(); ++p) {
+      auto const points = strings_column(std::vector<std::optional<std::string>>(rows, probes[p]));
+      auto const within = host_bools(
+        gqe::spatial::spatial_point_polygon_predicate(points, polygon_column, polygon_predicate::within)
+          ->view());
+      auto const intersects = host_bools(gqe::spatial::spatial_point_polygon_predicate(
+                                           points, polygon_column, polygon_predicate::intersects)
+                                           ->view());
+      int wrong = 0;
+      for (int i = 0; i < rows; ++i) {
+        auto const k = kind_of[i];
+        std::optional<bool> const w =
+          k == 5 ? std::nullopt : std::optional<bool>(duckdb[p][2 * k] == 'T');
+        std::optional<bool> const s =
+          k == 5 ? std::nullopt : std::optional<bool>(duckdb[p][2 * k + 1] == 'T');
+        wrong += within[i] != w || intersects[i] != s;
+      }
+      EXPECT_EQ(wrong, 0) << "probe " << p << ", repeat " << repeat;
+      // The join of one probe point with every row: the rows whose predicates are true.
+      for (auto const predicate : {polygon_predicate::within, polygon_predicate::intersects}) {
+        auto const pairs = gqe::spatial::spatial_join(
+          strings_column({probes[p]}), polygon_column, predicate);
+        auto g = cudf::detail::make_std_vector(*pairs.polygons, cudf::get_default_stream());
+        std::sort(g.begin(), g.end());
+        std::vector<int> expected;
+        for (int i = 0; i < rows; ++i) {
+          auto const k   = kind_of[i];
+          auto const off = predicate == polygon_predicate::within ? 0 : 1;
+          if (k != 5 && duckdb[p][2 * k + off] == 'T') { expected.push_back(i); }
+        }
+        EXPECT_EQ(std::vector<int>(g.begin(), g.end()), expected)
+          << "probe " << p << ", repeat " << repeat;
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

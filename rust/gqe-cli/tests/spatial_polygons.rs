@@ -373,6 +373,73 @@ async fn refuses_spatial_predicates_outside_s2() {
     );
 }
 
+/// Codex review-spatial-r1 F2: a scalar subquery's geometry is admitted only with a proof that the
+/// subquery returns at most one row (a LIMIT of at most 1, a keyless aggregate): DataFusion
+/// decorrelates it into a keyless LEFT join without DuckDB's cardinality check. F4: a BLOB loaded
+/// as its text (rule L3) only as the argument of ST_GeomFromWKB.
+#[tokio::test]
+async fn refuses_unproven_scalar_subqueries_and_raw_blobs() {
+    let ctx = context(true).await;
+    let q02_shape = |subquery: &str| {
+        format!(
+            "SELECT COUNT(*) AS n FROM trip AS t WHERE ST_Intersects(ST_GeomFromWKB(t.t_pickuploc), \
+             (SELECT ST_GeomFromWKB(z.z_boundary) FROM zone AS z WHERE {subquery}))"
+        )
+    };
+    // DuckDB 1.5.6: "More than one row returned by a subquery used as an expression" for the
+    // first two; 272 for the third (GQE refuses it: no proof).
+    for subquery in ["z.z_zonekey < 5 LIMIT 2", "z.z_zonekey < 5", "z.z_zonekey = 2 LIMIT 2"] {
+        let sql = q02_shape(subquery);
+        match plan(&ctx, &sql).await {
+            Ok(plan) => panic!("planned {sql}:\n{}", plan.display_indent()),
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("GQE supports a scalar subquery of a geometry only when it returns at most one row"),
+                "{sql}: {e}"
+            ),
+        }
+    }
+    // DuckDB 1.5.6: 272 (zone 2, the first by key).
+    let (_, _, got) =
+        plan_and_rows(&ctx, &q02_shape("z.z_zonekey < 5 ORDER BY z.z_zonekey LIMIT 1")).await;
+    assert_eq!(got, rows(&[&["272"]]));
+
+    // DuckDB 1.5.6 returns the 21-byte BLOB, OCTET_LENGTH 21; GQE holds the L3 text (54 bytes).
+    for sql in [
+        "SELECT t_pickuploc FROM trip WHERE t_tripkey = 1",
+        "SELECT t_tripkey, octet_length(t_pickuploc) AS n FROM trip WHERE t_tripkey = 1",
+        "SELECT octet_length(p) AS n FROM (SELECT t_pickuploc AS p FROM trip) AS x",
+        "SELECT p FROM (SELECT t_pickuploc AS p, t_tripkey FROM trip) AS x WHERE t_tripkey = 1",
+        "SELECT t_tripkey FROM trip ORDER BY t_pickuploc LIMIT 1",
+        "SELECT DISTINCT t_pickuploc FROM trip",
+        "SELECT count(*) AS n FROM trip WHERE t_pickuploc > 'a'",
+        "SELECT count(*) AS n FROM trip AS t JOIN zone AS z ON t.t_pickuploc = z.z_boundary",
+        "SELECT t_pickuploc FROM trip UNION SELECT z_boundary FROM zone",
+        "SELECT min(t_pickuploc) AS m FROM trip",
+        "SELECT t_tripkey FROM trip WHERE t_pickuploc IN (SELECT z_boundary FROM zone)",
+        "SELECT ST_X(ST_GeomFromWKB(t_pickuploc)) AS x, t_pickuploc FROM trip WHERE t_tripkey = 1",
+    ] {
+        match plan(&ctx, sql).await {
+            Ok(plan) => panic!("planned {sql}:\n{}", plan.display_indent()),
+            Err(e) => assert!(
+                e.to_string().contains(
+                    "GQE supports a BLOB column (loaded as its text by rule L3) only as the \
+                     argument of ST_GeomFromWKB"
+                ),
+                "{sql}: {e}"
+            ),
+        }
+    }
+    // Through an alias into ST_GeomFromWKB: admitted (DuckDB 1.5.6: 31).
+    let (_, _, got) = plan_and_rows(
+        &ctx,
+        "SELECT count(*) AS n FROM (SELECT t_pickuploc AS p FROM trip) AS x WHERE \
+         ST_X(ST_GeomFromWKB(x.p)) > 0",
+    )
+    .await;
+    assert_eq!(got, rows(&[&["31"]]));
+}
+
 /// Values the evaluation refuses (gqe-cli's test server as GQE): not a 2D POINT and a POLYGON or
 /// MULTIPOLYGON of closed rings of at least 3 finite points. DuckDB returns a value for some of
 /// them and fails on others (spatial_polygons_duckdb.py prints which).
