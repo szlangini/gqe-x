@@ -2345,8 +2345,8 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksAboveSemiAntiJoins)
  * of a rule-L1 DECIMAL (the fixture's F22 manifest: o_totalprice). DuckDB 1.5.6 rounds the DOUBLE
  * quotient to INT half to even; gqe-cli computes the key from the checked exact sum K of the
  * cents, rounding K / (100 L) half to even in INT64. Truncation changes 6 keys of the q81 case;
- * the L = 1 case has 10 exact ties with even and odd quotients and sums every key (full fetch);
- * F36 r2: the key grouped directly. Every segment plan uses only functions that GQE's Substrait
+ * the L = 1 case lists 16 keys, among them 2 exact ties with an odd and an even quotient (r3: a
+ * SUM of the keys is refused, the keys are listed); F36 r2: the key grouped directly. Every segment plan uses only functions that GQE's Substrait
  * consumer parses (r1: `%` became the unparsed `modulus`). The expected tables come from
  * f36_segment_keys_duckdb.py (DuckDB 1.5.6).
  */
@@ -2375,17 +2375,31 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSegmentKeys)
      "| 9889  | 1 | 494450 |\n"
      "| 10206 | 1 | 510300 |\n"
      "+-------+---+--------+\n"},
-    // f36_ties: 10 exact ties, even and odd quotients
-    {"SELECT count(*) AS c, sum(seg) AS s, sum(n) AS customers FROM (SELECT seg, count(*) AS n "
-     "FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT "
-     "o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r) AS s GROUP BY seg) "
-     "AS g",
-     "Results (1 rows):\n"
-     "+------+------------+-----------+\n"
-     "| c    | s          | customers |\n"
-     "+------+------------+-----------+\n"
-     "| 1000 | 2127396831 | 1000      |\n"
-     "+------+------------+-----------+\n"},
+    // f36_ties: 2 exact ties, even and odd quotients
+    {"SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) "
+     "AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS "
+     "r) AS s GROUP BY seg ORDER BY seg LIMIT 16 OFFSET 516",
+     "Results (16 rows):\n"
+     "+---------+---+\n"
+     "| seg     | n |\n"
+     "+---------+---+\n"
+     "| 2089992 | 1 |\n"
+     "| 2091297 | 1 |\n"
+     "| 2092523 | 1 |\n"
+     "| 2100676 | 1 |\n"
+     "| 2104269 | 1 |\n"
+     "| 2107998 | 1 |\n"
+     "| 2110343 | 1 |\n"
+     "| 2113194 | 1 |\n"
+     "| 2114518 | 1 |\n"
+     "| 2116340 | 1 |\n"
+     "| 2116455 | 1 |\n"
+     "| 2118524 | 1 |\n"
+     "| 2120044 | 1 |\n"
+     "| 2130110 | 1 |\n"
+     "| 2131304 | 1 |\n"
+     "| 2134656 | 1 |\n"
+     "+---------+---+\n"},
     // f36_direct: truncation changes the key of 8 listed customers
     {"SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, count(*) AS n FROM "
      "(SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r GROUP BY "
@@ -2417,7 +2431,8 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSegmentKeys)
  * G-CF's refusal of a rounding DOUBLE-to-INT cast. F36 r2: a cast whose quotient the optimizer
  * shares with another column (common subexpression elimination) keeps it too; the key times an
  * INT32 literal fails on an INT32 overflow as in DuckDB ("Overflow in multiplication of INT32",
- * checked by f36_segment_keys_duckdb.py) at run time.
+ * checked by f36_segment_keys_duckdb.py) at run time. F36 r3: consumers beyond query_81's are
+ * refused: a MAX of the key times 50 and a product of the product (Codex F36 r2).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsSegmentKeysOutsideTheShape)
 {
@@ -2425,7 +2440,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsSegmentKeysOutsideTheShape)
   constexpr std::string_view key      = "grouping key over a computed DECIMAL value";
   constexpr std::string_view cast     = "DuckDB rounds to an integer";
   constexpr std::string_view overflow = "(limit 4294967296)";
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 6> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
     {"SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS "
      "BIGINT) AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY "
      "o_custkey) AS r) AS s GROUP BY seg",
@@ -2449,6 +2464,14 @@ TEST_F(QepFlightSqlTpchTest, RejectsSegmentKeysOutsideTheShape)
      "CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM "
      "orders GROUP BY o_custkey) AS r) AS s GROUP BY seg",
      overflow},
+    {"SELECT seg, count(*) AS n, max(seg) * 50 AS m FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 "
+     "AS DOUBLE) AS INT) AS seg FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP "
+     "BY o_custkey) AS r) AS s GROUP BY seg",
+     key},
+    {"SELECT seg, n, b * 25 AS c FROM (SELECT seg, count(*) AS n, seg * 2 AS b FROM (SELECT "
+     "CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg FROM (SELECT o_custkey, "
+     "sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r) AS s GROUP BY seg) AS t",
+     key},
   }};
   for (auto const& [sql, message] : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);

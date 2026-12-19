@@ -33,8 +33,10 @@ def segments(l):
 CASES = [
     ("f36_q81", f"SELECT seg, count(*) AS n, seg * 50 AS base FROM ({segments(50)}) AS s GROUP BY "
      "seg ORDER BY seg LIMIT 12", 50),
-    ("f36_ties", f"SELECT count(*) AS c, sum(seg) AS s, sum(n) AS customers FROM (SELECT seg, "
-     f"count(*) AS n FROM ({segments(1)}) AS s GROUP BY seg) AS g", 1),
+    # F36 r3: the keys at sorted positions 516 to 531, among them two exact ties (an odd and an
+    # even quotient); a SUM of the keys is no longer admitted
+    ("f36_ties", f"SELECT seg, count(*) AS n FROM ({segments(1)}) AS s GROUP BY seg ORDER BY seg "
+     "LIMIT 16 OFFSET 516", 1),
     # F36 r2: the key grouped directly (no projection below the aggregate), descending
     ("f36_direct", "SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, count(*) "
      "AS n FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r "
@@ -127,13 +129,14 @@ def main():
             assert changed > 0, name
             note = f": truncation changes the key of {changed} listed customers"
         else:
-            sums = con.execute("SELECT CAST(sum(o_totalprice) * 100 AS HUGEINT) FROM orders GROUP "
-                               "BY o_custkey").fetchall()
-            ties = [k for (k,) in sums if k % 100 == 50]
-            parities = {(k // 100) % 2 for k in ties}
+            sums = con.execute("SELECT o_custkey, CAST(sum(o_totalprice) * 100 AS HUGEINT) FROM "
+                               "orders GROUP BY o_custkey").fetchall()
+            listed = {r[0] for r in rows}
+            ties = [(c, k) for c, k in sums if k % 100 == 50 and even[c] in listed]
+            parities = {(k // 100) % 2 for _, k in ties}
             assert parities == {0, 1}, (name, len(ties), parities)
-            distinct = {m: sum(set(v.values())) for m, v in others.items()}
-            assert all(s != sum(set(even.values())) for s in distinct.values()), distinct
+            for m, keyed in others.items():
+                assert any(keyed[c] != even[c] for c, _ in ties), m
             note = f": {len(ties)} exact ties, even and odd quotients"
         table = pretty(columns, rows)
         print(f"    // {name}{note}")

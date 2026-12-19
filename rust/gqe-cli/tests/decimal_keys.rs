@@ -722,13 +722,18 @@ const Q81_SALES: &str = "SELECT seg, count(*) FROM (SELECT CAST(CAST(rev AS DOUB
 
 /// F36: Prod-DS query_81's key `CAST(CAST(SUM(v) AS DOUBLE) / CAST(L AS DOUBLE) AS INT)`, whose
 /// DOUBLE-to-INT cast DuckDB 1.5.6 rounds half to even (0.5 -> 0, 1.5 -> 2, 2.5 -> 2, -1.5 -> -2;
-/// truncation gives 0, 1, 2, -1), with `segment * L` as in query_81. Rows: DuckDB 1.5.6 over
-/// `SEGS`.
+/// truncation gives 0, 1, 2, -1), with `segment * L` as in query_81 (for L > 1: the optimizer
+/// writes `seg * 1` as `CAST(seg AS BIGINT)`, a consumer that query_81 does not have and F36
+/// refuses). Rows: DuckDB 1.5.6 over `SEGS`.
 fn q81(l: i64) -> String {
+    let base = match l {
+        1 => String::new(),
+        l => format!(", seg * {l} AS base"),
+    };
     format!(
-        "SELECT seg, count(*) AS n, seg * {l} AS base FROM (SELECT CAST(CAST(rev AS DOUBLE) / \
-         CAST({l} AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) \
-         r) s GROUP BY seg ORDER BY seg, n"
+        "SELECT seg, count(*) AS n{base} FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST({l} AS \
+         DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP \
+         BY seg ORDER BY seg, n"
     )
 }
 
@@ -744,9 +749,7 @@ fn query_81_keys_round_like_duckdb() {
     let expected: [(i64, &[&str]); 2] = [
         (
             1,
-            &[
-                "-2|1|-2", "0|3|0", "1|1|1", "2|2|2", "75|1|75", "125|1|125", "NULL|1|NULL",
-            ],
+            &["-2|1", "0|3", "1|1", "2|2", "75|1", "125|1", "NULL|1"],
         ),
         (50, &["0|7|0", "2|2|100", "NULL|1|NULL"]),
     ];
@@ -829,18 +832,20 @@ fn query_81_key_forms_compute_duckdb_rows() {
 #[test]
 fn query_81_products_fail_like_duckdb() {
     let data = data_context(1);
-    let sql = |k: i32| {
+    let sql = |k: i32, product: &str| {
         format!(
-            "SELECT seg, count(*) AS n, seg * 2 AS d, 2 * seg AS e FROM (SELECT \
-             CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) \
-             AS rev FROM edges WHERE k = {k} GROUP BY k) r) s GROUP BY seg"
+            "SELECT seg, count(*) AS n, {product} AS d FROM (SELECT CAST(CAST(rev AS DOUBLE) / \
+             CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM edges WHERE k = \
+             {k} GROUP BY k) r) s GROUP BY seg ORDER BY d"
         )
     };
-    assert_eq!(execute(&data, &sql(1)).unwrap(), ["1073741823|1|2147483646|2147483646"]);
-    assert_eq!(execute(&data, &sql(3)).unwrap(), ["-1073741824|1|-2147483648|-2147483648"]);
-    for k in [2, 4] {
-        let error = execute(&data, &sql(k)).expect_err(&sql(k)).to_string();
-        assert!(error.contains("4294967296"), "{}: {error}", sql(k));
+    for product in ["seg * 2", "2 * seg"] {
+        assert_eq!(execute(&data, &sql(1, product)).unwrap(), ["1073741823|1|2147483646"]);
+        assert_eq!(execute(&data, &sql(3, product)).unwrap(), ["-1073741824|1|-2147483648"]);
+        for k in [2, 4] {
+            let error = execute(&data, &sql(k, product)).expect_err(&sql(k, product)).to_string();
+            assert!(error.contains("4294967296"), "{}: {error}", sql(k, product));
+        }
     }
     // The genuine-data counterexample's shape: a key below 2^31 whose product is not.
     let big = "SELECT seg, count(*) AS n, seg * 10485 AS base FROM (SELECT CAST(CAST(rev AS \
@@ -850,10 +855,16 @@ fn query_81_products_fail_like_duckdb() {
     assert!(error.contains("4294967296"), "{big}: {error}");
 }
 
-/// F36 r2: other consumers of the key are refused (F16 declines; the base refuses the cast):
-/// INT32 arithmetic other than the product by an INT32 literal, a BIGINT literal (DuckDB
-/// multiplies in BIGINT), a product by a column, and a filter.
-const UNSAFE_CONSUMERS: [&str; 4] = [
+/// F36 r2/r3: query_81's consumers only (the key grouped, passed through, sorted, counted, and
+/// one product by an INT32 literal, itself passed through or sorted); every other consumer is
+/// refused (F16 declines; the base refuses the cast): INT32 arithmetic other than that product, a
+/// BIGINT literal (DuckDB multiplies in BIGINT), a product by a column, a filter, `CAST(seg AS
+/// BIGINT)` (the optimizer's `seg * 1`), MIN, MAX and SUM of the key (Codex F36 r2 major 1:
+/// `max(seg) * 50` is an unchecked INT64 product), and any consumer of the product other than a
+/// pass-through and a sort key (Codex F36 r2 major 2: `b * 25` of `b = seg * 2`). A written
+/// `CAST(seg AS BIGINT) * 50` (DuckDB multiplies in BIGINT, Codex F36 r2 minor B) is refused in
+/// planning, not checked as an INT32 product.
+const UNSAFE_CONSUMERS: [&str; 15] = [
     "SELECT seg + 1 AS s FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS \
      seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg",
     "SELECT seg * 3000000000 AS s FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS \
@@ -862,32 +873,49 @@ const UNSAFE_CONSUMERS: [&str; 4] = [
      seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg, k",
     "SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) \
      AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg HAVING seg > 0",
+    "SELECT seg, count(*) AS n, CAST(seg AS BIGINT) * 50 AS b FROM (SELECT CAST(CAST(rev AS \
+     DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY \
+     k) r) s GROUP BY seg",
+    "SELECT seg, count(*) AS n, seg * 1 AS b FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS \
+     DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg",
+    "SELECT seg, count(*) AS n, max(seg) * 50 AS m FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 \
+     AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY \
+     seg",
+    "SELECT rev, max(seg) AS m FROM (SELECT rev, CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS \
+     INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY rev",
+    "SELECT min(seg) AS lo FROM (SELECT seg FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(1 AS \
+     DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY \
+     seg) g",
+    "SELECT sum(seg) AS t FROM (SELECT seg FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(1 AS \
+     DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY \
+     seg) g",
+    "SELECT seg, n, b * 25 AS c FROM (SELECT seg, count(*) AS n, seg * 2 AS b FROM (SELECT \
+     CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev \
+     FROM segs GROUP BY k) r) s GROUP BY seg) t",
+    "SELECT seg, n, b + 1 AS c FROM (SELECT seg, count(*) AS n, seg * 2 AS b FROM (SELECT \
+     CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev \
+     FROM segs GROUP BY k) r) s GROUP BY seg) t",
+    "SELECT max(b) AS m FROM (SELECT seg, count(*) AS n, seg * 2 AS b FROM (SELECT \
+     CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev \
+     FROM segs GROUP BY k) r) s GROUP BY seg) t",
+    "SELECT b, count(*) AS n FROM (SELECT seg, seg * 2 AS b FROM (SELECT CAST(CAST(rev AS DOUBLE) \
+     / CAST(50 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) \
+     s GROUP BY seg) t GROUP BY b",
+    "SELECT seg, b FROM (SELECT seg, seg * 2 AS b FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 \
+     AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY \
+     seg) t WHERE b > 2",
 ];
 
-/// F36 r2 (Codex F36 r1 minor B): aggregates of the key are its exact INT32 values: MAX beside a
-/// lowered key of the same SUM, and COUNT, MIN, MAX and SUM over grouped keys (DuckDB 1.5.6
-/// over `segs`, in its order).
+/// F36 r3: COUNT of the key (query_81 counts its rows; MIN, MAX and SUM are refused above).
 #[test]
-fn query_81_key_aggregates_compute_duckdb_rows() {
+fn query_81_key_counts_compute_duckdb_rows() {
     let data = data_context(1);
-    let keys = "(SELECT rev, CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM \
-                (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s";
-    let beside = format!("SELECT rev, max(seg) AS m FROM {keys} GROUP BY rev ORDER BY rev");
+    let grouped = "SELECT count(seg) AS c, count(*) AS n FROM (SELECT seg FROM (SELECT \
+                   CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT k, \
+                   SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg) g";
     assert_eq!(
-        execute_ordered(&data, &beside).unwrap_or_else(|e| panic!("{beside}: {e}")),
-        [
-            "-1.5|-2", "0.3|0", "0.5|0", "0.75|1", "1.5|2", "2.5|2", "75.0|75", "125.0|125",
-            "NULL|NULL"
-        ],
-        "{beside}"
-    );
-    let grouped = format!(
-        "SELECT count(seg) AS c, min(seg) AS lo, max(seg) AS hi, sum(seg) AS t FROM (SELECT seg \
-         FROM {keys} GROUP BY seg) g"
-    );
-    assert_eq!(
-        execute(&data, &grouped).unwrap_or_else(|e| panic!("{grouped}: {e}")),
-        ["6|-2|125|201"],
+        execute(&data, grouped).unwrap_or_else(|e| panic!("{grouped}: {e}")),
+        ["6|7"],
         "{grouped}"
     );
 }
@@ -913,7 +941,13 @@ fn query_81_unsafe_consumers_are_refused() {
 /// elimination moves the quotient into a column, leaving `CAST(<DOUBLE column> AS INT)`, which
 /// GQE truncates (8502) where DuckDB rounds (8503). Any rounding cast that survives the
 /// optimizer is refused by its type, with or without a deferred key.
-const SHARED_QUOTIENTS: [&str; 3] = [
+///
+/// F36 r3 (Codex F36 r2 minor B): the exemption from G-CF's refusal holds only for the written
+/// key over a proven SUM column before the optimizer: a quotient that the optimizer folds to a
+/// constant (`COALESCE(76, SUM(..))`: DataFusion truncates 76 / 50 to 1, DuckDB rounds it to 2)
+/// is refused; an output named like the optimizer's common subexpression (`__common_expr_1`)
+/// does not hide the shared DOUBLE column.
+const SHARED_QUOTIENTS: [&str; 5] = [
     "SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, CAST(rev AS DOUBLE) / \
      CAST(50 AS DOUBLE) AS units FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k) t",
     "SELECT seg, max(units) AS u, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 \
@@ -922,6 +956,12 @@ const SHARED_QUOTIENTS: [&str; 3] = [
     "SELECT seg, units FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, \
      CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS units FROM (SELECT k, SUM(price) AS rev FROM \
      sales GROUP BY k) t) s GROUP BY seg, units",
+    "SELECT k, CAST(CAST(COALESCE(76, SUM(price)) AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, \
+     SUM(price) AS revenue FROM sales WHERE k = 1 GROUP BY k",
+    "SELECT __common_expr_1, max(units) AS u, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) \
+     / CAST(50 AS DOUBLE) AS INT) AS __common_expr_1, CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS \
+     units FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k) t) s GROUP BY \
+     __common_expr_1",
 ];
 
 #[test]
