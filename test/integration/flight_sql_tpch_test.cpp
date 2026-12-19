@@ -2015,16 +2015,19 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExactSortSums)
  * qep::ordered_window_task. The COUNT(*) case runs the shape over every customer (full fetch). The
  * integer cases: a running SUM of BIGINT (default RANGE frame) and MAX of a DATE over
  * NULL-extended rows (an all-NULL prefix, a NULL carried forward, an all-NULL partition), and
- * windows without PARTITION BY, one descending. The script counts the printed values or rows that
- * FLOAT64 running sums of the stored DOUBLEs would change (at least one in the DECIMAL case). The
- * expected tables come from test/resource/gqex_tpch_sf0.01/f34_running_windows_duckdb.py (DuckDB
+ * windows without PARTITION BY, one descending. The script counts the printed values and,
+ * separately, the rows whose membership FLOAT64 running sums of the stored DOUBLEs would change.
+ * r2 (Codex review-f34-r1): the same shape over part prices (CAN and JAR containers per brand,
+ * ordered by size), whose running sums tie exactly for Brand#51 at size 9; FLOAT64 sums change
+ * that row's membership for >, >= and = and the COUNT(*) over every brand. The expected tables
+ * come from test/resource/gqex_tpch_sf0.01/f34_running_windows_duckdb.py (DuckDB
  * 1.5.6).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesRunningWindows)
 {
   scoped_f22_manifest const manifest;
-  constexpr std::array<exact_case, 4> cases{{
-    // f34_q46_orders: FLOAT64 running sums change 7 printed values or rows
+  constexpr std::array<exact_case, 8> cases{{
+    // f34_q46_orders: FLOAT64 running sums change 7 printed values and the membership of 0 rows
     {"WITH web_v1 AS (SELECT o_custkey AS item, o_orderdate AS d, sum(sum(o_totalprice)) OVER "
      "(PARTITION BY o_custkey ORDER BY o_orderdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
      "ROW) AS cume FROM orders WHERE o_orderpriority = '1-URGENT' AND o_custkey < 20 GROUP BY "
@@ -2161,6 +2164,110 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRunningWindows)
      "| 6           | 3           | 21 | 3  |\n"
      "| 7           | 3           | 28 | 3  |\n"
      "+-------------+-------------+----+----+\n"},
+    // f34_r2_greater: FLOAT64 running sums change the membership of 1 rows
+    {"WITH web_v1 AS (SELECT p_brand AS item, p_size AS d, sum(sum(p_retailprice)) OVER (PARTITION "
+     "BY p_brand ORDER BY p_size ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM "
+     "part WHERE p_container IN ('SM CAN', 'LG CAN', 'MED CAN', 'JUMBO CAN', 'WRAP CAN') AND "
+     "p_brand = 'Brand#51' GROUP BY p_brand, p_size), store_v1 AS (SELECT p_brand AS item, p_size "
+     "AS d, sum(sum(p_retailprice)) OVER (PARTITION BY p_brand ORDER BY p_size ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM part WHERE p_container IN ('SM JAR', 'LG "
+     "JAR', 'MED JAR', 'JUMBO JAR', 'WRAP JAR') AND p_brand = 'Brand#51' GROUP BY p_brand, p_size) "
+     "SELECT * FROM (SELECT item, d, web_sales, store_sales, max(web_sales) OVER (PARTITION BY "
+     "item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS web_cumulative, "
+     "max(store_sales) OVER (PARTITION BY item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND "
+     "CURRENT ROW) AS store_cumulative FROM (SELECT CASE WHEN web.item IS NOT NULL THEN web.item "
+     "ELSE store.item END AS item, CASE WHEN web.d IS NOT NULL THEN web.d ELSE store.d END AS d, "
+     "web.cume AS web_sales, store.cume AS store_sales FROM web_v1 AS web FULL JOIN store_v1 AS "
+     "store ON (web.item = store.item AND web.d = store.d)) AS x) AS y WHERE web_cumulative > "
+     "store_cumulative ORDER BY item, d",
+     "Results (13 rows):\n"
+     "+----------+----+-----------+-------------+----------------+------------------+\n"
+     "| item     | d  | web_sales | store_sales | web_cumulative | store_cumulative |\n"
+     "+----------+----+-----------+-------------+----------------+------------------+\n"
+     "| Brand#51 | 8  | 4386.68   | 3165.36     | 4386.68        | 3165.36          |\n"
+     "| Brand#51 | 10 | 7465.94   |             | 7465.94        | 4386.68          |\n"
+     "| Brand#51 | 11 |           | 5676.06     | 7465.94        | 5676.06          |\n"
+     "| Brand#51 | 13 |           | 6979.46     | 7465.94        | 6979.46          |\n"
+     "| Brand#51 | 15 | 9166.73   |             | 9166.73        | 6979.46          |\n"
+     "| Brand#51 | 17 |           | 8262.84     | 9166.73        | 8262.84          |\n"
+     "| Brand#51 | 26 | 12679.43  |             | 12679.43       | 12532.39         |\n"
+     "| Brand#51 | 28 | 15543.48  |             | 15543.48       | 12532.39         |\n"
+     "| Brand#51 | 29 | 16719.75  |             | 16719.75       | 12532.39         |\n"
+     "| Brand#51 | 35 |           | 13636.59    | 16719.75       | 13636.59         |\n"
+     "| Brand#51 | 42 |           | 15291.34    | 16719.75       | 15291.34         |\n"
+     "| Brand#51 | 49 | 17709.84  | 16826.97    | 17709.84       | 16826.97         |\n"
+     "| Brand#51 | 50 | 19406.63  |             | 19406.63       | 16826.97         |\n"
+     "+----------+----+-----------+-------------+----------------+------------------+\n"},
+    // f34_r2_at_least: FLOAT64 running sums change the membership of 1 rows
+    {"WITH web_v1 AS (SELECT p_brand AS item, p_size AS d, sum(sum(p_retailprice)) OVER (PARTITION "
+     "BY p_brand ORDER BY p_size ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM "
+     "part WHERE p_container IN ('SM CAN', 'LG CAN', 'MED CAN', 'JUMBO CAN', 'WRAP CAN') AND "
+     "p_brand = 'Brand#51' GROUP BY p_brand, p_size), store_v1 AS (SELECT p_brand AS item, p_size "
+     "AS d, sum(sum(p_retailprice)) OVER (PARTITION BY p_brand ORDER BY p_size ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM part WHERE p_container IN ('SM JAR', 'LG "
+     "JAR', 'MED JAR', 'JUMBO JAR', 'WRAP JAR') AND p_brand = 'Brand#51' GROUP BY p_brand, p_size) "
+     "SELECT * FROM (SELECT item, d, web_sales, store_sales, max(web_sales) OVER (PARTITION BY "
+     "item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS web_cumulative, "
+     "max(store_sales) OVER (PARTITION BY item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND "
+     "CURRENT ROW) AS store_cumulative FROM (SELECT CASE WHEN web.item IS NOT NULL THEN web.item "
+     "ELSE store.item END AS item, CASE WHEN web.d IS NOT NULL THEN web.d ELSE store.d END AS d, "
+     "web.cume AS web_sales, store.cume AS store_sales FROM web_v1 AS web FULL JOIN store_v1 AS "
+     "store ON (web.item = store.item AND web.d = store.d)) AS x) AS y WHERE store_cumulative >= "
+     "web_cumulative ORDER BY item, d",
+     "Results (6 rows):\n"
+     "+----------+----+-----------+-------------+----------------+------------------+\n"
+     "| item     | d  | web_sales | store_sales | web_cumulative | store_cumulative |\n"
+     "+----------+----+-----------+-------------+----------------+------------------+\n"
+     "| Brand#51 | 7  | 1094.19   |             | 1094.19        | 1401.5           |\n"
+     "| Brand#51 | 9  |           | 4386.68     | 4386.68        | 4386.68          |\n"
+     "| Brand#51 | 19 |           | 9946.62     | 9166.73        | 9946.62          |\n"
+     "| Brand#51 | 20 |           | 11036.8     | 9166.73        | 11036.8          |\n"
+     "| Brand#51 | 22 | 10793.45  |             | 10793.45       | 11036.8          |\n"
+     "| Brand#51 | 23 |           | 12532.39    | 10793.45       | 12532.39         |\n"
+     "+----------+----+-----------+-------------+----------------+------------------+\n"},
+    // f34_r2_equal: FLOAT64 running sums change the membership of 1 rows
+    {"WITH web_v1 AS (SELECT p_brand AS item, p_size AS d, sum(sum(p_retailprice)) OVER (PARTITION "
+     "BY p_brand ORDER BY p_size ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM "
+     "part WHERE p_container IN ('SM CAN', 'LG CAN', 'MED CAN', 'JUMBO CAN', 'WRAP CAN') AND "
+     "p_brand = 'Brand#51' GROUP BY p_brand, p_size), store_v1 AS (SELECT p_brand AS item, p_size "
+     "AS d, sum(sum(p_retailprice)) OVER (PARTITION BY p_brand ORDER BY p_size ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM part WHERE p_container IN ('SM JAR', 'LG "
+     "JAR', 'MED JAR', 'JUMBO JAR', 'WRAP JAR') AND p_brand = 'Brand#51' GROUP BY p_brand, p_size) "
+     "SELECT * FROM (SELECT item, d, web_sales, store_sales, max(web_sales) OVER (PARTITION BY "
+     "item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS web_cumulative, "
+     "max(store_sales) OVER (PARTITION BY item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND "
+     "CURRENT ROW) AS store_cumulative FROM (SELECT CASE WHEN web.item IS NOT NULL THEN web.item "
+     "ELSE store.item END AS item, CASE WHEN web.d IS NOT NULL THEN web.d ELSE store.d END AS d, "
+     "web.cume AS web_sales, store.cume AS store_sales FROM web_v1 AS web FULL JOIN store_v1 AS "
+     "store ON (web.item = store.item AND web.d = store.d)) AS x) AS y WHERE web_cumulative = "
+     "store_cumulative ORDER BY item, d",
+     "Results (1 rows):\n"
+     "+----------+---+-----------+-------------+----------------+------------------+\n"
+     "| item     | d | web_sales | store_sales | web_cumulative | store_cumulative |\n"
+     "+----------+---+-----------+-------------+----------------+------------------+\n"
+     "| Brand#51 | 9 |           | 4386.68     | 4386.68        | 4386.68          |\n"
+     "+----------+---+-----------+-------------+----------------+------------------+\n"},
+    // f34_r2_greater_count: FLOAT64 running sums change the membership of 1 rows
+    {"WITH web_v1 AS (SELECT p_brand AS item, p_size AS d, sum(sum(p_retailprice)) OVER (PARTITION "
+     "BY p_brand ORDER BY p_size ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM "
+     "part WHERE p_container IN ('SM CAN', 'LG CAN', 'MED CAN', 'JUMBO CAN', 'WRAP CAN') GROUP BY "
+     "p_brand, p_size), store_v1 AS (SELECT p_brand AS item, p_size AS d, sum(sum(p_retailprice)) "
+     "OVER (PARTITION BY p_brand ORDER BY p_size ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+     "AS cume FROM part WHERE p_container IN ('SM JAR', 'LG JAR', 'MED JAR', 'JUMBO JAR', 'WRAP "
+     "JAR') GROUP BY p_brand, p_size) SELECT count(*) AS c FROM (SELECT item, d, web_sales, "
+     "store_sales, max(web_sales) OVER (PARTITION BY item ORDER BY d ROWS BETWEEN UNBOUNDED "
+     "PRECEDING AND CURRENT ROW) AS web_cumulative, max(store_sales) OVER (PARTITION BY item ORDER "
+     "BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS store_cumulative FROM (SELECT CASE "
+     "WHEN web.item IS NOT NULL THEN web.item ELSE store.item END AS item, CASE WHEN web.d IS NOT "
+     "NULL THEN web.d ELSE store.d END AS d, web.cume AS web_sales, store.cume AS store_sales FROM "
+     "web_v1 AS web FULL JOIN store_v1 AS store ON (web.item = store.item AND web.d = store.d)) AS "
+     "x) AS y WHERE web_cumulative > store_cumulative",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| c   |\n"
+     "+-----+\n"
+     "| 126 |\n"
+     "+-----+\n"},
   }};
   expect_exact_results(cases);
 }
@@ -2170,12 +2277,16 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRunningWindows)
  * engine's uniqueness check), a running SUM or MAX of a DECIMAL value that is no SUM of stored
  * DECIMALs (decision (b): no FLOAT64 running windows), a frame other than UNBOUNDED PRECEDING to
  * CURRENT ROW (gqe-cli's RunningWindow policy), and a running AVG, which keeps the base route that
- * the QEP lowering does not support.
+ * the QEP lowering does not support. r2 (Codex review-f34-r1): an integer argument computed by an
+ * aggregate, and a running DECIMAL sum read by a projection (a DOUBLE quotient).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsRunningWindowsOutsideTheShape)
 {
+  // r2: the F22 manifest makes o_totalprice an exact DECIMAL source (the quotient case's sums are
+  // lowered before r2; the other cases are refused under either manifest).
+  scoped_f22_manifest const manifest;
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 5> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 7> cases{{
     {"SELECT n_name, sum(n_nationkey) OVER (ORDER BY n_regionkey ROWS BETWEEN UNBOUNDED PRECEDING "
      "AND CURRENT ROW) AS s FROM nation",
      "need unique (PARTITION BY, ORDER BY) values"},
@@ -2191,6 +2302,18 @@ TEST_F(QepFlightSqlTpchTest, RejectsRunningWindowsOutsideTheShape)
     {"SELECT o_orderkey, avg(o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS a "
      "FROM orders WHERE o_custkey < 5",
      "not yet supported in QEP lowering"},
+    // r2: an integer computed by an aggregate (an unchecked grouped SUM can wrap in INT64)
+    {"SELECT o_custkey, o_orderdate, min(sum(o_orderkey)) OVER (PARTITION BY o_custkey ORDER BY "
+     "o_orderdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m FROM orders WHERE "
+     "o_custkey < 5 GROUP BY o_custkey, o_orderdate",
+     "GQE supports running windows only"},
+    // r2: a DOUBLE quotient of running DECIMAL sums (DuckDB keeps 0 / 0 = NaN for > 0)
+    {"SELECT d FROM (SELECT o_orderdate AS d, CAST(sum(sum(o_totalprice)) OVER (PARTITION BY "
+     "o_custkey ORDER BY o_orderdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS DOUBLE) / "
+     "CAST(sum(sum(o_totalprice)) OVER (PARTITION BY o_custkey ORDER BY o_orderdate ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS DOUBLE) AS r FROM orders WHERE o_custkey = 4 GROUP "
+     "BY o_custkey, o_orderdate ORDER BY d LIMIT 2) AS a WHERE r > 0",
+     "GQE supports running windows only"},
   }};
   for (auto const& [sql, message] : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);

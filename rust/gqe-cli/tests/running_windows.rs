@@ -61,7 +61,7 @@ use Col::{Date, Double, Integer, Money, Varchar};
 
 type Table = (&'static str, &'static [(&'static str, Col)]);
 
-const TABLES: [Table; 3] = [
+const TABLES: [Table; 4] = [
     (
         "web",
         &[("w_item", Varchar), ("w_day", Date), ("w_price", Money(7, 2))],
@@ -80,6 +80,11 @@ const TABLES: [Table; 3] = [
             ("n_x", Double),
             ("n_m", Money(7, 2)),
         ],
+    ),
+    // F34 r2: a DECIMAL of another scale, for comparisons of unequal scales.
+    (
+        "costs",
+        &[("c_item", Varchar), ("c_day", Date), ("c_cost", Money(9, 3))],
     ),
 ];
 
@@ -255,11 +260,18 @@ const NUMS: [[V; 6]; 7] = [
     [S("b"), I(1), Null, Null, Null, Null],
 ];
 
+const COSTS: [[V; 3]; 3] = [
+    [S("iA"), D1, D(100)],
+    [S("iA"), D2, D(200)],
+    [S("iB"), D1, D(5000)],
+];
+
 fn rows(table: &str) -> Vec<&'static [V]> {
     match table {
         "web" => WEB.iter().map(|r| &r[..]).collect(),
         "store" => STORE.iter().map(|r| &r[..]).collect(),
         "nums" => NUMS.iter().map(|r| &r[..]).collect(),
+        "costs" => COSTS.iter().map(|r| &r[..]).collect(),
         _ => unreachable!(),
     }
 }
@@ -609,5 +621,96 @@ fn running_avg_and_count_keep_the_base_plan() {
             optimized(&ctx, sql).display_indent().to_string(),
             "{sql}"
         );
+    }
+}
+
+/// F34 r2 (Codex review-f34-r1): an integer running window reads only values without an
+/// aggregate in their lineage (an unchecked grouped SUM(BIGINT) wraps in INT64 before the window
+/// sees it; a COUNT is refused alike; windows are followed to their arguments), and a lowered or running value is
+/// read only by a running window, an equal-scale comparison of two, a sort key or the output
+/// (a DOUBLE cast or quotient of running sums keeps NaN and rounding semantics that GQE does not
+/// share with DuckDB). DATE running windows over a grouped MAX stay admitted.
+#[test]
+fn running_windows_over_aggregates_and_other_consumers_are_refused() {
+    let server = context(Types::Server);
+    let running = "GQE supports running windows only";
+    let window = format!("OVER (PARTITION BY n_g ORDER BY n_k {FRAME})");
+    let web = format!("OVER (PARTITION BY w_item ORDER BY w_day {FRAME})");
+    let costs = query_46("*", "WHERE wc > sc")
+        .replace("s_item", "c_item")
+        .replace("s_day", "c_day")
+        .replace("s_price", "c_cost")
+        .replace("FROM store", "FROM costs");
+    // The computed sort key keeps G-CF's refusal (decided before F34).
+    let sort_key = "GQE does not support a computed sort key";
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "a running MIN of a grouped integer SUM",
+            format!("SELECT n_g, n_k, min(sum(n_v)) {window} AS s FROM nums GROUP BY n_g, n_k"),
+        ),
+        (
+            "a running SUM of a grouped integer SUM",
+            format!("SELECT n_g, n_k, sum(sum(n_v)) {window} AS s FROM nums GROUP BY n_g, n_k"),
+        ),
+        (
+            "a running MAX of a COUNT",
+            format!("SELECT n_g, n_k, max(count(*)) {window} AS s FROM nums GROUP BY n_g, n_k"),
+        ),
+        (
+            "a running MAX of a running SUM of a grouped SUM",
+            format!(
+                "SELECT n_g, n_k, max(s) {window} AS m FROM (SELECT n_g, n_k, sum(sum(n_v)) \
+                 {window} AS s FROM nums GROUP BY n_g, n_k) AS x"
+            ),
+        ),
+        (
+            "a DOUBLE quotient of running sums below a filter",
+            format!(
+                "SELECT d FROM (SELECT w_day AS d, CAST(sum(sum(w_price)) {web} AS DOUBLE) / \
+                 CAST(sum(sum(w_price)) {web} AS DOUBLE) AS r FROM web GROUP BY w_item, w_day \
+                 ORDER BY d LIMIT 2) AS a WHERE r > 0"
+            ),
+        ),
+        (
+            "a DOUBLE cast of a running sum",
+            format!(
+                "SELECT w_item, w_day, CAST(sum(sum(w_price)) {web} AS DOUBLE) AS c FROM web \
+                 GROUP BY w_item, w_day"
+            ),
+        ),
+        (
+            "a comparison of DOUBLE casts",
+            query_46("*", "WHERE CAST(wc AS DOUBLE) > CAST(sc AS DOUBLE)"),
+        ),
+        ("a comparison of unequal scales", costs),
+        (
+            "a sort key over arithmetic of running sums",
+            query_46("item, d, wc", "WHERE wc > sc")
+                .replace("ORDER BY item, d", "ORDER BY wc - sc, item, d"),
+        ),
+    ];
+    let mut planned = vec![];
+    for (name, sql) in &cases {
+        let expected = match name.starts_with("a sort key") {
+            true => sort_key,
+            false => running,
+        };
+        match plan(&server, sql) {
+            Ok(p) => planned.push(format!("{name}: planned\n{}", p.display_indent())),
+            Err(e) if e.to_string().contains(expected) => {}
+            Err(e) => planned.push(format!("{name}: refused for another reason: {e}")),
+        }
+    }
+    assert!(planned.is_empty(), "{}", planned.join("\n"));
+    // Controls: plain integers (INTEGERS, WHOLE_INPUT above), a running MAX of a running SUM of
+    // plain integers (checked loudly in BIGINT; corpus P1) and a DATE MIN of a grouped MAX.
+    for sql in [
+        format!(
+            "SELECT n_g, n_k, max(s) {window} AS m FROM (SELECT n_g, n_k, sum(n_v) {window} AS s \
+             FROM nums) AS x"
+        ),
+        format!("SELECT n_g, n_k, min(max(n_d)) {window} AS m FROM nums GROUP BY n_g, n_k"),
+    ] {
+        plan(&server, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
