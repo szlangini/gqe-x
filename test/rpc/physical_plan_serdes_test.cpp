@@ -318,6 +318,35 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripAbs)
             (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
 }
 
+// F37b (tgt085, Prod-DS query_62): DataFusion projects `Boolean(true) AS __always_true` for a
+// decorrelated scalar COUNT subquery. The task managers receive plans serialized, so TRUE and FALSE
+// must come back as BOOLEAN literals, not fail ("Visiting a generic literal_expression<T> is not
+// implemented").
+TEST(PhysicalPlanSerdesTest, Project_RoundTripBooleanLiterals)
+{
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<column_reference_expression>(0));
+  outputs.push_back(std::make_unique<literal_expression<bool>>(true));
+  outputs.push_back(std::make_unique<literal_expression<bool>>(false));
+  auto original = std::make_shared<physical::project_relation>(
+    make_read(), std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  auto const expressions = p->output_expressions_unsafe();
+  ASSERT_EQ(expressions.size(), 3u);
+  for (std::size_t i = 1; i < 3; ++i) {
+    auto const* literal = dynamic_cast<literal_expression<bool> const*>(expressions[i]);
+    ASSERT_NE(literal, nullptr) << i;
+    EXPECT_EQ(literal->value(), i == 1) << i;
+    EXPECT_FALSE(literal->is_null()) << i;
+  }
+  EXPECT_EQ(p->output_data_types(),
+            (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64),
+                                          cudf::data_type(cudf::type_id::BOOL8),
+                                          cudf::data_type(cudf::type_id::BOOL8)}));
+}
+
 // F4'b: str_concat keeps all its arguments, the lengths keep their kind, over a STRING column
 // (Codex F4'b r1 #4), with the output types STRING, INT64, INT64 before and after the round trip.
 TEST(PhysicalPlanSerdesTest, Project_RoundTripStringFunctions)

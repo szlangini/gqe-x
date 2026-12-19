@@ -2553,6 +2553,36 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeInputNullable)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, evaluated.evaluated_result[0]);
 }
 
+/**
+ * F37b (tgt085, Prod-DS query_62): DataFusion projects `Boolean(true) AS __always_true` on the
+ * right side of a decorrelated scalar COUNT subquery and reads it as `CASE WHEN __always_true IS
+ * NULL THEN 0 ELSE cnt END`. TRUE and FALSE fill BOOL8 columns, and the CASE over the joined
+ * (nullable) flag gives 0 where the LEFT join found no match.
+ */
+TEST_P(EvalExpressionsTest, BooleanLiterals)
+{
+  auto flag  = column_wrapper<bool>({true, false, true}, {1, 0, 1});
+  auto count = column_wrapper<int64_t>({4, 0, 1}, {1, 0, 1});
+  auto table = cudf::table_view{{flag, count}};
+  auto const always_true = gqe::literal_expression<bool>(true);
+  auto const always_false = gqe::literal_expression<bool>(false);
+  auto const zero_if_unmatched = gqe::if_then_else_expression(
+    std::make_shared<gqe::is_null_expression>(std::make_shared<gqe::column_reference_expression>(0)),
+    std::make_shared<gqe::literal_expression<int64_t>>(0),
+    std::make_shared<gqe::column_reference_expression>(1));
+  std::vector<gqe::expression const*> const expressions{
+    &always_true, &always_false, &zero_if_unmatched};
+  auto evaluated =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+  ASSERT_EQ(evaluated.evaluated_result.size(), 3u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(column_wrapper<bool>({1, 1, 1}),
+                                      evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(column_wrapper<bool>({0, 0, 0}),
+                                      evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(column_wrapper<int64_t>({4, 0, 1}),
+                                      evaluated.evaluated_result[2]);
+}
+
 TEST_P(EvalExpressionsTest, ScalarFunctionLikePrefix)
 {
   auto c_0 = cudf::test::strings_column_wrapper{

@@ -86,6 +86,12 @@ class serialize_expression_visitor : public expression_visitor {
     msg->set_column_name(expr->column_name());
   }
 
+  // F37b: one byte, 1 for TRUE (DataFusion's `__always_true` of a decorrelated COUNT subquery).
+  void visit(literal_expression<bool> const* expr) override
+  {
+    serialize_literal(result.mutable_literal(), expr);
+  }
+
   void visit(literal_expression<int8_t> const* expr) override
   {
     serialize_literal(result.mutable_literal(), expr);

@@ -92,6 +92,11 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         std::as_bytes(std::span{val.data(), val.size()});  // little-endian for fixed-width types
 
       switch (dt.id()) {
+        case cudf::type_id::BOOL8: {
+          // F37b: one byte; any value other than 0 is TRUE (no bool is read from a foreign byte).
+          auto v = decode_fixed_width_literal<uint8_t>(bytes);
+          return std::make_unique<literal_expression<bool>>(v != 0, msg.is_null());
+        }
         case cudf::type_id::INT8: {
           auto v = decode_fixed_width_literal<int8_t>(bytes);
           return std::make_unique<literal_expression<int8_t>>(v, msg.is_null());

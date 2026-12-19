@@ -154,6 +154,11 @@ void gqe::expression_json_formatter::visit(const literal_expression<float>* expr
   add_literal_key_value_pair(*expression, std::to_string(expression->value()));
 }
 
+void gqe::expression_json_formatter::visit(const literal_expression<bool>* expression)
+{
+  add_literal_key_value_pair(*expression, expression->value() ? "true" : "false");
+}
+
 void gqe::expression_json_formatter::visit(const literal_expression<int8_t>* expression)
 {
   add_literal_key_value_pair(*expression, std::to_string(expression->value()));
