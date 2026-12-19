@@ -354,6 +354,10 @@ CUDF_HOST_DEVICE inline bool is_finite(double v) { return sub_rn(v, v) == 0.0; }
  *
  * @return `decoded` or the error bit (the sink saw a prefix of the value)
  */
+// The sink decides where this runs: the host sink (std::vector) is only instantiated on the host.
+#ifdef __CUDACC__
+#pragma nv_exec_check_disable
+#endif
 template <typename Sink>
 CUDF_HOST_DEVICE inline int walk_polygonal(char const* text, std::int64_t size, Sink& sink)
 {

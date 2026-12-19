@@ -573,8 +573,13 @@ gqe::spatial_polygon_dwithin_expression::spatial_polygon_dwithin_expression(
   // gqe::spatial::max_polygon_rings and max_polygon_vertices (spatial_temporal.hpp).
   bool valid = !_ring_ends.empty() && _ring_ends.size() <= 16 && _x.size() == _y.size() &&
                _x.size() <= 64 && _ring_ends.back() == static_cast<std::int32_t>(_x.size());
+  // Each end at least 4 above the previous (from 0) and at most the vertex count, compared
+  // without a subtraction that could overflow.
+  std::int64_t previous = 0;
   for (std::size_t k = 0; valid && k < _ring_ends.size(); ++k) {
-    valid = _ring_ends[k] - (k == 0 ? 0 : _ring_ends[k - 1]) >= 4;
+    std::int64_t const end = _ring_ends[k];
+    valid    = end >= previous + 4 && end <= static_cast<std::int64_t>(_x.size());
+    previous = end;
   }
   if (!valid) {
     throw std::invalid_argument(

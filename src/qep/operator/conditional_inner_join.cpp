@@ -25,6 +25,7 @@
 
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/spatial_polygons.hpp>
+#include <gqe/executor/spatial_temporal.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/qep/column_materialization.hpp>
@@ -35,21 +36,12 @@
 #include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
-#include <cudf/column/column_factories.hpp>
-#include <cudf/concatenate.hpp>
-#include <cudf/copying.hpp>
-#include <cudf/filling.hpp>
-#include <cudf/join/join.hpp>
-#include <cudf/scalar/scalar.hpp>
-#include <cudf/stream_compaction.hpp>
-#include <cudf/unary.hpp>
 #include <cudf/join/conditional_join.hpp>
 #include <cudf/table/table.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
 #include <cstddef>
-#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -362,7 +354,9 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
     utility::evidence_op_inventory(
       evidence_materialization_op_count(
         *logical, probe_layout.logical_indices(), /*compacted=*/true, has_probe_projection) +
-      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites),
+      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites) +
+        // S2b: the LEFT join's extension site.
+        (_left_outer ? 1 : 0),
       "join_pred_only");
   }
   auto probe = materialize_compacted_columns(
@@ -433,52 +427,41 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
     "conditional inner result exceeds cudf::size_type",
     std::overflow_error);
 
-  auto left_column =
-    std::make_unique<cudf::column>(std::move(*left_matches), rmm::device_buffer(), 0);
-  auto right_column =
-    std::make_unique<cudf::column>(std::move(*right_matches), rmm::device_buffer(), 0);
+  auto output_rows = left_matches->size();
   if (_left_outer) {
-    // S2b: the probe (logical left) rows of this batch without a match, with the build position
-    // JoinNoMatch (NULL right columns). Probe positions address the compacted probe rows.
+    // S2b: the probe (logical left) rows of this batch without a pair follow the pairs, each once,
+    // with the build position JoinNoMatch (NULL right columns); positions address the compacted
+    // probe rows. One inventoried site `left_join_extend` (gqe::spatial::extend_left_join marks
+    // its stages); an empty probe batch dispatches nothing.
     auto const probe_rows = left.num_rows();
-    auto flags            = cudf::make_column_from_scalar(
-      cudf::numeric_scalar<bool>(false, true, stream, mr), probe_rows, stream, mr);
-    cudf::numeric_scalar<bool> const matched_value(true, true, stream, mr);
-    std::vector<std::reference_wrapper<cudf::scalar const>> const matched_values{
-      std::cref<cudf::scalar const>(matched_value)};
-    auto matched = cudf::scatter(
-      matched_values,
-      left_column->view(),
-      cudf::table_view{{flags->view()}},
-      stream,
-      mr);
-    auto unmatched_flags = cudf::unary_operation(
-      matched->get_column(0).view(), cudf::unary_operator::NOT, stream, mr);
-    auto rows = cudf::sequence(
-      probe_rows, cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr), stream, mr);
-    auto unmatched = cudf::apply_retention_mask(
-      cudf::table_view{{rows->view()}}, unmatched_flags->view(), stream, mr);
-    auto const extra = unmatched->num_rows();
-    auto no_match    = cudf::make_column_from_scalar(
-      cudf::numeric_scalar<cudf::size_type>(cudf::JoinNoMatch, true, stream, mr), extra, stream, mr);
-    std::vector<cudf::column_view> left_parts;
-    left_parts.push_back(left_column->view());
-    left_parts.push_back(unmatched->get_column(0).view());
-    std::vector<cudf::column_view> right_parts;
-    right_parts.push_back(right_column->view());
-    right_parts.push_back(no_match->view());
-    left_column  = cudf::concatenate(left_parts, stream, mr);
-    right_column = cudf::concatenate(right_parts, stream, mr);
-    // cudf::concatenate keeps no null mask for columns without one.
-    left_column->set_null_mask(rmm::device_buffer{}, 0);
-    right_column->set_null_mask(rmm::device_buffer{}, 0);
+    utility::evidence_op_range evidence_extend;
+    evidence_extend.open("left_join_extend", probe_rows == 0);
+    if (probe_rows > 0) {
+      auto extended = spatial::extend_left_join(left_matches->data(),
+                                                right_matches->data(),
+                                                left_matches->size(),
+                                                probe_rows,
+                                                _projection_indices.empty(),
+                                                stream,
+                                                mr);
+      output_rows   = extended.rows;
+      if (!_projection_indices.empty()) {
+        *left_matches  = std::move(extended.left);
+        *right_matches = std::move(extended.right);
+      }
+    }
+    evidence_extend.close();
   }
 
   if (_projection_indices.empty()) {
     order_deallocation_after_stream_use(inputs, stream_handle);
-    return make_row_count_container(static_cast<cudf::size_type>(left_column->size()));
+    return make_row_count_container(static_cast<cudf::size_type>(output_rows));
   }
 
+  auto left_column =
+    std::make_unique<cudf::column>(std::move(*left_matches), rmm::device_buffer(), 0);
+  auto right_column =
+    std::make_unique<cudf::column>(std::move(*right_matches), rmm::device_buffer(), 0);
   // cuDF returns logical left/right matches. Output helpers consume build/probe positions.
   auto build_positions =
     make_position_list(_is_build_left ? std::move(left_column) : std::move(right_column),

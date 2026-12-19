@@ -28,7 +28,9 @@
 #include <gqe/rpc/serialization/expression.hpp>
 #include <gqe/utility/error.hpp>
 
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <span>
@@ -330,18 +332,30 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
                       std::invalid_argument);
           double const limit = msg.double_parameters(0);
           double const rings = msg.double_parameters(1);
-          GQE_EXPECTS(rings >= 1 && rings <= 16 && rings == static_cast<int>(rings) &&
+          // Every count is checked as a double before any conversion: finite, integral, in range.
+          GQE_EXPECTS(rings >= 1 && rings <= 16 && rings == std::trunc(rings) &&
                         size >= 2 + static_cast<int>(rings),
                       "st_polygon_dwithin: invalid ring count",
                       std::invalid_argument);
-          std::vector<std::int32_t> ends;
-          for (int k = 0; k < static_cast<int>(rings); ++k) {
-            ends.push_back(static_cast<std::int32_t>(msg.double_parameters(2 + k)));
-          }
           int const first    = 2 + static_cast<int>(rings);
           int const vertices = (size - first) / 2;
           GQE_EXPECTS((size - first) % 2 == 0,
                       "st_polygon_dwithin: unpaired coordinates",
+                      std::invalid_argument);
+          // Ring ends: integers increasing by at least 4 from 0, the last the vertex count.
+          std::vector<std::int32_t> ends;
+          double previous = 0;
+          for (int k = 0; k < static_cast<int>(rings); ++k) {
+            double const end = msg.double_parameters(2 + k);
+            GQE_EXPECTS(std::isfinite(end) && end == std::trunc(end) && end >= previous + 4 &&
+                          end <= vertices,
+                        "st_polygon_dwithin: invalid ring end",
+                        std::invalid_argument);
+            ends.push_back(static_cast<std::int32_t>(end));
+            previous = end;
+          }
+          GQE_EXPECTS(previous == vertices,
+                      "st_polygon_dwithin: the last ring end is not the vertex count",
                       std::invalid_argument);
           std::vector<double> x;
           std::vector<double> y;

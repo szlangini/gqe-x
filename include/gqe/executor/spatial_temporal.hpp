@@ -50,8 +50,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -119,15 +121,20 @@ CUDF_HOST_DEVICE inline std::int64_t encode_interval(std::int64_t days,
 /**
  * @brief Interval::GetMicro of the interval with encoding `e`: m is the nearest multiple of K1
  * (the rest lies in (-59 DAY, 59 DAY), K1 / 2 = 60 DAY), d the nearest multiple of K2 of the rest
- * (u in (-DAY, DAY), K2 / 2 = DAY); no intermediate overflows.
+ * (u in (-DAY, DAY), K2 / 2 = DAY). m comes from the truncating quotient and remainder (|r| < K1,
+ * then corrected to [-K1 / 2, K1 / 2)), so no intermediate leaves INT64 for any encoding (a floor
+ * quotient times K1 would: -26,687,971 days, Codex review r1).
  */
 CUDF_HOST_DEVICE inline std::int64_t interval_folded_micros(std::int64_t e)
 {
-  std::int64_t m = floor_div(e, month_weight);
-  std::int64_t r = e - m * month_weight;
+  std::int64_t m = e / month_weight;
+  std::int64_t r = e % month_weight;
   if (r >= month_weight / 2) {
     m += 1;
     r -= month_weight;
+  } else if (r < -(month_weight / 2)) {
+    m -= 1;
+    r += month_weight;
   }
   std::int64_t const d = floor_div(r + micros_per_day, day_weight);
   std::int64_t const u = r - d * day_weight;
@@ -349,5 +356,47 @@ std::unique_ptr<cudf::column> point_polygon_dwithin(
  * `max_polygon_vertices` vertices), or nullopt.
  */
 std::optional<constant_polygon> decode_l3_polygon(char const* text, std::int64_t size);
+
+/** @brief The rows of a LEFT join batch (`extend_left_join`). */
+struct left_join_rows {
+  /** @brief Probe (logical left) positions: the matched pairs', then each unmatched row once. */
+  rmm::device_uvector<cudf::size_type> left;
+  /** @brief Build positions: the matched pairs', then `cudf::JoinNoMatch` (NULL-extended). */
+  rmm::device_uvector<cudf::size_type> right;
+  /** @brief The number of rows (the size of both vectors unless `count_only`). */
+  std::size_t rows;
+};
+
+/**
+ * @brief Spatial S2b: the LEFT join rows of a probe batch of `probe_rows` rows from its `matches`
+ * matched pairs (`left[i]`, `right[i]`), which keep their order and multiplicity; the probe rows
+ * that appear in no pair follow in ascending order, each once, with the build position
+ * `cudf::JoinNoMatch`.
+ *
+ * A probe row may appear in any number of pairs: each row's mark is an atomic OR into its own
+ * word (`left_join_mark_kernel`), so duplicates are safe. The unmatched rows are selected in
+ * order (`cub::DeviceSelect::If` over the row numbers), and both outputs are written by
+ * `left_join_append_kernel`. Device work, in order, each preceded by its stage mark
+ * (`utility::evidence_op_dispatch`) inside the caller's open `gqe_op` range:
+ * `memset` (the marks, the error word), `mark` (skipped without pairs), `select` (cub's
+ * select kernels), `count_d2h` (the unmatched count and the error word, 8 bytes, then a stream
+ * synchronization), `append` (skipped for `count_only` or no row).
+ *
+ * @param[in] left Probe positions of the pairs (device).
+ * @param[in] right Build positions of the pairs (device).
+ * @param[in] matches Number of pairs.
+ * @param[in] probe_rows Rows of the probe batch, positive.
+ * @param[in] count_only Only count the rows (the vectors stay empty).
+ * @throw std::logic_error If a probe position lies outside [0, probe_rows)
+ * @throw std::overflow_error If the rows exceed `cudf::size_type`
+ */
+left_join_rows extend_left_join(
+  cudf::size_type const* left,
+  cudf::size_type const* right,
+  std::size_t matches,
+  cudf::size_type probe_rows,
+  bool count_only,
+  cuda::stream_ref stream           = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 }  // namespace gqe::spatial

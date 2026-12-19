@@ -21,17 +21,24 @@
 #include <gqe/executor/spatial_temporal.hpp>
 
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
 
+#include <cub/device/device_select.cuh>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/join/join.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/utilities/error.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
+#include <thrust/iterator/counting_iterator.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -425,9 +432,11 @@ std::unique_ptr<cudf::column> point_polygon_dwithin(cudf::column_view const& poi
   bool shape_ok    = rings >= 1 && rings <= max_polygon_rings && polygon.x.size() == polygon.y.size() &&
                   polygon.x.size() <= static_cast<std::size_t>(max_polygon_vertices) &&
                   polygon.ring_ends.back() == static_cast<std::int32_t>(polygon.x.size());
+  std::int64_t previous = 0;
   for (int k = 0; shape_ok && k < rings; ++k) {
-    auto const begin = k == 0 ? 0 : polygon.ring_ends[k - 1];
-    shape_ok         = polygon.ring_ends[k] - begin >= 4;
+    std::int64_t const end = polygon.ring_ends[k];
+    shape_ok = end >= previous + 4 && end <= static_cast<std::int64_t>(polygon.x.size());
+    previous = end;
   }
   GQE_EXPECTS(shape_ok,
               "ST_DWithin expects a constant POLYGON of 1 to " +
@@ -498,6 +507,149 @@ std::unique_ptr<cudf::column> point_polygon_dwithin(cudf::column_view const& poi
   }
   if (masked) { output->set_null_count(nulls.value(stream)); }
   return output;
+}
+
+namespace detail {
+
+constexpr int extend_block_size = 256;
+
+/** @brief The grid of a grid-stride loop over `n` items. */
+unsigned int extend_blocks(std::size_t n)
+{
+  auto const blocks = (n + extend_block_size - 1) / extend_block_size;
+  return static_cast<unsigned int>(std::clamp<std::size_t>(blocks, 1, 65'535));
+}
+
+/**
+ * @brief Marks every probe row of a pair: an atomic OR into the row's word, so a row in many
+ * pairs is marked once whatever the order (no scatter of repeated indices). A position outside
+ * [0, probe_rows) sets `words[probe_rows]`.
+ */
+__global__ void left_join_mark_kernel(cudf::size_type const* left,
+                                      std::size_t matches,
+                                      cudf::size_type probe_rows,
+                                      int* words)
+{
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < matches;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    auto const row = left[i];
+    if (row < 0 || row >= probe_rows) {
+      atomicOr(words + probe_rows, 1);
+    } else {
+      atomicOr(words + row, 1);
+    }
+  }
+}
+
+/** @brief Whether a probe row has no mark. */
+struct is_unmarked {
+  int const* words;
+  __device__ bool operator()(cudf::size_type row) const { return words[row] == 0; }
+};
+
+/** @brief The pairs, then each unmatched row with `cudf::JoinNoMatch`. */
+__global__ void left_join_append_kernel(cudf::size_type const* left,
+                                        cudf::size_type const* right,
+                                        std::size_t matches,
+                                        cudf::size_type const* unmatched,
+                                        std::size_t rows,
+                                        cudf::size_type* out_left,
+                                        cudf::size_type* out_right)
+{
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < rows;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    if (i < matches) {
+      out_left[i]  = left[i];
+      out_right[i] = right[i];
+    } else {
+      out_left[i]  = unmatched[i - matches];
+      out_right[i] = cudf::JoinNoMatch;
+    }
+  }
+}
+
+}  // namespace detail
+
+left_join_rows extend_left_join(cudf::size_type const* left,
+                                cudf::size_type const* right,
+                                std::size_t matches,
+                                cudf::size_type probe_rows,
+                                bool count_only,
+                                cuda::stream_ref stream,
+                                rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(probe_rows > 0, "extend_left_join expects probe rows", std::logic_error);
+  auto const temporary = cudf::get_current_device_resource_ref();
+  auto const n         = static_cast<std::size_t>(probe_rows);
+  // words[0, n): the marks; words[n]: the error word; words[n + 1]: cub's selected count.
+  rmm::device_uvector<int> words(n + 2, stream, temporary);
+  utility::evidence_op_dispatch("memset");
+  CUDF_CUDA_TRY(cudaMemsetAsync(words.data(), 0, (n + 2) * sizeof(int), stream.get()));
+  if (matches == 0) {
+    utility::evidence_op_dispatch_skipped("mark", "skipped_empty");
+  } else {
+    utility::evidence_op_dispatch("mark");
+    detail::left_join_mark_kernel<<<detail::extend_blocks(matches),
+                                    detail::extend_block_size,
+                                    0,
+                                    stream.get()>>>(left, matches, probe_rows, words.data());
+    CUDF_CHECK_CUDA(stream.get());
+  }
+  // The unmatched rows in ascending order.
+  rmm::device_uvector<cudf::size_type> unmatched(n, stream, temporary);
+  auto const rows_in = thrust::counting_iterator<cudf::size_type>(0);
+  detail::is_unmarked const select{words.data()};
+  std::size_t temp_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceSelect::If(nullptr,
+                                      temp_bytes,
+                                      rows_in,
+                                      unmatched.data(),
+                                      words.data() + n + 1,
+                                      probe_rows,
+                                      select,
+                                      stream.get()));
+  rmm::device_buffer temp(temp_bytes, stream, temporary);
+  utility::evidence_op_dispatch("select");
+  CUDF_CUDA_TRY(cub::DeviceSelect::If(temp.data(),
+                                      temp_bytes,
+                                      rows_in,
+                                      unmatched.data(),
+                                      words.data() + n + 1,
+                                      probe_rows,
+                                      select,
+                                      stream.get()));
+  std::array<int, 2> host{};
+  utility::evidence_op_dispatch("count_d2h");
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    host.data(), words.data() + n, 2 * sizeof(int), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  GQE_EXPECTS(host[0] == 0,
+              "extend_left_join: a probe position outside the probe batch",
+              std::logic_error);
+  auto const extra = static_cast<std::size_t>(host[1]);
+  auto const rows  = matches + extra;
+  if (rows > static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
+    throw std::overflow_error("GQE's LEFT join batch of " + std::to_string(rows) +
+                              " rows exceeds cudf::size_type");
+  }
+  left_join_rows out{rmm::device_uvector<cudf::size_type>(0, stream, mr),
+                     rmm::device_uvector<cudf::size_type>(0, stream, mr),
+                     rows};
+  if (count_only || rows == 0) {
+    utility::evidence_op_dispatch_skipped("append", count_only ? "count_only" : "skipped_empty");
+    return out;
+  }
+  out.left.resize(rows, stream);
+  out.right.resize(rows, stream);
+  utility::evidence_op_dispatch("append");
+  detail::left_join_append_kernel<<<detail::extend_blocks(rows),
+                                    detail::extend_block_size,
+                                    0,
+                                    stream.get()>>>(
+    left, right, matches, unmatched.data(), rows, out.left.data(), out.right.data());
+  CUDF_CHECK_CUDA(stream.get());
+  return out;
 }
 
 }  // namespace gqe::spatial
