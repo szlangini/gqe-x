@@ -107,14 +107,21 @@ struct optimization_parameters_data {
             ///< and the physical plan must enable it. False always disables perfect hashing.
   std::size_t join_probe_max_pairs =
     std::size_t{1}
-    << 28;  ///< Bound on the candidate pairs one probe of a QEP hash join with a residual holds at
-            ///< once. A probe batch with more candidates is sliced by probe rows, each slice
-            ///< probed and filtered by the residual on its own (Prod-DS query_87). Default 2^28:
-            ///< per slice two 4-byte match positions (2 GiB), and for a residual whose operands
-            ///< are gathered two 8-byte operands (4 GiB) and a 1-byte mask (0.25 GiB), 6.25 GiB;
-            ///< position compositions add scratch, and the surviving positions of the batch are
-            ///< held besides. Must be in [1, 2^31 - 1]. Overridable via
+    << 28;  ///< Bound on the candidate pairs of one probe slice of a QEP hash join with a residual
+            ///< (F41, Prod-DS query_87); see join_probe_slice_above for when a batch is sliced.
+            ///< Default 2^28: per slice two 4-byte match positions (2 GiB), and for a residual
+            ///< whose operands are gathered two 8-byte operands (4 GiB) and a 1-byte mask
+            ///< (0.25 GiB), 6.25 GiB; position compositions add scratch, and the surviving
+            ///< positions of the batch are held besides. Must be in [1, 2^31 - 1]. Overridable via
             ///< GQE_JOIN_PROBE_MAX_PAIRS, which must be a decimal number.
+  std::size_t join_probe_slice_above =
+    (std::size_t{1} << 31) -
+    1;  ///< A probe batch of a QEP hash join with a residual whose candidate pairs exceed this is
+        ///< sliced by its probe rows, each slice probed and filtered on its own (F41). Default
+        ///< 2^31 - 1: only batches whose candidates cannot become one column, which failed before
+        ///< F41; any other batch, and one that cannot be sliced, runs unsliced. Lower values
+        ///< exercise slicing in tests. Must be in [1, 2^31 - 1]. Overridable via
+        ///< GQE_JOIN_PROBE_SLICE_ABOVE, which must be a decimal number.
   bool join_use_mark_join =
     true;  // Allow semi and anti left joins to be optimized with the mark join algorithm when the
            // LHS input is smaller than the RHS. If disabled, falls back to cuDF.

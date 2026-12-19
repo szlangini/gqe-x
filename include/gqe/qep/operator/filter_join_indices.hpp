@@ -63,11 +63,11 @@ struct mixed_join_candidate_layout {
 /**
  * @brief The deferred slices of one hash-join probe batch with a residual (F41).
  *
- * A `hash_join_probe_task` followed by a residual returns this state as its only slot when the
- * batch has more candidate pairs than `join_probe_max_pairs`. The probe has counted the pairs and
- * planned contiguous slices of its compacted probe rows with at most that many pairs each; the
- * following `filter_join_indices_task` probes and filters them one at a time, so at most one
- * slice's candidates are held at once.
+ * A `hash_join_probe_task` followed by a residual returns this state as its only slot for a
+ * batch with more candidate pairs than `join_probe_slice_above` that it can slice. The probe has
+ * planned contiguous slices of its compacted probe rows with at most `join_probe_max_pairs` pairs
+ * each; the following `filter_join_indices_task` probes and filters them one at a time, so at most
+ * one slice's candidates are held at once.
  */
 struct join_probe_slices_state final : public task_private_state {
   /** @brief One slice: the compacted probe rows [begin, end) and their candidate pairs. */
@@ -137,10 +137,13 @@ struct join_probe_slices_state final : public task_private_state {
  *
  * An input that is a `join_probe_slices_state` is filtered slice by slice. Each slice's candidates
  * must have one source per logical side; the residual keeps its passing pairs (an INNER filter for
- * both join types), and the survivors are concatenated. For a LEFT join, the logical-left rows of
- * the left relation that no surviving pair names are then appended once each with a `JoinNoMatch`
- * right position, as cuDF's LEFT `filter_join_indices` does for one unsliced batch. The survivors
- * are checked against `cudf::size_type` after every slice (`std::overflow_error`).
+ * both join types), and the survivors are concatenated (only the lists the result needs are kept:
+ * none for an INNER count, the left positions for a LEFT count). For a LEFT join, the rows of the
+ * left relation (the unmasked probe batch) that no surviving pair names are then appended once each
+ * with a `JoinNoMatch` right position, as cuDF's LEFT `filter_join_indices` does for one unsliced
+ * batch: `gqe::spatial::extend_left_join` marks each surviving left position with an atomic OR, so
+ * a row in many pairs is marked once. The survivors are checked against `cudf::size_type` after
+ * every slice, the LEFT rows after the completion (`std::overflow_error`).
  */
 class filter_join_indices_task : public stateless_transform_task {
  public:

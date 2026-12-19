@@ -20,6 +20,7 @@
 #include "../../executor/join_predicate.hpp"
 
 #include <gqe/executor/eval.hpp>
+#include <gqe/executor/spatial_temporal.hpp>
 #include <gqe/expression/expression.hpp>
 #include <gqe/expression/utility.hpp>
 #include <gqe/qep/column_materialization.hpp>
@@ -41,11 +42,17 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -532,8 +539,9 @@ namespace {
 constexpr auto size_type_max = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
 
 /**
- * @brief The concatenation of `lists` as one position list, in one `concatenate` site; a lone
- * list is returned as it is and no list gives an empty one, both with the site skipped.
+ * @brief The concatenation of the nonempty `lists` as one position list, in one `concatenate`
+ * site; a lone nonempty list is returned as it is (`single_chunk`), no nonempty list gives an empty
+ * one (`skipped_empty`).
  */
 [[nodiscard]] position_list_handle concatenate_positions(std::vector<position_list_handle> const& lists,
                                                          query_stream const& stream_handle,
@@ -545,7 +553,8 @@ constexpr auto size_type_max = static_cast<std::size_t>(std::numeric_limits<cudf
   }
   utility::evidence_op_range evidence_concatenate;
   if (utility::evidence_op_plan_active()) {
-    evidence_concatenate.open("concatenate", views.size() < 2);
+    evidence_concatenate.open(
+      "concatenate", views.size() < 2, views.empty() ? "skipped_empty" : "single_chunk");
   }
   if (views.empty()) {
     return make_position_list(cudf::make_empty_column(cudf::type_to_id<cudf::size_type>()),
@@ -606,11 +615,11 @@ state_container filter_join_indices_task::filter_slices(join_probe_slices_state 
   auto const& site_kinds = sliced.slice_site_kinds;
   // Opt-in evidence: per slice its probe sites (skipped for a slice without pairs) and its
   // `gqe_join_pred` range, then the recombination: INNER two concatenations (none for a count);
-  // LEFT the concatenation of the passing left rows, the unmatched-row mask (fill, scatter), the
-  // row sequence and its compaction, and for an output the right concatenation, the JoinNoMatch
-  // fill and the two final concatenations.
+  // LEFT the concatenation of the passing left rows (and for an output of the right ones), the
+  // typed memset of the row marks and `left_join_extend` (gqe::spatial::extend_left_join marks
+  // its stages: mark, select, append).
   utility::evidence_op_inventory(slices.size() * site_kinds.size() +
-                                 (left ? (count_only ? 5 : 9) : (count_only ? 0 : 2)));
+                                 (left ? (count_only ? 3 : 4) : (count_only ? 0 : 2)));
 
   std::vector<position_list_handle> passing_left;
   std::vector<position_list_handle> passing_right;
@@ -666,13 +675,16 @@ state_container filter_join_indices_task::filter_slices(join_probe_slices_state 
                                                            mr);
     order_deallocation_after_stream_use(candidates, stream_handle);
     candidates.clear();
-    survivors += static_cast<std::size_t>(kept_left->column().size());
+    auto const kept = static_cast<std::size_t>(kept_left->column().size());
+    survivors += kept;
     GQE_EXPECTS(survivors <= size_type_max,
                 "filter_join_indices_task: the residual keeps more than 2^31 - 1 rows of one probe "
                 "batch",
                 std::overflow_error);
-    passing_left.push_back(std::move(kept_left));
-    passing_right.push_back(std::move(kept_right));
+    // F41 r3 (Codex review-f41-r2): keep only the lists the recombination reads, and no empty
+    // ones: an INNER count needs none, a LEFT count the left positions only.
+    if (kept > 0 && (left || !count_only)) { passing_left.push_back(std::move(kept_left)); }
+    if (kept > 0 && !count_only) { passing_right.push_back(std::move(kept_right)); }
   }
 
   if (!left) {
@@ -692,80 +704,52 @@ state_container filter_join_indices_task::filter_slices(join_probe_slices_state 
   }
 
   // LEFT: every row of the logical-left relation that no surviving pair names, once, with a
-  // JoinNoMatch right position, as cuDF's LEFT filter_join_indices emits for one batch.
+  // JoinNoMatch right position, as cuDF's LEFT filter_join_indices emits for one batch. The rows
+  // are marked by an atomic OR per surviving pair's left position (a row may be in many pairs;
+  // no scatter of repeated positions, Codex review-f41-r2), then selected in order.
   auto const passing_left_positions = concatenate_positions(passing_left, stream_handle, mr);
   passing_left.clear();
+  position_list_handle passing_right_positions;
+  if (!count_only) {
+    passing_right_positions = concatenate_positions(passing_right, stream_handle, mr);
+    passing_right.clear();
+  }
   auto const relation_rows = left_source->relation_source()->contiguous_table_view().num_rows();
-  bool const no_rows       = relation_rows == 0;
-  bool const no_passing    = passing_left_positions->column().size() == 0;
-  std::unique_ptr<cudf::column> unmatched_mask;
+  GQE_EXPECTS(relation_rows > 0,
+              "filter_join_indices_task: a sliced LEFT probe batch has probe rows");
+  auto const matches = static_cast<std::size_t>(passing_left_positions->column().size());
+  auto const bytes   = spatial::left_join_words(relation_rows) * sizeof(int);
+  rmm::device_uvector<int> words(
+    spatial::left_join_words(relation_rows), stream, cudf::get_current_device_resource_ref());
   {
-    utility::evidence_op_range evidence_fill;
-    if (utility::evidence_op_plan_active()) { evidence_fill.open("other:fill", no_rows); }
-    cudf::numeric_scalar<bool> const unmatched{true, true, stream, mr};
-    unmatched_mask = no_rows ? cudf::make_empty_column(cudf::type_id::BOOL8)
-                             : cudf::make_column_from_scalar(unmatched, relation_rows, stream, mr);
+    utility::evidence_op_range evidence_zero;
+    evidence_zero.open_memset(static_cast<std::uint64_t>(bytes));
+    CUDF_CUDA_TRY(cudaMemsetAsync(words.data(), 0, bytes, stream.get()));
   }
-  {
-    utility::evidence_op_range evidence_scatter;
-    if (utility::evidence_op_plan_active()) {
-      evidence_scatter.open("scatter", no_rows || no_passing);
-    }
-    if (!no_rows && !no_passing) {
-      cudf::numeric_scalar<bool> const matched{false, true, stream, mr};
-      std::vector<std::reference_wrapper<cudf::scalar const>> const values{matched};
-      auto scattered = cudf::scatter(values,
-                                     passing_left_positions->column().view(),
-                                     cudf::table_view{{unmatched_mask->view()}},
-                                     stream,
-                                     mr);
-      unmatched_mask = std::move(scattered->release().front());
-    }
-  }
-  position_list_handle rows;
-  {
-    utility::evidence_op_range evidence_sequence;
-    if (utility::evidence_op_plan_active()) { evidence_sequence.open("other:sequence", no_rows); }
-    cudf::numeric_scalar<cudf::size_type> const zero{0, true, stream, mr};
-    rows = make_position_list(no_rows ? cudf::make_empty_column(cudf::type_to_id<cudf::size_type>())
-                                      : cudf::sequence(relation_rows, zero, stream, mr),
-                              stream_handle);
-  }
-  auto const unmatched_rows =
-    compact_position_list(rows, unmatched_mask->view(), stream_handle, mr);
-  unmatched_mask.reset();
-  auto const unmatched_count = static_cast<std::size_t>(unmatched_rows->column().size());
-  GQE_EXPECTS(survivors + unmatched_count <= size_type_max,
-              "filter_join_indices_task: the LEFT join keeps more than 2^31 - 1 rows of one probe "
-              "batch",
-              std::overflow_error);
+  utility::evidence_op_range evidence_extend;
+  evidence_extend.open("left_join_extend");
+  auto extended = spatial::extend_left_join(
+    passing_left_positions->column().view().data<cudf::size_type>(),
+    count_only ? nullptr : passing_right_positions->column().view().data<cudf::size_type>(),
+    matches,
+    relation_rows,
+    words.data(),
+    count_only,
+    stream,
+    mr);
+  evidence_extend.close();
   if (count_only) {
-    // Opt-in evidence: the count is the host sum of the survivors and the unmatched rows.
-    gqe::utility::evidence_mark("host_count",
-                                "join_slices_sum",
-                                gqe::utility::evidence_number(survivors + unmatched_count));
-    return make_row_count_container(static_cast<cudf::size_type>(survivors + unmatched_count));
+    // Opt-in evidence: the count is the survivors plus the selected unmatched rows.
+    gqe::utility::evidence_mark(
+      "host_count", "join_slices_left_extend", gqe::utility::evidence_number(extended.rows));
+    return make_row_count_container(static_cast<cudf::size_type>(extended.rows));
   }
-  auto const passing_right_positions = concatenate_positions(passing_right, stream_handle, mr);
-  passing_right.clear();
-  position_list_handle no_match;
-  {
-    utility::evidence_op_range evidence_fill;
-    if (utility::evidence_op_plan_active()) {
-      evidence_fill.open("other:fill", unmatched_count == 0);
-    }
-    cudf::numeric_scalar<cudf::size_type> const sentinel{cudf::JoinNoMatch, true, stream, mr};
-    no_match = make_position_list(
-      unmatched_count == 0
-        ? cudf::make_empty_column(cudf::type_to_id<cudf::size_type>())
-        : cudf::make_column_from_scalar(
-            sentinel, static_cast<cudf::size_type>(unmatched_count), stream, mr),
-      stream_handle);
-  }
-  auto left_positions =
-    concatenate_positions({passing_left_positions, unmatched_rows}, stream_handle, mr);
-  auto right_positions =
-    concatenate_positions({passing_right_positions, no_match}, stream_handle, mr);
+  auto left_positions = make_position_list(
+    std::make_unique<cudf::column>(std::move(extended.left), rmm::device_buffer{}, 0),
+    stream_handle);
+  auto right_positions = make_position_list(
+    std::make_unique<cudf::column>(std::move(extended.right), rmm::device_buffer{}, 0),
+    stream_handle);
   return source_positions_output(*template_view,
                                  left_source,
                                  right_source,

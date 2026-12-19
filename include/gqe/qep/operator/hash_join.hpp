@@ -179,22 +179,24 @@ class hash_join_build_task : public fold_task {
  *
  * ## Bounded probing with a residual (F41)
  *
- * A probe followed by a residual (`filter_join_indices_task`) receives a copy of that filter and
- * counts the candidate pairs `C` of a batch first (`inner_join_size` / `left_join_size`); a join
- * without a residual, an empty probe and an INNER join against an empty build keep the probe
- * above unchanged. cuDF's retrieval counts again internally (pinned libcudf 26.10: it recomputes
- * and validates the size), so a probed batch of such a join pays one extra count. A batch with
- * `C <= max_pairs` then runs as before and emits its candidates for the filter task.
+ * A probe followed by a residual (`filter_join_indices_task`) receives a copy of that filter. It
+ * probes every batch as above; the size of that retrieval is the batch's candidate count `C`, so
+ * nothing is counted to decide. A batch with `C <= slice_above` (default 2^31 - 1), and every batch
+ * that cannot be sliced, continues unchanged (above 2^31 - 1 such a batch fails as before, when its
+ * positions become columns, or with `std::overflow_error`).
  *
- * A batch with `C > max_pairs` (Prod-DS query_87: 2.9e9 candidates in one batch, above
- * `cudf::size_type`) is planned in contiguous slices of its compacted probe rows: first
- * `ceil(C / max_pairs)` equal ranges, each counted with `inner_join_size`; a range with more than
- * `max_pairs` pairs is halved until it fits (`std::overflow_error` if one probe row has more). The
- * count and the plan run in the `hash_probe` site. The probe then returns a lone
- * `join_probe_slices_state`, which keeps the hash table, the compacted probe keys and their row
- * positions alive; the filter task probes each slice (an INNER retrieval) and applies the residual
- * slice by slice, and completes a LEFT join's unmatched rows once per batch. Slicing needs direct
- * probe columns (no inherited indirection), else the batch fails with `std::overflow_error`.
+ * A batch with `C > slice_above` (Prod-DS query_87: 2.9e9 candidates in one batch) is sliced if
+ * its build is nonempty, both sides have candidate columns, its probe columns are direct and a LEFT
+ * probe has no relation mask. Inside the `hash_probe` site the slices are planned over contiguous
+ * ranges of the compacted probe rows: first `ceil(C / max_pairs)` equal ranges, each counted with
+ * `inner_join_size`; a range with more than `max_pairs` pairs is halved until it fits. If one probe
+ * row has more than `max_pairs` pairs the batch is unsliceable. The retrieval is released (before
+ * the plan when `C > 2^31 - 1`), and the probe returns a lone `join_probe_slices_state`, which keeps
+ * the hash table, the compacted probe keys and their row positions alive; the filter task probes
+ * each slice (an INNER retrieval, its key slice inside the slice's `hash_probe` site) and applies
+ * the residual slice by slice, and completes a LEFT join's unmatched rows once per batch. Peak
+ * memory of a sliced batch is the unsliced retrieval (`8 C` bytes, as the unsliced probe allocated
+ * before it failed), then one slice's candidates and the survivors.
  */
 class hash_join_probe_task : public stateful_transform_task {
  public:
@@ -208,17 +210,19 @@ class hash_join_probe_task : public stateful_transform_task {
    *
    * @param[in] residual_filter The residual filter task that follows this probe, or null.
    * @param[in] max_pairs Bound on the candidate pairs of one slice when `residual_filter` is set.
+   * @param[in] slice_above A batch with more candidate pairs is sliced if it can be.
    *
    * @throws std::invalid_argument If keys or projections are invalid, output metadata is
-   * inconsistent, an output type is nested, `join_type` is unsupported, or `max_pairs` is outside
-   * [1, 2^31 - 1].
+   * inconsistent, an output type is nested, `join_type` is unsupported, or `max_pairs` or
+   * `slice_above` is outside [1, 2^31 - 1].
    */
   hash_join_probe_task(std::vector<cudf::size_type> probe_key_indices,
                        join_type_type join_type,
                        std::vector<cudf::size_type> projection_indices,
                        std::vector<cudf::data_type> output_data_types,
                        std::shared_ptr<filter_join_indices_task const> residual_filter = nullptr,
-                       std::size_t max_pairs = std::size_t{1} << 28);
+                       std::size_t max_pairs   = std::size_t{1} << 28,
+                       std::size_t slice_above = (std::size_t{1} << 31) - 1);
 
   /** @copydoc stateful_transform_task::initialize */
   [[nodiscard]] state_container initialize(
@@ -245,6 +249,7 @@ class hash_join_probe_task : public stateful_transform_task {
   std::vector<cudf::data_type> _output_data_types;
   std::shared_ptr<filter_join_indices_task const> _residual_filter;
   std::size_t _max_pairs;
+  std::size_t _slice_above;
 };
 
 }  // namespace qep

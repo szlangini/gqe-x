@@ -1203,7 +1203,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
     _qep_builder->add_successor(materialized_input.terminal, build_ptr);
 
     // The residual filter follows the probe. A general hash probe gets a copy of it, so a batch with
-    // more than `join_probe_max_pairs` candidates applies it per probe slice (F41).
+    // more than `join_probe_slice_above` candidates applies it per probe slice of at most
+    // `join_probe_max_pairs` candidates (F41).
     std::unique_ptr<filter_join_indices_task> filter;
     if (is_mixed_join) {
       filter = std::make_unique<filter_join_indices_task>(
@@ -1245,7 +1246,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
                                                           std::move(execution_projection_indices),
                                                           probe_output_data_types,
                                                           std::move(residual_filter),
-                                                          _parameters.join_probe_max_pairs);
+                                                          _parameters.join_probe_max_pairs,
+                                                          _parameters.join_probe_slice_above);
     }
     auto* probe_ptr =
       add_task(std::move(probe_task), rel, probe_output_data_types, lowering_role::join_probe);
