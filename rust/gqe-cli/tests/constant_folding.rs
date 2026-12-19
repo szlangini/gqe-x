@@ -275,7 +275,6 @@ async fn aligned_constants_still_plan() {
          INTERVAL '60 days')",
         "SELECT i FROM u WHERE dt < '2010-06-08 00:00:00'::date + INTERVAL '100 days'",
         "SELECT i FROM u WHERE dt >= CAST('2013-07-01' AS DATE) AND dt <= CAST('2013-07-31' AS DATE)",
-        "SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL '1 month'",
         "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 5",
         "SELECT i FROM u WHERE ts >= TIMESTAMP '2022-06-18 00:00:00'",
         "SELECT i FROM u WHERE ts < TIMESTAMP '2022-07-01 12:00:00'",
@@ -336,6 +335,87 @@ async fn constants_outside_the_reviewed_grammar_are_refused() {
     // gqe-cli's own session reads 1.0 and 7.0 as DECIMALs, which DataFusion divides at a fixed
     // scale (0.14285).
     assert_refused(&[("SELECT 1.0 / 7.0 AS r FROM u", reason)], &[true]).await;
+}
+
+/// G-CF r3 (Codex review-gcf-f32 r2): the reviewed grammar holds only the forms of the campaign's
+/// constants. Codex's counterexamples: integer arithmetic that overflows DataFusion's Int32
+/// although DuckDB computes it in BIGINT (2147483648 for DuckDB, Int32(-2147483648) folded), a
+/// character class that the two regex engines read differently ('[^0-9--0-]' keeps 30 in
+/// DuckDB, DataFusion folds 3), a fractional timestamp cast to TIMESTAMP(3) or TIMESTAMP(0)
+/// (DuckDB rounds to midnight, DataFusion truncates), integral DOUBLE literals in exact DECIMAL
+/// arithmetic (DuckDB 1.0, DataFusion 0.0), signed zeros (`-0.0 < 0.0` is false in DuckDB), and a
+/// DECIMAL addition that overflows DuckDB's DECIMAL(18). Month arithmetic and comparisons of
+/// non-integers are outside too (no campaign constant has them).
+#[tokio::test]
+async fn codex_review_gcf_f32_r2_counterexamples_are_refused() {
+    let reason = "outside the reviewed grammar";
+    assert_refused(
+        &[
+            (
+                "SELECT i FROM u WHERE b < 2147483647::INTEGER + EXTRACT(MONTH FROM DATE \
+                 '2000-01-01')",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE b > CAST(regexp_replace(CAST(30 AS TEXT), '[^0-9--0-]', '', \
+                 'g') AS BIGINT)",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE b > CAST(regexp_replace(CAST(30 AS TEXT), '[^0-9a-]', '', \
+                 'g') AS BIGINT)",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE ts < CAST('1999-12-31 23:59:59.999999' AS TIMESTAMP(3))",
+                reason,
+            ),
+            (
+                "WITH x AS (SELECT i, CAST('1999-12-31 23:59:59.999999' AS TIMESTAMP(3)) AS cutoff \
+                 FROM u) SELECT i FROM x WHERE cutoff < TIMESTAMP '2000-01-01'",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE ts < CAST('1999-12-31 23:59:59.5' AS TIMESTAMP(0))",
+                reason,
+            ),
+            (
+                "SELECT i FROM u WHERE ts < CAST('1999-12-31 23:59:59.5' AS TIMESTAMP)",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE -0.0::DOUBLE < 0.0::DOUBLE", reason),
+            ("SELECT i FROM u WHERE -0.0::DOUBLE = 0.0::DOUBLE", reason),
+            ("SELECT i FROM u WHERE CAST(1 AS DOUBLE) < CAST(2 AS DOUBLE)", reason),
+            (
+                "SELECT i, CAST(0.9 AS DECIMAL(18,18)) + CAST(0.9 AS DECIMAL(18,18)) AS v FROM u",
+                reason,
+            ),
+            (
+                "SELECT i, CAST(1 AS DECIMAL(7,2)) - CAST(2 AS DECIMAL(7,2)) AS v FROM u",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL '1 month'", reason),
+            ("SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL 1 MONTH", reason),
+            (
+                "SELECT i FROM u WHERE ts > TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '1 day'",
+                reason,
+            ),
+        ],
+        BOTH,
+    )
+    .await;
+    // The batch session's DOUBLE literals: DuckDB's exact DECIMAL arithmetic.
+    assert_refused(
+        &[
+            (
+                "SELECT i, 100000001.0*100000001 - 100000000.0*100000002 AS v FROM u",
+                reason,
+            ),
+            ("SELECT i FROM u WHERE x > 2.0 + 1.0", reason),
+        ],
+        BATCH,
+    )
+    .await;
 }
 
 /// G-CF r2 (Codex G-CF r1): an interval count must be a written integer. DataFusion reads
@@ -411,7 +491,7 @@ async fn reviewed_constants_plan() {
         "SELECT i FROM u WHERE x > CAST(3.0 AS DOUBLE) / CAST(2.0 AS DOUBLE)",
         "SELECT i FROM u WHERE x > CAST(50 AS DOUBLE)",
         "SELECT i FROM u WHERE ts >= TIMESTAMP '2010-08-01 12:12:48'",
-        "SELECT i FROM u WHERE dt > DATE '2000-01-31' + INTERVAL 1 MONTH",
+        "SELECT CAST(2147483647 AS INTEGER) + CAST(1 AS BIGINT) AS k FROM u",
     ];
     for &decimal in BOTH {
         for sql in both {

@@ -3711,9 +3711,10 @@ TEST_F(QepFlightSqlTpchTest, RejectsInexactWindowDomains)
     {"SELECT n_nationkey, avg(CAST(n_nationkey AS DOUBLE)) OVER (PARTITION BY n_regionkey) AS a "
      "FROM nation",
      argument_error},
+    // G-CF r3: constant DECIMAL arithmetic is outside the reviewed grammar of constants.
     {"SELECT n_nationkey, max(1000000000000.1 - 1000000000000.0) OVER (PARTITION BY n_regionkey) "
      "AS m FROM nation",
-     argument_error},
+     "outside the reviewed grammar of constant expressions"},
   }};
   for (auto const& [sql, error] : cases) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
@@ -4762,11 +4763,30 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
  * `> 10 ^ (-1)` (`^` is XOR in DataFusion, a power in DuckDB: 0.1), `< 1995-01-02` for
  * `< DATE '1995-01-01' + INTERVAL '36 hours'` (DuckDB: the TIMESTAMP 1995-01-02 12:00, which keeps
  * the orders of 1995-01-02) and a truncating cast of a DOUBLE to INTEGER (DuckDB rounds 1.5 to 2).
- * gqe-cli refuses each form before it plans (crate::folding).
+ * gqe-cli refuses each form before it plans (crate::folding). G-CF r3 (Codex review-gcf-f32 r2):
+ * the reviewed grammar of constants holds only the campaign's forms; Codex's counterexamples are
+ * refused: `2147483647::INTEGER + EXTRACT(...)` (DuckDB 2147483648, DataFusion's Int32 wraps), a
+ * character class the regex engines read differently (DuckDB keeps 30, DataFusion folds 3), a
+ * fractional timestamp cast to TIMESTAMP(3) (DuckDB rounds to midnight), signed zeros (DuckDB:
+ * `-0.0 < 0.0` is false) and a DECIMAL(18, 18) sum that overflows in DuckDB.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
 {
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> cases{{
+  constexpr std::string_view grammar = "outside the reviewed grammar of constant expressions";
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 9> cases{{
+    {"SELECT count(*) AS c FROM orders WHERE o_orderkey < 2147483647::INTEGER + EXTRACT(MONTH FROM "
+     "DATE '2000-01-01')",
+     grammar},
+    {"SELECT count(*) AS c FROM orders WHERE o_orderkey > CAST(regexp_replace(CAST(30 AS TEXT), "
+     "'[^0-9--0-]', '', 'g') AS BIGINT)",
+     grammar},
+    {"SELECT count(*) AS c FROM orders WHERE CAST(o_orderdate AS TIMESTAMP) < CAST('1999-12-31 "
+     "23:59:59.999999' AS TIMESTAMP(3))",
+     grammar},
+    {"SELECT count(*) AS c FROM nation WHERE -0.0::DOUBLE < 0.0::DOUBLE", grammar},
+    {"SELECT n_nationkey, CAST(0.9 AS DECIMAL(18,18)) + CAST(0.9 AS DECIMAL(18,18)) AS v FROM "
+     "nation",
+     grammar},
     {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 1/10 ORDER BY n_nationkey",
      "GQE does not support the integer division"},
     {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 10 ^ (-1) ORDER BY "
