@@ -2005,6 +2005,202 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExactSortSums)
 }
 
 /**
+ * F34 (experiment/design/F34-Q46-RUNNING-WINDOWS.md): Prod-DS query_46's plan shape on TPC-H
+ * orders, the fixture's F22 manifest. Two channels (URGENT and HIGH orders) are summed per
+ * (customer, date) of the DECIMAL(15,2) prices with a running SUM(SUM(price)) per customer ordered
+ * by date, FULL joined on (customer, date) (NULL-extended sums), then the running MAX of both and
+ * the filter `web_cumulative > store_cumulative`. gqe-cli lowers the sums to the checked exact
+ * sums K of the cents, runs the running windows and the comparison over K (INT64, DuckDB's exact
+ * DECIMAL order) and outputs RN(K / 100); the engine computes running SUM, MIN and MAX in
+ * qep::ordered_window_task. The COUNT(*) case runs the shape over every customer (full fetch). The
+ * integer cases: a running SUM of BIGINT (default RANGE frame) and MAX of a DATE over
+ * NULL-extended rows (an all-NULL prefix, a NULL carried forward, an all-NULL partition), and
+ * windows without PARTITION BY, one descending. The script counts the printed values or rows that
+ * FLOAT64 running sums of the stored DOUBLEs would change (at least one in the DECIMAL case). The
+ * expected tables come from test/resource/gqex_tpch_sf0.01/f34_running_windows_duckdb.py (DuckDB
+ * 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRunningWindows)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 4> cases{{
+    // f34_q46_orders: FLOAT64 running sums change 7 printed values or rows
+    {"WITH web_v1 AS (SELECT o_custkey AS item, o_orderdate AS d, sum(sum(o_totalprice)) OVER "
+     "(PARTITION BY o_custkey ORDER BY o_orderdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+     "ROW) AS cume FROM orders WHERE o_orderpriority = '1-URGENT' AND o_custkey < 20 GROUP BY "
+     "o_custkey, o_orderdate), store_v1 AS (SELECT o_custkey AS item, o_orderdate AS d, "
+     "sum(sum(o_totalprice)) OVER (PARTITION BY o_custkey ORDER BY o_orderdate ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM orders WHERE o_orderpriority = '2-HIGH' "
+     "AND o_custkey < 20 GROUP BY o_custkey, o_orderdate) SELECT * FROM (SELECT item, d, "
+     "web_sales, store_sales, max(web_sales) OVER (PARTITION BY item ORDER BY d ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS web_cumulative, max(store_sales) OVER (PARTITION BY "
+     "item ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS store_cumulative FROM "
+     "(SELECT CASE WHEN web.item IS NOT NULL THEN web.item ELSE store.item END AS item, CASE WHEN "
+     "web.d IS NOT NULL THEN web.d ELSE store.d END AS d, web.cume AS web_sales, store.cume AS "
+     "store_sales FROM web_v1 AS web FULL JOIN store_v1 AS store ON (web.item = store.item AND "
+     "web.d = store.d)) AS x) AS y WHERE web_cumulative > store_cumulative ORDER BY item, d",
+     "Results (39 rows):\n"
+     "+------+------------+------------+-------------+----------------+------------------+\n"
+     "| item | d          | web_sales  | store_sales | web_cumulative | store_cumulative |\n"
+     "+------+------------+------------+-------------+----------------+------------------+\n"
+     "| 4    | 1995-12-11 |            | 123722.52   | 702684.37      | 123722.52        |\n"
+     "| 4    | 1996-02-18 | 831916.58  |             | 831916.58      | 123722.52        |\n"
+     "| 4    | 1997-02-24 | 988598.14  |             | 988598.14      | 123722.52        |\n"
+     "| 4    | 1997-04-06 |            | 316238.94   | 988598.14      | 316238.94        |\n"
+     "| 4    | 1997-09-16 | 1139293.35 |             | 1139293.35     | 316238.94        |\n"
+     "| 4    | 1997-11-21 |            | 366441.54   | 1139293.35     | 366441.54        |\n"
+     "| 4    | 1998-06-24 |            | 416864.1    | 1139293.35     | 416864.1         |\n"
+     "| 7    | 1994-08-10 |            | 151012.65   | 330102.61      | 151012.65        |\n"
+     "| 7    | 1996-03-31 | 503124.58  |             | 503124.58      | 339672.3         |\n"
+     "| 7    | 1997-03-17 | 640458.68  |             | 640458.68      | 339672.3         |\n"
+     "| 7    | 1997-04-17 | 911210.09  |             | 911210.09      | 339672.3         |\n"
+     "| 7    | 1997-08-30 | 1016472.6  |             | 1016472.6      | 339672.3         |\n"
+     "| 7    | 1997-10-16 | 1137749.69 |             | 1137749.69     | 339672.3         |\n"
+     "| 7    | 1997-12-20 | 1207726.12 |             | 1207726.12     | 339672.3         |\n"
+     "| 8    | 1997-05-09 |            | 184806.58   | 193893.24      | 184806.58        |\n"
+     "| 10   | 1992-08-02 |            | 230289.6    | 401820.85      | 230289.6         |\n"
+     "| 10   | 1993-12-25 | 441049.24  |             | 441049.24      | 230289.6         |\n"
+     "| 10   | 1994-09-06 |            | 439552.78   | 441049.24      | 439552.78        |\n"
+     "| 10   | 1994-10-11 | 483628.12  |             | 483628.12      | 439552.78        |\n"
+     "| 10   | 1995-09-20 | 671595.0   |             | 671595.0       | 439552.78        |\n"
+     "| 10   | 1997-04-26 | 824294.84  |             | 824294.84      | 439552.78        |\n"
+     "| 10   | 1997-07-06 | 893536.09  |             | 893536.09      | 439552.78        |\n"
+     "| 10   | 1997-10-10 |            | 632568.61   | 893536.09      | 632568.61        |\n"
+     "| 10   | 1998-02-21 | 1074320.41 |             | 1074320.41     | 632568.61        |\n"
+     "| 10   | 1998-08-02 | 1173388.34 |             | 1173388.34     | 632568.61        |\n"
+     "| 11   | 1993-11-05 |            | 227188.36   | 275245.06      | 227188.36        |\n"
+     "| 13   | 1995-02-13 | 358734.41  |             | 358734.41      | 78070.19         |\n"
+     "| 13   | 1995-08-17 |            | 316710.61   | 358734.41      | 316710.61        |\n"
+     "| 14   | 1994-05-08 | 329401.95  |             | 329401.95      | 248409.17        |\n"
+     "| 14   | 1996-07-21 | 556046.35  |             | 556046.35      | 343957.34        |\n"
+     "| 14   | 1996-11-12 |            | 502980.49   | 556046.35      | 502980.49        |\n"
+     "| 16   | 1994-07-30 | 172327.66  |             | 172327.66      | 73348.55         |\n"
+     "| 16   | 1996-09-07 | 214613.25  |             | 214613.25      | 73348.55         |\n"
+     "| 17   | 1997-04-02 |            | 85925.77    | 668338.21      | 85925.77         |\n"
+     "| 17   | 1997-10-27 |            | 239946.99   | 668338.21      | 239946.99        |\n"
+     "| 17   | 1998-07-03 |            | 314347.71   | 668338.21      | 314347.71        |\n"
+     "| 19   | 1995-08-31 | 117067.03  |             | 117067.03      | 103084.77        |\n"
+     "| 19   | 1997-06-14 | 438152.55  |             | 438152.55      | 310481.17        |\n"
+     "| 19   | 1998-07-24 | 844589.73  |             | 844589.73      | 686675.48        |\n"
+     "+------+------------+------------+-------------+----------------+------------------+\n"},
+    // f34_q46_count
+    {"WITH web_v1 AS (SELECT o_custkey AS item, o_orderdate AS d, sum(sum(o_totalprice)) OVER "
+     "(PARTITION BY o_custkey ORDER BY o_orderdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+     "ROW) AS cume FROM orders WHERE o_orderpriority = '1-URGENT' GROUP BY o_custkey, "
+     "o_orderdate), store_v1 AS (SELECT o_custkey AS item, o_orderdate AS d, "
+     "sum(sum(o_totalprice)) OVER (PARTITION BY o_custkey ORDER BY o_orderdate ROWS BETWEEN "
+     "UNBOUNDED PRECEDING AND CURRENT ROW) AS cume FROM orders WHERE o_orderpriority = '2-HIGH' "
+     "GROUP BY o_custkey, o_orderdate) SELECT count(*) AS c FROM (SELECT item, d, web_sales, "
+     "store_sales, max(web_sales) OVER (PARTITION BY item ORDER BY d ROWS BETWEEN UNBOUNDED "
+     "PRECEDING AND CURRENT ROW) AS web_cumulative, max(store_sales) OVER (PARTITION BY item ORDER "
+     "BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS store_cumulative FROM (SELECT CASE "
+     "WHEN web.item IS NOT NULL THEN web.item ELSE store.item END AS item, CASE WHEN web.d IS NOT "
+     "NULL THEN web.d ELSE store.d END AS d, web.cume AS web_sales, store.cume AS store_sales FROM "
+     "web_v1 AS web FULL JOIN store_v1 AS store ON (web.item = store.item AND web.d = store.d)) AS "
+     "x) AS y WHERE web_cumulative > store_cumulative",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| c    |\n"
+     "+------+\n"
+     "| 2058 |\n"
+     "+------+\n"},
+    // f34_integer_running
+    {"SELECT c.c_mktsegment AS g, c.c_custkey AS ck, o.o_orderkey AS ok, sum(o.o_orderkey) OVER "
+     "(PARTITION BY c.c_mktsegment ORDER BY c.c_custkey, o.o_orderkey) AS s, max(o.o_orderdate) "
+     "OVER (PARTITION BY c.c_mktsegment ORDER BY c.c_custkey, o.o_orderkey ROWS BETWEEN UNBOUNDED "
+     "PRECEDING AND CURRENT ROW) AS m FROM customer AS c LEFT JOIN orders AS o ON o.o_custkey = "
+     "c.c_custkey AND o.o_orderdate < DATE '1993-01-01' WHERE c.c_custkey < 12 ORDER BY g, ck, ok",
+     "Results (29 rows):\n"
+     "+------------+----+-------+--------+------------+\n"
+     "| g          | ck | ok    | s      | m          |\n"
+     "+------------+----+-------+--------+------------+\n"
+     "| AUTOMOBILE | 2  |       |        |            |\n"
+     "| AUTOMOBILE | 3  |       |        |            |\n"
+     "| AUTOMOBILE | 6  |       |        |            |\n"
+     "| AUTOMOBILE | 7  | 13031 | 13031  | 1992-12-05 |\n"
+     "| AUTOMOBILE | 7  | 33443 | 46474  | 1992-12-05 |\n"
+     "| AUTOMOBILE | 7  | 37634 | 84108  | 1992-12-05 |\n"
+     "| AUTOMOBILE | 7  | 54855 | 138963 | 1992-12-05 |\n"
+     "| AUTOMOBILE | 7  | 57767 | 196730 | 1992-12-05 |\n"
+     "| BUILDING   | 1  |       |        |            |\n"
+     "| BUILDING   | 8  | 164   | 164    | 1992-10-21 |\n"
+     "| BUILDING   | 8  | 8294  | 8458   | 1992-10-21 |\n"
+     "| BUILDING   | 8  | 13601 | 22059  | 1992-10-21 |\n"
+     "| BUILDING   | 8  | 17862 | 39921  | 1992-10-21 |\n"
+     "| BUILDING   | 8  | 54630 | 94551  | 1992-10-21 |\n"
+     "| BUILDING   | 11 |       | 94551  | 1992-10-21 |\n"
+     "| FURNITURE  | 9  |       |        |            |\n"
+     "| HOUSEHOLD  | 5  | 18725 | 18725  | 1992-11-22 |\n"
+     "| HOUSEHOLD  | 5  | 52673 | 71398  | 1992-11-22 |\n"
+     "| HOUSEHOLD  | 5  | 54886 | 126284 | 1992-11-22 |\n"
+     "| HOUSEHOLD  | 10 | 11431 | 137715 | 1992-11-22 |\n"
+     "| HOUSEHOLD  | 10 | 16548 | 154263 | 1992-11-22 |\n"
+     "| HOUSEHOLD  | 10 | 20964 | 175227 | 1992-11-22 |\n"
+     "| HOUSEHOLD  | 10 | 21729 | 196956 | 1992-12-07 |\n"
+     "| HOUSEHOLD  | 10 | 50086 | 247042 | 1992-12-07 |\n"
+     "| HOUSEHOLD  | 10 | 55749 | 302791 | 1992-12-07 |\n"
+     "| MACHINERY  | 4  | 10688 | 10688  | 1992-05-13 |\n"
+     "| MACHINERY  | 4  | 22466 | 33154  | 1992-05-13 |\n"
+     "| MACHINERY  | 4  | 26407 | 59561  | 1992-06-20 |\n"
+     "| MACHINERY  | 4  | 44486 | 104047 | 1992-07-10 |\n"
+     "+------------+----+-------+--------+------------+\n"},
+    // f34_whole_input
+    {"SELECT n_nationkey, n_regionkey, sum(n_nationkey) OVER (ORDER BY n_nationkey) AS s, "
+     "min(n_regionkey) OVER (ORDER BY n_nationkey DESC) AS lo FROM nation WHERE n_nationkey < 8 "
+     "ORDER BY n_nationkey",
+     "Results (8 rows):\n"
+     "+-------------+-------------+----+----+\n"
+     "| n_nationkey | n_regionkey | s  | lo |\n"
+     "+-------------+-------------+----+----+\n"
+     "| 0           | 0           | 0  | 0  |\n"
+     "| 1           | 1           | 1  | 0  |\n"
+     "| 2           | 1           | 3  | 0  |\n"
+     "| 3           | 1           | 6  | 0  |\n"
+     "| 4           | 4           | 10 | 0  |\n"
+     "| 5           | 0           | 15 | 0  |\n"
+     "| 6           | 3           | 21 | 3  |\n"
+     "| 7           | 3           | 28 | 3  |\n"
+     "+-------------+-------------+----+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F34: every other running window is refused loudly: ties of the ORDER BY (no defined order, the
+ * engine's uniqueness check), a running SUM or MAX of a DECIMAL value that is no SUM of stored
+ * DECIMALs (decision (b): no FLOAT64 running windows), a frame other than UNBOUNDED PRECEDING to
+ * CURRENT ROW (gqe-cli's RunningWindow policy), and a running AVG, which keeps the base route that
+ * the QEP lowering does not support.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRunningWindowsOutsideTheShape)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 5> cases{{
+    {"SELECT n_name, sum(n_nationkey) OVER (ORDER BY n_regionkey ROWS BETWEEN UNBOUNDED PRECEDING "
+     "AND CURRENT ROW) AS s FROM nation",
+     "need unique (PARTITION BY, ORDER BY) values"},
+    {"SELECT o_orderkey, sum(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS s "
+     "FROM orders WHERE o_custkey < 5",
+     "GQE supports running windows only"},
+    {"SELECT o_orderkey, max(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS m "
+     "FROM orders WHERE o_custkey < 5",
+     "GQE supports running windows only"},
+    {"SELECT o_orderkey, sum(o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderkey ROWS "
+     "BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM orders WHERE o_custkey < 5",
+     "GQE supports running windows only"},
+    {"SELECT o_orderkey, avg(o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS a "
+     "FROM orders WHERE o_custkey < 5",
+     "not yet supported in QEP lowering"},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * review-gcf-f32 r2 (Codex r1): the written NULL placement of sort keys holds on the GPU. cuDF's
  * null order says whether a NULL compares below (BEFORE) or above (AFTER) every value and a
  * DESCENDING key reverses it; the Substrait parser passed the SQL placement, so a written DESC

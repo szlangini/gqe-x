@@ -33,6 +33,7 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -40,6 +41,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -50,11 +52,14 @@ using int32_column_wrapper   = cudf::test::fixed_width_column_wrapper<int32_t>;
 using int64_column_wrapper   = cudf::test::fixed_width_column_wrapper<int64_t>;
 using float64_column_wrapper = cudf::test::fixed_width_column_wrapper<double>;
 using strings_column_wrapper = cudf::test::strings_column_wrapper;
+using days_column_wrapper =
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>;
 
 cudf::data_type const i32{cudf::type_id::INT32};
 cudf::data_type const i64{cudf::type_id::INT64};
 cudf::data_type const f64{cudf::type_id::FLOAT64};
 cudf::data_type const str{cudf::type_id::STRING};
+cudf::data_type const days{cudf::type_id::TIMESTAMP_DAYS};
 
 gqe::qep::state_container make_owned_table(std::vector<std::unique_ptr<cudf::column>> columns)
 {
@@ -94,8 +99,8 @@ TEST_F(QepOrderedWindowTaskTest, RejectsInvalidConstruction)
 {
   using gqe::qep::ordered_window_task;
   auto const asc = cudf::order::ASCENDING;
-  // Not RANK, ROW_NUMBER or LAG.
-  EXPECT_THROW(ordered_window_task(cudf::aggregation::SUM, {0}, {1}, {asc}, 1, 1, {i32, i64}),
+  // Not RANK, ROW_NUMBER, LAG or a running SUM, MIN or MAX.
+  EXPECT_THROW(ordered_window_task(cudf::aggregation::MEAN, {0}, {1}, {asc}, 1, 1, {i32, i64}),
                std::invalid_argument);
   // No partition key.
   EXPECT_THROW(ordered_window_task(cudf::aggregation::RANK, {}, {1}, {asc}, {}, 1, {i32, i64}),
@@ -340,4 +345,176 @@ TEST_F(QepOrderedWindowTaskTest, RejectsMalformedInput)
   EXPECT_THROW(task.next(wrong_count, accumulator, ctx_ref), std::logic_error);
   auto wrong_type = table_of(int64_column_wrapper{0}, int64_column_wrapper{1});
   EXPECT_THROW(task.next(wrong_type, accumulator, ctx_ref), std::logic_error);
+}
+
+/**
+ * F34: running SUM, MIN and MAX (`ROWS/RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` with
+ * unique keys) as one presorted grouped scan. Three partitions (a NULL partition key first, as the
+ * merge sort places it), NULL arguments carried forward, an all-NULL prefix and an all-NULL
+ * partition (NULL until the first value, as in DuckDB 1.5.6: `$SP/f34/oracle/oracle.py`'s nums).
+ * Input columns: [partition, order key, INTEGER value, DATE value].
+ */
+TEST_F(QepOrderedWindowTaskTest, RunningSumMinMaxCarryForwardWithinPartitions)
+{
+  auto const make_input = [] {
+    return table_of(
+      int32_column_wrapper{{0, 0, 1, 1, 1, 1, 2}, {false, false, true, true, true, true, true}},
+      int64_column_wrapper{1, 2, 1, 2, 3, 4, 1},
+      int32_column_wrapper{{7, 0, 0, 5, 0, -3, 0}, {true, false, false, true, false, true, false}},
+      days_column_wrapper{{10959, 0, 0, 10958, 10957, 0, 0},
+                          {true, false, false, true, true, false, false}});
+  };
+  auto const asc = cudf::order::ASCENDING;
+  std::vector<cudf::data_type> const types{i32, i64, i32, days};
+
+  auto sum_input = make_input();
+  gqe::qep::ordered_window_task sum{cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 2, types};
+  auto sum_result = run(sum, {sum_input});
+  auto sum_table  = gqe::qep::to_table_view(sum_result);
+  ASSERT_TRUE(sum_table.has_value());
+  ASSERT_EQ(sum_table->num_columns(), 3);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    sum_table->column(2),
+    int64_column_wrapper({7, 7, 0, 5, 5, 2, 0}, {true, true, false, true, true, true, false}));
+
+  auto max_input = make_input();
+  gqe::qep::ordered_window_task max{cudf::aggregation::MAX, {0}, {1}, {asc}, 2, 2, types};
+  auto max_result = run(max, {max_input});
+  auto max_table  = gqe::qep::to_table_view(max_result);
+  ASSERT_TRUE(max_table.has_value());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    max_table->column(2),
+    int32_column_wrapper({7, 7, 0, 5, 5, 5, 0}, {true, true, false, true, true, true, false}));
+
+  auto min_input = make_input();
+  gqe::qep::ordered_window_task min{cudf::aggregation::MIN, {0}, {1}, {asc}, 3, 2, types};
+  auto min_result = run(min, {min_input});
+  auto min_table  = gqe::qep::to_table_view(min_result);
+  ASSERT_TRUE(min_table.has_value());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(min_table->column(2),
+                                 days_column_wrapper({10959, 10959, 0, 10958, 10957, 10957, 0},
+                                                     {true, true, false, true, true, true, false}));
+
+  // Without NULL arguments the result has no NULL (no mask rebuilt).
+  auto dense_input = table_of(
+    int32_column_wrapper{0, 0, 0}, int64_column_wrapper{1, 2, 3}, int64_column_wrapper{4, -9, 6});
+  gqe::qep::ordered_window_task dense_sum{
+    cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 0, {i32, i64, i64}};
+  auto dense_result = run(dense_sum, {dense_input});
+  auto dense_table  = gqe::qep::to_table_view(dense_result);
+  ASSERT_TRUE(dense_table.has_value());
+  ASSERT_EQ(dense_table->num_columns(), 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dense_table->column(0), int64_column_wrapper({4, -5, 1}));
+  EXPECT_EQ(dense_table->column(0).null_count(), 0);
+}
+
+/**
+ * F34: a running SUM of integers is BIGINT (DuckDB's HUGEINT within the BIGINT range): INTEGER
+ * values widen without wrapping, and a prefix sum outside BIGINT fails loudly (class B,
+ * KNOWN-GQE-LIMITS), also when a later prefix would return into the range.
+ */
+TEST_F(QepOrderedWindowTaskTest, RunningSumWidensAndFailsOutsideBigint)
+{
+  auto const asc = cudf::order::ASCENDING;
+  auto wide      = table_of(int32_column_wrapper{0, 0, 0},
+                       int64_column_wrapper{1, 2, 3},
+                       int32_column_wrapper{std::numeric_limits<int32_t>::max(),
+                                            std::numeric_limits<int32_t>::max(),
+                                            std::numeric_limits<int32_t>::min()});
+  gqe::qep::ordered_window_task wide_sum{
+    cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 0, {i32, i64, i32}};
+  auto wide_result = run(wide_sum, {wide});
+  auto wide_table  = gqe::qep::to_table_view(wide_result);
+  ASSERT_TRUE(wide_table.has_value());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(wide_table->column(0),
+                                 int64_column_wrapper({2147483647, 4294967294, 2147483646}));
+
+  for (int64_t const sign : {int64_t{1}, int64_t{-1}}) {
+    SCOPED_TRACE(sign);
+    auto const extreme = sign > 0 ? std::numeric_limits<int64_t>::max()
+                                  : std::numeric_limits<int64_t>::min();
+    auto overflow      = table_of(int32_column_wrapper{0, 0, 0},
+                             int64_column_wrapper{1, 2, 3},
+                             int64_column_wrapper{extreme, sign, -sign});
+    gqe::qep::ordered_window_task overflow_sum{
+      cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 0, {i32, i64, i64}};
+    EXPECT_THROW(std::ignore = run(overflow_sum, {overflow}), std::overflow_error);
+  }
+}
+
+/** F34: running windows of peers have no defined order: ties fail loudly, as for ROW_NUMBER. */
+TEST_F(QepOrderedWindowTaskTest, RunningWindowsRefuseTies)
+{
+  auto const asc = cudf::order::ASCENDING;
+  for (auto const kind : {cudf::aggregation::SUM, cudf::aggregation::MIN, cudf::aggregation::MAX}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    auto input = table_of(
+      int32_column_wrapper{0, 0, 1}, int64_column_wrapper{5, 5, 5}, int64_column_wrapper{1, 2, 3});
+    gqe::qep::ordered_window_task task{kind, {0}, {1}, {asc}, 2, 0, {i32, i64, i64}};
+    try {
+      std::ignore = run(task, {input});
+      ADD_FAILURE() << "a tie was accepted";
+    } catch (std::invalid_argument const& error) {
+      EXPECT_NE(std::string(error.what()).find("need unique (PARTITION BY, ORDER BY) values"),
+                std::string::npos)
+        << error.what();
+    }
+  }
+}
+
+/** F34: SUM is BIGINT, MIN and MAX have the argument's type; empty input is typed. */
+TEST_F(QepOrderedWindowTaskTest, RunningWindowOutputTypes)
+{
+  using gqe::qep::ordered_window_task;
+  auto const asc = cudf::order::ASCENDING;
+  EXPECT_EQ(ordered_window_task(cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 2, {i32, i64, i32})
+              .output_data_types(),
+            (std::vector{i32, i64, i64}));
+  EXPECT_EQ(ordered_window_task(cudf::aggregation::MAX, {0}, {1}, {asc}, 2, 1, {i32, i64, days})
+              .output_data_types(),
+            (std::vector{i32, days}));
+  EXPECT_EQ(ordered_window_task(cudf::aggregation::MIN, {0}, {1}, {asc}, 2, 0, {i32, i64, i32})
+              .output_data_types(),
+            (std::vector{i32}));
+
+  ordered_window_task sum{cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 2, {i32, i64, i32}};
+  auto empty  = table_of(int32_column_wrapper{}, int64_column_wrapper{}, int32_column_wrapper{});
+  auto result = run(sum, {empty});
+  auto table  = gqe::qep::to_table_view(result);
+  ASSERT_TRUE(table.has_value());
+  ASSERT_EQ(table->num_columns(), 3);
+  EXPECT_EQ(table->num_rows(), 0);
+  EXPECT_EQ(table->column(2).type(), i64);
+}
+
+/**
+ * F34: running SUM only of integers, MIN and MAX only of integers, DATE and TIMESTAMP (decision
+ * (b): no DOUBLE, DECIMAL or string), each with exactly one argument and an order key.
+ */
+TEST_F(QepOrderedWindowTaskTest, RunningWindowsRejectOtherArguments)
+{
+  using gqe::qep::ordered_window_task;
+  auto const asc = cudf::order::ASCENDING;
+  cudf::data_type const dec64{cudf::type_id::DECIMAL64, -2};
+  cudf::data_type const ts_us{cudf::type_id::TIMESTAMP_MICROSECONDS};
+  for (auto const kind : {cudf::aggregation::SUM, cudf::aggregation::MIN, cudf::aggregation::MAX}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    for (auto const type : {f64, dec64, str}) {
+      EXPECT_THROW(ordered_window_task(kind, {0}, {1}, {asc}, 2, 0, {i32, i64, type}),
+                   std::invalid_argument);
+    }
+    // No argument; no order key.
+    EXPECT_THROW(ordered_window_task(kind, {0}, {1}, {asc}, {}, 0, {i32, i64, i64}),
+                 std::invalid_argument);
+    EXPECT_THROW(ordered_window_task(kind, {0}, {}, {}, 2, 0, {i32, i64, i64}),
+                 std::invalid_argument);
+  }
+  // SUM of a DATE or TIMESTAMP is no sum; MIN and MAX of them are.
+  EXPECT_THROW(ordered_window_task(cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 0, {i32, i64, days}),
+               std::invalid_argument);
+  EXPECT_THROW(
+    ordered_window_task(cudf::aggregation::SUM, {0}, {1}, {asc}, 2, 0, {i32, i64, ts_us}),
+    std::invalid_argument);
+  EXPECT_NO_THROW(
+    ordered_window_task(cudf::aggregation::MAX, {0}, {1}, {asc}, 2, 0, {i32, i64, ts_us}));
 }

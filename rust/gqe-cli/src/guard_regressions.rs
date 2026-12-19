@@ -350,6 +350,7 @@ const NULLIF: &str = "GQE supports nullif only";
 const ORDERED: &str = "GQE supports ordered windows only";
 const LN: &str = "GQE supports ln only";
 const STDDEV: &str = "GQE supports STDDEV only";
+const RUNNING: &str = "GQE supports running windows only";
 // G-CF (crate::folding): an integer division, a rounding cast to an integer, DATE ± a sub-day
 // interval and constant arithmetic with a fractional DOUBLE literal are refused in every query,
 // before any policy decides (the cases that used them to reach a policy now stop there).
@@ -364,8 +365,9 @@ const GCF_GRAMMAR: &str = "outside the reviewed grammar of constant expressions"
 const GCF_INTERVAL: &str = "it accepts only a written integer count of each unit";
 
 /// The reasons of the policies.
-const REASONS: [&str; 11] = [
+const REASONS: [&str; 12] = [
     SORT, FULL, ROUND, PLACES, WINDOW_KEY, WINDOW_ARG, MANIFEST, NULLIF, ORDERED, LN, STDDEV,
+    RUNNING,
 ];
 
 /// The closing records of the trading queries: the last books row of each 5-minute interval.
@@ -1173,6 +1175,46 @@ const CASES: &[(&str, &str, Expect)] = &[
          PRECEDING AND CURRENT ROW) FROM (SELECT n_regionkey, n_nationkey, SUM(n_nationkey) OVER \
          (PARTITION BY n_regionkey ORDER BY n_nationkey) AS s FROM nation) q",
         Plans,
+    ),
+    // F34: running SUM of integers, MIN/MAX of integers and DATE plan as before; DOUBLE and
+    // DECIMAL values outside the exact lowering and other frames are refused.
+    (
+        "F34",
+        "SELECT MIN(n_nationkey) OVER (PARTITION BY n_regionkey ORDER BY n_name) FROM nation",
+        Plans,
+    ),
+    (
+        "F34",
+        "SELECT SUM(p_size) OVER (ORDER BY p_partkey) FROM part",
+        Plans,
+    ),
+    (
+        "F34",
+        "SELECT SUM(c_acctbal) OVER (PARTITION BY c_nationkey ORDER BY c_custkey) FROM customer",
+        Fails(RUNNING),
+    ),
+    (
+        "F34",
+        "SELECT MAX(c_acctbal) OVER (PARTITION BY c_nationkey ORDER BY c_custkey ROWS BETWEEN \
+         UNBOUNDED PRECEDING AND CURRENT ROW) FROM customer",
+        Fails(RUNNING),
+    ),
+    (
+        "F34",
+        "SELECT MAX(x) OVER (PARTITION BY rk ORDER BY id) FROM t",
+        Fails(RUNNING),
+    ),
+    (
+        "F34",
+        "SELECT SUM(n_nationkey) OVER (PARTITION BY n_regionkey ORDER BY n_nationkey ROWS BETWEEN \
+         1 PRECEDING AND CURRENT ROW) FROM nation",
+        Fails(RUNNING),
+    ),
+    (
+        "F34",
+        "SELECT SUM(n_nationkey) OVER (PARTITION BY n_regionkey ORDER BY n_nationkey RANGE BETWEEN \
+         UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM nation",
+        Fails(RUNNING),
     ),
     (
         "F4'a",

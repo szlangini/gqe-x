@@ -696,6 +696,113 @@ TEST_F(PlanJoinHashMapCacheTest, OrderedWindowKeepsKeysThatDifferOnlyInNullLiter
 }
 
 /**
+ * F34 (decision (a)): with the qep_task_graph backend, a running SUM, MIN or MAX (ORDER BY, frame
+ * `UNBOUNDED PRECEDING` to `CURRENT ROW`, as the Substrait parser reads both ROWS and RANGE) takes
+ * the ordered path of F19a: a kept-columns window_relation whose argument is a bare column, SUM
+ * BIGINT, MIN and MAX of the argument's type. The legacy backend, other frames and a running AVG
+ * keep the base route (row identifier, window, broadcast join back).
+ */
+TEST_F(PlanJoinHashMapCacheTest, RunningWindowsTakeTheOrderedPathOnlyOnTheQepBackend)
+{
+  register_tables();
+  std::vector<cudf::data_type> const types{cudf::data_type(cudf::type_id::INT32),
+                                           cudf::data_type(cudf::type_id::INT64),
+                                           cudf::data_type(cudf::type_id::INT32),
+                                           cudf::data_type(cudf::type_id::TIMESTAMP_DAYS)};
+  catalog->register_table("running_table",
+                          {{"g", types[0]}, {"k", types[1]}, {"v", types[2]}, {"d", types[3]}},
+                          gqe::storage_kind::system_memory{},
+                          gqe::partitioning_schema_kind::none{},
+                          std::vector<std::vector<std::string>>{});
+  auto const make_window = [&](cudf::aggregation::Kind kind,
+                               cudf::size_type argument,
+                               gqe::window_frame_bound::type lower,
+                               gqe::window_frame_bound::type upper) {
+    std::vector<std::unique_ptr<gqe::expression>> partition_by;
+    partition_by.push_back(std::make_unique<gqe::column_reference_expression>(0));
+    std::vector<std::unique_ptr<gqe::expression>> order_by;
+    order_by.push_back(std::make_unique<gqe::column_reference_expression>(1));
+    auto read = std::make_shared<gqe::logical::read_relation>(
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<std::string>{"g", "k", "v", "d"},
+      types,
+      "running_table",
+      nullptr);
+    return std::make_shared<gqe::logical::window_relation>(
+      std::move(read),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      kind,
+      column_argument(argument),
+      std::move(order_by),
+      std::move(partition_by),
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      lower,
+      upper,
+      std::vector<cudf::null_order>{cudf::null_order::AFTER});
+  };
+  auto const running_lower = gqe::window_frame_bound::type{gqe::window_frame_bound::unbounded()};
+  auto const running_upper = gqe::window_frame_bound::type{gqe::window_frame_bound::bounded(0)};
+  auto qep              = gqe::make_optimization_parameters(true);
+  qep.execution_backend = gqe::execution_backend_type::qep_task_graph;
+  struct running_case {
+    cudf::aggregation::Kind kind;
+    cudf::size_type argument;
+    cudf::data_type type;
+  };
+  for (auto const& [kind, argument, type] :
+       {running_case{cudf::aggregation::SUM, 2, cudf::data_type(cudf::type_id::INT64)},
+        running_case{cudf::aggregation::MAX, 2, cudf::data_type(cudf::type_id::INT32)},
+        running_case{cudf::aggregation::MIN, 3, cudf::data_type(cudf::type_id::TIMESTAMP_DAYS)}}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    auto window = make_window(kind, argument, running_lower, running_upper);
+    gqe::physical_plan_builder builder(catalog.get(), &qep);
+    auto physical       = builder.build(window.get());
+    auto const* ordered = dynamic_cast<gqe::physical::window_relation const*>(physical.get());
+    ASSERT_NE(ordered, nullptr);
+    ASSERT_TRUE(ordered->kept_columns().has_value());
+    EXPECT_EQ(*ordered->kept_columns(), 4);
+    EXPECT_EQ(ordered->aggr_func(), kind);
+    ASSERT_EQ(ordered->arguments_unsafe().size(), 1u);
+    auto const* reference =
+      dynamic_cast<gqe::column_reference_expression const*>(ordered->arguments_unsafe()[0]);
+    ASSERT_NE(reference, nullptr);
+    EXPECT_EQ(reference->column_idx(), argument);
+    auto expected = types;
+    expected.push_back(type);
+    EXPECT_EQ(ordered->output_data_types(), expected);
+    EXPECT_EQ(window->data_types(), expected);
+
+    // The legacy backend keeps the base route.
+    auto legacy = gqe::make_optimization_parameters(true);
+    gqe::physical_plan_builder legacy_builder(catalog.get(), &legacy);
+    EXPECT_NE(std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(
+                legacy_builder.build(window.get())),
+              nullptr);
+  }
+  // Other frames and a running AVG keep the base route on the QEP backend too.
+  std::vector<std::shared_ptr<gqe::logical::window_relation>> others;
+  others.push_back(make_window(cudf::aggregation::SUM,
+                               2,
+                               gqe::window_frame_bound::bounded(-1),
+                               gqe::window_frame_bound::bounded(0)));
+  others.push_back(make_window(cudf::aggregation::MAX,
+                               2,
+                               gqe::window_frame_bound::unbounded(),
+                               gqe::window_frame_bound::unbounded()));
+  others.push_back(make_window(cudf::aggregation::MIN,
+                               2,
+                               gqe::window_frame_bound::unbounded(),
+                               gqe::window_frame_bound::bounded(1)));
+  others.push_back(make_window(cudf::aggregation::MEAN, 2, running_lower, running_upper));
+  for (auto const& window : others) {
+    gqe::physical_plan_builder builder(catalog.get(), &qep);
+    EXPECT_NE(std::dynamic_pointer_cast<gqe::physical::broadcast_join_relation const>(
+                builder.build(window.get())),
+              nullptr);
+  }
+}
+
+/**
  * @brief plan_join over `small_table(k STRING, n INT64)` (10 rows) and
  * `large_table(k STRING, n INT64)` (1000 rows), the inner-join shapes of Prod-DS query_8,
  * query_18 and query_50 (F8a), planned for the QEP backend.
