@@ -46,16 +46,17 @@ pub fn strip_c(statement: &Statement) -> Result<Option<(Statement, Vec<String>)>
     let mut stripped = statement.clone();
     let mut visitor = Stripper::default();
     let _ = stripped.visit(&mut visitor);
-    if visitor.columns.is_empty() {
-        return Ok(None);
-    }
-    // A select item that names another value like a collated column: ORDER BY may resolve the
-    // name to that value, which is not a column that `check_columns` can see.
-    if let Some(name) = visitor.columns.iter().find(|c| visitor.renamed.contains(c)) {
+    // A select item of the same query that names another value like a collated column: its ORDER
+    // BY may resolve the name to that value, which is not a column that `check_columns` can see.
+    // (A subquery's alias names the column that the outer query reads: F38 fixture 2.)
+    if let Some(name) = visitor.conflict {
         return plan_err!(
             "GQE does not support COLLATE \"C\" on {name}, which a select item names as another \
              value: {VARCHAR_ONLY}"
         );
+    }
+    if visitor.columns.is_empty() {
+        return Ok(None);
     }
     Ok(Some((stripped, visitor.columns)))
 }
@@ -126,8 +127,11 @@ fn normalized(ident: &Ident) -> String {
 struct Stripper {
     /// The columns whose collation C was removed.
     columns: Vec<String>,
-    /// Select aliases of values other than a column of the same name.
-    renamed: Vec<String>,
+    /// Per enclosing query (innermost last): its select aliases of values other than a column of
+    /// the same name.
+    renamed: Vec<Vec<String>>,
+    /// A collated column that its own query's select item names as another value.
+    conflict: Option<String>,
 }
 
 impl Stripper {
@@ -146,13 +150,17 @@ impl Stripper {
                 _ => None,
             };
             if let (true, Some(column)) = (c, column) {
-                self.columns.push(normalized(column));
+                let name = normalized(column);
+                if self.renamed.last().is_some_and(|r| r.contains(&name)) {
+                    self.conflict.get_or_insert(name.clone());
+                }
+                self.columns.push(name);
                 item.expr = expr.as_ref().clone();
             }
         }
     }
 
-    fn aliases(&mut self, body: &SetExpr) {
+    fn aliases(renamed: &mut Vec<String>, body: &SetExpr) {
         match body {
             SetExpr::Select(select) => {
                 for item in &select.projection {
@@ -168,13 +176,13 @@ impl Stripper {
                         _ => false,
                     };
                     if !same {
-                        self.renamed.push(alias);
+                        renamed.push(alias);
                     }
                 }
             }
             SetExpr::SetOperation { left, right, .. } => {
-                self.aliases(left);
-                self.aliases(right);
+                Self::aliases(renamed, left);
+                Self::aliases(renamed, right);
             }
             _ => {}
         }
@@ -185,12 +193,19 @@ impl VisitorMut for Stripper {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        self.aliases(&query.body);
+        let mut renamed = vec![];
+        Self::aliases(&mut renamed, &query.body);
+        self.renamed.push(renamed);
         if let Some(order_by) = &mut query.order_by
             && let OrderByKind::Expressions(items) = &mut order_by.kind
         {
             self.items(items);
         }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.renamed.pop();
         ControlFlow::Continue(())
     }
 
