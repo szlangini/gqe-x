@@ -2508,7 +2508,7 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLike)
   // F40 r3 (Codex review-f40-r2): the shift-and path refuses '_' (one UTF-8 character in DuckDB)
   // loudly; it has no cuDF fallback.
   if (this->optimization_params.filter_use_like_shift_and) {
-    EXPECT_THROW(gqe::evaluate_expressions(this->optimization_params,
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(this->optimization_params,
                                            gqe::expression_input(table),
                                            expressions,
                                            stream,
@@ -2542,7 +2542,7 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeInputNullable)
     column_wrapper<bool>({true, false, true, true, false}, {false, true, false, true, true});
   // F40 r3: the shift-and path refuses '_' loudly.
   if (this->optimization_params.filter_use_like_shift_and) {
-    EXPECT_THROW(gqe::evaluate_expressions(
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                    this->optimization_params, gqe::expression_input(table), expressions),
                  std::invalid_argument);
     return;
@@ -2609,7 +2609,7 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeMatchesDuckDb)
       }
     }
     if (underscore && this->optimization_params.filter_use_like_shift_and) {
-      EXPECT_THROW(gqe::evaluate_expressions(
+      EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                      this->optimization_params, gqe::expression_input(table), expressions),
                    std::invalid_argument);
       continue;
@@ -2636,7 +2636,7 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeRejectsUnsupportedEscapes)
     auto like_expr =
       gqe::like_expression(std::make_shared<gqe::column_reference_expression>(0), pattern, escape);
     std::vector<gqe::expression const*> expressions = {&like_expr};
-    EXPECT_THROW(gqe::evaluate_expressions(
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                    this->optimization_params, gqe::expression_input(table), expressions),
                  std::invalid_argument);
   }
@@ -2665,7 +2665,7 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLikeRejectsPatternsBeyondTheKernel)
     auto like_expr =
       gqe::like_expression(std::make_shared<gqe::column_reference_expression>(0), pattern, "");
     std::vector<gqe::expression const*> expressions = {&like_expr};
-    EXPECT_THROW(gqe::evaluate_expressions(
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
                    this->optimization_params, gqe::expression_input(table), expressions),
                  std::invalid_argument);
   }
