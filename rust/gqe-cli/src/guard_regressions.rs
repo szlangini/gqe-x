@@ -1821,6 +1821,32 @@ const CASES: &[(&str, &str, Expect)] = &[
          n_regionkey END ORDER BY count(*)) AS r FROM nation GROUP BY ROLLUP (n_regionkey, n_name)",
         Fails(ORDERED),
     ),
+    // ------------------------------------------------- F31 (DECIMAL SUM minus a window AVG)
+    // F31 admits `S - A` (a DECIMAL SUM minus the partition-only window AVG of such SUMs) as a sort
+    // key only through the rank lowering (tests/window_avg.rs). Every other DOUBLE difference
+    // stays refused: an INTEGER SUM minus its window AVG (DuckDB's HUGEINT AVG, not lowered),
+    // A - S, and the difference of a DECIMAL column and a window AVG of it.
+    (
+        "F31 INTEGER SUM minus its window AVG",
+        "SELECT n_regionkey, n_name, s - a AS d FROM (SELECT n_regionkey, n_name, \
+         sum(n_nationkey) AS s, avg(sum(n_nationkey)) OVER (PARTITION BY n_regionkey) AS a FROM \
+         nation GROUP BY n_regionkey, n_name) t ORDER BY s - a, n_name",
+        Fails(SORT),
+    ),
+    (
+        "F31 window AVG minus the DECIMAL SUM",
+        "SELECT c_nationkey, c_name FROM (SELECT c_nationkey, c_name, sum(c_acctbal) AS s, \
+         avg(sum(c_acctbal)) OVER (PARTITION BY c_nationkey) AS a FROM customer GROUP BY \
+         c_nationkey, c_name) t ORDER BY a - s, c_name",
+        Fails(SORT),
+    ),
+    (
+        "F31 a DECIMAL column minus its window AVG",
+        "SELECT c_nationkey, c_name FROM (SELECT c_nationkey, c_name, c_acctbal AS s, \
+         avg(c_acctbal) OVER (PARTITION BY c_nationkey) AS a FROM customer) t ORDER BY s - a, \
+         c_name",
+        Fails(SORT),
+    ),
 ];
 
 #[test]
