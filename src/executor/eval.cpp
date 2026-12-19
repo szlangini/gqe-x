@@ -2288,6 +2288,12 @@ void expression_evaluator::visit(literal_expression<int8_t> const* expression)
   this->create_literal_context(expression);
 }
 
+// F37b (tgt085, Prod-DS query_62): a BOOL8 scalar, filled for a projected `__always_true`.
+void expression_evaluator::visit(literal_expression<bool> const* expression)
+{
+  this->create_literal_context(expression);
+}
+
 void expression_evaluator::visit(literal_expression<int32_t> const* expression)
 {
   this->create_literal_context(expression);

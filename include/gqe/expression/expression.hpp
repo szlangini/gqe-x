@@ -68,6 +68,13 @@ struct expression_visitor {
     throw std::logic_error("Visiting a generic literal_expression<T> is not implemented");
   }
 
+  // F37b (tgt085, Prod-DS query_62): DataFusion projects `Boolean(true) AS __always_true` for a
+  // decorrelated scalar COUNT subquery; the Substrait consumer makes it a BOOLEAN literal.
+  virtual void visit(literal_expression<bool> const* expression)
+  {
+    throw std::logic_error("Visiting literal_expression<bool> is not implemented");
+  }
+
   virtual void visit(literal_expression<int8_t> const* expression)
   {
     throw std::logic_error("Visiting literal_expression<int8_t> is not implemented");

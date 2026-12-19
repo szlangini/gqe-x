@@ -60,6 +60,7 @@ class expression_json_formatter : public expression_visitor {
    */
   static std::string to_json(const gqe::expression& expression);
 
+  void visit(const literal_expression<bool>* expression) override;
   void visit(const literal_expression<int8_t>* expression) override;
   void visit(const literal_expression<int32_t>* expression) override;
   void visit(const literal_expression<int64_t>* expression) override;
