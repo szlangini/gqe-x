@@ -262,7 +262,8 @@ pub fn check_coerced_timestamps(plan: &LogicalPlan) -> Result<()> {
             };
             let shift_positions =
                 if conjunct { compared_conjunct_operands(expr) } else { Default::default() };
-            let compared = Compared { any: compared, shift: shift_positions };
+            let days = date_days_casts(expr, &schema);
+            let compared = Compared { any: compared, shift: shift_positions, days };
             // Inner conversions of numbers and TRY_CASTs first, for a precise message.
             expr.apply(|e| {
                 check_number_to_temporal(e, &schema)?;
@@ -439,6 +440,41 @@ struct Compared {
     /// Operands of comparisons that are conjuncts of a WHERE or join condition
     /// ([`compared_conjunct_operands`]).
     shift: std::collections::HashSet<*const Expr>,
+    /// F33 r1: the two casts of DataFusion's coercion of DATE ± a constant INTEGER day count
+    /// ([`date_days_casts`]).
+    days: std::collections::HashSet<*const Expr>,
+}
+
+/// F33 r1 (Codex review-f33-r1): the casts `CAST(CAST(n * 86400 AS Duration(s)) AS Interval)` of
+/// DataFusion's coercion of `d ± n` (and `n + d`), `d` a DATE and the count `n` without columns.
+/// They are no conversion of a timestamp: the expression is DuckDB's DATE ± INTEGER, a DATE, which
+/// the lowering sends as `gqe_date_add_days` (crate::date_days). G-CF checks the count (`folding`).
+fn date_days_casts(expr: &Expr, schema: &DFSchema) -> std::collections::HashSet<*const Expr> {
+    let date = |x: &Expr| matches!(x.get_type(schema), Ok(DataType::Date32));
+    let coercion = |x: &Expr| -> Option<[*const Expr; 2]> {
+        let count = crate::date_days::integer_days(x)?;
+        let free = !count
+            .exists(|n| Ok(matches!(n, Expr::Column(_) | Expr::OuterReferenceColumn(..))))
+            .unwrap_or(true);
+        let Expr::Cast(Cast { expr: seconds, .. }) = strip_alias(x) else {
+            return None;
+        };
+        free.then(|| [strip_alias(x) as *const Expr, strip_alias(seconds) as *const Expr])
+    };
+    let mut casts = std::collections::HashSet::new();
+    let _ = expr.apply(|e| {
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e {
+            let found = match op {
+                Operator::Plus if date(left) => coercion(right),
+                Operator::Plus if date(right) => coercion(left),
+                Operator::Minus if date(left) => coercion(right),
+                _ => None,
+            };
+            casts.extend(found.into_iter().flatten());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    casts
 }
 
 impl Compared {
@@ -497,6 +533,8 @@ fn check_typed_expr(e: &Expr, schema: &DFSchema, compared: &Compared) -> Result<
                 );
             }
         }
+        // F33 r1: DataFusion's coercion of DATE ± INTEGER days ([`date_days_casts`]).
+        Expr::Cast(_) if compared.days.contains(&(e as *const Expr)) => {}
         Expr::Cast(Cast { expr, data_type }) => {
             let from = type_of(expr)?;
             match (&from, data_type) {

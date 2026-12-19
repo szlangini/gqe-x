@@ -118,6 +118,88 @@ fn strip_alias(e: &Expr) -> &Expr {
     }
 }
 
+/// F33 r1 (Codex review-f33-r1): whether a statement writes a cast to a 64-bit (or wider) integer
+/// type of an expression without columns. DataFusion's coercion casts every day count to BIGINT
+/// (Int64), so the coerced plan of `d + 5::INTEGER` equals that of `d + 5::INTEGER::BIGINT`, which
+/// DuckDB rejects (no DATE + BIGINT). With such a cast in the statement, a day count with a cast to
+/// Int64 is refused (G-CF, `folding`). Absent (a plan not from [`crate::validate::plan_statement`]),
+/// it counts as written.
+#[derive(Clone, Copy, Debug)]
+pub struct WrittenCounts {
+    /// The statement casts a column-free expression to a 64-bit or wider integer.
+    pub wide_integer_cast: bool,
+}
+
+impl Default for WrittenCounts {
+    fn default() -> Self {
+        WrittenCounts { wide_integer_cast: true }
+    }
+}
+
+impl WrittenCounts {
+    /// The casts of `statement`.
+    pub fn of(statement: &datafusion::sql::sqlparser::ast::Statement) -> WrittenCounts {
+        use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, visit_expressions};
+        use std::ops::ControlFlow;
+        let found = visit_expressions(statement, |expr| match expr {
+            SqlExpr::Cast { data_type, expr, .. }
+                if wide_integer_type(&data_type.to_string()) && !has_column(expr) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        WrittenCounts { wide_integer_cast: found.is_break() }
+    }
+}
+
+/// Whether the written type `name` is a 64-bit or wider integer type (DuckDB's BIGINT, INT8,
+/// INT64, LONG, HUGEINT, their unsigned forms and DataFusion's spellings).
+fn wide_integer_type(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let base = name.split(['(', ' ']).next().unwrap_or("");
+    matches!(
+        base,
+        "BIGINT"
+            | "INT8"
+            | "INT64"
+            | "INT128"
+            | "INT256"
+            | "LONG"
+            | "HUGEINT"
+            | "UHUGEINT"
+            | "UBIGINT"
+            | "UINT64"
+            | "UINT128"
+            | "UINT256"
+            | "SIGNED"
+            | "UNSIGNED"
+    )
+}
+
+/// Whether the written expression `e` names a column (or anything else that is not a literal).
+fn has_column(e: &datafusion::sql::sqlparser::ast::Expr) -> bool {
+    use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, visit_expressions};
+    use std::ops::ControlFlow;
+    visit_expressions(e, |x| match x {
+        SqlExpr::Identifier(_)
+        | SqlExpr::CompoundIdentifier(_)
+        | SqlExpr::Subquery(_)
+        | SqlExpr::Exists { .. }
+        | SqlExpr::InSubquery { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// Whether the day count `count` of DataFusion's coercion holds a cast to Int64, which may be a
+/// written BIGINT cast or DataFusion's own widening ([`WrittenCounts`]).
+pub fn count_has_int64_cast(count: &Expr) -> bool {
+    count
+        .exists(|x| Ok(matches!(x, Expr::Cast(Cast { data_type: DataType::Int64, .. }))))
+        .unwrap_or(true)
+}
+
 /// Rejects a statement that calls [`ADD_DAYS`]: only the lowering may (its count is checked there).
 pub fn check_statement_functions(
     statement: &datafusion::sql::sqlparser::ast::Statement,

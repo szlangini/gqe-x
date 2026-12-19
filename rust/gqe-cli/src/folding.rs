@@ -58,7 +58,11 @@ use datafusion::logical_expr::{
 /// before the optimizer. It is not an analyzer rule: a session that executes GQE's lowered plans
 /// (gqe-cli's test server) analyzes plans with GQE's own integer arithmetic (the timestamp
 /// lowering divides microseconds).
-pub fn check(plan: &LogicalPlan) -> Result<()> {
+///
+/// F33 r1 (Codex review-f33-r1): `written` tells whether the statement casts a constant to BIGINT
+/// (then a day count with a cast to Int64 is refused), and DATE ± INTEGER days merged with a DATE
+/// ± INTERVAL (CASE, COALESCE, GREATEST, LEAST, UNION) is refused ([`check_merges`]).
+pub fn check(plan: &LogicalPlan, written: crate::date_days::WrittenCounts) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let inputs = node.inputs();
         let schema = match inputs.as_slice() {
@@ -74,7 +78,7 @@ pub fn check(plan: &LogicalPlan) -> Result<()> {
         node.apply_expressions(|expr| {
             expr.apply(|e| {
                 if is_constant(e) {
-                    check_constant(e, &schema)?;
+                    check_constant(e, &schema, written)?;
                     return Ok(TreeNodeRecursion::Jump);
                 }
                 check_expr(e, &schema)?;
@@ -82,7 +86,138 @@ pub fn check(plan: &LogicalPlan) -> Result<()> {
             })
         })
     })?;
+    check_merges(plan)
+}
+
+/// F33 r1 (Codex review-f33-r1): DuckDB's DATE ± INTERVAL is a TIMESTAMP, and a CASE, COALESCE
+/// (NVL, IFNULL, NVL2), GREATEST, LEAST, array or UNION that merges it with a DATE is a TIMESTAMP;
+/// DataFusion folds a constant DATE ± INTERVAL of whole days to a DATE, and the merged value stays
+/// a DATE. Refuses such a merge of DATE ± INTEGER days over a column (F33) with a constant DATE ±
+/// INTERVAL, before the folding. Comparisons (also IN, BETWEEN and NULLIF, whose type is its first
+/// argument's) compare the TIMESTAMP at midnight alike and are not merges.
+fn check_merges(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Union(union) = node {
+            for i in 0..union.schema.fields().len() {
+                let mut members = vec![];
+                union_members(node, i, &mut members);
+                check_merged(&members, "a UNION")?;
+            }
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                let members: Vec<&Expr> = match e {
+                    Expr::Case(case) => case
+                        .when_then_expr
+                        .iter()
+                        .map(|(_, then)| then.as_ref())
+                        .chain(case.else_expr.as_deref())
+                        .collect(),
+                    Expr::ScalarFunction(f) if merging_function(f.name()).is_some() => {
+                        f.args.iter().skip(merging_function(f.name()).unwrap()).collect()
+                    }
+                    _ => vec![],
+                };
+                if members.len() > 1 {
+                    check_merged(&members, &e.to_string())?;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
     Ok(())
+}
+
+/// The number of leading arguments that a function merging the types of the others skips, or
+/// None for a function that merges none.
+fn merging_function(name: &str) -> Option<usize> {
+    match name {
+        "coalesce" | "nvl" | "ifnull" | "greatest" | "least" | "make_array" => Some(0),
+        "nvl2" => Some(1),
+        _ => None,
+    }
+}
+
+/// The values of output column `i` of the UNION `plan` (its inputs' projections).
+fn union_members<'a>(plan: &'a LogicalPlan, i: usize, out: &mut Vec<&'a Expr>) {
+    match plan {
+        LogicalPlan::Union(union) => {
+            for input in &union.inputs {
+                union_members(input, i, out);
+            }
+        }
+        LogicalPlan::Projection(projection) => out.extend(projection.expr.get(i)),
+        LogicalPlan::SubqueryAlias(alias) => union_members(&alias.input, i, out),
+        LogicalPlan::Sort(sort) => union_members(&sort.input, i, out),
+        LogicalPlan::Limit(limit) => union_members(&limit.input, i, out),
+        LogicalPlan::Distinct(distinct) => union_members(distinct.input(), i, out),
+        _ => {}
+    }
+}
+
+/// The values that `e` takes: itself, or those of a CASE's results or a merging function's
+/// arguments.
+fn merged_values<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match strip_alias(e) {
+        Expr::Case(case) => {
+            for (_, then) in &case.when_then_expr {
+                merged_values(then, out);
+            }
+            if let Some(other) = &case.else_expr {
+                merged_values(other, out);
+            }
+        }
+        Expr::ScalarFunction(f) if merging_function(f.name()).is_some() => {
+            for arg in f.args.iter().skip(merging_function(f.name()).unwrap()) {
+                merged_values(arg, out);
+            }
+        }
+        x => out.push(x),
+    }
+}
+
+/// Refuses the merge of `members` in `context` if one takes a DATE ± INTEGER days over a column and
+/// another a constant DATE ± INTERVAL.
+fn check_merged(members: &[&Expr], context: &str) -> Result<()> {
+    let mut values = vec![];
+    for member in members {
+        merged_values(member, &mut values);
+    }
+    let shift = values.iter().find(|x| {
+        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = x else {
+            return false;
+        };
+        let days = match op {
+            Operator::Plus => {
+                crate::date_days::integer_days(right).is_some()
+                    || crate::date_days::integer_days(left).is_some()
+            }
+            Operator::Minus => crate::date_days::integer_days(right).is_some(),
+            _ => false,
+        };
+        days && !is_constant(x)
+    });
+    let interval = values.iter().find(|x| {
+        let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right }) = x
+        else {
+            return false;
+        };
+        let ty = |y: &Expr| y.get_type(&DFSchema::empty()).ok();
+        let date = |y: &Expr| matches!(ty(y), Some(DataType::Date32 | DataType::Date64));
+        let interval = |y: &Expr| {
+            matches!(ty(y), Some(DataType::Interval(_)))
+                && crate::date_days::integer_days(y).is_none()
+        };
+        is_constant(x) && ((date(left) && interval(right)) || (interval(left) && date(right)))
+    });
+    match (shift, interval) {
+        (Some(shift), Some(other)) => plan_err!(
+            "GQE does not support DATE ± INTEGER days ({shift}) merged with DATE ± INTERVAL \
+             ({other}) in {context}: DuckDB's DATE ± INTERVAL is a TIMESTAMP, so DuckDB's merged \
+             value is a TIMESTAMP; DataFusion folds the constant to a DATE"
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn check_expr(e: &Expr, schema: &DFSchema) -> Result<()> {
@@ -358,11 +493,36 @@ enum K {
 /// reasons first) or if it is neither a plain literal nor in the reviewed grammar ([`constant`]).
 /// A DATE + INTEGER day count beside a column becomes `gqe_date_add_days` (F33, crate::date_days)
 /// for |n| <= 106751, whose n days DataFusion's interval holds in 64-bit nanoseconds.
-fn check_constant(e: &Expr, schema: &DFSchema) -> Result<()> {
+fn check_constant(
+    e: &Expr,
+    schema: &DFSchema,
+    written: crate::date_days::WrittenCounts,
+) -> Result<()> {
     e.apply(|x| {
         check_expr(x, schema)?;
         Ok(TreeNodeRecursion::Continue)
     })?;
+    // F33 r1 (Codex review-f33-r1): DataFusion's coercion casts every day count to BIGINT, so a
+    // count with a cast to Int64 may be DuckDB's BIGINT (`5::INTEGER::BIGINT`) where the statement
+    // writes such a cast (crate::date_days::WrittenCounts).
+    if written.wide_integer_cast {
+        let mut wide = None;
+        e.apply(|x| {
+            if crate::date_days::integer_days(x).is_some_and(crate::date_days::count_has_int64_cast)
+            {
+                wide = Some(x.to_string());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if let Some(shift) = wide {
+            return plan_err!(
+                "GQE does not support DATE ± {shift}: DuckDB adds only an INTEGER number of days \
+                 to a DATE (no BIGINT), and the statement casts a constant to BIGINT, which \
+                 DataFusion's coercion of the day count (always BIGINT) cannot tell from it"
+            );
+        }
+    }
     if matches!(strip_alias(e), Expr::Literal(..)) {
         return Ok(());
     }

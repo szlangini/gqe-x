@@ -821,7 +821,9 @@ std::unique_ptr<cudf::column> decimal_range(cudf::column_view const& input,
  * DuckDB's finite DATE range is the days +-2147483646 (its infinities are +-2147483647); DuckDB
  * fails with "Date out of range" if a result leaves it. The non-NULL minimum and maximum of the
  * input and their shifts must lie in it (an infinity input fails too: DuckDB would keep it). NULL
- * rows stay NULL; an all-NULL or empty input is returned shifted without a check.
+ * rows stay NULL. An all-NULL or empty input gives an all-NULL column of its size without the
+ * range check and the shift (F33 r1, Codex review-f33-r1: `cudf::minmax` launches no kernel
+ * there), and no dispatch is marked; the evidence plan declares none for an all-NULL input column.
  *
  * @throws std::logic_error If `input` is not TIMESTAMP_DAYS or |days| > 106751.
  * @throws std::overflow_error "Date out of range" if a value or a result is outside the range.
@@ -840,6 +842,10 @@ std::unique_ptr<cudf::column> date_add_days(cudf::column_view const& input,
               "date_add_days() needs at most 106751 days, not " + std::to_string(days),
               std::logic_error);
   constexpr std::int64_t last_day = 2'147'483'646;
+  if (input.null_count() == input.size()) {
+    return cudf::make_timestamp_column(
+      input.type(), input.size(), cudf::mask_state::ALL_NULL, stream, mr);
+  }
   utility::evidence_expr_dispatch(date_add_days_dispatches[0]);
   auto const [minimum, maximum] = cudf::minmax(input, stream, mr);
   if (minimum->is_valid(stream) && maximum->is_valid(stream)) {
@@ -1958,10 +1964,22 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
               plan.insert(
                 plan.end(), decimal_range_dispatches.begin(), decimal_range_dispatches.end());
               break;
-            case gqe::scalar_function_expression::function_kind::date_add_days:
-              plan.insert(
-                plan.end(), date_add_days_dispatches.begin(), date_add_days_dispatches.end());
+            case gqe::scalar_function_expression::function_kind::date_add_days: {
+              // F33 r1: none for an all-NULL input column (`date_add_days` dispatches nothing
+              // there); both optional for an intermediate result, whose NULLs are unknown here.
+              auto const* input_ref =
+                dynamic_cast<gqe::column_reference_expression const*>(children[0]);
+              if (input_ref == nullptr || input_ref->column_idx() < 0 ||
+                  input_ref->column_idx() >= table.num_columns()) {
+                plan.push_back("minmax?");
+                plan.push_back("binary_operation?");
+              } else if (auto const input = table.column(input_ref->column_idx());
+                         input.null_count() != input.size()) {
+                plan.insert(
+                  plan.end(), date_add_days_dispatches.begin(), date_add_days_dispatches.end());
+              }
               break;
+            }
             // The INT32 count is always cast to INT64 (BIGINT): a mandatory `cast`.
             case gqe::scalar_function_expression::function_kind::octet_length:
               plan.push_back("count_bytes");

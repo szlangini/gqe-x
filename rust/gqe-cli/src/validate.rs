@@ -173,6 +173,7 @@ pub async fn plan_statement(
     crate::folding::check_written_intervals(statement)?;
     let intervals = crate::guard::WrittenIntervals::of(statement);
     let numerics = crate::decimal::WrittenNumerics::of(statement);
+    let counts = crate::date_days::WrittenCounts::of(statement);
     crate::decimal::check_statement_functions(statement)?;
     crate::regexp::check_statement_functions(statement)?;
     crate::date_days::check_statement_functions(statement)?;
@@ -181,6 +182,7 @@ pub async fn plan_statement(
         .config_mut()
         .set_extension(std::sync::Arc::new(intervals));
     state.config_mut().set_extension(std::sync::Arc::new(numerics));
+    state.config_mut().set_extension(std::sync::Arc::new(counts));
     Ok(datafusion::prelude::DataFrame::new(state, plan))
 }
 
@@ -321,6 +323,16 @@ fn with_alias_copy(df: datafusion::prelude::DataFrame) -> datafusion::prelude::D
     datafusion::prelude::DataFrame::new(state, plan)
 }
 
+/// The statement's written casts for F33's day counts ([`crate::date_days::WrittenCounts`]; a
+/// plan not from [`plan_statement`] counts as writing a BIGINT cast).
+fn written_counts(state: &datafusion::execution::SessionState) -> crate::date_days::WrittenCounts {
+    state
+        .config()
+        .get_extension::<crate::date_days::WrittenCounts>()
+        .map(|w| *w)
+        .unwrap_or_default()
+}
+
 /// [`gqe_plan`] once: the F16 or F22a attempt (None if it declines), or the base planning.
 fn plan_for_gqe(
     df: datafusion::prelude::DataFrame,
@@ -338,7 +350,7 @@ fn plan_for_gqe(
             state
                 .analyzer()
                 .execute_and_check(query, state.config_options(), |_, _| {})?;
-        crate::folding::check(&coerced)?;
+        crate::folding::check(&coerced, written_counts(&state))?;
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
         // F33: DATE ± INTEGER days as gqe_date_add_days (crate::date_days).
@@ -381,7 +393,7 @@ fn plan_for_gqe(
             .analyzer()
             .execute_and_check(query.clone(), state.config_options(), |_, _| {})?;
     // G-CF: before DataFusion folds (crate::folding).
-    crate::folding::check(&coerced)?;
+    crate::folding::check(&coerced, written_counts(&state))?;
     let intervals = state
         .config()
         .get_extension::<crate::guard::WrittenIntervals>()
