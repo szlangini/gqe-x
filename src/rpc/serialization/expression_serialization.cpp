@@ -233,6 +233,21 @@ class serialize_expression_visitor : public expression_visitor {
       case scalar_function_expression::function_kind::character_length:
         // No parameters besides the arguments.
         break;
+      case scalar_function_expression::function_kind::st_geomfromwkb:
+      case scalar_function_expression::function_kind::st_x:
+      case scalar_function_expression::function_kind::st_y:
+        // No parameters besides the geometry.
+        break;
+      case scalar_function_expression::function_kind::st_distance:
+      case scalar_function_expression::function_kind::st_dwithin: {
+        auto const* sp = static_cast<spatial_point_expression const*>(expr);
+        msg->add_double_parameters(sp->constant_x());
+        msg->add_double_parameters(sp->constant_y());
+        if (sp->fn_kind() == scalar_function_expression::function_kind::st_dwithin) {
+          msg->add_double_parameters(sp->limit());
+        }
+        break;
+      }
     }
   }
 

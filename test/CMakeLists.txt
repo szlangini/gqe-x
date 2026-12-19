@@ -886,6 +886,19 @@ add_test(NAME eval_expressions_evidence
 set_tests_properties(eval_expressions_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                          GQE_EVIDENCE=set:1)
 
+# Spatial S0/S1: the L3 point decoder and the point kernels against DuckDB 1.5.6.
+# -ffp-contract=off: the host reference must not fuse a multiply and an add.
+add_executable(spatial_points_test executor/spatial_points_test.cpp)
+target_include_directories(spatial_points_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_compile_options(spatial_points_test
+                       PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
+target_link_libraries(spatial_points_test PUBLIC gqe)
+target_link_libraries(spatial_points_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(spatial_points_test PUBLIC cudf::cudftestutil
+                                                 cudf::cudftestutil_impl)
+add_test(NAME spatial_points COMMAND spatial_points_test)
+
 add_executable(like_expression_test executor/like_expression_test.cpp)
 target_include_directories(like_expression_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

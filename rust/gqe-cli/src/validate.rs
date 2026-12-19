@@ -177,6 +177,7 @@ pub async fn plan_statement(
     crate::decimal::check_statement_functions(statement)?;
     crate::regexp::check_statement_functions(statement)?;
     crate::date_days::check_statement_functions(statement)?;
+    crate::spatial::check_statement_functions(statement)?;
     let (mut state, plan) = ctx.execute_logical_plan(plan).await?.into_parts();
     state
         .config_mut()
@@ -351,6 +352,8 @@ fn plan_for_gqe(
                 .analyzer()
                 .execute_and_check(query, state.config_options(), |_, _| {})?;
         crate::folding::check(&coerced, written_counts(&state))?;
+        // Spatial S1: the arguments of the spatial functions, before DataFusion folds.
+        crate::spatial::check_coerced(&coerced)?;
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
         // F33: DATE ± INTEGER days as gqe_date_add_days (crate::date_days).
@@ -358,6 +361,8 @@ fn plan_for_gqe(
         let plan = crate::timestamps::lower_timestamps(optimized)?;
         // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
         let plan = crate::regexp::lower_regexp_replace(plan)?;
+        // Spatial S1: the point functions over L3 strings for GQE (crate::spatial).
+        let plan = crate::spatial::lower_spatial(plan)?;
         // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
         let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
         let plan = match attempt {
@@ -394,6 +399,8 @@ fn plan_for_gqe(
             .execute_and_check(query.clone(), state.config_options(), |_, _| {})?;
     // G-CF: before DataFusion folds (crate::folding).
     crate::folding::check(&coerced, written_counts(&state))?;
+    // Spatial S1: the arguments of the spatial functions, before DataFusion folds.
+    crate::spatial::check_coerced(&coerced)?;
     let intervals = state
         .config()
         .get_extension::<crate::guard::WrittenIntervals>()
@@ -412,6 +419,8 @@ fn plan_for_gqe(
     let plan = crate::timestamps::lower_timestamps(plan)?;
     // F21a: regexp_replace of the closed grammar for GQE (crate::regexp).
     let plan = crate::regexp::lower_regexp_replace(plan)?;
+    // Spatial S1: the point functions over L3 strings for GQE (crate::spatial).
+    let plan = crate::spatial::lower_spatial(plan)?;
     // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
     let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
     crate::guard::check_shapes(&plan, &decisions)?;

@@ -30,6 +30,7 @@
 #include <gqe/physical/top_k.hpp>
 #include <gqe/physical/window.hpp>
 #include <gqe/rpc/serialization/data_type.hpp>
+#include <gqe/rpc/serialization/expression.hpp>
 #include <gqe/rpc/serialization/physical_plan.hpp>
 #include <gqe/types.hpp>
 
@@ -37,7 +38,9 @@
 
 #include <cudf/types.hpp>
 
+#include <bit>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -449,6 +452,86 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripDateAddDays)
   auto const* second = dynamic_cast<date_add_days_expression const*>(restored_outputs[1]);
   ASSERT_NE(second, nullptr);
   EXPECT_EQ(second->days(), -106751);
+}
+
+// Spatial S0/S1: the point functions keep their kind and geometry through the RPC plan, and
+// st_distance / st_dwithin their constant point and distance bit for bit (proto field
+// `double_parameters`), including POINT EMPTY's NaN coordinates, -0.0 and an infinite distance.
+TEST(PhysicalPlanSerdesTest, Project_RoundTripSpatialPointFunctions)
+{
+  using kind     = scalar_function_expression::function_kind;
+  auto const g   = std::make_shared<column_reference_expression>(0);
+  double const n = std::bit_cast<double>(std::uint64_t{0x7FF8000000000000ULL});
+  double const q = std::bit_cast<double>(std::uint64_t{0x7FF0000000000001ULL});  // other payload
+  double const inf = std::numeric_limits<double>::infinity();
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<spatial_point_expression>(kind::st_geomfromwkb, g));
+  outputs.push_back(std::make_unique<spatial_point_expression>(kind::st_x, g));
+  outputs.push_back(std::make_unique<spatial_point_expression>(kind::st_y, g));
+  outputs.push_back(
+    std::make_unique<spatial_point_expression>(kind::st_distance, g, -111.7610, 34.8697));
+  outputs.push_back(std::make_unique<spatial_point_expression>(kind::st_distance, g, n, q));
+  outputs.push_back(
+    std::make_unique<spatial_point_expression>(kind::st_dwithin, g, -111.7610, 34.8697, 0.45));
+  outputs.push_back(std::make_unique<spatial_point_expression>(kind::st_dwithin, g, -0.0, n, inf));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(1, cudf::type_id::STRING),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::STRING),
+                                                    cudf::data_type(cudf::type_id::FLOAT64),
+                                                    cudf::data_type(cudf::type_id::FLOAT64),
+                                                    cudf::data_type(cudf::type_id::FLOAT64),
+                                                    cudf::data_type(cudf::type_id::FLOAT64),
+                                                    cudf::data_type(cudf::type_id::BOOL8),
+                                                    cudf::data_type(cudf::type_id::BOOL8)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  auto const originals        = original->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), originals.size());
+  auto const bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+  for (std::size_t i = 0; i < originals.size(); ++i) {
+    // operator== compares the kind, the constants bit for bit and the geometry.
+    EXPECT_TRUE(*restored_outputs[i] == *originals[i]) << i;
+    auto const* before = dynamic_cast<spatial_point_expression const*>(originals[i]);
+    auto const* after  = dynamic_cast<spatial_point_expression const*>(restored_outputs[i]);
+    ASSERT_NE(after, nullptr) << i;
+    EXPECT_EQ(after->fn_kind(), before->fn_kind()) << i;
+    EXPECT_EQ(bits(after->constant_x()), bits(before->constant_x())) << i;
+    EXPECT_EQ(bits(after->constant_y()), bits(before->constant_y())) << i;
+    EXPECT_EQ(bits(after->limit()), bits(before->limit())) << i;
+  }
+  auto const* empty = dynamic_cast<spatial_point_expression const*>(restored_outputs[4]);
+  EXPECT_EQ(bits(empty->constant_y()), 0x7FF0000000000001ULL);
+  auto const* last = dynamic_cast<spatial_point_expression const*>(restored_outputs[6]);
+  EXPECT_EQ(bits(last->constant_x()), 0x8000000000000000ULL);
+  EXPECT_EQ(last->limit(), inf);
+}
+
+// Spatial S0/S1: a message with the wrong number of double parameters for its kind is rejected.
+TEST(PhysicalPlanSerdesTest, SpatialPointFunctionsRejectWrongParameterCounts)
+{
+  using kind   = scalar_function_expression::function_kind;
+  auto const g = std::make_shared<column_reference_expression>(0);
+  spatial_point_expression const x(kind::st_x, g);
+  spatial_point_expression const d(kind::st_distance, g, 1.0, 2.0);
+  spatial_point_expression const w(kind::st_dwithin, g, 1.0, 2.0, 0.5);
+  auto x_msg = serialize_expression(&x);
+  EXPECT_EQ(x_msg.scalar_function().double_parameters_size(), 0);
+  x_msg.mutable_scalar_function()->add_double_parameters(1.0);
+  EXPECT_THROW((void)deserialize_expression(x_msg), std::invalid_argument);
+  auto d_msg = serialize_expression(&d);
+  EXPECT_EQ(d_msg.scalar_function().double_parameters_size(), 2);
+  d_msg.mutable_scalar_function()->add_double_parameters(3.0);
+  EXPECT_THROW((void)deserialize_expression(d_msg), std::invalid_argument);
+  auto w_msg = serialize_expression(&w);
+  EXPECT_EQ(w_msg.scalar_function().double_parameters_size(), 3);
+  w_msg.mutable_scalar_function()->mutable_double_parameters()->RemoveLast();
+  EXPECT_THROW((void)deserialize_expression(w_msg), std::invalid_argument);
 }
 
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)

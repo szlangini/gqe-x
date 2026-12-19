@@ -77,7 +77,7 @@ message IfThenElseExpr {
 }
 
 // Scalar functions: datepart, like, substr, round, str_concat, octet_length, character_length,
-// the F16 decimal functions and F21a regexp_replace.
+// the F16 decimal functions, F21a regexp_replace and the spatial point functions (S0/S1).
 message ScalarFunctionExpr {
   int32 function_kind = 1;  // scalar_function_expression::function_kind
 
@@ -97,6 +97,10 @@ message ScalarFunctionExpr {
   repeated Expression arguments = 10;
 
   string replacement = 11;       // regexp_replace: replacement
+
+  // st_distance: the constant point (x, y); st_dwithin: (x, y, distance). Bit-exact doubles; both
+  // coordinates NaN is POINT EMPTY.
+  repeated double double_parameters = 12;
 }
 
 message InPredicateExpr {

@@ -26,7 +26,9 @@
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/expression/unary_op.hpp>
 
+#include <cstdio>
 #include <sstream>
+#include <string>
 
 gqe::expression_json_formatter::expression_json_formatter(std::ostream& out)
   : _out(out), _isFirst(true)
@@ -254,6 +256,33 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
         : expression->fn_kind() == kind::decimal_range   ? "decimal_range_expression"
                                                          : "decimal_checked_sum_expression");
       add_key_value_pair("parameter", std::to_string(decimal_expression->parameter()));
+    } break;
+    case gqe::scalar_function_expression::function_kind::st_geomfromwkb:
+    case gqe::scalar_function_expression::function_kind::st_x:
+    case gqe::scalar_function_expression::function_kind::st_y:
+    case gqe::scalar_function_expression::function_kind::st_distance:
+    case gqe::scalar_function_expression::function_kind::st_dwithin: {
+      using kind = gqe::scalar_function_expression::function_kind;
+      const auto spatial_expression =
+        dynamic_cast<const gqe::spatial_point_expression*>(expression);
+      add_expression_type_key_value_pair(
+        expression->fn_kind() == kind::st_geomfromwkb ? "st_geomfromwkb_expression"
+        : expression->fn_kind() == kind::st_x         ? "st_x_expression"
+        : expression->fn_kind() == kind::st_y         ? "st_y_expression"
+        : expression->fn_kind() == kind::st_distance  ? "st_distance_expression"
+                                                      : "st_dwithin_expression");
+      if (spatial_expression->has_constant()) {
+        auto const number = [](double value) {
+          char text[32];
+          std::snprintf(text, sizeof(text), "%.17g", value);
+          return std::string(text);
+        };
+        add_key_value_pair("constant_x", number(spatial_expression->constant_x()));
+        add_key_value_pair("constant_y", number(spatial_expression->constant_y()));
+        if (expression->fn_kind() == kind::st_dwithin) {
+          add_key_value_pair("limit", number(spatial_expression->limit()));
+        }
+      }
     } break;
     default: expression_visitor::visit(expression);
   }
