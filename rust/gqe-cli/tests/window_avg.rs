@@ -418,6 +418,197 @@ fn sum_minus_window_avg_as_duckdb() {
     }
 }
 
+/// gqe-cli's own client (the Flight ctest path) parses `0.1` as a DECIMAL
+/// (`parse_float_as_decimal`): DataFusion then compares the DOUBLE ratio as `CAST(.. AS
+/// DECIMAL(30, 15))`, which GQE refuses in every attempt (build-080 ctest). Written as
+/// `CAST(0.1 AS DOUBLE)` (DuckDB's meaning of the comparison either way), the shape plans with
+/// the F31 lowering in that client too, with the batch client's rows.
+#[test]
+fn decimal_literal_client() {
+    let ctx = context(Types::Server);
+    let client = SessionContext::new_with_config(
+        SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true"),
+    );
+    gqe_cli::functions::register_gqe_functions(&client);
+    for (table, _) in TABLES {
+        gqe_cli::client::register_planning_table(
+            &client,
+            TableReference::bare(table),
+            &planning_schema(table, Types::Server),
+            None,
+        )
+        .unwrap();
+    }
+    let error = plan(&client, QUERY_56).unwrap_err().to_string();
+    assert!(
+        error.contains("cast from Float64 to Decimal128(30, 15)"),
+        "{error}"
+    );
+    let cast = QUERY_56.replace(" > 0.1 ", " > CAST(0.1 AS DOUBLE) ");
+    assert_ne!(cast, QUERY_56);
+    for ctx in [&ctx, &client] {
+        let text = plan(ctx, &cast).unwrap().display_indent().to_string();
+        assert!(text.contains("gqe_decimal_avg"), "{text}");
+    }
+    let data = data_context();
+    let rows = execute(&data, &cast, "gqe_decimal_avg").unwrap();
+    assert_eq!(rows, QUERY_56_ROWS, "CAST(0.1 AS DOUBLE)");
+}
+
+/// Codex F31 r1 M2: a computed RANK order key (the DOUBLE cast of the SUM, query_42/70's
+/// RANK with `CAST(SUM(..) AS DOUBLE)` appended) next to the window AVG: the hidden count widens
+/// the window's input, the rows are DuckDB 1.5.6's (`$SP/f31/rs/oracle_r2.py`), never a panic.
+#[test]
+fn computed_rank_key_next_to_window_avg() {
+    let ctx = data_context();
+    let q42 = QUERY_42.replace(
+        "ORDER BY m) AS rn",
+        "ORDER BY m, CAST(SUM(price) AS DOUBLE)) AS rn",
+    );
+    let q70 = QUERY_70.replace(
+        "ORDER BY g2, m) AS",
+        "ORDER BY g2, CAST(SUM(price) AS DOUBLE)) AS",
+    );
+    assert_ne!(q42, QUERY_42);
+    assert_ne!(q70, QUERY_70);
+    let q70_rows = ["a|y|971.28|192.3|1910.08|1050.21"];
+    for (name, sql, expected) in [
+        ("query_42", &q42, &QUERY_42_ROWS[..]),
+        ("query_70", &q70, &q70_rows[..]),
+    ] {
+        let rows = execute(&ctx, sql, "gqe_decimal_avg").unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(rows, expected, "{name}");
+    }
+}
+
+/// Codex F31 r1 M3: the optimizer folds a computed threshold or guard (`1/10`, DuckDB 0.1,
+/// DataFusion's integer 0) before the lowering sees it; a comparison of an AVG's value with a
+/// constant that is not a literal is refused.
+#[test]
+fn folded_constants_are_refused() {
+    let ctx = context(Types::Server);
+    for (name, sql) in [
+        ("threshold 1/10", QUERY_56.replace(" > 0.1 ", " > 1/10 ")),
+        (
+            "guard AVG > 1/10",
+            QUERY_56.replace("(avg_monthly_sales <> 0)", "(avg_monthly_sales > 1/10)"),
+        ),
+        (
+            "query_42's AVG > 1/10",
+            QUERY_42.replace("avg_monthly_sales > 0", "avg_monthly_sales > 1/10"),
+        ),
+    ] {
+        assert!(plan(&ctx, &sql).is_err(), "{name}: planned\n{sql}");
+    }
+}
+
+/// Codex F31 r1 M4: |S - A| / A is NaN for S = A = 0, and DuckDB orders NaN above every number
+/// (NaN > 0.1 is true), the GPU's IEEE comparison does not. A ratio is admitted only as the THEN
+/// of a CASE whose condition proves A != 0 (A <> 0, A > c >= 0, A < c <= 0, ...).
+#[test]
+fn unguarded_ratios_are_refused() {
+    let ctx = context(Types::Server);
+    let ratio = "CAST(ABS(sum_sales - avg_monthly_sales) AS DOUBLE) / CAST(avg_monthly_sales AS \
+         DOUBLE)";
+    for (name, sql) in [
+        (
+            "query_70 with AVG > -1",
+            QUERY_70.replace("avg_monthly_sales > 0", "avg_monthly_sales > -1"),
+        ),
+        (
+            "query_56 with a guard AVG >= 0",
+            QUERY_56.replace("(avg_monthly_sales <> 0)", "(avg_monthly_sales >= 0)"),
+        ),
+        (
+            "an unguarded ratio in the filter",
+            format!(
+                "SELECT g1 FROM ({INNER}) AS t WHERE {ratio} > 0.1 ORDER BY sum_sales - \
+                 avg_monthly_sales"
+            ),
+        ),
+        (
+            "a guard in another branch",
+            format!(
+                "SELECT g1 FROM ({INNER}) AS t WHERE CASE WHEN g1 = 'a' THEN {ratio} ELSE NULL \
+                 END > 0.1 ORDER BY sum_sales - avg_monthly_sales"
+            ),
+        ),
+        (
+            "an unguarded projected ratio",
+            shape(
+                &format!("g1, {ratio} AS r"),
+                INNER,
+                "sum_sales - avg_monthly_sales",
+            ),
+        ),
+    ] {
+        assert!(plan(&ctx, &sql).is_err(), "{name}: planned\n{sql}");
+    }
+}
+
+/// Codex F31 r1 m5: the projected grammar, S - A, its abs, their DOUBLE casts and a guarded
+/// ratio, planned and executed as DuckDB 1.5.6 computes them (`$SP/f31/rs/oracle_r2.py`); a
+/// value outside the grammar (twice the DOUBLE difference) is refused in a projection and in a
+/// filter.
+#[test]
+fn projected_values() {
+    let ctx = data_context();
+    let sql = shape(
+        "g1, g2, m, CAST(sum_sales - avg_monthly_sales AS DOUBLE) AS d, CAST(ABS(sum_sales - \
+         avg_monthly_sales) AS DOUBLE) AS ad, CASE WHEN avg_monthly_sales <> 0 THEN \
+         CAST(ABS(sum_sales - avg_monthly_sales) AS DOUBLE) / CAST(avg_monthly_sales AS DOUBLE) \
+         ELSE NULL END AS r",
+        INNER,
+        "sum_sales - avg_monthly_sales, g1, g2, m",
+    );
+    let expected = [
+        "a|y|1|-778.98|778.98|0.8020138374104275",
+        "a|x|1|-778.9799999999999|778.9799999999999|0.6886924233047476",
+        "b|x|1|-100.0|100.0|0.5",
+        "d|w|1|-100.0|100.0|0.5",
+        "e|w|1|-100.0|100.0|1.0",
+        "b|NULL|1|-10.0|10.0|0.16666666666666666",
+        "g|u|2|-1.0|1.0|0.1",
+        "f|v|2|-0.09999999999999998|0.09999999999999998|0.09999999999999998",
+        "f|v|1|0.10000000000000009|0.10000000000000009|0.10000000000000009",
+        "g|u|1|1.0|1.0|0.1",
+        "b|NULL|2|10.0|10.0|0.16666666666666666",
+        "a|y|3|78.93000000000006|78.93000000000006|0.08126389918458124",
+        "b|x|3|100.0|100.0|0.5",
+        "d|w|2|100.0|100.0|0.5",
+        "e|w|2|100.0|100.0|1.0",
+        "a|y|2|700.05|700.05|0.7207499382258463",
+        "a|x|2|778.98|778.98|0.6886924233047477",
+        "b|x|2|NULL|NULL|NULL",
+        "c|z|1|NULL|NULL|NULL",
+        "c|z|2|NULL|NULL|NULL",
+        "h|t|1|NULL|NULL|NULL",
+    ];
+    let rows = execute(&ctx, &sql, "gqe_decimal_avg").unwrap();
+    assert_eq!(rows, expected);
+    let server = context(Types::Server);
+    let twice = "2 * CAST(sum_sales - avg_monthly_sales AS DOUBLE)";
+    for (name, sql) in [
+        (
+            "projected",
+            shape(
+                &format!("g1, {twice} AS x"),
+                INNER,
+                "sum_sales - avg_monthly_sales",
+            ),
+        ),
+        (
+            "in the filter",
+            format!(
+                "SELECT g1 FROM ({INNER}) AS t WHERE {twice} > 0.1 ORDER BY sum_sales - \
+                 avg_monthly_sales"
+            ),
+        ),
+    ] {
+        assert!(plan(&server, &sql).is_err(), "{name}: planned\n{sql}");
+    }
+}
+
 /// The inner query of QUERY_56 with `select` and `order` (refusal shapes).
 fn shape(select: &str, inner: &str, order: &str) -> String {
     format!("SELECT {select} FROM ({inner}) AS t ORDER BY {order}")

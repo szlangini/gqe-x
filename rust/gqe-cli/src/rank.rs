@@ -2520,11 +2520,14 @@ mod tests {
 
     /// DuckDB 1.5.6's AVG of DECIMAL(7,2) groups (sum of cents, rows, the DOUBLE), whose value is
     /// not the correctly rounded quotient (the C++ test `duckdb_averages` has the same 28).
-    const DUCKDB: [(i64, i64, u64); 4] = [
+    const DUCKDB: [(i64, i64, u64); 5] = [
         (-40409529606, 4271, 0xc0f7195be30c088c),
         (14950139031, 4203, 0x40e15e452dfb384a),
         (-1669338695, 3822, 0xc0b10fb5b7124c92),
         (0, 7, 0),
+        // Codex F31 r1: 83 sums of 1089 cents, 0.13120481927710842 in DuckDB (x87), not the
+        // ...845 of a DOUBLE division.
+        (1089, 83, 0x3fc0cb51cbefb6f6),
     ];
 
     #[test]
