@@ -11,8 +11,15 @@
  * cudf::column and failed ("The device_uvector size exceeds the column size limit") before the
  * residual kept 15 of them.
  *
- * GPU: the base allocates about 17 GiB of match positions before it fails; the fixed probe holds
- * at most `join_probe_max_pairs` (2^28) candidates, about 6 GiB with the residual operands.
+ * GPU: the base allocates about 17 GiB of match positions before it fails. F41 r3 decides on that
+ * same unsliced retrieval (its size is the candidate count, so no count is added below the
+ * threshold), releases it, and then holds at most `join_probe_max_pairs` (2^28) candidates per
+ * slice, about 6 GiB with the residual operands.
+ *
+ * F41 r3 (Codex review-f41-r2): a batch is sliced only above `join_probe_slice_above` candidates
+ * (default 2^31 - 1) and only when it can be sliced; every other batch runs unsliced as before. The
+ * fixtures set the threshold through `set_slice_above`, which is a no-op on an engine without it
+ * (r2 sliced above `join_probe_max_pairs`), so the file builds on both revisions.
  */
 
 #include "../../utility.hpp"
@@ -258,33 +265,175 @@ std::vector<std::string> checked_trace(event_list const& events, std::string con
   return trace;
 }
 
+/** @brief Sets `join_probe_slice_above` where the engine has it (F41 r3); else a no-op. */
+template <typename Parameters>
+void set_slice_above(Parameters& parameters, std::size_t slice_above)
+{
+  if constexpr (requires { parameters.join_probe_slice_above; }) {
+    parameters.join_probe_slice_above = slice_above;
+  }
+}
+
+/** @brief Rows (key, value) of a test relation; `nullopt` is NULL. */
+struct test_rows {
+  std::vector<std::optional<int64_t>> keys;
+  std::vector<std::optional<int64_t>> values;
+};
+
+std::unique_ptr<cudf::column> nullable_int64(std::vector<std::optional<int64_t>> const& values)
+{
+  std::vector<int64_t> data;
+  std::vector<bool> valid;
+  for (auto const& value : values) {
+    data.push_back(value.value_or(0));
+    valid.push_back(value.has_value());
+  }
+  return int64_column_wrapper(data.begin(), data.end(), valid.begin()).release();
+}
+
+/** @brief `rows` as two direct nullable INT64 columns. */
+gqe::qep::state_container direct_state(test_rows const& rows)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(nullable_int64(rows.keys));
+  columns.push_back(nullable_int64(rows.values));
+  return table_state(std::move(columns));
+}
+
+/** @brief `relation`'s rows at `positions`, as two indirect columns over one gather source. */
+gqe::qep::state_container indirect_state(test_rows const& relation,
+                                         std::vector<cudf::size_type> const& positions)
+{
+  auto source = gqe::qep::indirect_table_source_state::make(direct_state(relation));
+  auto list   = gqe::qep::make_position_list(
+    int32_column_wrapper(positions.begin(), positions.end()).release(),
+    gqe::query_stream::default_stream());
+  auto gather_source = gqe::qep::indirect_gather_source_state::make(
+    std::move(source), std::move(list), cudf::out_of_bounds_policy::DONT_CHECK);
+  gqe::qep::state_container result;
+  result.push_back(gqe::qep::indirect_column_state::make(gather_source, 0));
+  result.push_back(gqe::qep::indirect_column_state::make(gather_source, 1));
+  return result;
+}
+
+/** @brief `relation`'s rows at `positions`. */
+test_rows rows_at(test_rows const& relation, std::vector<cudf::size_type> const& positions)
+{
+  test_rows rows;
+  for (auto const position : positions) {
+    rows.keys.push_back(relation.keys[static_cast<std::size_t>(position)]);
+    rows.values.push_back(relation.values[static_cast<std::size_t>(position)]);
+  }
+  return rows;
+}
+
+/** @brief The rows of a gathered output, sorted, or its count for a count-only output. */
+struct join_result {
+  std::optional<cudf::size_type> count;
+  std::unique_ptr<cudf::table> rows;
+};
+
+/**
+ * @brief The host result of `probe <join> build ON p.k = b.k AND p.v < b.v` projecting
+ * (p.v, b.v), computed without GQE: the sorted rows, or their count; and the candidate count `C`
+ * the probe retrieves (INNER: the pairs of equal non-NULL keys; LEFT: plus one per probe row
+ * without such a pair).
+ */
+std::pair<join_result, std::size_t> reference_join(test_rows const& build,
+                                                   test_rows const& probe,
+                                                   bool left,
+                                                   bool count_only)
+{
+  std::vector<std::optional<int64_t>> probe_out;
+  std::vector<std::optional<int64_t>> build_out;
+  std::size_t candidates = 0;
+  for (std::size_t p = 0; p < probe.keys.size(); ++p) {
+    bool key_match = false;
+    bool passed    = false;
+    for (std::size_t b = 0; b < build.keys.size(); ++b) {
+      if (!probe.keys[p].has_value() || !build.keys[b].has_value() ||
+          *probe.keys[p] != *build.keys[b]) {
+        continue;
+      }
+      key_match = true;
+      ++candidates;
+      if (probe.values[p].has_value() && build.values[b].has_value() &&
+          *probe.values[p] < *build.values[b]) {
+        passed = true;
+        probe_out.push_back(probe.values[p]);
+        build_out.push_back(build.values[b]);
+      }
+    }
+    if (left && !key_match) { ++candidates; }
+    if (left && !passed) {
+      probe_out.push_back(probe.values[p]);
+      build_out.push_back(std::nullopt);
+    }
+  }
+  if (count_only) {
+    return {join_result{static_cast<cudf::size_type>(probe_out.size()), nullptr}, candidates};
+  }
+  auto const probe_column = nullable_int64(probe_out);
+  auto const build_column = nullable_int64(build_out);
+  return {join_result{std::nullopt, cudf::sort(cudf::table_view({*probe_column, *build_column}))},
+          candidates};
+}
+
+join_result result_of(gqe::qep::state_container const& output)
+{
+  if (auto const count = gqe::qep::try_row_count(output); count.has_value()) {
+    return {count, nullptr};
+  }
+  auto const table = gqe::qep::to_table_view(output);
+  if (!table.has_value()) {
+    ADD_FAILURE() << "the join output is neither a count nor a table";
+    return {};
+  }
+  return {std::nullopt, cudf::sort(*table)};
+}
+
+void expect_same_result(join_result const& actual, join_result const& expected)
+{
+  ASSERT_EQ(actual.count.has_value(), expected.count.has_value());
+  if (expected.count.has_value()) {
+    EXPECT_EQ(actual.count, expected.count);
+    return;
+  }
+  ASSERT_TRUE(actual.rows != nullptr && expected.rows != nullptr);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(actual.rows->view(), expected.rows->view());
+}
+
 }  // namespace
 
 class QepHashJoinSlicingTest : public QepJoinTaskTestBase {
  protected:
   /**
    * @brief Lower `t AS l <join_type> JOIN t AS r ON l.k = r.k AND l.v < r.v` (projecting l.v, r.v)
-   * and run its build, probe and residual tasks on the inputs above.
+   * and run its build, probe and residual tasks on the inputs above, with default parameters.
    */
   gqe::qep::state_container run_join(gqe::join_type_type join_type)
   {
-    bool residual_in_probe = false;
+    bool sliced = false;
     return run_join(join_type,
                     key_value_columns(build_rows, 0),
                     key_value_columns(probe_rows, probe_first_value),
                     gqe::make_optimization_parameters(/*only_defaults=*/true).join_probe_max_pairs,
-                    residual_in_probe);
+                    std::nullopt,
+                    sliced);
   }
 
   /**
-   * @brief As above, over `build_input` and `probe_input` with the bound `max_pairs`.
-   * `residual_in_probe` tells whether the probe applied the residual (sliced).
+   * @brief As above, over `build_input` and `probe_input` with the slice bound `max_pairs` and the
+   * slicing threshold `slice_above` (the default if unset). `sliced` tells whether the probe
+   * deferred the batch to slices. The evidence lists, if given, receive the events of the probe's
+   * and the filter's `next` call only (as the production adapter instruments each phase).
    */
   gqe::qep::state_container run_join(gqe::join_type_type join_type,
                                      gqe::qep::state_container const& build_input,
                                      gqe::qep::state_container const& probe_input,
                                      std::size_t max_pairs,
-                                     bool& residual_in_probe,
+                                     std::optional<std::size_t> slice_above,
+                                     bool& sliced,
                                      std::vector<cudf::size_type> projection = {1, 3},
                                      event_list* probe_events                = nullptr,
                                      event_list* filter_events               = nullptr)
@@ -309,6 +458,7 @@ class QepHashJoinSlicingTest : public QepJoinTaskTestBase {
     auto identified = make_borrowed_identified_plan(&join);
     auto parameters = gqe::make_optimization_parameters(/*only_defaults=*/true);
     parameters.join_probe_max_pairs = max_pairs;
+    if (slice_above.has_value()) { set_slice_above(parameters, *slice_above); }
     auto lowered = qep::physical_qep_transformation(identified, &provider, parameters);
 
     auto const* build_task = single_task<qep::hash_join_build_task>(lowered.plan);
@@ -320,15 +470,26 @@ class QepHashJoinSlicingTest : public QepJoinTaskTestBase {
     }
     EXPECT_EQ(lowered.plan.predecessors(filter), std::vector<qep::task const*>{probe_task});
 
-    auto build = fold(*build_task, {build_input});
+    auto build       = fold(*build_task, {build_input});
+    auto const& stream = gqe::query_stream::default_stream();
+    auto const mr      = cudf::get_current_device_resource_ref();
+    auto accumulator   = probe_task->initialize(build, ctx_ref, stream, mr);
     gqe::qep::state_container candidates;
-    auto const run_probe = [&] { candidates = probe(*probe_task, build, probe_input); };
+    auto const run_probe = [&] {
+      auto result = probe_task->next(probe_input, accumulator, ctx_ref, stream, mr);
+      if (!result.has_value()) {
+        ADD_FAILURE() << "join probe task returned no result";
+        return;
+      }
+      candidates = std::move(*result);
+    };
     if (probe_events != nullptr) {
       *probe_events = call_events("r0.join_probe#0", "hash_join_probe_task", run_probe);
     } else {
       run_probe();
     }
-    residual_in_probe = is_sliced_probe_output(candidates);
+    probe_task->finalize(std::move(accumulator), ctx_ref, stream, mr);
+    sliced = is_sliced_probe_output(candidates);
     std::optional<gqe::qep::state_container> filtered;
     auto const run_filter = [&] { filtered = filter->next(candidates, ctx_ref); };
     if (filter_events != nullptr) {
@@ -394,6 +555,23 @@ TEST_F(QepHashJoinSlicingTest, LeftResidualJoinAboveSizeTypeCandidates)
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::sort(*table)->view(), cudf::sort(expected)->view());
 }
 
+/**
+ * F41 r3: above 2^31 - 1 candidates a batch whose probe rows each have more candidates than
+ * `join_probe_max_pairs` (2^16 each, bound 2^16 - 1) cannot be sliced and fails loudly, as the
+ * unsliced probe did.
+ */
+TEST_F(QepHashJoinSlicingTest, UnsliceableBatchAboveSizeTypeFailsLoudly)
+{
+  bool sliced = false;
+  EXPECT_THROW(std::ignore = run_join(gqe::join_type_type::inner,
+                                      key_value_columns(build_rows, 0),
+                                      key_value_columns(probe_rows, probe_first_value),
+                                      (std::size_t{1} << 16) - 1,
+                                      std::nullopt,
+                                      sliced),
+               std::overflow_error);
+}
+
 /** @brief `rows` rows of the keys `key(row)` and the values `first_value + row`. */
 gqe::qep::state_container keyed_columns(int64_t rows,
                                         int64_t first_value,
@@ -409,10 +587,9 @@ gqe::qep::state_container keyed_columns(int64_t rows,
 }
 
 /**
- * Small inputs with an injected bound of 64 candidate pairs: 40 build rows over 4 keys and 300
- * probe rows over 5 keys (key 4 has no build row) give 2,400 INNER candidates (2,460 LEFT ones,
- * with the 60 probe rows of key 4), so the probe slices. The result must equal the unsliced
- * probe's, for INNER and LEFT.
+ * Small inputs with the threshold and bound 64: 40 build rows over 4 keys and 300 probe rows over 5
+ * keys (key 4 has no build row) give 2,400 INNER candidates (2,460 LEFT ones, with the 60 probe
+ * rows of key 4), so the probe slices. The result must equal the unsliced probe's.
  */
 TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesUnslicedProbe)
 {
@@ -423,8 +600,8 @@ TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesUnslicedProbe)
     bool sliced   = false;
     bool unsliced = true;
     auto const expected =
-      run_join(join_type, build_input, probe_input, std::size_t{1} << 28, unsliced);
-    auto const actual = run_join(join_type, build_input, probe_input, 64, sliced);
+      run_join(join_type, build_input, probe_input, std::size_t{1} << 28, std::nullopt, unsliced);
+    auto const actual = run_join(join_type, build_input, probe_input, 64, 64, sliced);
     EXPECT_FALSE(unsliced);
     EXPECT_TRUE(sliced);
     auto const expected_table = gqe::qep::to_table_view(expected);
@@ -436,41 +613,11 @@ TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesUnslicedProbe)
   }
 }
 
-/** @brief The rows of a gathered output, sorted, or its count for a count-only output. */
-struct join_result {
-  std::optional<cudf::size_type> count;
-  std::unique_ptr<cudf::table> rows;
-};
-
-join_result result_of(gqe::qep::state_container const& output)
-{
-  if (auto const count = gqe::qep::try_row_count(output); count.has_value()) {
-    return {count, nullptr};
-  }
-  auto const table = gqe::qep::to_table_view(output);
-  if (!table.has_value()) {
-    ADD_FAILURE() << "the join output is neither a count nor a table";
-    return {};
-  }
-  return {std::nullopt, cudf::sort(*table)};
-}
-
-void expect_same_result(join_result const& actual, join_result const& expected)
-{
-  ASSERT_EQ(actual.count.has_value(), expected.count.has_value());
-  if (expected.count.has_value()) {
-    EXPECT_EQ(actual.count, expected.count);
-    return;
-  }
-  ASSERT_TRUE(actual.rows != nullptr && expected.rows != nullptr);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(actual.rows->view(), expected.rows->view());
-}
-
 /**
  * F41 r2 (Codex review-f41-r1 blocker): a sliced LEFT join emits each probe row's NULL extension
- * once, not once per slice. With the bound 1, the probe rows (1, 5) and (2, 20) against the build
- * rows (1, 10) and (2, 10) on `l.k = r.k AND l.v < r.v` give (5, 10) and (20, NULL); r1 returned
- * four rows.
+ * once, not once per slice. With the threshold and bound 1, the probe rows (1, 5) and (2, 20)
+ * against the build rows (1, 10) and (2, 10) on `l.k = r.k AND l.v < r.v` give (5, 10) and
+ * (20, NULL); r1 returned four rows.
  */
 TEST_F(QepHashJoinSlicingTest, SlicedLeftJoinExtendsEachProbeRowOnce)
 {
@@ -478,6 +625,7 @@ TEST_F(QepHashJoinSlicingTest, SlicedLeftJoinExtendsEachProbeRowOnce)
   auto const output = run_join(gqe::join_type_type::left,
                                two_int64_columns({1, 2}, {10, 10}),
                                two_int64_columns({1, 2}, {5, 20}),
+                               1,
                                1,
                                sliced);
   EXPECT_TRUE(sliced);
@@ -495,7 +643,7 @@ TEST_F(QepHashJoinSlicingTest, SlicedLeftJoinWithoutKeyMatches)
   auto const build_input = keyed_columns(40, 0, [](int64_t row) { return 100 + row % 4; });
   auto const probe_input = keyed_columns(300, 0, [](int64_t row) { return row % 5; });
   bool sliced            = false;
-  auto const output = run_join(gqe::join_type_type::left, build_input, probe_input, 64, sliced);
+  auto const output = run_join(gqe::join_type_type::left, build_input, probe_input, 64, 64, sliced);
   EXPECT_TRUE(sliced);
   auto const table = gqe::qep::to_table_view(output);
   ASSERT_TRUE(table.has_value());
@@ -504,76 +652,113 @@ TEST_F(QepHashJoinSlicingTest, SlicedLeftJoinWithoutKeyMatches)
 }
 
 /**
- * The sliced probe equals the unsliced one around the bound (the candidate count minus one, the
- * count itself, which does not slice, and small bounds), for INNER and LEFT, projected and
+ * F41 r3 (Codex review-f41-r2 minor): around the threshold. With `join_probe_slice_above` at the
+ * batch's candidate count `C` minus one the probe slices, at `C` it does not; the slice bounds 6
+ * (the widest probe row's candidates), 7 and 64 are all feasible. INNER and LEFT, projected and
  * count-only, over duplicate keys, NULL keys and NULL residual operands, probe rows whose
- * candidates all fail the residual, probe rows without a key match, and a probe input with a
- * relation mask (masked-out rows are not part of the relation's logical rows).
+ * candidates all fail the residual, and probe rows without a key match; C is 189 INNER and 213
+ * LEFT. Every result equals the host reference join, not GQE's unsliced probe. A probe input with
+ * a relation mask is checked for INNER (C = 144 over its 40 kept rows); a masked LEFT probe input
+ * is not sliced (the lowering gathers a masked LEFT input before the probe, see
+ * ExecutesSlicedResidualJoin's s_masked_left).
  */
-TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesUnslicedAroundTheBound)
+TEST_F(QepHashJoinSlicingTest, SlicedProbeMatchesReferenceAroundTheThreshold)
 {
   // Build: 24 rows over keys 0-3 (key NULL every 7th row), values 0-23 (NULL every 5th row).
-  std::vector<int64_t> build_keys, build_values;
-  std::vector<bool> build_key_valid, build_value_valid;
+  test_rows build;
   for (int64_t row = 0; row < 24; ++row) {
-    build_keys.push_back(row % 4);
-    build_key_valid.push_back(row % 7 != 3);
-    build_values.push_back(row);
-    build_value_valid.push_back(row % 5 != 2);
+    build.keys.push_back(row % 7 != 3 ? std::optional<int64_t>{row % 4} : std::nullopt);
+    build.values.push_back(row % 5 != 2 ? std::optional<int64_t>{row} : std::nullopt);
   }
   // Probe: 60 rows over keys 0-5 (4 and 5 have no build row; NULL every 11th row), values from 10.
-  std::vector<int64_t> probe_keys, probe_values;
-  std::vector<bool> probe_key_valid, probe_value_valid;
+  test_rows probe;
   for (int64_t row = 0; row < 60; ++row) {
-    probe_keys.push_back(row % 6);
-    probe_key_valid.push_back(row % 11 != 4);
-    probe_values.push_back(10 + row % 17);
-    probe_value_valid.push_back(row % 13 != 6);
+    probe.keys.push_back(row % 11 != 4 ? std::optional<int64_t>{row % 6} : std::nullopt);
+    probe.values.push_back(row % 13 != 6 ? std::optional<int64_t>{10 + row % 17} : std::nullopt);
   }
-  auto const columns = [](std::vector<int64_t> const& keys,
-                          std::vector<bool> const& key_valid,
-                          std::vector<int64_t> const& values,
-                          std::vector<bool> const& value_valid) {
-    std::vector<std::unique_ptr<cudf::column>> result;
-    result.push_back(int64_column_wrapper(keys.begin(), keys.end(), key_valid.begin()).release());
-    result.push_back(
-      int64_column_wrapper(values.begin(), values.end(), value_valid.begin()).release());
-    return table_state(std::move(result));
-  };
-  auto const build_input =
-    columns(build_keys, build_key_valid, build_values, build_value_valid);
-  auto const plain_probe = columns(probe_keys, probe_key_valid, probe_values, probe_value_valid);
   std::vector<bool> keep(60);
+  std::vector<cudf::size_type> kept_rows;
   for (std::size_t row = 0; row < keep.size(); ++row) {
     keep[row] = row % 3 != 1;
+    if (keep[row]) { kept_rows.push_back(static_cast<cudf::size_type>(row)); }
   }
+  auto const build_input  = direct_state(build);
+  auto const plain_probe  = direct_state(probe);
   auto const masked_probe = with_valid_mask(
     cudf::test::fixed_width_column_wrapper<bool>(keep.begin(), keep.end()).release(),
-    columns(probe_keys, probe_key_valid, probe_values, probe_value_valid));
+    direct_state(probe));
 
-  for (auto const* probe_input : {&plain_probe, &masked_probe}) {
+  for (bool const masked : {false, true}) {
     for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+      bool const left = join_type == gqe::join_type_type::left;
       for (bool const count_only : {false, true}) {
         std::vector<cudf::size_type> const projection =
           count_only ? std::vector<cudf::size_type>{} : std::vector<cudf::size_type>{1, 3};
-        SCOPED_TRACE(::testing::Message()
-                     << "masked=" << (probe_input == &masked_probe)
-                     << " left=" << (join_type == gqe::join_type_type::left)
-                     << " count_only=" << count_only);
-        bool unsliced       = true;
-        auto const expected = result_of(run_join(
-          join_type, build_input, *probe_input, std::size_t{1} << 28, unsliced, projection));
+        SCOPED_TRACE(::testing::Message() << "masked=" << masked << " left=" << left
+                                          << " count_only=" << count_only);
+        auto const [expected, candidates] =
+          reference_join(build, masked ? rows_at(probe, kept_rows) : probe, left, count_only);
+        EXPECT_EQ(candidates, masked ? (left ? 157u : 144u) : (left ? 213u : 189u));
+        auto const& probe_input = masked ? masked_probe : plain_probe;
+        bool unsliced           = true;
+        auto const unsliced_output = run_join(
+          join_type, build_input, probe_input, std::size_t{1} << 28, std::nullopt, unsliced,
+          projection);
         EXPECT_FALSE(unsliced);
-        // About 100 candidates: the bound 1 slices to single rows, 7 and 64 to several slices.
-        for (std::size_t const bound : {std::size_t{1}, std::size_t{7}, std::size_t{64}}) {
-          SCOPED_TRACE(bound);
-          bool sliced = false;
-          expect_same_result(
-            result_of(run_join(join_type, build_input, *probe_input, bound, sliced, projection)),
-            expected);
-          EXPECT_TRUE(sliced);
+        if (!(masked && left)) { expect_same_result(result_of(unsliced_output), expected); }
+        for (std::size_t const slice_above : {candidates - 1, candidates}) {
+          for (std::size_t const bound : {std::size_t{6}, std::size_t{7}, std::size_t{64}}) {
+            SCOPED_TRACE(::testing::Message() << "slice_above=" << slice_above
+                                              << " bound=" << bound);
+            bool sliced       = false;
+            auto const output = run_join(
+              join_type, build_input, probe_input, bound, slice_above, sliced, projection);
+            EXPECT_EQ(sliced, slice_above < candidates && !(masked && left));
+            if (!(masked && left)) { expect_same_result(result_of(output), expected); }
+          }
         }
       }
+    }
+  }
+}
+
+/**
+ * F41 r3 (Codex review-f41-r2 major 1): many passing candidates per probe row. 20 probe rows pass
+ * all 50 build rows of their key, 10 pass some, 15 rows of a second key pass some of 10 build rows,
+ * and 15 rows have no build key. A sliced LEFT join marks each probe row with a passing pair once
+ * (an atomic OR per row, no scatter of repeated positions) and NULL-extends the others once.
+ */
+TEST_F(QepHashJoinSlicingTest, SlicedJoinWithManyPassingCandidatesPerProbeRow)
+{
+  test_rows build;
+  for (int64_t row = 0; row < 50; ++row) {
+    build.keys.push_back(0);
+    build.values.push_back(100 + row);
+  }
+  for (int64_t row = 0; row < 10; ++row) {
+    build.keys.push_back(1);
+    build.values.push_back(row);
+  }
+  test_rows probe;
+  for (int64_t row = 0; row < 60; ++row) {
+    probe.keys.push_back(row < 30 ? 0 : (row < 45 ? 1 : 2));
+    probe.values.push_back(row < 20 ? row : (row < 30 ? 120 + row : (row < 45 ? row - 30 : row)));
+  }
+  auto const build_input = direct_state(build);
+  auto const probe_input = direct_state(probe);
+  for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+    bool const left = join_type == gqe::join_type_type::left;
+    for (bool const count_only : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "left=" << left << " count_only=" << count_only);
+      std::vector<cudf::size_type> const projection =
+        count_only ? std::vector<cudf::size_type>{} : std::vector<cudf::size_type>{1, 3};
+      auto const [expected, candidates] = reference_join(build, probe, left, count_only);
+      EXPECT_GT(candidates, 64u);
+      bool sliced       = false;
+      auto const output =
+        run_join(join_type, build_input, probe_input, 64, 1, sliced, projection);
+      EXPECT_TRUE(sliced);
+      expect_same_result(result_of(output), expected);
     }
   }
 }
@@ -585,7 +770,7 @@ TEST_F(QepHashJoinSlicingTest, SlicedProbeWhoseResidualAlwaysFails)
   auto const probe_input = keyed_columns(300, 0, [](int64_t row) { return row % 4; });
   for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
     bool sliced       = false;
-    auto const output = run_join(join_type, build_input, probe_input, 64, sliced);
+    auto const output = run_join(join_type, build_input, probe_input, 64, 64, sliced);
     EXPECT_TRUE(sliced);
     auto const table = gqe::qep::to_table_view(output);
     ASSERT_TRUE(table.has_value());
@@ -596,50 +781,77 @@ TEST_F(QepHashJoinSlicingTest, SlicedProbeWhoseResidualAlwaysFails)
 }
 
 /**
- * F41 r2 (Codex review-f41-r1 major): the sliced evidence. Every launch belongs to exactly one
- * site or `gqe_join_pred` range, so no such range opens inside another; the probe call ends at its
- * `hash_probe` site (the count and the slice plan), the filter call runs each slice in its own sites
- * and predicate range, marks every slice with its index, and accounts for every declared site.
- * Evidence runs only (`qep_hash_join_slicing_evidence`).
+ * F41 r2/r3 (Codex review-f41-r1 major, review-f41-r2 minor): the sliced evidence of each `next`
+ * call (initialize and finalize run outside the captured events, as the production adapter
+ * instruments each phase on its own). Every launch belongs to exactly one site or `gqe_join_pred`
+ * range, so no such range opens inside another; the probe call ends at its `hash_probe` site (the
+ * unsliced retrieval that measures the candidates, and the slice plan); the filter call runs each
+ * slice in its own sites and predicate range, marks every slice with its index, and accounts for
+ * every declared site. Probe rows (1, 5), (2, 20), (3, 0) against build rows (1, 10), (2, 10): only
+ * the first slice keeps a pair, so the INNER recombination forwards one list (`single_chunk`); the
+ * LEFT completion is a typed memset and `left_join_extend`, without a scatter. A count-only INNER
+ * join sums the survivors on the host without a concatenation. Evidence runs only
+ * (`qep_hash_join_slicing_evidence`).
  */
 TEST_F(QepHashJoinSlicingTest, SlicedEvidenceHasDisjointSites)
 {
   if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "GQE_EVIDENCE is not set"; }
   auto const build_input = two_int64_columns({1, 2}, {10, 10});
   auto const probe_input = two_int64_columns({1, 2, 3}, {5, 20, 0});
+  auto const count_of    = [](std::vector<std::string> const& trace, std::string_view prefix) {
+    return std::ranges::count_if(
+      trace, [&](std::string const& entry) { return entry.starts_with(prefix); });
+  };
   for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
-    SCOPED_TRACE(static_cast<int>(join_type));
-    event_list probe_events;
-    event_list filter_events;
-    bool sliced = false;
-    auto const counters_before = gqe::utility::evidence_counter_snapshot();
-    std::ignore                = run_join(
-      join_type, build_input, probe_input, 1, sliced, {1, 3}, &probe_events, &filter_events);
-    EXPECT_TRUE(sliced);
-    EXPECT_EQ(gqe::utility::evidence_counter_snapshot().lost, counters_before.lost);
-    auto const probe_trace  = checked_trace(probe_events, "r0.join_probe#0");
-    auto const filter_trace = checked_trace(filter_events, "r0.filter#0");
-    // The probe's `hash_probe` site is its last range.
-    EXPECT_TRUE(std::ranges::find(probe_trace, "op:hash_probe") != probe_trace.end());
-    // Every slice is marked in the filter call, and each nonempty slice has a predicate range.
-    auto const slices = std::ranges::count_if(
-      filter_trace, [](std::string const& entry) { return entry.starts_with("join_slice:"); });
-    auto const predicates = std::ranges::count_if(
-      filter_trace, [](std::string const& entry) { return entry.starts_with("pred:"); });
-    EXPECT_GE(slices, 2);
-    EXPECT_GE(predicates, 1);
-    EXPECT_LE(predicates, slices);
+    for (bool const count_only : {false, true}) {
+      bool const left = join_type == gqe::join_type_type::left;
+      SCOPED_TRACE(::testing::Message() << "left=" << left << " count_only=" << count_only);
+      std::vector<cudf::size_type> const projection =
+        count_only ? std::vector<cudf::size_type>{} : std::vector<cudf::size_type>{1, 3};
+      event_list probe_events;
+      event_list filter_events;
+      bool sliced                = false;
+      auto const counters_before = gqe::utility::evidence_counter_snapshot();
+      std::ignore = run_join(
+        join_type, build_input, probe_input, 1, 1, sliced, projection, &probe_events, &filter_events);
+      EXPECT_TRUE(sliced);
+      EXPECT_EQ(gqe::utility::evidence_counter_snapshot().lost, counters_before.lost);
+      auto const probe_trace  = checked_trace(probe_events, "r0.join_probe#0");
+      auto const filter_trace = checked_trace(filter_events, "r0.filter#0");
+      EXPECT_EQ(count_of(probe_trace, "op:hash_probe"), 1);
+      EXPECT_EQ(count_of(probe_trace, "join_probe_slices:"), 1);
+      // Every slice is marked in the filter call, and each slice with pairs has a predicate range.
+      auto const slices = count_of(filter_trace, "join_slice:");
+      EXPECT_GE(slices, 2);
+      EXPECT_GE(count_of(filter_trace, "pred:"), 1);
+      EXPECT_LE(count_of(filter_trace, "pred:"), slices);
+      EXPECT_EQ(count_of(filter_trace, "op:scatter"), 0);
+      if (left) {
+        EXPECT_EQ(count_of(filter_trace, "op:memset"), 1);
+        EXPECT_EQ(count_of(filter_trace, "op:left_join_extend"), 1);
+        EXPECT_EQ(count_of(filter_trace, "skip:concatenate:single_chunk"), count_only ? 1 : 2);
+      } else if (count_only) {
+        EXPECT_EQ(count_of(filter_trace, "op:concatenate"), 0);
+        EXPECT_EQ(count_of(filter_trace, "skip:concatenate"), 0);
+        EXPECT_EQ(count_of(filter_trace, "host_count:"), 1);
+      } else {
+        EXPECT_EQ(count_of(filter_trace, "skip:concatenate:single_chunk"), 2);
+      }
+    }
   }
 }
 
-/** A LEFT join against an empty build has one candidate per probe row, sliced as well. */
-TEST_F(QepHashJoinSlicingTest, SlicedLeftProbeOverEmptyBuild)
+/**
+ * F41 r3 (Codex review-f41-r2 major 4): a LEFT join against an empty build is not sliced. Its
+ * unsliced retrieval already is the final result, one NULL-extended row per probe row.
+ */
+TEST_F(QepHashJoinSlicingTest, LeftProbeOverEmptyBuildIsNotSliced)
 {
   auto const build_input = keyed_columns(0, 0, [](int64_t) { return int64_t{0}; });
   auto const probe_input = keyed_columns(300, 0, [](int64_t row) { return row % 5; });
-  bool sliced            = false;
-  auto const output = run_join(gqe::join_type_type::left, build_input, probe_input, 64, sliced);
-  EXPECT_TRUE(sliced);
+  bool sliced            = true;
+  auto const output = run_join(gqe::join_type_type::left, build_input, probe_input, 64, 64, sliced);
+  EXPECT_FALSE(sliced);
   auto const table = gqe::qep::to_table_view(output);
   ASSERT_TRUE(table.has_value());
   EXPECT_EQ(table->num_rows(), 300);
@@ -653,7 +865,7 @@ TEST_F(QepHashJoinSlicingTest, EmptyProbeIsNotSliced)
   auto const probe_input = keyed_columns(0, 0, [](int64_t) { return int64_t{0}; });
   for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
     bool sliced       = true;
-    auto const output = run_join(join_type, build_input, probe_input, 64, sliced);
+    auto const output = run_join(join_type, build_input, probe_input, 64, 1, sliced);
     EXPECT_FALSE(sliced);
     auto const table = gqe::qep::to_table_view(output);
     ASSERT_TRUE(table.has_value());
@@ -661,18 +873,93 @@ TEST_F(QepHashJoinSlicingTest, EmptyProbeIsNotSliced)
   }
 }
 
-/** One probe row with more candidates than the bound fails loudly. */
-TEST_F(QepHashJoinSlicingTest, ProbeRowAboveTheBoundFailsLoudly)
+/**
+ * F41 r3: a probe row with more candidates than the bound makes a batch unsliceable; below
+ * 2^31 - 1 candidates it runs unsliced, as before F41 (r2 failed it).
+ */
+TEST_F(QepHashJoinSlicingTest, ProbeRowAboveTheBoundRunsUnsliced)
 {
-  auto const build_input = keyed_columns(100, 0, [](int64_t) { return int64_t{0}; });
-  auto const probe_input = keyed_columns(3, 0, [](int64_t row) { return row; });
-  bool sliced            = false;
-  EXPECT_THROW(
-    std::ignore = run_join(gqe::join_type_type::inner, build_input, probe_input, 64, sliced),
-    std::overflow_error);
+  test_rows build;
+  for (int64_t row = 0; row < 100; ++row) {
+    build.keys.push_back(0);
+    build.values.push_back(row);
+  }
+  test_rows const probe{{0, 1, 2}, {50, 0, 0}};
+  for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+    bool const left = join_type == gqe::join_type_type::left;
+    SCOPED_TRACE(left);
+    auto const [expected, candidates] = reference_join(build, probe, left, false);
+    EXPECT_EQ(candidates, left ? 102u : 100u);
+    bool sliced       = true;
+    auto const output =
+      run_join(join_type, direct_state(build), direct_state(probe), 64, 1, sliced);
+    EXPECT_FALSE(sliced);
+    expect_same_result(result_of(output), expected);
+  }
 }
 
-/** The bound is validated: [1, 2^31 - 1]. */
+/**
+ * F41 r3 (Codex review-f41-r2 major 2, Prod-DS query_71's shape): probe columns inherited from an
+ * earlier operator (indirect) make a batch unsliceable; below 2^31 - 1 candidates it runs
+ * unsliced (r2 failed it at a lowered bound).
+ */
+TEST_F(QepHashJoinSlicingTest, IndirectProbeColumnsRunUnsliced)
+{
+  test_rows build;
+  for (int64_t row = 0; row < 40; ++row) {
+    build.keys.push_back(row % 4);
+    build.values.push_back(20 + row);
+  }
+  test_rows relation;
+  for (int64_t row = 0; row < 300; ++row) {
+    relation.keys.push_back(row % 5);
+    relation.values.push_back(row % 61);
+  }
+  std::vector<cudf::size_type> positions;
+  for (cudf::size_type row = 299; row >= 0; row -= 2) {
+    positions.push_back(row);
+  }
+  auto const probe = rows_at(relation, positions);
+  for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+    bool const left = join_type == gqe::join_type_type::left;
+    for (bool const count_only : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "left=" << left << " count_only=" << count_only);
+      std::vector<cudf::size_type> const projection =
+        count_only ? std::vector<cudf::size_type>{} : std::vector<cudf::size_type>{1, 3};
+      auto const [expected, candidates] = reference_join(build, probe, left, count_only);
+      EXPECT_GT(candidates, 64u);
+      bool sliced       = true;
+      auto const output = run_join(join_type,
+                                   direct_state(build),
+                                   indirect_state(relation, positions),
+                                   64,
+                                   1,
+                                   sliced,
+                                   projection);
+      EXPECT_FALSE(sliced);
+      expect_same_result(result_of(output), expected);
+    }
+  }
+}
+
+/** @brief Checks `join_probe_slice_above`'s default and range where the engine has it (F41 r3). */
+template <typename Parameters>
+void expect_slice_above_validated(Parameters parameters)
+{
+  if constexpr (requires { parameters.join_probe_slice_above; }) {
+    EXPECT_EQ(parameters.join_probe_slice_above, (std::size_t{1} << 31) - 1);
+    parameters.join_probe_slice_above = 0;
+    EXPECT_THROW(gqe::validate_optimization_parameters(parameters), std::invalid_argument);
+    parameters.join_probe_slice_above = std::size_t{1} << 31;
+    EXPECT_THROW(gqe::validate_optimization_parameters(parameters), std::invalid_argument);
+    parameters.join_probe_slice_above = 1;
+    EXPECT_NO_THROW(gqe::validate_optimization_parameters(parameters));
+  } else {
+    ADD_FAILURE() << "optimization_parameters has no join_probe_slice_above (F41 r3)";
+  }
+}
+
+/** The bound and the threshold are validated: [1, 2^31 - 1]. */
 TEST(QepHashJoinSlicingParameters, BoundIsValidated)
 {
   auto parameters                 = gqe::make_optimization_parameters(/*only_defaults=*/true);
@@ -685,6 +972,7 @@ TEST(QepHashJoinSlicingParameters, BoundIsValidated)
   EXPECT_THROW(std::ignore = gqe::qep::hash_join_probe_task(
                  {0}, gqe::join_type_type::inner, {}, {}, nullptr, 0),
                std::invalid_argument);
+  expect_slice_above_validated(parameters);
 }
 
 }  // namespace gqe_test

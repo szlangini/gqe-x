@@ -5966,60 +5966,67 @@ TEST_F(QepFlightSqlTpchTest, ExecutesInnerJoinsWithNonAstResiduals)
 }
 
 /**
- * @brief Sets the optimization parameter `join_probe_max_pairs` for one scope and restores the
- * server's previous value afterwards (F41 r2, Codex review-f41-r1: SET changes the shared
- * node-manager configuration, so later tests must see the value the server had). The previous
- * value is read with SHOW before the SET; the restore is checked with SHOW.
+ * @brief Sets an optimization parameter for one scope and restores the server's previous value
+ * afterwards (F41 r2, Codex review-f41-r1: SET changes the shared node-manager configuration, so
+ * later tests must see the value the server had). The previous value is read with SHOW before the
+ * SET; the restore is checked with SHOW.
  */
-class scoped_join_probe_max_pairs {
+class scoped_parameter {
  public:
-  explicit scoped_join_probe_max_pairs(std::size_t bound)
+  scoped_parameter(std::string name, std::size_t value) : name{std::move(name)}
   {
     auto [show_code, show_output] =
-      run_sql(g_config.client_bin, g_server.port(), "SHOW join_probe_max_pairs");
-    previous = parse_shown_value(show_output, "join_probe_max_pairs");
+      run_sql(g_config.client_bin, g_server.port(), "SHOW " + this->name);
+    previous = parse_shown_value(show_output, this->name);
     if (show_code != 0 || !previous.has_value()) {
-      output = "SHOW join_probe_max_pairs failed:\n" + show_output;
+      output = "SHOW " + this->name + " failed:\n" + show_output;
       return;
     }
     std::tie(exit_code, output) = run_sql(
-      g_config.client_bin, g_server.port(), std::format("SET join_probe_max_pairs TO {}", bound));
+      g_config.client_bin, g_server.port(), std::format("SET {} TO {}", this->name, value));
   }
-  ~scoped_join_probe_max_pairs()
+  ~scoped_parameter()
   {
     if (!previous.has_value()) { return; }
-    auto [set_code, set_output] = run_sql(
-      g_config.client_bin, g_server.port(), "SET join_probe_max_pairs TO " + *previous);
-    EXPECT_EQ(set_code, 0) << "restoring join_probe_max_pairs failed:\n" << set_output;
-    auto [show_code, show_output] =
-      run_sql(g_config.client_bin, g_server.port(), "SHOW join_probe_max_pairs");
+    auto [set_code, set_output] =
+      run_sql(g_config.client_bin, g_server.port(), "SET " + name + " TO " + *previous);
+    EXPECT_EQ(set_code, 0) << "restoring " << name << " failed:\n" << set_output;
+    auto [show_code, show_output] = run_sql(g_config.client_bin, g_server.port(), "SHOW " + name);
     EXPECT_EQ(show_code, 0) << show_output;
-    EXPECT_EQ(parse_shown_value(show_output, "join_probe_max_pairs"), previous) << show_output;
+    EXPECT_EQ(parse_shown_value(show_output, name), previous) << show_output;
   }
-  scoped_join_probe_max_pairs(scoped_join_probe_max_pairs const&)            = delete;
-  scoped_join_probe_max_pairs& operator=(scoped_join_probe_max_pairs const&) = delete;
+  scoped_parameter(scoped_parameter const&)            = delete;
+  scoped_parameter& operator=(scoped_parameter const&) = delete;
 
+  std::string name;                     ///< The parameter.
   int exit_code = -1;                   ///< Exit code of the SET statement (-1: not run).
   std::string output;                   ///< Output of the SET statement or the failed SHOW.
   std::optional<std::string> previous;  ///< The server's value before the scope.
 };
 
 /**
- * @brief Equi-joins with a residual whose candidate pairs exceed `join_probe_max_pairs` (F41,
- * Prod-DS query_87: 2.9e9 candidates per probe partition, above cudf::size_type, before the
- * residual keeps 2.0e8). The probe slices its rows so that each slice has at most that many
- * candidates and applies the residual per slice. The test lowers the bound to 1024: each of the
- * 8 probe partitions of `orders` has about 33,000 candidates on `o_custkey` (at most 32 per row).
- * The cases cover INNER and LEFT joins (probe rows whose candidates all fail the residual), an
- * empty probe input, an empty LEFT build input and exact COUNT(*) over the full result. A probe
- * row with more candidates than the bound (about 7,300 on `o_orderstatus`) fails loudly. The
+ * @brief Equi-joins with a residual whose candidate pairs exceed cudf::size_type in one probe batch
+ * (F41, Prod-DS query_87: 2.9e9 candidates per probe partition before the residual keeps 2.0e8).
+ * The probe slices such a batch by its rows, at most `join_probe_max_pairs` candidates per slice,
+ * and applies the residual per slice. It slices only above `join_probe_slice_above` candidates
+ * (default 2^31 - 1, where the unsliced probe fails; F41 r3), and only a batch it can slice (a
+ * nonempty build, direct probe columns, no probe row above `join_probe_max_pairs`); any other
+ * batch runs unsliced as before. The test lowers both values to 1024: each of the 8 probe
+ * partitions of `orders` has about 33,000 candidates on `o_custkey` (at most 32 per row). The cases
+ * cover INNER and LEFT joins (probe rows whose candidates all fail the residual, many passing
+ * candidates per probe row), a filtered LEFT probe input, probe columns inherited from an earlier
+ * join, an empty probe input, an empty LEFT build input and exact COUNT(*) over the full result.
+ * Probe rows with more candidates than the bound (about 7,300 on `o_orderstatus`) run unsliced. The
  * expected tables come from test/resource/gqex_tpch_sf0.01/f41_sliced_residual_join_duckdb.py.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
 {
-  scoped_join_probe_max_pairs const bound{1024};
+  scoped_parameter const slice_above{"join_probe_slice_above", 1024};
+  ASSERT_EQ(slice_above.exit_code, 0) << "SET join_probe_slice_above failed. Output:\n"
+                                      << slice_above.output;
+  scoped_parameter const bound{"join_probe_max_pairs", 1024};
   ASSERT_EQ(bound.exit_code, 0) << "SET join_probe_max_pairs failed. Output:\n" << bound.output;
-  constexpr std::array<exact_case, 6> cases{{
+  constexpr std::array<exact_case, 9> cases{{
     // s_inner
     {"SELECT count(*) AS c, sum(o1.o_orderkey) AS s1, sum(o2.o_orderkey) AS s2 FROM orders AS o1 "
      "JOIN orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
@@ -6075,6 +6082,36 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
      "+---+\n"
      "| 0 |\n"
      "+---+\n"},
+    // s_masked_left
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM (SELECT "
+     "o_custkey, o_orderkey FROM orders WHERE o_orderdate < DATE '1995-01-01') AS o1 LEFT JOIN "
+     "orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+-------+------------+\n"
+     "| c     | m     | s2         |\n"
+     "+-------+-------+------------+\n"
+     "| 57214 | 56740 | 2265078590 |\n"
+     "+-------+-------+------------+\n"},
+    // s_indirect_probe
+    {"SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM (SELECT "
+     "o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = c.c_custkey "
+     "WHERE c.c_mktsegment = 'BUILDING') AS o1 LEFT JOIN orders AS o2 ON o1.o_custkey = "
+     "o2.o_custkey AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+-------+-------+------------+\n"
+     "| c     | m     | s2         |\n"
+     "+-------+-------+------------+\n"
+     "| 31340 | 31093 | 1245646531 |\n"
+     "+-------+-------+------------+\n"},
+    // s_skew
+    {"SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
+     "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey",
+     "Results (1 rows):\n"
+     "+----------+\n"
+     "| c        |\n"
+     "+----------+\n"
+     "| 53619037 |\n"
+     "+----------+\n"},
     // s_empty_build
     {"SELECT count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 LEFT JOIN (SELECT "
      "o_custkey, o_orderkey FROM orders WHERE o_orderkey < 0) AS o2 ON o1.o_custkey = o2.o_custkey "
@@ -6087,17 +6124,6 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
      "+-------+---+\n"},
   }};
   expect_exact_results(cases);
-
-  // s_skew (refused)
-  auto const* skew =
-    "SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
-    "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey";
-  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), skew);
-  EXPECT_NE(exit_code, 0) << skew << "\nOutput:\n" << output;
-  EXPECT_EQ(output.find("Results ("), std::string::npos) << skew << "\nOutput:\n" << output;
-  EXPECT_NE(output.find("matches more than join_probe_max_pairs"), std::string::npos)
-    << skew << "\nOutput:\n"
-    << output;
 }
 
 /**

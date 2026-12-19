@@ -8,11 +8,13 @@ the `exact_case` entry (gqe-cli's arrow pretty table) of every case, as f38_coll
 does.
 
 Prod-DS query_87: an equi-join whose candidate pairs exceed cudf::size_type before its residual
-runs. The Flight test sets `join_probe_max_pairs` to 1024, so the probe of every partition slices
-its rows and applies the residual per slice. The script asserts the premises: every case has
-far more candidate pairs than 8 partitions x 1024, no probe row of a case has more than 1024
-candidates, the residual removes candidates, and in each LEFT case some probe rows keep no
-candidate. The refused case has probe rows with more than 1024 candidates.
+runs. The engine slices a probe batch only above `join_probe_slice_above` candidates (default
+2^31 - 1, F41 r3); the Flight test lowers it and `join_probe_max_pairs` to 1024, so the probe of
+every partition slices its rows and applies the residual per slice. The script asserts the
+premises: every case has far more candidate pairs than 8 partitions x 1024, no probe row of a
+sliced case has more than 1024 candidates, the residual removes candidates, and in each LEFT case
+some probe rows keep no candidate. The skew case has probe rows with more than 1024 candidates but
+fewer than 2^31 - 1 per batch: it cannot be sliced and runs unsliced, as before F41 (r3).
 """
 
 import os
@@ -40,15 +42,23 @@ CASES = [
     # empty probe input
     ("s_empty_probe", "SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_custkey = "
      "o2.o_custkey AND o1.o_orderkey < o2.o_orderkey WHERE o1.o_orderkey < 0"),
+    # F41 r3: a LEFT probe input filtered first (a relation mask the lowering gathers)
+    ("s_masked_left", "SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 FROM "
+     "(SELECT o_custkey, o_orderkey FROM orders WHERE o_orderdate < DATE '1995-01-01') AS o1 LEFT JOIN "
+     "orders AS o2 ON o1.o_custkey = o2.o_custkey AND o1.o_orderkey < o2.o_orderkey"),
+    # F41 r3: probe columns inherited from an earlier join (indirect; Prod-DS query_71's shape)
+    ("s_indirect_probe", "SELECT count(*) AS c, count(o2.o_orderkey) AS m, sum(o2.o_orderkey) AS s2 "
+     "FROM (SELECT o.o_custkey, o.o_orderkey FROM orders AS o JOIN customer AS c ON o.o_custkey = "
+     "c.c_custkey WHERE c.c_mktsegment = 'BUILDING') AS o1 LEFT JOIN orders AS o2 ON o1.o_custkey = "
+     "o2.o_custkey AND o1.o_orderkey < o2.o_orderkey"),
+    # F41 r3: probe rows with more than the bound's candidates: not sliceable, run unsliced
+    ("s_skew", "SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
+     "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey"),
     # empty build input of a LEFT join
     ("s_empty_build", "SELECT count(*) AS c, count(o2.o_orderkey) AS m FROM orders AS o1 LEFT JOIN "
      "(SELECT o_custkey, o_orderkey FROM orders WHERE o_orderkey < 0) AS o2 ON o1.o_custkey = "
      "o2.o_custkey AND o1.o_orderkey < o2.o_orderkey"),
 ]
-
-# Refused under the bound: every probe row matches about 7,300 build rows.
-SKEW = ("s_skew", "SELECT count(*) AS c FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderstatus = "
-        "o2.o_orderstatus AND o1.o_orderkey < o2.o_orderkey")
 
 
 def text(v):
@@ -94,13 +104,16 @@ def candidates(con, key):
 def main():
     fixture = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
     con = duckdb.connect()
-    con.execute(f"CREATE VIEW orders AS SELECT * FROM read_parquet('{fixture}/orders/*.parquet')")
+    for table in ["orders", "customer"]:
+        con.execute(
+            f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{fixture}/{table}/*.parquet')")
 
     # F41 r2 (Codex review-f41-r1): the custkey and orderstatus totals stay apart.
     custkey_total, custkey_widest = candidates(con, "o_custkey")
     assert custkey_total > 64 * BOUND and custkey_widest <= BOUND, (custkey_total, custkey_widest)
-    _, status_widest = candidates(con, "o_orderstatus")
-    assert status_widest > BOUND, status_widest
+    status_total, status_widest = candidates(con, "o_orderstatus")
+    # F41 r3: wider than the bound, yet far below 2^31 - 1 candidates in one batch.
+    assert status_widest > BOUND and status_total < 2**31 - 1, (status_total, status_widest)
     for residual in ["o1.o_orderkey < o2.o_orderkey", "o1.o_orderkey + 40000 < o2.o_orderkey"]:
         kept, unmatched = con.execute(
             "SELECT count(o2.o_orderkey), count(*) - count(o2.o_orderkey) FROM orders AS o1 LEFT "
@@ -117,8 +130,6 @@ def main():
         print(cpp_string(sql, "    {", "     ") + ",")
         print("\n".join(f'     "{line}\\n"' for line in table[:-1]))
         print(f'     "{table[-1]}\\n"}},')
-    print(f"    // {SKEW[0]} (refused)")
-    print(cpp_string(SKEW[1], "    ", "    ") + ",")
 
 
 if __name__ == "__main__":
