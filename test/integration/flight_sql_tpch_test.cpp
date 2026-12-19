@@ -2273,6 +2273,74 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRunningWindows)
 }
 
 /**
+ * F35 (experiment/design/F35-Q34.md): Prod-DS query_34's RANK over a SUM of a rule-L1 DECIMAL
+ * (the fixture's F22 manifest) whose aggregate reads a semi join (`IN (SELECT ...)`) or an anti
+ * join (`NOT EXISTS`). gqe-cli ranks the checked exact sums K of the cents and outputs RN(K / 100).
+ * Each case has groups whose exact sums tie and whose sequential FLOAT64 sums do not
+ * (f35_rank_semi_anti_duckdb.py); the COUNT(*) case ranks every group (full fetch).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRanksAboveSemiAntiJoins)
+{
+  scoped_f22_manifest const manifest;
+  constexpr std::array<exact_case, 3> cases{{
+    // f35_semi: FLOAT64 sums change the rank of 2 groups
+    {"SELECT * FROM (SELECT p_container, p_mfgr, sum(p_retailprice) AS total, rank() OVER (ORDER "
+     "BY sum(p_retailprice) DESC) AS r FROM part WHERE p_partkey IN (SELECT o_custkey FROM orders "
+     "WHERE o_orderpriority = '4-NOT SPECIFIED') GROUP BY p_container, p_mfgr) AS v WHERE r "
+     "BETWEEN 119 AND 126 ORDER BY r, p_container, p_mfgr",
+     "Results (8 rows):\n"
+     "+-------------+----------------+---------+-----+\n"
+     "| p_container | p_mfgr         | total   | r   |\n"
+     "+-------------+----------------+---------+-----+\n"
+     "| LG PACK     | Manufacturer#3 | 5212.59 | 119 |\n"
+     "| SM BAG      | Manufacturer#2 | 5199.57 | 120 |\n"
+     "| SM CASE     | Manufacturer#2 | 5182.56 | 121 |\n"
+     "| JUMBO BAG   | Manufacturer#4 | 5164.54 | 122 |\n"
+     "| WRAP BOX    | Manufacturer#3 | 5164.54 | 122 |\n"
+     "| WRAP BOX    | Manufacturer#5 | 5164.54 | 122 |\n"
+     "| JUMBO CAN   | Manufacturer#2 | 5137.51 | 125 |\n"
+     "| WRAP JAR    | Manufacturer#4 | 5119.4  | 126 |\n"
+     "+-------------+----------------+---------+-----+\n"},
+    // f35_anti: FLOAT64 sums change the rank of 2 groups
+    {"SELECT * FROM (SELECT p_brand, p_container, sum(p_retailprice) AS total, rank() OVER (ORDER "
+     "BY sum(p_retailprice) DESC) AS r FROM part WHERE NOT EXISTS (SELECT 1 FROM orders WHERE "
+     "o_custkey = p_partkey) GROUP BY p_brand, p_container) AS v WHERE r BETWEEN 173 AND 186 ORDER "
+     "BY r, p_brand, p_container",
+     "Results (15 rows):\n"
+     "+----------+-------------+---------+-----+\n"
+     "| p_brand  | p_container | total   | r   |\n"
+     "+----------+-------------+---------+-----+\n"
+     "| Brand#13 | JUMBO CASE  | 2974.16 | 173 |\n"
+     "| Brand#55 | LG CAN      | 2957.14 | 174 |\n"
+     "| Brand#33 | LG CASE     | 2956.15 | 175 |\n"
+     "| Brand#42 | SM JAR      | 2956.15 | 175 |\n"
+     "| Brand#52 | SM BAG      | 2948.13 | 177 |\n"
+     "| Brand#52 | SM DRUM     | 2940.13 | 178 |\n"
+     "| Brand#32 | WRAP DRUM   | 2917.1  | 179 |\n"
+     "| Brand#14 | WRAP CASE   | 2913.11 | 180 |\n"
+     "| Brand#12 | SM PKG      | 2886.08 | 181 |\n"
+     "| Brand#54 | JUMBO JAR   | 2881.07 | 182 |\n"
+     "| Brand#23 | WRAP DRUM   | 2880.07 | 183 |\n"
+     "| Brand#11 | JUMBO PKG   | 2872.06 | 184 |\n"
+     "| Brand#43 | WRAP DRUM   | 2872.06 | 184 |\n"
+     "| Brand#34 | JUMBO PKG   | 2868.05 | 186 |\n"
+     "| Brand#45 | JUMBO CAN   | 2868.05 | 186 |\n"
+     "+----------+-------------+---------+-----+\n"},
+    // f35_anti_count
+    {"SELECT count(*) AS c, sum(r) AS s FROM (SELECT p_brand, p_container, sum(p_retailprice) AS "
+     "total, rank() OVER (ORDER BY sum(p_retailprice) DESC) AS r FROM part WHERE NOT EXISTS "
+     "(SELECT 1 FROM orders WHERE o_custkey = p_partkey) GROUP BY p_brand, p_container) AS v",
+     "Results (1 rows):\n"
+     "+-----+--------+\n"
+     "| c   | s      |\n"
+     "+-----+--------+\n"
+     "| 630 | 198718 |\n"
+     "+-----+--------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * F34: every other running window is refused loudly: ties of the ORDER BY (no defined order, the
  * engine's uniqueness check), a running SUM or MAX of a DECIMAL value that is no SUM of stored
  * DECIMALs (decision (b): no FLOAT64 running windows), a frame other than UNBOUNDED PRECEDING to
