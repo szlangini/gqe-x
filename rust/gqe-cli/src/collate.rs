@@ -29,12 +29,19 @@
 //! [`strip_c`] records every admitted item and returns the statement twice: with the collation
 //! removed, which is planned and executed, and with the item wrapped in the marker function
 //! `__gqe_collate_c`, which [`check_marked`] resolves after the analyzer (type coercion): each
-//! marker must be a whole key of a Sort or a window's ORDER BY, over a column that is the only
-//! one of its name (ignoring case) in the key's input, whose lineage reaches a table scan column
-//! through column references only (no expression, cast, CASE, UNION or aggregate value), and
+//! marker must be a whole key of a Sort or a window's ORDER BY, over a column whose lineage
+//! reaches a table scan column through column references only (no expression, cast, CASE, UNION
+//! or aggregate value), with a name that is the only one of its name ignoring case in the output
+//! of every node of the lineage (F38 r3: the key's input, every projection, alias, DISTINCT,
+//! window, aggregate, join and filter it passes through, and the scan), and
 //! whose load-manifest entry is a plain VARCHAR (`VARCHAR`, rule `none`, GQE type `VARCHAR`; an
 //! L3 BLOB or a converted type is refused). Qualified names (`d.department COLLATE "C"`) are
 //! refused. Every other collation and position is left in place, and DataFusion refuses it.
+//!
+//! The markers are counted in the analyzed plan, which is conservative (Codex review-f38-r2 B): a
+//! CTE that DataFusion inlines at two references has two markers for one written item, and two
+//! identical window expressions that it deduplicates have one marker for two items; both are
+//! refused although DuckDB orders them by bytes.
 
 use std::any::Any;
 use std::ops::ControlFlow;
@@ -190,19 +197,6 @@ pub fn check_marked(plan: &LogicalPlan, count: usize) -> Result<()> {
                 "the COLLATE \"C\" key {arg} is not a column reference: {VARCHAR_ONLY}"
             );
         };
-        let same_name = input
-            .schema()
-            .fields()
-            .iter()
-            .filter(|f| f.name().eq_ignore_ascii_case(&column.name))
-            .count();
-        if same_name != 1 {
-            return plan_err!(
-                "the COLLATE \"C\" key {} matches {same_name} columns of its input ignoring case: \
-                 {VARCHAR_ONLY}",
-                column.name
-            );
-        }
         let index = input.schema().index_of_column(column)?;
         source_column(input, index, &column.name)?;
     }
@@ -210,8 +204,21 @@ pub fn check_marked(plan: &LogicalPlan, count: usize) -> Result<()> {
 }
 
 /// Follow the output column `index` of `plan` to its table scan column through column references
-/// only, and check its manifest entry.
+/// only, and check its manifest entry. F38 r3 (Codex review-f38-r2): at every node of the lineage
+/// (the key's input, each node it passes through and the scan), the followed column's name must
+/// be the only one of the node's output columns with that name ignoring case, as DuckDB binds
+/// names; each node's input is the next node of the lineage, so its input is checked as well.
 fn source_column(plan: &LogicalPlan, index: usize, name: &str) -> Result<()> {
+    let fields = plan.schema().fields();
+    let followed = fields[index].name();
+    let same_name = fields.iter().filter(|f| f.name().eq_ignore_ascii_case(followed)).count();
+    if same_name != 1 {
+        return plan_err!(
+            "the COLLATE \"C\" key {name} passes through the column {followed}, which matches \
+             {same_name} columns of the output of {} ignoring case: {VARCHAR_ONLY}",
+            plan.display()
+        );
+    }
     let not_a_column = |what: &str| {
         plan_err!(
             "the COLLATE \"C\" key {name} is {what}, not a table column passed through column \
