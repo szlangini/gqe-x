@@ -921,6 +921,18 @@ fn query_4_and_query_48_rank_as_duckdb() {
     }
 }
 
+/// Codex F28a r2: query_4 with each `ss_item_sk` as `COALESCE(ss_item_sk, 'unknown')` (a
+/// computed VARCHAR grouping key outside grouping sets) plans as on the base and ranks as DuckDB
+/// (the packaged rows have no NULL item, so the rows are query_4's).
+#[test]
+fn query_4_with_a_coalesced_key_ranks_as_duckdb() {
+    let ctx = data_context();
+    let sql = QUERY_4.replace("ss_item_sk", "COALESCE(ss_item_sk, 'unknown')");
+    assert_ne!(sql, QUERY_4);
+    let rows = execute(&ctx, &sql, "gqe_decimal_avg").unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(peers_sorted(rows), QUERY_4_ROWS);
+}
+
 /// The cast chain alone, over an INTEGER and over a DECIMAL(15,2) sum: the values below 10^11
 /// are exact, those at 10^11 fail loudly as DuckDB's CAST does.
 #[test]

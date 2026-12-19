@@ -1755,6 +1755,38 @@ const CASES: &[(&str, &str, Expect)] = &[
          n_regionkey ORDER BY CASE WHEN n_regionkey IS NULL THEN r ELSE 0 END, n_regionkey",
         Fails("GQE does not support a computed sort key over CAST(r AS Decimal128(20, 0))"),
     ),
+    // Codex F28a r2 (B): a ROW_NUMBER over 13 projections that each read both columns of the
+    // one below (no grouping sets) stays within the verification budget.
+    (
+        "Codex F28a r2 shared projections",
+        "SELECT id, rk, ROW_NUMBER() OVER (ORDER BY a, id, rk) AS r FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, a + b AS a, a - b AS b FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, a + b AS a, a - b AS b FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, a + b AS a, a - b AS b FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, a + b AS a, a - b AS b FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, a + b AS a, a - b AS b FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, a + b AS a, a - b AS b FROM (SELECT id, rk, a + b AS \
+         a, a - b AS b FROM (SELECT id, rk, id AS a, rk AS b FROM t) s0) s1) s2) s3) s4) s5) s6) \
+         s7) s8) s9) s10) s11) s12) s13",
+        Plans,
+    ),
+    // F28a r3 (build-077 ctest RejectsTruncatingSortKeysAndFullResiduals): the integer CASE
+    // predicate of F28 is admitted only on GROUPING() values; F9's FULL JOIN on a CASE key with
+    // an integer predicate stays refused.
+    (
+        "F28a r3: F9 full_case_integer_predicate",
+        "WITH a AS (SELECT n_nationkey, CASE WHEN n_regionkey = 1 THEN NULL ELSE n_regionkey END \
+         AS rk FROM nation WHERE n_nationkey < 10), b AS (SELECT n_name AS r_name, CASE WHEN \
+         n_regionkey = 2 THEN NULL ELSE n_regionkey END AS rk FROM nation WHERE n_regionkey <> 3) \
+         SELECT a.n_nationkey, a.rk AS a_rk, b.r_name, b.rk AS b_rk FROM a FULL JOIN b ON a.rk = \
+         b.rk ORDER BY a.n_nationkey NULLS FIRST, b.r_name",
+        Fails(FULL),
+    ),
+    (
+        "F28a r3: integer CASE predicate in a sort key",
+        "SELECT n_name FROM nation ORDER BY CASE WHEN n_regionkey = 1 THEN n_name END, n_name",
+        Fails(SORT),
+    ),
     // Refused: a DOUBLE rank key, a CASE comparing a DECIMAL with an integer literal, and a CASE
     // comparing GROUPING() with a DOUBLE literal.
     (
