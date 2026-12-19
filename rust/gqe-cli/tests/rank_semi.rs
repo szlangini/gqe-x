@@ -441,11 +441,43 @@ fn sort_sums_above_semi_joins_keep_output_casts_and_refuse_quotients() {
     }
     // A quotient (also after the optimizer shares the cast of the sum), and the cast as a sort key
     // (only an output column is admitted).
+    // r4 (Codex review-f35-r3 major 2): a quotient that shares the output cast of one or both
+    // sums (the optimizer's __common_expr) is refused as loudly as one without it.
     for sql in [
         sorted(", CAST(sum(s_p) AS DOUBLE) / CAST(sum(s_p) AS DOUBLE) AS q"),
         sorted(", CAST(sum(s_p) AS DOUBLE) AS s").replace("ORDER BY t,", "ORDER BY t, s,"),
+        sorted(", CAST(sum(s_p) AS DOUBLE) AS s, CAST(sum(s_x) AS DOUBLE) / CAST(sum(s_p) AS DOUBLE) AS q"),
+        sorted(", CAST(sum(s_p) AS DOUBLE) AS s, CAST(sum(s_p) AS DOUBLE) / CAST(sum(s_x) AS DOUBLE) AS q"),
+        sorted(
+            ", CAST(sum(s_p) AS DOUBLE) AS s, CAST(sum(s_x) AS DOUBLE) AS x, CAST(sum(s_x) AS \
+             DOUBLE) / CAST(sum(s_p) AS DOUBLE) AS q",
+        ),
     ] {
         let error = refusal(&planning, &sql);
         assert!(error.contains("semi or anti join"), "{sql}: {error}");
     }
+}
+
+/// F35 r4 (Codex review-f35-r3 major 1): the output-only exception holds only for the cast of a
+/// bare lowered SUM. A DOUBLE cast of a CASE that compares a lowered (exact) SUM with another
+/// (FLOAT64) one is refused, with and without the outer cast (DuckDB compares two equal sums).
+#[test]
+fn casts_of_computed_values_above_semi_joins_are_refused() {
+    let planning = context(Types::Server);
+    let ranked = |v: &str| {
+        format!(
+            "SELECT s_g, rank() OVER (ORDER BY sum(s_p) DESC) AS r, {v} AS v FROM sales WHERE s_k \
+             IN (SELECT k_k FROM keep) GROUP BY s_g ORDER BY r, s_g"
+        )
+    };
+    let case = "CASE WHEN CAST(sum(s_p) AS DOUBLE) > CAST(sum(s_x) AS DOUBLE) THEN 1 ELSE 0 END";
+    let planned: Vec<String> = [ranked(&format!("CAST({case} AS DOUBLE)")), ranked(case)]
+        .iter()
+        .filter_map(|sql| {
+            plan(&planning, sql)
+                .ok()
+                .map(|p| format!("planned: {sql}\n{}", p.display_indent()))
+        })
+        .collect();
+    assert!(planned.is_empty(), "{}", planned.join("\n"));
 }
