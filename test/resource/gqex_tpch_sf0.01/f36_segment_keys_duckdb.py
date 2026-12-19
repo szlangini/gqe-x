@@ -35,7 +35,17 @@ CASES = [
      "seg ORDER BY seg LIMIT 12", 50),
     ("f36_ties", f"SELECT count(*) AS c, sum(seg) AS s, sum(n) AS customers FROM (SELECT seg, "
      f"count(*) AS n FROM ({segments(1)}) AS s GROUP BY seg) AS g", 1),
+    # F36 r2: the key grouped directly (no projection below the aggregate), descending
+    ("f36_direct", "SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, count(*) "
+     "AS n FROM (SELECT o_custkey, sum(o_totalprice) AS rev FROM orders GROUP BY o_custkey) AS r "
+     "GROUP BY CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) ORDER BY seg DESC LIMIT 12",
+     50),
 ]
+
+# F36 r2: RejectsSegmentKeysOutsideTheShape's INT32 product overflow (DuckDB multiplies the INT key
+# by an INT32 literal in INT32 and fails).
+OVERFLOW = (f"SELECT seg, count(*) AS n, seg * 2000000 AS base FROM ({segments(1)}) AS s GROUP BY "
+            "seg")
 
 
 def text(v):
@@ -111,7 +121,7 @@ def main():
         columns = [d[0] for d in result.description]
         rows = result.fetchall()
         note = ""
-        if name == "f36_q81":
+        if name in ("f36_q81", "f36_direct"):
             listed = {r[0] for r in rows}
             changed = sum(1 for c, k in even.items() if k in listed and others["trunc"][c] != k)
             assert changed > 0, name
@@ -130,6 +140,11 @@ def main():
         print(cpp_string(sql, "    {", "     ") + ",")
         print("\n".join(f'     "{line}\\n"' for line in table[:-1]))
         print(f'     "{table[-1]}\\n"}},')
+    try:
+        con.execute(OVERFLOW).fetchall()
+        raise AssertionError("no INT32 overflow")
+    except duckdb.OutOfRangeException as error:
+        assert "Overflow in multiplication of INT32" in str(error), error
 
 
 if __name__ == "__main__":

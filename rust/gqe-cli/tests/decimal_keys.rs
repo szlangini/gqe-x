@@ -57,6 +57,9 @@ const MANIFEST: &str = r#"{"format": "gqe-x/load_manifest/3", "tables": [
         {"name": "v", "duckdb_type": "DECIMAL(15,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"v\" AS DOUBLE)", "rule": "L1"}]},
     {"gqe_name": "segs", "columns": [
         {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
+        {"name": "v", "duckdb_type": "DECIMAL(15,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"v\" AS DOUBLE)", "rule": "L1"}]},
+    {"gqe_name": "edges", "columns": [
+        {"name": "k", "duckdb_type": "INTEGER", "gqe_type": "INTEGER", "export_expr": "\"k\"", "rule": null},
         {"name": "v", "duckdb_type": "DECIMAL(15,2)", "gqe_type": "DOUBLE", "export_expr": "CAST(\"v\" AS DOUBLE)", "rule": "L1"}]}]}"#;
 
 const REFUSED: &str = "GQE does not support a grouping key over a computed DECIMAL value";
@@ -114,7 +117,7 @@ fn planning_schema(table: &str, types: Types, manifest: bool) -> SchemaRef {
 fn context(types: Types, manifest: bool) -> SessionContext {
     let ctx = SessionContext::new_with_config(SessionConfig::new());
     gqe_cli::functions::register_gqe_functions(&ctx);
-    for table in ["sales", "t2", "big", "segs"] {
+    for table in ["sales", "t2", "big", "segs", "edges"] {
         gqe_cli::client::register_planning_table(
             &ctx,
             TableReference::bare(table),
@@ -174,6 +177,15 @@ const SEGS: [(i32, Option<i128>); 13] = [
     (10, Some(7500)),
 ];
 
+/// F36 r2: `edges` rows (k, v in cents): the INT32 product boundaries of `seg * 2` for L = 1
+/// (2^30 - 1, 2^30, -2^30, -2^30 - 1 whole units).
+const EDGES: [(i32, Option<i128>); 4] = [
+    (1, Some(107_374_182_300)),
+    (2, Some(107_374_182_400)),
+    (3, Some(-107_374_182_400)),
+    (4, Some(-107_374_182_500)),
+];
+
 fn decimals(values: impl IntoIterator<Item = Option<i128>>) -> ArrayRef {
     Arc::new(
         Decimal128Array::from(values.into_iter().collect::<Vec<_>>())
@@ -188,7 +200,7 @@ fn data_context(big_rows: usize) -> SessionContext {
     let ctx = SessionContext::new_with_config(SessionConfig::new());
     gqe_cli::functions::register_gqe_functions(&ctx);
     let ints = |v: Vec<i32>| -> ArrayRef { Arc::new(Int32Array::from(v)) };
-    let tables: [(&str, Vec<ArrayRef>); 4] = [
+    let tables: [(&str, Vec<ArrayRef>); 5] = [
         (
             "sales",
             vec![
@@ -220,6 +232,13 @@ fn data_context(big_rows: usize) -> SessionContext {
             vec![
                 ints(SEGS.iter().map(|r| r.0).collect()),
                 decimals(SEGS.iter().map(|r| r.1)),
+            ],
+        ),
+        (
+            "edges",
+            vec![
+                ints(EDGES.iter().map(|r| r.0).collect()),
+                decimals(EDGES.iter().map(|r| r.1)),
             ],
         ),
     ];
@@ -720,19 +739,205 @@ fn query_81_keys_round_like_duckdb() {
         let plan = plan(&ctx, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert!(lowered(&plan), "{sql}: not lowered\n{}", plan.display_indent());
     }
+    // DuckDB's order (ORDER BY seg, n: numeric, NULLs last), not sorted as text (Codex F36 r1).
     let data = data_context(1);
     let expected: [(i64, &[&str]); 2] = [
         (
             1,
             &[
-                "-2|1|-2", "0|3|0", "125|1|125", "1|1|1", "2|2|2", "75|1|75", "NULL|1|NULL",
+                "-2|1|-2", "0|3|0", "1|1|1", "2|2|2", "75|1|75", "125|1|125", "NULL|1|NULL",
             ],
         ),
         (50, &["0|7|0", "2|2|100", "NULL|1|NULL"]),
     ];
     for (l, rows) in expected {
         let sql = q81(l);
-        assert_eq!(execute(&data, &sql).unwrap_or_else(|e| panic!("{sql}: {e}")), rows, "{sql}");
+        assert_eq!(
+            execute_ordered(&data, &sql).unwrap_or_else(|e| panic!("{sql}: {e}")),
+            rows,
+            "{sql}"
+        );
+    }
+}
+
+/// The Substrait extension functions of `plan` (as the batch client serializes it).
+fn substrait_functions(ctx: &SessionContext, plan: &LogicalPlan) -> Vec<String> {
+    use datafusion_substrait::substrait::proto::extensions::simple_extension_declaration::MappingType;
+    let substrait = to_substrait_plan(plan, &ctx.state()).unwrap();
+    substrait
+        .extensions
+        .iter()
+        .filter_map(|e| match &e.mapping_type {
+            Some(MappingType::ExtensionFunction(f)) => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// F36 r2 (Codex F36 r1 blocker): every function of a lowered query_81 plan is one that GQE's
+/// Substrait consumer parses (a quoted name in src/logical/from_substrait.cpp): DataFusion
+/// serializes `%` as `modulus`, which it does not.
+#[test]
+fn query_81_plans_use_only_functions_gqe_parses() {
+    let consumer = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../src/logical/from_substrait.cpp"
+    ))
+    .unwrap();
+    let ctx = context(Types::Server, true);
+    let sqls = [q81(1), q81(50), Q81_SALES.to_string(), Q81_DIRECT.to_string()];
+    for sql in sqls.iter().map(String::as_str).chain(ADMITTED.iter().map(|(_, sql)| *sql)) {
+        let plan = plan(&ctx, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        for name in substrait_functions(&ctx, &plan) {
+            let base = name.split(':').next().unwrap();
+            assert!(
+                consumer.contains(&format!("\"{base}\"")),
+                "{sql}: GQE's Substrait consumer does not parse {name}\n{}",
+                plan.display_indent()
+            );
+        }
+    }
+}
+
+/// query_81's key grouped directly (no projection below the aggregate).
+const Q81_DIRECT: &str = "SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, \
+                          count(*) AS n FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r \
+                          GROUP BY CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) ORDER BY \
+                          seg";
+
+/// F36 r2 (Codex F36 r1 minor B): the key grouped directly, and `CAST(rev / 50.0 AS INT)`, whose
+/// coerced plan has the same DOUBLE operands: DuckDB 1.5.6 divides `DECIMAL / 50.0` in DOUBLE
+/// (`typeof` DOUBLE), so it computes the same RN(RN(K / 10^s) / 50) and its rows are q81(50)'s.
+#[test]
+fn query_81_key_forms_compute_duckdb_rows() {
+    let data = data_context(1);
+    let coerced = "SELECT seg, count(*) AS n FROM (SELECT CAST(rev / 50.0 AS INT) AS seg FROM \
+                   (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg ORDER BY seg";
+    for sql in [Q81_DIRECT, coerced] {
+        assert_eq!(
+            execute_ordered(&data, sql).unwrap_or_else(|e| panic!("{sql}: {e}")),
+            ["0|7", "2|2", "NULL|1"],
+            "{sql}"
+        );
+    }
+}
+
+/// F36 r2 (Codex F36 r1 major 2): DuckDB computes query_81's `segment * 50` in INT32 and fails on
+/// an overflow ("Overflow in multiplication of INT32"); GQE computes it in INT64. The product of
+/// a key by an INT32 literal is checked exactly: -2^31 <= p < 2^31 (DuckDB 1.5.6 over `edges`,
+/// both operand orders).
+#[test]
+fn query_81_products_fail_like_duckdb() {
+    let data = data_context(1);
+    let sql = |k: i32| {
+        format!(
+            "SELECT seg, count(*) AS n, seg * 2 AS d, 2 * seg AS e FROM (SELECT \
+             CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) \
+             AS rev FROM edges WHERE k = {k} GROUP BY k) r) s GROUP BY seg"
+        )
+    };
+    assert_eq!(execute(&data, &sql(1)).unwrap(), ["1073741823|1|2147483646|2147483646"]);
+    assert_eq!(execute(&data, &sql(3)).unwrap(), ["-1073741824|1|-2147483648|-2147483648"]);
+    for k in [2, 4] {
+        let error = execute(&data, &sql(k)).expect_err(&sql(k)).to_string();
+        assert!(error.contains("4294967296"), "{}: {error}", sql(k));
+    }
+    // The genuine-data counterexample's shape: a key below 2^31 whose product is not.
+    let big = "SELECT seg, count(*) AS n, seg * 10485 AS base FROM (SELECT CAST(CAST(rev AS \
+               DOUBLE) / CAST(10485 AS DOUBLE) AS INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM \
+               big GROUP BY k) r) s GROUP BY seg";
+    let error = execute(&data, big).expect_err(big).to_string();
+    assert!(error.contains("4294967296"), "{big}: {error}");
+}
+
+/// F36 r2: other consumers of the key are refused (F16 declines; the base refuses the cast):
+/// INT32 arithmetic other than the product by an INT32 literal, a BIGINT literal (DuckDB
+/// multiplies in BIGINT), a product by a column, and a filter.
+const UNSAFE_CONSUMERS: [&str; 4] = [
+    "SELECT seg + 1 AS s FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS \
+     seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg",
+    "SELECT seg * 3000000000 AS s FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS \
+     INT) AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg",
+    "SELECT seg * k AS s FROM (SELECT k, CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS \
+     seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg, k",
+    "SELECT seg, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) \
+     AS seg FROM (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s GROUP BY seg HAVING seg > 0",
+];
+
+/// F36 r2 (Codex F36 r1 minor B): aggregates of the key are its exact INT32 values: MAX beside a
+/// lowered key of the same SUM, and COUNT, MIN, MAX and SUM over grouped keys (DuckDB 1.5.6
+/// over `segs`, in its order).
+#[test]
+fn query_81_key_aggregates_compute_duckdb_rows() {
+    let data = data_context(1);
+    let keys = "(SELECT rev, CAST(CAST(rev AS DOUBLE) / CAST(1 AS DOUBLE) AS INT) AS seg FROM \
+                (SELECT k, SUM(v) AS rev FROM segs GROUP BY k) r) s";
+    let beside = format!("SELECT rev, max(seg) AS m FROM {keys} GROUP BY rev ORDER BY rev");
+    assert_eq!(
+        execute_ordered(&data, &beside).unwrap_or_else(|e| panic!("{beside}: {e}")),
+        [
+            "-1.5|-2", "0.3|0", "0.5|0", "0.75|1", "1.5|2", "2.5|2", "75.0|75", "125.0|125",
+            "NULL|NULL"
+        ],
+        "{beside}"
+    );
+    let grouped = format!(
+        "SELECT count(seg) AS c, min(seg) AS lo, max(seg) AS hi, sum(seg) AS t FROM (SELECT seg \
+         FROM {keys} GROUP BY seg) g"
+    );
+    assert_eq!(
+        execute(&data, &grouped).unwrap_or_else(|e| panic!("{grouped}: {e}")),
+        ["6|-2|125|201"],
+        "{grouped}"
+    );
+}
+
+#[test]
+fn query_81_unsafe_consumers_are_refused() {
+    let ctx = context(Types::Server, true);
+    for sql in UNSAFE_CONSUMERS {
+        match plan(&ctx, sql) {
+            Ok(plan) => panic!("{sql}: planned\n{}", plan.display_indent()),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(
+                    e.contains("DuckDB rounds to an integer") || e.contains(REFUSED),
+                    "{sql}: {e}"
+                );
+            }
+        }
+    }
+}
+
+/// F36 r2 (Codex F36 r1 major 1, reproducer c094324): the optimizer's common subexpression
+/// elimination moves the quotient into a column, leaving `CAST(<DOUBLE column> AS INT)`, which
+/// GQE truncates (8502) where DuckDB rounds (8503). Any rounding cast that survives the
+/// optimizer is refused by its type, with or without a deferred key.
+const SHARED_QUOTIENTS: [&str; 3] = [
+    "SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, CAST(rev AS DOUBLE) / \
+     CAST(50 AS DOUBLE) AS units FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k) t",
+    "SELECT seg, max(units) AS u, count(*) AS n FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 \
+     AS DOUBLE) AS INT) AS seg, CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS units FROM (SELECT \
+     k, SUM(price) AS rev FROM sales GROUP BY k) t) s GROUP BY seg",
+    "SELECT seg, units FROM (SELECT CAST(CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS INT) AS seg, \
+     CAST(rev AS DOUBLE) / CAST(50 AS DOUBLE) AS units FROM (SELECT k, SUM(price) AS rev FROM \
+     sales GROUP BY k) t) s GROUP BY seg, units",
+];
+
+#[test]
+fn shared_quotients_are_refused() {
+    let ctx = context(Types::Server, true);
+    for sql in SHARED_QUOTIENTS {
+        match plan(&ctx, sql) {
+            Ok(plan) => panic!("{sql}: planned\n{}", plan.display_indent()),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(
+                    e.contains("DuckDB rounds to an integer") || e.contains(REFUSED),
+                    "{sql}: {e}"
+                );
+            }
+        }
     }
 }
 
