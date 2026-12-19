@@ -92,14 +92,16 @@ message ScalarFunctionExpr {
   int64 int64_parameter = 9;     // decimal_scale/decimal_unscale/decimal_avg: scale;
                                  // decimal_checked_sum/decimal_range: limit;
                                  // regexp_replace: max_count;
-                                 // date_add_days: the number of days
+                                 // date_add_days: the number of days;
+                                 // ts_diff: the part (0 to 4)
 
   repeated Expression arguments = 10;
 
   string replacement = 11;       // regexp_replace: replacement
 
   // st_distance: the constant point (x, y); st_dwithin: (x, y, distance). Bit-exact doubles; both
-  // coordinates NaN is POINT EMPTY.
+  // coordinates NaN is POINT EMPTY. st_polygon_dwithin: the distance, the ring count k, the k ring
+  // ends (exclusive vertex indices), the x of every vertex, then the y of every vertex.
   repeated double double_parameters = 12;
 }
 

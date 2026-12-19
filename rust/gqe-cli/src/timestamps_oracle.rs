@@ -587,8 +587,20 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     ("SELECT k, extract(hour FROM date_trunc('minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Err("GQE supports date_part only of a column, not of date_trunc(Utf8(\"minute\"")),
     // DuckDB error: Conversion Error: Date out of range in timestamp conversion
     ("SELECT k, extract(hour FROM coalesce(ts, tz)) FROM t", Err("GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com")),
-    // DuckDB ['BIGINT', 'TIMESTAMP']: ['0|0', '10|946684800000000', '11|946684800000000', '12|946684800000000', '13|946684800000000', '14|0', '15|0', '16|0', '17|0', '18|1448928000000000', '19|1451606400000000', '1|-2678400000000', '20|1451606400000000', '21|1451606400000000', '22|1451606400000000', '23|1654041600000000', '24|1654041600000000', '25|1654041600000000', '26|1656633600000000', '27|1656633600000000', '2|0', '30|949363200000000', '31|951868800000000', '32|-2203891200000000', '7|-2678400000000', '8|-952041600000000', '9|946684800000000'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date and time not in timestamp range)
-    ("SELECT k, date_trunc('month', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Err("GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",")),
+    // DuckDB types ['BIGINT', 'TIMESTAMP'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date and time not in timestamp range)
+    ("SELECT k, date_trunc('month', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Ok(Expected {
+        types: &["Int64", "Int64"],
+        ordered: false,
+        rows: &["0|0", "10|946684800000000", "11|946684800000000", "12|946684800000000", "13|946684800000000", "14|0", "15|0", "16|0", "17|0", "18|1448928000000000", "19|1451606400000000", "1|-2678400000000", "20|1451606400000000", "21|1451606400000000", "22|1451606400000000", "23|1654041600000000", "24|1654041600000000", "25|1654041600000000", "26|1656633600000000", "27|1656633600000000", "2|0", "30|949363200000000", "31|951868800000000", "32|-2203891200000000", "7|-2678400000000", "8|-952041600000000", "9|946684800000000"],
+        divergence: Some("DuckDB on all rows: Conversion Error: Date and time not in timestamp range"),
+    })),
+    // DuckDB types ['TIMESTAMP', 'BIGINT'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date and time not in timestamp range)
+    ("SELECT date_trunc('month', ts) AS mo, count(*) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31' GROUP BY mo", Ok(Expected {
+        types: &["Int64", "Int64"],
+        ordered: false,
+        rows: &["-2203891200000000|1", "-2678400000000|2", "-952041600000000|1", "0|6", "1448928000000000|1", "1451606400000000|4", "1654041600000000|3", "1656633600000000|2", "946684800000000|5", "949363200000000|1", "951868800000000|1"],
+        divergence: Some("DuckDB on all rows: Conversion Error: Date and time not in timestamp range"),
+    })),
     // DuckDB ['BIGINT', 'TIMESTAMP']: ['0|0', '10|946684800000000', '11|946684800000000', '12|946684800000000', '13|946684800000000', '14|0', '15|0', '16|0', '17|0', '18|1420070400000000', '19|1451606400000000', '1|-31536000000000', '20|1451606400000000', '21|1451606400000000', '22|1451606400000000', '23|1640995200000000', '24|1640995200000000', '25|1640995200000000', '26|1640995200000000', '27|1640995200000000', '2|0', '30|946684800000000', '31|946684800000000', '32|-2208988800000000', '7|-31536000000000', '8|-978307200000000', '9|946684800000000'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date and time not in timestamp range)
     ("SELECT k, date_trunc('year', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'", Err("GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",")),
     // DuckDB ['BIGINT', 'TIMESTAMP']: ['0|-259200000000', '10|946252800000000', '11|946857600000000', '12|946252800000000', '13|946252800000000', '14|-259200000000', '15|-259200000000', '16|-259200000000', '17|-259200000000', '18|1451260800000000', '19|1451260800000000', '1|-259200000000', '20|1451260800000000', '21|1451260800000000', '22|1451260800000000', '23|1655078400000000', '24|1655078400000000', '25|1656288000000000', '26|1656288000000000', '27|1657497600000000', '2|-259200000000', '30|951696000000000', '31|951696000000000', '32|-2204150400000000', '7|-259200000000', '8|-950400000000000', '9|946857600000000'] (KNOWN DIVERGENCE: on the rows in range; on all rows: Conversion Error: Date and time not in timestamp range)
@@ -649,7 +661,7 @@ pub(crate) const CASES: &[(&str, Result<Expected, &str>)] = &[
     // DuckDB error: Conversion Error: Date out of range in timestamp conversion
     ("SELECT k, ts + INTERVAL '1 hour' FROM t", Err("GQE supports TIMESTAMP ± INTERVAL (t.ts + IntervalMonthDayNano(\"IntervalMon")),
     // DuckDB error: Conversion Error: Timestamp difference is out of bounds
-    ("SELECT k, ts - TIMESTAMP '2000-01-01' FROM t", Err("GQE does not support temporal arithmetic (t.ts - CAST(CAST(Utf8(\"2000-01")),
+    ("SELECT k, ts - TIMESTAMP '2000-01-01' FROM t", Err("GQE supports TIMESTAMP - TIMESTAMP of two TIMESTAMP columns (an INTERVAL)")),
     // DuckDB error: Conversion Error: Date out of range in timestamp conversion
     ("SELECT k FROM t WHERE ts > now()", Err("GQE does not convert now() to the coarser Microsecond: DuckDB rounds whe")),
     // DuckDB ['BIGINT']: ['10', '11', '12', '13', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '30', '31', '6', '9']

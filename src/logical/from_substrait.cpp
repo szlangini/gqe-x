@@ -19,6 +19,7 @@
 
 #include <gqe/catalog.hpp>
 #include <gqe/executor/spatial_points.hpp>
+#include <gqe/executor/spatial_temporal.hpp>
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
@@ -913,7 +914,11 @@ name_to_fkind_map() noexcept
     {"gqe_st_dwithin", gqe::scalar_function_expression::function_kind::st_dwithin},
     // Spatial S2: ST_Within and ST_Intersects of a point and a polygonal geometry.
     {"gqe_st_within", gqe::scalar_function_expression::function_kind::st_within},
-    {"gqe_st_intersects", gqe::scalar_function_expression::function_kind::st_intersects}};
+    {"gqe_st_intersects", gqe::scalar_function_expression::function_kind::st_intersects},
+    // Spatial T: TIMESTAMP - TIMESTAMP and its AVG (gqe-cli `intervals.rs`).
+    {"gqe_ts_diff", gqe::scalar_function_expression::function_kind::ts_diff},
+    {"gqe_interval_avg", gqe::scalar_function_expression::function_kind::interval_avg},
+    {"gqe_interval_micros", gqe::scalar_function_expression::function_kind::interval_micros}};
   return map;
 }
 
@@ -960,6 +965,28 @@ std::unique_ptr<gqe::expression> parse_spatial_point_function(
               std::invalid_argument);
   auto const text = try_get_literal_value<std::string>(arguments[first ? 0 : 1]);
   gqe::spatial::point constant{};
+  if (fn_kind == kind::st_dwithin &&
+      gqe::spatial::decode_l3_point(text.data(), static_cast<std::int64_t>(text.size()), constant) !=
+        gqe::spatial::decoded) {
+    // Spatial S2b: a constant POLYGON (gqe-cli folds `ST_GeomFromText('POLYGON ...')`).
+    auto polygon =
+      gqe::spatial::decode_l3_polygon(text.data(), static_cast<std::int64_t>(text.size()));
+    GQE_EXPECTS(polygon.has_value(),
+                function_name +
+                  "() supports only the rule-L3 text of a 2D POINT or of a POLYGON (1 to 16 closed "
+                  "rings, at most 64 vertices) as its constant",
+                std::invalid_argument);
+    auto const* distance = dynamic_cast<gqe::literal_expression<double> const*>(arguments[2].get());
+    GQE_EXPECTS(distance != nullptr && !distance->is_null(),
+                function_name + "() supports only a non-NULL DOUBLE literal distance",
+                std::invalid_argument);
+    return std::make_unique<gqe::spatial_polygon_dwithin_expression>(
+      geometry_of(arguments[first ? 1 : 0]),
+      std::move(polygon->ring_ends),
+      std::move(polygon->x),
+      std::move(polygon->y),
+      distance->value());
+  }
   GQE_EXPECTS(gqe::spatial::decode_l3_point(
                 text.data(), static_cast<std::int64_t>(text.size()), constant) ==
                 gqe::spatial::decoded,
@@ -1128,6 +1155,23 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
       case gqe::scalar_function_expression::function_kind::st_distance:
       case gqe::scalar_function_expression::function_kind::st_dwithin:
         return parse_spatial_point_function(function_name, fn_kind, parsed_arguments);
+      case gqe::scalar_function_expression::function_kind::ts_diff:
+      case gqe::scalar_function_expression::function_kind::interval_avg:
+      case gqe::scalar_function_expression::function_kind::interval_micros: {
+        // Spatial T (gqe-cli `intervals.rs`): ts_diff(a, b, part) with a literal part,
+        // interval_avg(p, n, u, count), interval_micros(e); the constructor checks the arity.
+        std::int64_t part = 0;
+        if (fn_kind == gqe::scalar_function_expression::function_kind::ts_diff) {
+          GQE_EXPECTS(nargs == 3,
+                      "gqe_ts_diff() expects 3 arguments. Got " + std::to_string(nargs) +
+                        " arguments",
+                      std::invalid_argument);
+          part = try_get_literal_value<std::int64_t>(parsed_arguments[2]);
+          parsed_arguments.pop_back();
+        }
+        return std::make_unique<gqe::interval_function_expression>(
+          fn_kind, std::move(parsed_arguments), part);
+      }
       case gqe::scalar_function_expression::function_kind::st_within:
       case gqe::scalar_function_expression::function_kind::st_intersects: {
         // Spatial S2 (gqe-cli `spatial.rs`): two geometries; `gqe_st_geomfromwkb(x)` is evaluated

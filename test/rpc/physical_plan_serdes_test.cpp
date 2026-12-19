@@ -584,6 +584,118 @@ TEST(PhysicalPlanSerdesTest, SpatialPredicatesRejectWrongArguments)
   EXPECT_THROW((void)deserialize_expression(one), std::invalid_argument);
 }
 
+// Spatial T/S2b: the interval functions keep their kind, arguments and part, and
+// st_polygon_dwithin its polygon and distance bit for bit, through the RPC plan.
+TEST(PhysicalPlanSerdesTest, RoundTripIntervalsAndPolygonDistances)
+{
+  using kind   = scalar_function_expression::function_kind;
+  auto const a = std::make_shared<column_reference_expression>(0);
+  auto const b = std::make_shared<column_reference_expression>(1);
+  auto const c = std::make_shared<column_reference_expression>(2);
+  auto const d = std::make_shared<column_reference_expression>(3);
+  auto const g = std::make_shared<column_reference_expression>(4);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(
+    std::make_unique<interval_function_expression>(kind::ts_diff, std::vector<std::shared_ptr<expression>>{a, b}, 4));
+  outputs.push_back(
+    std::make_unique<interval_function_expression>(kind::ts_diff, std::vector<std::shared_ptr<expression>>{a, b}, 2));
+  outputs.push_back(std::make_unique<interval_function_expression>(
+    kind::interval_avg, std::vector<std::shared_ptr<expression>>{a, b, c, d}));
+  outputs.push_back(std::make_unique<interval_function_expression>(
+    kind::interval_micros, std::vector<std::shared_ptr<expression>>{a}));
+  outputs.push_back(std::make_unique<spatial_polygon_dwithin_expression>(
+    g,
+    std::vector<std::int32_t>{5, 10},
+    std::vector<double>{-112.3, -111.3, -111.3, -112.3, -112.3, -112.0, -111.6, -111.6, -112.0, -112.0},
+    std::vector<double>{34.9, 34.9, 35.7, 35.7, 34.9, 35.1, 35.1, 35.5, 35.5, 35.1},
+    0.045));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(5, cudf::type_id::INT64),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{
+    cudf::data_type(cudf::type_id::INT64),
+    cudf::data_type(cudf::type_id::INT64),
+    cudf::data_type(cudf::type_id::INT64),
+    cudf::data_type(cudf::type_id::DURATION_MICROSECONDS),
+    cudf::data_type(cudf::type_id::BOOL8)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* project = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(project, nullptr);
+  EXPECT_EQ(project->output_data_types(), expected_types);
+  auto const restored_outputs = project->output_expressions_unsafe();
+  auto const originals        = original->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 5u);
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_TRUE(*restored_outputs[i] == *originals[i]) << i;
+    EXPECT_EQ(restored_outputs[i]->to_string(), originals[i]->to_string()) << i;
+  }
+  EXPECT_FALSE(*restored_outputs[0] == *restored_outputs[1]);
+  // A ts_diff part outside [0, 4] and an open ring are refused.
+  auto bad_part = serialize_expression(originals[0]);
+  bad_part.mutable_scalar_function()->set_int64_parameter(5);
+  EXPECT_THROW((void)deserialize_expression(bad_part), std::invalid_argument);
+  auto open_ring = serialize_expression(originals[4]);
+  // Parameters: distance, 2 rings, ends 5 and 10, then x and y; the shell's end 5 -> 3 (a ring
+  // of 3 vertices).
+  open_ring.mutable_scalar_function()->set_double_parameters(2, 3.0);
+  EXPECT_THROW((void)deserialize_expression(open_ring), std::invalid_argument);
+}
+
+// Spatial T/S2b r2: a serialized ring end must be a finite integer within the vertices, each
+// ring of at least 4 vertices, the last the vertex count; anything else is refused before any
+// conversion (no truncation of 4.5 to 4, no out-of-range conversion or overflowing difference).
+TEST(PhysicalPlanSerdesTest, PolygonDistancesRejectInvalidRingEnds)
+{
+  auto const g = std::make_shared<column_reference_expression>(0);
+  // One ring of 4 vertices then one of 5: parameters [limit, 2, 4, 9, x0..x8, y0..y8].
+  spatial_polygon_dwithin_expression const polygon(
+    g,
+    std::vector<std::int32_t>{4, 9},
+    std::vector<double>{0, 1, 1, 0, 0, 0, 2, 2, 0},
+    std::vector<double>{0, 0, 1, 0, 0, 0, 0, 2, 0},
+    0.5);
+  auto const msg = serialize_expression(&polygon);
+  ASSERT_EQ(msg.scalar_function().double_parameters_size(), 2 + 2 + 2 * 9);
+  auto const restored = deserialize_expression(msg);
+  EXPECT_TRUE(*restored == polygon);
+  auto const with_end = [&](int ring, double end) {
+    auto changed = msg;
+    changed.mutable_scalar_function()->set_double_parameters(2 + ring, end);
+    return changed;
+  };
+  for (double const end : {4.5,
+                           3.999999,
+                           std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity(),
+                           -1.0,
+                           0.0,
+                           9.0,
+                           10.0,
+                           2147483648.0,
+                           -2147483648.0,
+                           1e300}) {
+    EXPECT_THROW((void)deserialize_expression(with_end(0, end)), std::invalid_argument) << end;
+  }
+  for (double const end : {8.5, 4.0, 3.0, 2147483647.0, -2147483648.0}) {
+    EXPECT_THROW((void)deserialize_expression(with_end(1, end)), std::invalid_argument) << end;
+  }
+  // A ring count that is not an integer.
+  auto rings = msg;
+  rings.mutable_scalar_function()->set_double_parameters(1, 1.5);
+  EXPECT_THROW((void)deserialize_expression(rings), std::invalid_argument);
+  // The constructor refuses decreasing or overflowing ends as well.
+  EXPECT_THROW(spatial_polygon_dwithin_expression(g,
+                                                  std::vector<std::int32_t>{
+                                                    std::numeric_limits<std::int32_t>::min(), 9},
+                                                  std::vector<double>(9, 0.0),
+                                                  std::vector<double>(9, 0.0),
+                                                  0.5),
+               std::invalid_argument);
+}
+
 TEST(PhysicalPlanSerdesTest, Sort_RoundTripUseLikeShiftAnd_True)
 {
   auto original = make_sort(true);

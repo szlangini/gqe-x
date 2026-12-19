@@ -178,6 +178,7 @@ pub async fn plan_statement(
     crate::regexp::check_statement_functions(statement)?;
     crate::date_days::check_statement_functions(statement)?;
     crate::spatial::check_statement_functions(statement)?;
+    crate::intervals::check_statement_functions(statement)?;
     let (mut state, plan) = ctx.execute_logical_plan(plan).await?.into_parts();
     state
         .config_mut()
@@ -399,7 +400,8 @@ fn plan_for_gqe(
             Attempt::Base => plan,
         };
         check_lowered(&plan, &written, attempt)?;
-        return finish(plan, &written, attempt).map(Some);
+        // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).
+        return finish(plan, &written, attempt).and_then(crate::intervals::finish).map(Some);
     }
     let (state, written) = df.into_parts();
     // An EXPLAIN plans its input inside `optimize`; its policies are decided on that input.
@@ -452,7 +454,8 @@ fn plan_for_gqe(
         Attempt::Base => plan,
     };
     check_lowered(&plan, &query, attempt)?;
-    finish(plan, &query, attempt).map(Some)
+    // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).
+    finish(plan, &query, attempt).and_then(crate::intervals::finish).map(Some)
 }
 
 /// The final checks of one planning's `plan`; F35 r4: their failure after a lowering that passed

@@ -36,6 +36,7 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
@@ -49,6 +50,13 @@ const Q04: &str = "SELECT z.z_zonekey, z.z_name, COUNT(*) AS trip_count FROM zon
     (SELECT t.t_pickuploc FROM trip AS t ORDER BY t.t_tip DESC, t.t_tripkey ASC LIMIT 1000) AS \
     top_trips ON ST_Within(ST_GeomFromWKB(top_trips.t_pickuploc), ST_GeomFromWKB(z.z_boundary)) \
     GROUP BY z.z_zonekey, z.z_name ORDER BY trip_count DESC, z.z_zonekey ASC";
+
+const TABLES: [&str; 4] = [
+    "trip",
+    "zone",
+    "gqex_spatial_badzone",
+    "gqex_spatial_points",
+];
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -116,6 +124,53 @@ async fn context(manifest: bool) -> SessionContext {
     ctx
 }
 
+/// The fixture's tables with the schemas that GQE stores (L2 columns Int64, L3 columns Utf8), as
+/// gqe-cli's test server holds them.
+async fn stored() -> SessionContext {
+    let ctx = SessionContext::new();
+    gqe_cli::functions::register_gqe_functions(&ctx);
+    for table in TABLES {
+        let batches = ctx
+            .read_parquet(format!("{FIXTURE}/{table}/"), ParquetReadOptions::default())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let read = batches[0].schema();
+        let schema = Arc::new(Schema::new(
+            read.fields()
+                .iter()
+                .map(|f| {
+                    let t = match f.data_type() {
+                        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+                        t => t.clone(),
+                    };
+                    Field::new(f.name(), t, true)
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let batches = batches
+            .iter()
+            .map(|b| {
+                let columns = b
+                    .columns()
+                    .iter()
+                    .zip(schema.fields())
+                    .map(|(c, f)| cast(c, f.data_type()).unwrap())
+                    .collect();
+                RecordBatch::try_new(schema.clone(), columns).unwrap()
+            })
+            .collect();
+        ctx.register_table(
+            table,
+            Arc::new(MemTable::try_new(schema.clone(), vec![batches]).unwrap()),
+        )
+        .unwrap();
+    }
+    ctx
+}
+
 async fn plan(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<LogicalPlan> {
     gqe_plan(plan_sql(ctx, sql).await?)
 }
@@ -133,7 +188,11 @@ async fn execute(
     ctx: &SessionContext,
     plan: LogicalPlan,
 ) -> datafusion::common::Result<Vec<Vec<String>>> {
-    let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+    // As GQE: the Substrait plan over the stored tables (gqe-cli's test server).
+    let substrait = to_substrait_plan(&plan, &ctx.state())?;
+    let store = stored().await;
+    let plan = from_substrait_plan(&store.state(), &substrait).await?;
+    let batches = store.execute_logical_plan(plan).await?.collect().await?;
     let mut rows = vec![];
     for batch in batches {
         for r in 0..batch.num_rows() {
@@ -306,11 +365,12 @@ async fn refuses_spatial_predicates_outside_s2() {
             "SELECT count(*) AS c FROM trip AS t WHERE ST_Within(ST_GeomFromWKB(t.t_pickuploc), \
              ST_GeomFromText('POLYGON ((0 0, 1 0, 1 1, 0 0))'))"
                 .to_string(),
-            "GQE does not support the constant expression",
+            // S2b folds a POLYGON literal (for ST_DWithin), never a constant of ST_Within.
+            "GQE supports ST_Within and ST_Intersects only of two geometry columns",
         ),
         (
             format!(
-                "SELECT count(*) AS c FROM zone AS z LEFT JOIN trip AS t ON {within}"
+                "SELECT count(*) AS c FROM zone AS z RIGHT JOIN trip AS t ON {within}"
             ),
             "in a join condition",
         ),

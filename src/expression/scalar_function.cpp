@@ -503,3 +503,123 @@ bool gqe::spatial_predicate_expression::operator==(const expression& other) cons
   if (other_spatial == nullptr || other_spatial->fn_kind() != fn_kind()) { return false; }
   return utility::compare_pointer_vectors(this->children(), other_spatial->children());
 }
+
+gqe::interval_function_expression::interval_function_expression(
+  function_kind fn_kind, std::vector<std::shared_ptr<expression>> arguments, std::int64_t part)
+  : scalar_function_expression(fn_kind, std::move(arguments)), _part(part)
+{
+  std::size_t const arity = fn_kind == function_kind::ts_diff        ? 2
+                            : fn_kind == function_kind::interval_avg ? 4
+                            : fn_kind == function_kind::interval_micros
+                              ? 1
+                              : 0;
+  if (arity == 0) {
+    throw std::invalid_argument("interval_function_expression: not an interval function kind");
+  }
+  if (children().size() != arity) {
+    throw std::invalid_argument("interval_function_expression: expects " +
+                                std::to_string(arity) + " arguments");
+  }
+  for (auto const* child : children()) {
+    if (child == nullptr) {
+      throw std::invalid_argument("interval_function_expression: null argument");
+    }
+  }
+  if (fn_kind != function_kind::ts_diff) { _part = 0; }
+  if (_part < 0 || _part > 4) {
+    throw std::invalid_argument("interval_function_expression: ts_diff part outside [0, 4]");
+  }
+}
+
+[[nodiscard]] std::string gqe::interval_function_expression::to_string() const noexcept
+{
+  std::string const name = fn_kind() == function_kind::ts_diff        ? "ts_diff"
+                           : fn_kind() == function_kind::interval_avg ? "interval_avg"
+                                                                      : "interval_micros";
+  std::string text = name + "(";
+  for (std::size_t i = 0; i < children().size(); ++i) {
+    text += (i == 0 ? "" : ", ") + children()[i]->to_string();
+  }
+  if (fn_kind() == function_kind::ts_diff) { text += "; part " + std::to_string(_part); }
+  return text + ")";
+}
+
+bool gqe::interval_function_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_interval = dynamic_cast<const interval_function_expression*>(&other);
+  if (other_interval == nullptr || other_interval->fn_kind() != fn_kind() ||
+      other_interval->part() != _part) {
+    return false;
+  }
+  return utility::compare_pointer_vectors(this->children(), other_interval->children());
+}
+
+gqe::spatial_polygon_dwithin_expression::spatial_polygon_dwithin_expression(
+  std::shared_ptr<expression> geometry,
+  std::vector<std::int32_t> ring_ends,
+  std::vector<double> x,
+  std::vector<double> y,
+  double limit)
+  : scalar_function_expression(function_kind::st_polygon_dwithin, {std::move(geometry)}),
+    _ring_ends(std::move(ring_ends)),
+    _x(std::move(x)),
+    _y(std::move(y)),
+    _limit(limit)
+{
+  if (children()[0] == nullptr) {
+    throw std::invalid_argument("spatial_polygon_dwithin_expression: null geometry");
+  }
+  // gqe::spatial::max_polygon_rings and max_polygon_vertices (spatial_temporal.hpp).
+  bool valid = !_ring_ends.empty() && _ring_ends.size() <= 16 && _x.size() == _y.size() &&
+               _x.size() <= 64 && _ring_ends.back() == static_cast<std::int32_t>(_x.size());
+  // Each end at least 4 above the previous (from 0) and at most the vertex count, compared
+  // without a subtraction that could overflow.
+  std::int64_t previous = 0;
+  for (std::size_t k = 0; valid && k < _ring_ends.size(); ++k) {
+    std::int64_t const end = _ring_ends[k];
+    valid    = end >= previous + 4 && end <= static_cast<std::int64_t>(_x.size());
+    previous = end;
+  }
+  if (!valid) {
+    throw std::invalid_argument(
+      "spatial_polygon_dwithin_expression: not a POLYGON of 1 to 16 rings of at least 4 "
+      "vertices, at most 64 vertices");
+  }
+}
+
+[[nodiscard]] std::string gqe::spatial_polygon_dwithin_expression::to_string() const noexcept
+{
+  std::string polygon = "POLYGON (";
+  for (std::size_t k = 0; k < _ring_ends.size(); ++k) {
+    polygon += k == 0 ? "(" : ", (";
+    auto const begin = k == 0 ? 0 : _ring_ends[k - 1];
+    for (auto i = begin; i < _ring_ends[k]; ++i) {
+      polygon += (i == begin ? "" : ", ") + spatial_number(_x[i]) + " " + spatial_number(_y[i]);
+    }
+    polygon += ")";
+  }
+  polygon += ")";
+  return "st_dwithin(" + children()[0]->to_string() + ", " + polygon + ", " +
+         spatial_number(_limit) + ")";
+}
+
+bool gqe::spatial_polygon_dwithin_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* o = dynamic_cast<const spatial_polygon_dwithin_expression*>(&other);
+  if (o == nullptr || o->fn_kind() != fn_kind() || o->ring_ends() != _ring_ends) { return false; }
+  // The coordinates and the distance bit for bit.
+  auto const bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+  auto const same = [&](std::vector<double> const& a, std::vector<double> const& b) {
+    if (a.size() != b.size()) { return false; }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (bits(a[i]) != bits(b[i])) { return false; }
+    }
+    return true;
+  };
+  if (!same(o->x(), _x) || !same(o->y(), _y) || bits(o->limit()) != bits(_limit)) {
+    return false;
+  }
+  return utility::compare_pointer_vectors(this->children(), o->children());
+}

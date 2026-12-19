@@ -25,6 +25,7 @@
 
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/spatial_polygons.hpp>
+#include <gqe/executor/spatial_temporal.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/scalar_function.hpp>
 #include <gqe/qep/column_materialization.hpp>
@@ -37,6 +38,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/join/conditional_join.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/error.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
@@ -173,13 +175,15 @@ conditional_inner_join_probe_task::conditional_inner_join_probe_task(
   std::unique_ptr<expression> residual,
   bool is_build_left,
   std::vector<cudf::size_type> projection_indices,
-  std::vector<cudf::data_type> output_data_types)
+  std::vector<cudf::data_type> output_data_types,
+  bool left_outer)
   : _left_column_count(left_column_count),
     _right_column_count(right_column_count),
     _residual(std::move(residual)),
     _is_build_left(is_build_left),
     _projection_indices(std::move(projection_indices)),
     _output_data_types(std::move(output_data_types)),
+    _left_outer(left_outer),
     _probe_layout(0, {}, {})
 {
   GQE_EXPECTS(
@@ -211,6 +215,9 @@ conditional_inner_join_probe_task::conditional_inner_join_probe_task(
   GQE_EXPECTS(_residual != nullptr &&
                 (_spatial.has_value() || gqe::detail::is_join_predicate_supported(*_residual)),
               "conditional inner requires a supported predicate",
+              std::invalid_argument);
+  GQE_EXPECTS(!_left_outer || (_spatial.has_value() && !_is_build_left),
+              "a LEFT conditional join requires a spatial predicate and the right input built",
               std::invalid_argument);
 
   auto const total = _left_column_count + _right_column_count;
@@ -254,7 +261,8 @@ std::unique_ptr<task> conditional_inner_join_probe_task::clone() const
                                                              _residual->clone(),
                                                              _is_build_left,
                                                              std::move(projection),
-                                                             _output_data_types);
+                                                             _output_data_types,
+                                                             _left_outer);
 }
 
 state_container conditional_inner_join_probe_task::initialize(state_container_view inputs,
@@ -286,8 +294,12 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   GQE_EXPECTS(accumulator.size() == 1, "conditional inner probe expects one build state");
   auto const& build = get_task_private_state<build_state>(accumulator, 0);
   // Opt-in evidence: the join's label in its predicate range and outcome marks.
-  char const* const join_label =
-    _spatial.has_value() ? "spatial_inner_join" : "conditional_inner_join";
+  char const* const join_label = _left_outer           ? "spatial_left_join"
+                                 : _spatial.has_value() ? "spatial_inner_join"
+                                                        : "conditional_inner_join";
+  // S2b: a LEFT join needs the build's schema to NULL-extend (as hash_join_probe_task).
+  GQE_EXPECTS(!_left_outer || !build.columns.empty(),
+              "conditional inner probe: a LEFT spatial join requires a schema-bearing build input");
   if (build.columns.empty()) {
     utility::evidence_op_inventory(0, "empty_build");
     // Opt-in evidence: an empty input skips the join predicate.
@@ -312,8 +324,9 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
   detail::validate_semi_anti_columns(*logical, probe_layout.logical_indices());
 
   // A schema-bearing empty build cannot produce pairs. Validate metadata above without
-  // gathering probe operands or constructing a predicate that will never be evaluated.
-  if (build_columns->num_rows() == 0) {
+  // gathering probe operands or constructing a predicate that will never be evaluated. S2b: a LEFT
+  // join emits every probe row (below).
+  if (build_columns->num_rows() == 0 && !_left_outer) {
     utility::evidence_op_inventory(0, "empty_build");
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
@@ -342,7 +355,9 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
     utility::evidence_op_inventory(
       evidence_materialization_op_count(
         *logical, probe_layout.logical_indices(), /*compacted=*/true, has_probe_projection) +
-      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites),
+      (_projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites) +
+        // S2b: the LEFT join's memset and extension sites.
+        (_left_outer ? 2 : 0),
       "join_pred_only");
   }
   auto probe = materialize_compacted_columns(
@@ -379,15 +394,21 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
       auto const& binding = is_left ? left_binding : right_binding;
       return (is_left ? left : right).column(binding.physical_column_index(local));
     };
-    auto pairs = spatial::spatial_join(column_of(_spatial->point),
-                                       column_of(_spatial->polygonal),
-                                       _spatial->within ? spatial::polygon_predicate::within
-                                                        : spatial::polygon_predicate::intersects,
-                                       stream,
-                                       mr);
-    bool const point_is_left = _spatial->point < _left_column_count;
-    left_matches  = point_is_left ? std::move(pairs.points) : std::move(pairs.polygons);
-    right_matches = point_is_left ? std::move(pairs.polygons) : std::move(pairs.points);
+    if (left.num_rows() == 0 || right.num_rows() == 0) {
+      // S2b: no pair (a LEFT join against an empty build reaches here).
+      left_matches  = std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr);
+      right_matches = std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr);
+    } else {
+      auto pairs = spatial::spatial_join(column_of(_spatial->point),
+                                         column_of(_spatial->polygonal),
+                                         _spatial->within ? spatial::polygon_predicate::within
+                                                          : spatial::polygon_predicate::intersects,
+                                         stream,
+                                         mr);
+      bool const point_is_left = _spatial->point < _left_column_count;
+      left_matches  = point_is_left ? std::move(pairs.points) : std::move(pairs.polygons);
+      right_matches = point_is_left ? std::move(pairs.polygons) : std::move(pairs.points);
+    }
   } else {
     predicate.emplace(gqe::detail::make_join_predicate(
       *_residual, _left_column_count, left_input, right_input, stream, mr));
@@ -407,20 +428,62 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
     "conditional inner result exceeds cudf::size_type",
     std::overflow_error);
 
-  if (_projection_indices.empty()) {
-    order_deallocation_after_stream_use(inputs, stream_handle);
-    return make_row_count_container(static_cast<cudf::size_type>(left_matches->size()));
+  auto output_rows = left_matches->size();
+  if (_left_outer) {
+    // S2b: the probe (logical left) rows of this batch without a pair follow the pairs, each once,
+    // with the build position JoinNoMatch (NULL right columns); positions address the compacted
+    // probe rows. Two inventoried sites: the typed memset of the row marks, then
+    // `left_join_extend` (gqe::spatial::extend_left_join marks its compute stages); an empty probe
+    // batch dispatches neither.
+    auto const probe_rows = left.num_rows();
+    std::optional<rmm::device_uvector<int>> words;
+    auto const bytes = probe_rows == 0 ? std::size_t{0}
+                                       : spatial::left_join_words(probe_rows) * sizeof(int);
+    {
+      utility::evidence_op_range evidence_zero;
+      evidence_zero.open_memset(static_cast<std::uint64_t>(bytes), probe_rows == 0);
+      if (probe_rows > 0) {
+        words.emplace(
+          spatial::left_join_words(probe_rows), stream, cudf::get_current_device_resource_ref());
+        CUDF_CUDA_TRY(cudaMemsetAsync(words->data(), 0, bytes, stream.get()));
+      }
+    }
+    utility::evidence_op_range evidence_extend;
+    evidence_extend.open("left_join_extend", probe_rows == 0);
+    if (probe_rows > 0) {
+      auto extended = spatial::extend_left_join(left_matches->data(),
+                                                right_matches->data(),
+                                                left_matches->size(),
+                                                probe_rows,
+                                                words->data(),
+                                                _projection_indices.empty(),
+                                                stream,
+                                                mr);
+      output_rows   = extended.rows;
+      if (!_projection_indices.empty()) {
+        *left_matches  = std::move(extended.left);
+        *right_matches = std::move(extended.right);
+      }
+    }
+    evidence_extend.close();
   }
 
+  if (_projection_indices.empty()) {
+    order_deallocation_after_stream_use(inputs, stream_handle);
+    return make_row_count_container(static_cast<cudf::size_type>(output_rows));
+  }
+
+  auto left_column =
+    std::make_unique<cudf::column>(std::move(*left_matches), rmm::device_buffer(), 0);
+  auto right_column =
+    std::make_unique<cudf::column>(std::move(*right_matches), rmm::device_buffer(), 0);
   // cuDF returns logical left/right matches. Output helpers consume build/probe positions.
-  auto build_matches   = _is_build_left ? std::move(left_matches) : std::move(right_matches);
-  auto probe_matches   = _is_build_left ? std::move(right_matches) : std::move(left_matches);
-  auto build_positions = make_position_list(
-    std::make_unique<cudf::column>(std::move(*build_matches), rmm::device_buffer(), 0),
-    stream_handle);
-  auto probe_positions = make_position_list(
-    std::make_unique<cudf::column>(std::move(*probe_matches), rmm::device_buffer(), 0),
-    stream_handle);
+  auto build_positions =
+    make_position_list(_is_build_left ? std::move(left_column) : std::move(right_column),
+                       stream_handle);
+  auto probe_positions =
+    make_position_list(_is_build_left ? std::move(right_column) : std::move(left_column),
+                       stream_handle);
 
   if (auto const& rows = probe.row_positions(); rows != nullptr) {
     // Restore original probe rows before selecting deferred payload columns.
@@ -433,7 +496,9 @@ std::optional<state_container> conditional_inner_join_probe_task::next(
                                                   *logical,
                                                   build_positions,
                                                   probe_positions,
-                                                  cudf::out_of_bounds_policy::DONT_CHECK,
+                                                  _left_outer
+                                                    ? cudf::out_of_bounds_policy::NULLIFY
+                                                    : cudf::out_of_bounds_policy::DONT_CHECK,
                                                   stream_handle,
                                                   mr);
 

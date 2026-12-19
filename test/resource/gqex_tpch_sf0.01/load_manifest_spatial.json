@@ -403,36 +403,6 @@
    ]
   },
   {
-   "gqe_name": "trip",
-   "duckdb_ident": "trip",
-   "columns": [
-    {
-     "name": "t_tripkey",
-     "source_name": "t_tripkey",
-     "duckdb_type": "BIGINT",
-     "gqe_type": "BIGINT",
-     "export_expr": "\"t_tripkey\"",
-     "rule": null
-    },
-    {
-     "name": "t_tip",
-     "source_name": "t_tip",
-     "duckdb_type": "DOUBLE",
-     "gqe_type": "DOUBLE",
-     "export_expr": "\"t_tip\"",
-     "rule": null
-    },
-    {
-     "name": "t_pickuploc",
-     "source_name": "t_pickuploc",
-     "duckdb_type": "BLOB",
-     "gqe_type": "VARCHAR",
-     "export_expr": "CAST(\"t_pickuploc\" AS VARCHAR)",
-     "rule": "L3"
-    }
-   ]
-  },
-  {
    "gqe_name": "zone",
    "duckdb_ident": "zone",
    "columns": [
@@ -481,6 +451,220 @@
      "gqe_type": "VARCHAR",
      "export_expr": "CAST(\"g\" AS VARCHAR)",
      "rule": "L3"
+    }
+   ]
+  },
+  {
+   "gqe_name": "trip",
+   "duckdb_ident": "trip",
+   "rows": 1164,
+   "statements": [
+    "DROP TABLE IF EXISTS trip",
+    "CREATE TABLE trip (t_tripkey BIGINT, t_tip DOUBLE, t_pickuploc VARCHAR, t_pickuptime BIGINT, t_dropofftime BIGINT, t_distance DOUBLE, t_fare DOUBLE)",
+    "COPY trip FROM '@DATA@/trip' (FORMAT parquet)"
+   ],
+   "columns": [
+    {
+     "name": "t_tripkey",
+     "source_name": "t_tripkey",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "\"t_tripkey\"",
+     "rule": null
+    },
+    {
+     "name": "t_tip",
+     "source_name": "t_tip",
+     "duckdb_type": "DOUBLE",
+     "gqe_type": "DOUBLE",
+     "parquet_type": "double",
+     "export_expr": "\"t_tip\"",
+     "rule": null
+    },
+    {
+     "name": "t_pickuploc",
+     "source_name": "t_pickuploc",
+     "duckdb_type": "BLOB",
+     "gqe_type": "VARCHAR",
+     "parquet_type": "string",
+     "export_expr": "CAST(\"t_pickuploc\" AS VARCHAR)",
+     "rule": "L3"
+    },
+    {
+     "name": "t_pickuptime",
+     "source_name": "t_pickuptime",
+     "duckdb_type": "TIMESTAMP",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"t_pickuptime\")",
+     "rule": "L2"
+    },
+    {
+     "name": "t_dropofftime",
+     "source_name": "t_dropofftime",
+     "duckdb_type": "TIMESTAMP",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"t_dropofftime\")",
+     "rule": "L2"
+    },
+    {
+     "name": "t_distance",
+     "source_name": "t_distance",
+     "duckdb_type": "DECIMAL(15,5)",
+     "gqe_type": "DOUBLE",
+     "parquet_type": "double",
+     "export_expr": "CAST(\"t_distance\" AS DOUBLE)",
+     "rule": "L1"
+    },
+    {
+     "name": "t_fare",
+     "source_name": "t_fare",
+     "duckdb_type": "DECIMAL(15,5)",
+     "gqe_type": "DOUBLE",
+     "parquet_type": "double",
+     "export_expr": "CAST(\"t_fare\" AS DOUBLE)",
+     "rule": "L1"
+    }
+   ],
+   "parts": [
+    {
+     "relative": "trip/trip_0.parquet",
+     "remote_path": "@DATA@/trip/trip_0.parquet",
+     "sha256": "81e37776553ebe42325f46530b006c19f516d1122d37307c09154c4bb4136fd9",
+     "rows": 582,
+     "bytes": 33510
+    },
+    {
+     "relative": "trip/trip_1.parquet",
+     "remote_path": "@DATA@/trip/trip_1.parquet",
+     "sha256": "03538e8ad9689e563cd420046f3a15909a41428dca9d6a43378ee1e805199c32",
+     "rows": 582,
+     "bytes": 33215
+    }
+   ]
+  },
+  {
+   "gqe_name": "gqex_temporal",
+   "duckdb_ident": "gqex_temporal",
+   "rows": 29,
+   "statements": [
+    "DROP TABLE IF EXISTS gqex_temporal",
+    "CREATE TABLE gqex_temporal (k BIGINT, g BIGINT, a BIGINT, b BIGINT, z BIGINT, d DATE)",
+    "COPY gqex_temporal FROM '@DATA@/gqex_temporal' (FORMAT parquet)"
+   ],
+   "columns": [
+    {
+     "name": "k",
+     "source_name": "k",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "\"k\"",
+     "rule": null
+    },
+    {
+     "name": "g",
+     "source_name": "g",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "\"g\"",
+     "rule": null
+    },
+    {
+     "name": "a",
+     "source_name": "a",
+     "duckdb_type": "TIMESTAMP",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"a\")",
+     "rule": "L2"
+    },
+    {
+     "name": "b",
+     "source_name": "b",
+     "duckdb_type": "TIMESTAMP",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"b\")",
+     "rule": "L2"
+    },
+    {
+     "name": "z",
+     "source_name": "z",
+     "duckdb_type": "TIMESTAMP WITH TIME ZONE",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"z\")",
+     "rule": "L2"
+    },
+    {
+     "name": "d",
+     "source_name": "d",
+     "duckdb_type": "DATE",
+     "gqe_type": "DATE",
+     "parquet_type": "date32[day]",
+     "export_expr": "\"d\"",
+     "rule": null
+    }
+   ],
+   "parts": [
+    {
+     "relative": "gqex_temporal/gqex_temporal_0.parquet",
+     "remote_path": "@DATA@/gqex_temporal/gqex_temporal_0.parquet",
+     "sha256": "d15c76dac7926fb3671b35ed3dae952dadada4fc3673e95dcea2dc5464b4b286",
+     "rows": 29,
+     "bytes": 1418
+    }
+   ]
+  },
+  {
+   "gqe_name": "gqex_temporal_bad",
+   "duckdb_ident": "gqex_temporal_bad",
+   "rows": 25,
+   "statements": [
+    "DROP TABLE IF EXISTS gqex_temporal_bad",
+    "CREATE TABLE gqex_temporal_bad (k BIGINT, a BIGINT, b BIGINT)",
+    "COPY gqex_temporal_bad FROM '@DATA@/gqex_temporal_bad' (FORMAT parquet)"
+   ],
+   "columns": [
+    {
+     "name": "k",
+     "source_name": "k",
+     "duckdb_type": "BIGINT",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "\"k\"",
+     "rule": null
+    },
+    {
+     "name": "a",
+     "source_name": "a",
+     "duckdb_type": "TIMESTAMP",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"a\")",
+     "rule": "L2"
+    },
+    {
+     "name": "b",
+     "source_name": "b",
+     "duckdb_type": "TIMESTAMP",
+     "gqe_type": "BIGINT",
+     "parquet_type": "int64",
+     "export_expr": "epoch_us(\"b\")",
+     "rule": "L2"
+    }
+   ],
+   "parts": [
+    {
+     "relative": "gqex_temporal_bad/gqex_temporal_bad_0.parquet",
+     "remote_path": "@DATA@/gqex_temporal_bad/gqex_temporal_bad_0.parquet",
+     "sha256": "298c31d73f112b87958f716a94ade6fd6f8c0200dd885eda64d0a9a2d26f5b30",
+     "rows": 25,
+     "bytes": 751
     }
    ]
   }

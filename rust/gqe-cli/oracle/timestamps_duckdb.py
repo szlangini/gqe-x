@@ -224,8 +224,6 @@ REJECTIONS = {
         "GQE supports date_part only of a column, not of date_trunc(Utf8(\"minute\"",
     "SELECT k, extract(hour FROM coalesce(ts, tz)) FROM t":
         "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
-    "SELECT k, date_trunc('month', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
-        "GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",",
     "SELECT k, date_trunc('year', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
         "GQE supports date_trunc only with the units [\"second\", \"minute\", \"hour\",",
     "SELECT k, date_trunc('week', ts) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
@@ -279,7 +277,7 @@ REJECTIONS = {
     "SELECT k, ts + INTERVAL '1 hour' FROM t":
         "GQE supports TIMESTAMP ± INTERVAL (t.ts + IntervalMonthDayNano(\"IntervalMon",
     "SELECT k, ts - TIMESTAMP '2000-01-01' FROM t":
-        "GQE does not support temporal arithmetic (t.ts - CAST(CAST(Utf8(\"2000-01",
+        "GQE supports TIMESTAMP - TIMESTAMP of two TIMESTAMP columns (an INTERVAL)",
     "SELECT k FROM t WHERE ts > now()":
         "GQE does not convert now() to the coarser Microsecond: DuckDB rounds whe",
     "SELECT k FROM t WHERE ts >= DATE '2000-01-01' + INTERVAL '1 hour'":
@@ -472,8 +470,10 @@ reject(f"SELECT k, time_bucket(INTERVAL '1 hour', time_bucket(INTERVAL '1 minute
 reject(f"SELECT k, date_trunc('hour', date_trunc('minute', ts)) FROM t WHERE {IN_RANGE}")
 reject(f"SELECT k, extract(hour FROM date_trunc('minute', ts)) FROM t WHERE {IN_RANGE}")
 reject(f"SELECT k, extract(hour FROM coalesce(ts, tz)) FROM t")
-# Zone-dependent or calendar truncation and parts.
-for unit in ["month", "year", "week"]:
+# Zone-dependent or calendar truncation and parts; Spatial T (q03): the month of a TIMESTAMP.
+ok(f"SELECT k, date_trunc('month', ts) FROM t WHERE {IN_RANGE}")
+ok(f"SELECT date_trunc('month', ts) AS mo, count(*) FROM t WHERE {IN_RANGE} GROUP BY mo")
+for unit in ["year", "week"]:
     reject(f"SELECT k, date_trunc('{unit}', ts) FROM t WHERE {IN_RANGE}")
 for unit in ["second", "minute", "hour", "day"]:
     reject(f"SELECT k, date_trunc('{unit}', tz) FROM t WHERE {TZ_IN_RANGE}")
