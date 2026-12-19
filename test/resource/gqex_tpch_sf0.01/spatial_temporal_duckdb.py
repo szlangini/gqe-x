@@ -538,7 +538,9 @@ def main():
         table = pretty(columns, result.fetchall())
         print("\n".join(textwrap.wrap(comment, 96, initial_indent="    // ",
                                        subsequent_indent="    // ")))
-        print(f"    {{{name},  // read by the test" if name else cpp_string(sql, "    {", "     ") + ",")
+        # The packaged queries are the test's std::string variables q03 and q10 (the file stems).
+        print(f"    {{{os.path.splitext(name)[0]},  // read by the test" if name
+              else cpp_string(sql, "    {", "     ") + ",")
         print("\n".join(f'     "{t}\\n"' for t in table[:-1]))
         print(f'     "{table[-1]}\\n"}},')
 

@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 using namespace gqe_test;
 namespace qep = gqe::qep;
@@ -560,51 +561,83 @@ TEST_F(QepSpatialLeftJoinTaskTest, EmptyBuildExtendsEveryRowAndEmptyProbeHasNone
   EXPECT_ANY_THROW((void)probe(make_probe(), no_chunks, input[0]));
 }
 
-// Run with GQE_EVIDENCE=1 (ctest qep_conditional_inner_join_evidence): the LEFT-specific work is
-// one operator site `left_join_extend` of the probe's inventory, whose stages are marked (the
-// matched marks, the selection of the unmatched rows, the append), with no lost record.
+// Run with GQE_EVIDENCE=1 (ctest qep_conditional_inner_join_evidence). A plain probe batch has no
+// materialization or output gather site, so the LEFT join's inventory is exactly its two sites:
+// 0, the typed memset of the row marks (4 bytes per probe row and two words: the error word and
+// cub's selected count), and 1, `left_join_extend`, whose compute stages are marked in order
+// (`mark`, `select`, `append`; the 8-byte read of the count belongs to `select`) and counted when
+// the range closes. A skipped stage is an `op_dispatch_outcome` (`mark` without pairs, `append`
+// for a count); an empty probe batch skips both sites (`op_outcome ... skipped_empty`). The label
+// is a valid adapter label (as the verifier requires: `<key>#<adapter>`), and no record is lost.
 TEST_F(QepSpatialLeftJoinTaskTest, LeftJoinExtensionIsOneInventoriedSite)
 {
   namespace evidence = gqe::utility;
   if (!evidence::evidence_enabled()) { GTEST_SKIP() << "GQE_EVIDENCE is not 1"; }
   qep::conditional_inner_join_build_task build_task{2, {1}, {0}};
-  auto const build        = fold(build_task, points());
-  auto const empty_build  = fold(build_task, {keyed_geometries({}, {})});
-  auto const input        = polygons(false);
-  std::string const label = "r1.left#p";
-  for (auto const* b : {&build, &empty_build}) {
-    for (bool count : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << (b == &build ? "build" : "empty build")
-                                        << (count ? ", count" : ""));
-      auto const task  = make_probe(count);
-      auto accumulator = task.initialize(*b, ctx_ref);
-      recorded_events().clear();
-      auto const before = evidence::evidence_counter_snapshot();
-      {
-        evidence::detail::set_evidence_sink(&record_event);
-        evidence::evidence_task_call const call{
-          label, "next", "gqe::qep::conditional_inner_join_probe_task"};
-        (void)task.next(input[0], accumulator, ctx_ref);
-        evidence::detail::set_evidence_sink(nullptr);
-      }
-      auto const after = evidence::evidence_counter_snapshot();
-      EXPECT_EQ(after.lost, before.lost);
-      auto const events = recorded_events();
-      bool site         = false;
-      std::size_t marks = 0;
-      for (auto const& [kind, message] : events) {
-        if (kind == evidence::detail::evidence_event::range_open &&
-            message.starts_with("gqe_op:" + label + ":") &&
-            message.ends_with(":left_join_extend")) {
-          site = true;
-        }
-        if (kind == evidence::detail::evidence_event::mark &&
-            message.starts_with("gqe_evidence:op_dispatch:" + label + ":")) {
-          ++marks;
-        }
-      }
-      EXPECT_TRUE(site);
-      EXPECT_GE(marks, 3u);
+  auto const build       = fold(build_task, points());
+  auto const empty_build = fold(build_task, {keyed_geometries({}, {})});
+  auto const input       = polygons(false);
+  auto const no_rows     = keyed_geometries({}, {});
+  std::string const l    = "r3.join#0";
+  std::string const op   = "gqe_evidence:op_";
+  struct evidence_case {
+    char const* name;
+    gqe::qep::state_container const* build;
+    gqe::qep::state_container const* probe;
+    bool count;
+    std::vector<std::string> expected;
+  };
+  std::string const inventory = op + "inventory:" + l + ":2";
+  std::string const memset    = "gqe_op:" + l + ":0:memset:bytes=24";
+  std::string const extend    = "gqe_op:" + l + ":1:left_join_extend";
+  std::string const marked    = op + "dispatch:" + l + ":1:0:mark";
+  std::string const unmarked  = op + "dispatch_outcome:" + l + ":1:0:mark:skipped_empty";
+  std::string const select    = op + "dispatch:" + l + ":1:1:select";
+  std::string const append    = op + "dispatch:" + l + ":1:2:append";
+  std::string const counted   = op + "dispatch_outcome:" + l + ":1:2:append:count_only";
+  std::string const closed    = op + "dispatches:" + l + ":1:3";
+  std::vector<evidence_case> const cases{
+    {"pairs", &build, &input[0], false,
+     {inventory, memset, extend, marked, select, append, closed}},
+    {"pairs, count", &build, &input[0], true,
+     {inventory, memset, extend, marked, select, counted, closed}},
+    {"empty build", &empty_build, &input[0], false,
+     {inventory, memset, extend, unmarked, select, append, closed}},
+    {"empty build, count", &empty_build, &input[0], true,
+     {inventory, memset, extend, unmarked, select, counted, closed}},
+    {"empty probe", &build, &no_rows, false,
+     {inventory,
+      op + "outcome:" + l + ":0:memset:skipped_empty",
+      op + "outcome:" + l + ":1:left_join_extend:skipped_empty"}},
+  };
+  for (auto const& c : cases) {
+    SCOPED_TRACE(c.name);
+    auto const task  = make_probe(c.count);
+    auto accumulator = task.initialize(*c.build, ctx_ref);
+    recorded_events().clear();
+    auto const before = evidence::evidence_counter_snapshot();
+    {
+      evidence::detail::set_evidence_sink(&record_event);
+      evidence::evidence_task_call const call{
+        l, "next", "gqe::qep::conditional_inner_join_probe_task"};
+      std::ignore = task.next(*c.probe, accumulator, ctx_ref);
+      evidence::detail::set_evidence_sink(nullptr);
     }
+    auto const after = evidence::evidence_counter_snapshot();
+    EXPECT_EQ(after.lost, before.lost);
+    // The operator records in order: operator ranges, inventories, outcomes and dispatch marks.
+    std::vector<std::string> got;
+    for (auto const& [kind, message] : recorded_events()) {
+      bool const site = kind == evidence::detail::evidence_event::range_open &&
+                        message.starts_with("gqe_op:");
+      bool const mark = kind == evidence::detail::evidence_event::mark &&
+                        (message.starts_with(op + "inventory:") ||
+                         message.starts_with(op + "outcome:") ||
+                         message.starts_with(op + "dispatch:") ||
+                         message.starts_with(op + "dispatch_outcome:") ||
+                         message.starts_with(op + "dispatches:"));
+      if (site || mark) { got.push_back(message); }
+    }
+    EXPECT_EQ(got, c.expected);
   }
 }
