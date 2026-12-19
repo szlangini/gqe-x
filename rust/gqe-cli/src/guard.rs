@@ -1219,27 +1219,37 @@ impl Tracer {
 
     /// F28 (G3): whether `e` over `plan` is a GROUPING() value: `GROUPING(k..)` of an aggregate
     /// over an expanded grouping set (an output column, through projections and pass-through
-    /// nodes), a sum or difference of such values, or an integer cast of one. Only these take
-    /// the integer CASE predicate (F9's CASE keys with other integer predicates stay refused).
+    /// nodes) or a sum or difference of such values, each plan column decided once (Codex F28a
+    /// r3 B). Only these take the integer CASE predicate (F9's CASE keys with other integer
+    /// predicates stay refused).
     fn grouping_value(
         &mut self,
         e: &Expr,
         plan: &LogicalPlan,
         depth: usize,
     ) -> Result<bool, String> {
+        let mut seen = HashMap::new();
+        self.grouping_expr(e, plan, depth, &mut seen)
+    }
+
+    /// [`Self::grouping_value`] of `e` over `plan`, with the columns decided in `seen`.
+    fn grouping_expr(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+        seen: &mut HashMap<(*const LogicalPlan, usize), bool>,
+    ) -> Result<bool, String> {
         self.visit(depth)?;
         match strip_alias(e) {
-            Expr::Cast(cast) if cast.data_type.is_integer() => {
-                self.grouping_value(&cast.expr, plan, depth + 1)
-            }
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Operator::Plus | Operator::Minus,
                 right,
-            }) => Ok(self.grouping_value(left, plan, depth + 1)?
-                && self.grouping_value(right, plan, depth + 1)?),
+            }) => Ok(self.grouping_expr(left, plan, depth + 1, seen)?
+                && self.grouping_expr(right, plan, depth + 1, seen)?),
             Expr::Column(c) => match self.index_of_column(plan.schema(), c)? {
-                Some(index) => self.grouping_column(plan, index, depth + 1),
+                Some(index) => self.grouping_column(plan, index, depth + 1, seen),
                 None => Ok(false),
             },
             _ => Ok(false),
@@ -1252,16 +1262,23 @@ impl Tracer {
         plan: &LogicalPlan,
         index: usize,
         depth: usize,
+        seen: &mut HashMap<(*const LogicalPlan, usize), bool>,
     ) -> Result<bool, String> {
-        self.visit(depth)?;
-        match Self::definition(plan, index) {
-            Ok(Definition::Aggregate(e, _, _, groups)) => {
-                Ok(matches!(grouping_call(e, groups), Some(Ok(()))))
-            }
-            Ok(Definition::Expr(e, input)) => self.grouping_value(e, input, depth + 1),
-            Ok(Definition::Column(input, i)) => self.grouping_column(input, i, depth + 1),
-            _ => Ok(false),
+        let key = (plan as *const LogicalPlan, index);
+        if let Some(&decided) = seen.get(&key) {
+            return Ok(decided);
         }
+        self.visit(depth)?;
+        let decided = match Self::definition(plan, index) {
+            Ok(Definition::Aggregate(e, _, _, groups)) => {
+                matches!(grouping_call(e, groups), Some(Ok(())))
+            }
+            Ok(Definition::Expr(e, input)) => self.grouping_expr(e, input, depth + 1, seen)?,
+            Ok(Definition::Column(input, i)) => self.grouping_column(input, i, depth + 1, seen)?,
+            _ => false,
+        };
+        seen.insert(key, decided);
+        Ok(decided)
     }
 
     /// Every input column in the grammar, of one kind (a constant UNION branch is not).
@@ -2222,17 +2239,19 @@ fn verified_ordered_window(
                     }
                     // The exception covers the exact measure only: the keys of every grouping-set
                     // aggregate (F28) in its lineage must pass on their own (Codex F28a r1 A3).
-                    // An ordinary GROUP BY keeps F22a's path as before (Codex F28a r2).
+                    // An ordinary GROUP BY keeps F22a's path as before (Codex F28a r2) for the
+                    // measures F22a admitted; the measures F28 adds check every aggregate's keys
+                    // (Codex F28a r3).
+                    let f22a = crate::rank::f22a_key(&sort.expr, input, phase == Phase::Written);
                     tracer.lineage_aggregates(
                         &sort.expr,
                         input,
                         depth + 1,
-                        &mut |tracer, node, input, groups| match groups
-                            .iter()
-                            .any(|g| matches!(g, Expr::GroupingSet(_)))
+                        &mut |tracer, node, input, groups| match f22a
+                            && !groups.iter().any(|g| matches!(g, Expr::GroupingSet(_)))
                         {
-                            true => tracer.group_keys(node, input, groups, phase, depth + 1),
-                            false => Ok(()),
+                            true => Ok(()),
+                            false => tracer.group_keys(node, input, groups, phase, depth + 1),
                         },
                     )?;
                     crate::rank::note();

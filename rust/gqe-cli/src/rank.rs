@@ -724,6 +724,155 @@ pub(crate) fn exact_key(key: &Expr, input: &LogicalPlan, written: bool) -> bool 
     exact(key, input, 0, written, true)
 }
 
+/// Whether the [`exact_key`] `key` over `input` is one of the forms F22a admitted before F28
+/// (a7f1fd2): an admitted AVG, `CAST(CAST(SUM(v) AS DECIMAL(p, t)) AS DOUBLE)` of an ordinary
+/// aggregate's SUM, or a quotient of two, without grouping sets; the key itself a column or the
+/// AVG (a7f1fd2 did not lower a cast chain or quotient computed in the window). Only these keep
+/// F22a's path for their grouping keys (`guard::verified_ordered_window`); every measure F28 adds
+/// (a bare SUM, a direct DOUBLE cast, a SUM over a UNION, grouping sets, a key computed in the
+/// window) has its grouping keys checked on their own (Codex F28a r3).
+pub(crate) fn f22a_key(key: &Expr, input: &LogicalPlan, written: bool) -> bool {
+    matches!(
+        strip_alias(key),
+        Expr::Column(_) | Expr::AggregateFunction(_)
+    ) && base(key, input, 0, written)
+}
+
+/// [`f22a_key`] of `e` over `input`.
+fn base(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match strip_alias(e) {
+        Expr::Column(c) => match input.schema().index_of_column(c) {
+            Ok(index) => base_at(input, index, depth + 1, written),
+            Err(_) => false,
+        },
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Divide,
+            right,
+        }) => {
+            base_operand(left, input, depth + 1, written)
+                && base_operand(right, input, depth + 1, written)
+        }
+        Expr::AggregateFunction(f) => averaged(f, input, depth + 1).is_some(),
+        e => base_cast_sum(e, input, depth + 1, written),
+    }
+}
+
+/// [`base`] of output column `index` of `plan`.
+fn base_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => p
+            .expr
+            .get(index)
+            .is_some_and(|e| base(e, &p.input, depth, written)),
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Distinct(Distinct::All(_)) => {
+            base_at(plan.inputs()[0], index, depth + 1, written)
+        }
+        LogicalPlan::Window(w) => {
+            index < w.input.schema().fields().len() && base_at(&w.input, index, depth + 1, written)
+        }
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            if j.schema.fields().len() != left + j.right.schema().fields().len() {
+                return false;
+            }
+            match index < left {
+                true => base_at(&j.left, index, depth + 1, written),
+                false => base_at(&j.right, index - left, depth + 1, written),
+            }
+        }
+        LogicalPlan::Union(u) => {
+            !u.inputs.is_empty()
+                && u.inputs
+                    .iter()
+                    .all(|i| base_at(i, index, depth + 1, written))
+        }
+        LogicalPlan::Aggregate(a) => {
+            let groups = a.group_expr.len();
+            if index < groups || ordinary(a).is_none() {
+                return false;
+            }
+            match a.aggr_expr.get(index - groups).map(strip_alias) {
+                Some(Expr::AggregateFunction(f)) => averaged(f, &a.input, depth + 1).is_some(),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `a` if it groups by no grouping set.
+fn ordinary(a: &Aggregate) -> Option<&Aggregate> {
+    (!a.group_expr
+        .iter()
+        .any(|g| matches!(g, Expr::GroupingSet(_))))
+    .then_some(a)
+}
+
+/// The quotient operand `e` of [`base`]: a cast chain of [`base_cast_sum`], or a column defined by
+/// one through pass-through nodes.
+fn base_operand(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    if base_cast_sum(e, input, depth + 1, written) {
+        return true;
+    }
+    match bare_column(e, input) {
+        Some(index) => base_operand_at(input, index, depth + 1, written),
+        None => false,
+    }
+}
+
+/// [`base_operand`] of output column `index` of `plan`.
+fn base_operand_at(plan: &LogicalPlan, index: usize, depth: usize, written: bool) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match plan {
+        LogicalPlan::Projection(p) => p
+            .expr
+            .get(index)
+            .is_some_and(|e| base_operand(e, &p.input, depth + 1, written)),
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_) => base_operand_at(plan.inputs()[0], index, depth + 1, written),
+        LogicalPlan::Window(w) => {
+            index < w.input.schema().fields().len()
+                && base_operand_at(&w.input, index, depth + 1, written)
+        }
+        _ => false,
+    }
+}
+
+/// F22a's cast chain `CAST(CAST(SUM(v) AS DECIMAL(p, t)) AS DOUBLE)` over `input`: the SUM an
+/// ordinary aggregate's output through pass-through nodes (no UNION), within [`cast_limit`].
+fn base_cast_sum(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> bool {
+    let Some((inner, form @ Some(_))) = cast_chain(e) else {
+        return false;
+    };
+    let Some(index) = bare_column(inner, input) else {
+        return false;
+    };
+    let Some((a, f)) = aggregate_output(input, index, depth + 1) else {
+        return false;
+    };
+    ordinary(a).is_some()
+        && summed(f, &a.input, depth + 1, written)
+            .is_some_and(|s| cast_limit(s.scale, form).is_some())
+}
+
 /// Whether the computed grouping key `key` over `input` (the UNION DISTINCT of query_48's
 /// quotients) is an exact F22a value: `validate::check_plan` defers its refusal in F22a mode;
 /// the final check after the lowering decides.
