@@ -1060,3 +1060,82 @@ TEST_F(SubstraitAggregateTest, SortRelationsTranslateNullPlacements)
                                            cudf::null_order::AFTER,
                                            cudf::null_order::BEFORE}));
 }
+
+namespace {
+
+/**
+ * @brief `SELECT <expression> FROM orders` over (o_orderkey BIGINT, o_orderdate DATE), with the
+ * scalar function `function` as extension function 0, in the shape the datafusion-substrait
+ * 52.5.0 producer emits.
+ */
+std::string orders_project_plan(std::string const& function, std::string const& expression)
+{
+  return R"({"extensions": [{"extensionFunction": {"name": ")" + function + R"("}}],
+  "relations": [{"root": {"input": {"project": {
+    "common": {"emit": {"outputMapping": [2]}},
+    "expressions": [)" +
+         expression + R"(],
+    "input": {"read": {
+      "baseSchema": {"names": ["o_orderkey", "o_orderdate"],
+        "struct": {"nullability": "NULLABILITY_REQUIRED", "types": [
+          {"i64": {"nullability": "NULLABILITY_NULLABLE"}},
+          {"date": {"nullability": "NULLABILITY_NULLABLE"}}]}},
+      "namedTable": {"names": ["orders"]},
+      "projection": {"select": {"structItems": [{}, {"field": 1}]}}}}}},
+    "names": ["e"]}}]})";
+}
+
+std::string const orderdate_argument =
+  R"({"value": {"selection": {"directReference": {"structField": {"field": 1}},
+                              "rootReference": {}}}})";
+std::string const orderkey_argument =
+  R"({"value": {"selection": {"directReference": {"structField": {}}, "rootReference": {}}}})";
+std::string const nullable_date = R"({"date": {"nullability": "NULLABILITY_NULLABLE"}})";
+
+}  // namespace
+
+// F33 (gqe-cli `date_days.rs`): `gqe_date_add_days(d, n)` is DuckDB's DATE + INTEGER for a DATE
+// column d and a literal day count n (INT32 or INT64), |n| <= 106751; its type is the DATE's
+// (TIMESTAMP_DAYS). Before F33 the parser knew no such function (query_87 reached it as an
+// interval literal: "SubstraitParser cannot parse literal expression with type 36").
+TEST_F(SubstraitAggregateTest, DateAddDaysCarriesItsDayCount)
+{
+  for (auto const& [count, text] : {std::pair<std::string, std::string>{R"({"i32": 5})", "5"},
+                                    std::pair<std::string, std::string>{R"({"i64": "-5"})", "-5"},
+                                    std::pair<std::string, std::string>{R"({"i32": 106751})",
+                                                                        "106751"},
+                                    std::pair<std::string, std::string>{R"({"i64": "-106751"})",
+                                                                        "-106751"}}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries = parser.from_json(orders_project_plan(
+      "gqe_date_add_days", call(orderdate_argument + ", " + literal(count), nullable_date)));
+    ASSERT_EQ(queries.size(), 1u) << count;
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    EXPECT_EQ(project->data_types(),
+              std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::TIMESTAMP_DAYS)})
+      << count;
+    auto const* shift = project->output_expressions_unsafe().front();
+    EXPECT_EQ(shift->type(), gqe::expression::expression_type::scalar_function);
+    EXPECT_EQ(shift->children().size(), 1u);
+    EXPECT_NE(shift->to_string().find("date_add_days("), std::string::npos) << shift->to_string();
+    EXPECT_NE(shift->to_string().find(", " + text + ")"), std::string::npos) << shift->to_string();
+  }
+  // A non-literal or out-of-range count, another arity, or a non-DATE input is rejected.
+  for (auto const& arguments :
+       {orderdate_argument + ", " + orderkey_argument,
+        orderdate_argument + ", " + literal(R"({"i32": 106752})"),
+        orderdate_argument + ", " + literal(R"({"i64": "-106752"})"),
+        orderdate_argument + ", " + literal(null_i64_literal),
+        orderdate_argument,
+        orderdate_argument + ", " + literal(R"({"i32": 5})") + ", " + literal(R"({"i32": 5})"),
+        orderkey_argument + ", " + literal(R"({"i32": 5})")}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_ANY_THROW({
+      auto const queries = parser.from_json(
+        orders_project_plan("gqe_date_add_days", call(arguments, nullable_date)));
+      static_cast<void>(queries.at(0).relation->data_types());
+    }) << arguments;
+  }
+}

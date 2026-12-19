@@ -2244,6 +2244,245 @@ TEST_F(QepFlightSqlTpchTest, KeepsWrittenNullPlacement)
   expect_exact_results(cases);
 }
 
+/**
+ * F33 (experiment/design/F33-Q87-DATE-DAYS.md): DATE ± INTEGER days. DuckDB adds an INTEGER number
+ * of days to a DATE with a DATE result; DataFusion coerces the count to an interval literal, which
+ * GQE's Substrait parser could not read (Prod-DS query_87, `d3.d_date > d1.d_date + 5`: "cannot
+ * parse literal expression with type 36"). gqe-cli now sends `gqe_date_add_days(d, n)` for a DATE
+ * column and a constant INTEGER n, |n| <= 106751, which GQE evaluates with DuckDB's range check
+ * (`cudf::minmax`, then `cudf::binary_operation` with a duration_D scalar). The cases shift
+ * o_orderdate in query_87's inner-join residual form (F8 filters it after the join), as DATE
+ * outputs, in WHERE with the count first, in BETWEEN bounds (one reached exactly), in a CASE and a
+ * GROUP BY key, in aggregates, over NULL dates from a LEFT join, and by the largest count. The
+ * expected tables come from test/resource/gqex_tpch_sf0.01/f33_date_days_duckdb.py (DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDateDays)
+{
+  constexpr std::array<exact_case, 9> cases{{
+    // date_days_join_residual
+    {"SELECT a.o_orderkey AS ak, b.o_orderkey AS bk, b.o_orderdate AS bd FROM orders AS a JOIN "
+     "orders AS b ON a.o_custkey = b.o_custkey AND b.o_orderdate > a.o_orderdate + 5 WHERE "
+     "a.o_custkey < 20 ORDER BY ak, bk LIMIT 40",
+     "Results (40 rows):\n"
+     "+-----+-------+------------+\n"
+     "| ak  | bk    | bd         |\n"
+     "+-----+-------+------------+\n"
+     "| 102 | 30242 | 1998-04-21 |\n"
+     "| 102 | 44803 | 1998-07-27 |\n"
+     "| 102 | 50369 | 1998-02-07 |\n"
+     "| 164 | 102   | 1997-05-09 |\n"
+     "| 164 | 22625 | 1994-10-01 |\n"
+     "| 164 | 28288 | 1996-03-16 |\n"
+     "| 164 | 30242 | 1998-04-21 |\n"
+     "| 164 | 35429 | 1996-10-28 |\n"
+     "| 164 | 44803 | 1998-07-27 |\n"
+     "| 164 | 50369 | 1998-02-07 |\n"
+     "| 164 | 53153 | 1994-09-24 |\n"
+     "| 164 | 59328 | 1997-03-31 |\n"
+     "| 320 | 739   | 1998-05-31 |\n"
+     "| 320 | 28417 | 1998-01-25 |\n"
+     "| 320 | 54018 | 1998-06-24 |\n"
+     "| 320 | 54404 | 1998-02-13 |\n"
+     "| 353 | 1669  | 1997-06-09 |\n"
+     "| 353 | 8193  | 1997-08-09 |\n"
+     "| 353 | 9954  | 1994-06-20 |\n"
+     "| 353 | 14885 | 1997-09-21 |\n"
+     "| 353 | 17056 | 1998-07-24 |\n"
+     "| 353 | 25665 | 1996-08-01 |\n"
+     "| 353 | 38561 | 1995-08-31 |\n"
+     "| 353 | 39174 | 1997-06-14 |\n"
+     "| 353 | 47206 | 1996-01-26 |\n"
+     "| 353 | 48705 | 1996-03-17 |\n"
+     "| 353 | 53701 | 1998-02-23 |\n"
+     "| 353 | 54533 | 1995-12-19 |\n"
+     "| 353 | 54723 | 1994-01-16 |\n"
+     "| 353 | 55043 | 1997-02-26 |\n"
+     "| 353 | 55975 | 1998-02-10 |\n"
+     "| 353 | 56964 | 1998-01-12 |\n"
+     "| 353 | 57702 | 1996-10-08 |\n"
+     "| 353 | 58246 | 1994-07-23 |\n"
+     "| 353 | 59011 | 1998-06-02 |\n"
+     "| 739 | 54018 | 1998-06-24 |\n"
+     "| 896 | 5507  | 1998-05-28 |\n"
+     "| 896 | 7621  | 1997-04-02 |\n"
+     "| 896 | 16228 | 1997-10-27 |\n"
+     "| 896 | 24678 | 1997-07-27 |\n"
+     "+-----+-------+------------+\n"},
+    // date_days_outputs
+    {"SELECT o_orderkey, o_orderdate, o_orderdate + 5 AS plus5, o_orderdate - 30 AS minus30, "
+     "o_orderdate + (-1) AS minus1 FROM orders WHERE 5 + o_orderdate < DATE '1992-01-08' ORDER BY "
+     "o_orderkey",
+     "Results (14 rows):\n"
+     "+------------+-------------+------------+------------+------------+\n"
+     "| o_orderkey | o_orderdate | plus5      | minus30    | minus1     |\n"
+     "+------------+-------------+------------+------------+------------+\n"
+     "| 1248       | 1992-01-02  | 1992-01-07 | 1991-12-03 | 1992-01-01 |\n"
+     "| 3139       | 1992-01-02  | 1992-01-07 | 1991-12-03 | 1992-01-01 |\n"
+     "| 3271       | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 3712       | 1992-01-02  | 1992-01-07 | 1991-12-03 | 1992-01-01 |\n"
+     "| 5607       | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 20742      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 23010      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 27015      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 27137      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 37543      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 45697      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "| 51648      | 1992-01-02  | 1992-01-07 | 1991-12-03 | 1992-01-01 |\n"
+     "| 53988      | 1992-01-02  | 1992-01-07 | 1991-12-03 | 1992-01-01 |\n"
+     "| 59718      | 1992-01-01  | 1992-01-06 | 1991-12-02 | 1991-12-31 |\n"
+     "+------------+-------------+------------+------------+------------+\n"},
+    // date_days_between
+    {"SELECT count(*) AS c, min(b.o_orderdate) AS lo, max(b.o_orderdate) AS hi FROM orders AS a "
+     "JOIN orders AS b ON a.o_custkey = b.o_custkey AND b.o_orderdate BETWEEN a.o_orderdate AND "
+     "a.o_orderdate + 30 WHERE a.o_orderkey <> b.o_orderkey",
+     "Results (1 rows):\n"
+     "+------+------------+------------+\n"
+     "| c    | lo         | hi         |\n"
+     "+------+------------+------------+\n"
+     "| 3085 | 1992-01-04 | 1998-07-31 |\n"
+     "+------+------------+------------+\n"},
+    // date_days_between_exact
+    {"SELECT o_orderkey, o_orderdate FROM orders WHERE DATE '1992-01-31' BETWEEN o_orderdate AND "
+     "o_orderdate + 30 AND o_orderdate < DATE '1992-01-02' ORDER BY o_orderkey",
+     "Results (9 rows):\n"
+     "+------------+-------------+\n"
+     "| o_orderkey | o_orderdate |\n"
+     "+------------+-------------+\n"
+     "| 3271       | 1992-01-01  |\n"
+     "| 5607       | 1992-01-01  |\n"
+     "| 20742      | 1992-01-01  |\n"
+     "| 23010      | 1992-01-01  |\n"
+     "| 27015      | 1992-01-01  |\n"
+     "| 27137      | 1992-01-01  |\n"
+     "| 37543      | 1992-01-01  |\n"
+     "| 45697      | 1992-01-01  |\n"
+     "| 59718      | 1992-01-01  |\n"
+     "+------------+-------------+\n"},
+    // date_days_case_group
+    {"SELECT CASE WHEN o_orderdate + 5 > DATE '1998-08-01' THEN 'late' ELSE 'early' END AS k, "
+     "count(*) AS c FROM orders GROUP BY k ORDER BY k",
+     "Results (2 rows):\n"
+     "+-------+-------+\n"
+     "| k     | c     |\n"
+     "+-------+-------+\n"
+     "| early | 14957 |\n"
+     "| late  | 43    |\n"
+     "+-------+-------+\n"},
+    // date_days_group_key
+    {"SELECT o_orderdate + 7 AS w, count(*) AS c FROM orders WHERE o_orderdate < DATE '1992-01-06' "
+     "GROUP BY o_orderdate + 7 ORDER BY w",
+     "Results (5 rows):\n"
+     "+------------+----+\n"
+     "| w          | c  |\n"
+     "+------------+----+\n"
+     "| 1992-01-08 | 9  |\n"
+     "| 1992-01-09 | 5  |\n"
+     "| 1992-01-10 | 8  |\n"
+     "| 1992-01-11 | 11 |\n"
+     "| 1992-01-12 | 7  |\n"
+     "+------------+----+\n"},
+    // date_days_aggregates
+    {"SELECT min(o_orderdate - 3) AS lo, max(o_orderdate + 3) AS hi, count(DISTINCT o_orderdate + "
+     "1) AS days FROM orders",
+     "Results (1 rows):\n"
+     "+------------+------------+------+\n"
+     "| lo         | hi         | days |\n"
+     "+------------+------------+------+\n"
+     "| 1991-12-29 | 1998-08-05 | 2401 |\n"
+     "+------------+------------+------+\n"},
+    // date_days_left_join_nulls
+    {"SELECT c.c_custkey, o.o_orderkey, o.o_orderdate + 5 AS shipped FROM customer AS c LEFT JOIN "
+     "orders AS o ON o.o_custkey = c.c_custkey AND o.o_orderdate < DATE '1992-06-01' WHERE "
+     "c.c_custkey < 30 ORDER BY c.c_custkey, o.o_orderkey",
+     "Results (38 rows):\n"
+     "+-----------+------------+------------+\n"
+     "| c_custkey | o_orderkey | shipped    |\n"
+     "+-----------+------------+------------+\n"
+     "| 1         |            |            |\n"
+     "| 2         |            |            |\n"
+     "| 3         |            |            |\n"
+     "| 4         | 10688      | 1992-05-18 |\n"
+     "| 4         | 22466      | 1992-04-03 |\n"
+     "| 5         | 52673      | 1992-05-14 |\n"
+     "| 6         |            |            |\n"
+     "| 7         | 33443      | 1992-05-09 |\n"
+     "| 7         | 37634      | 1992-05-27 |\n"
+     "| 7         | 57767      | 1992-04-17 |\n"
+     "| 8         | 17862      | 1992-05-13 |\n"
+     "| 9         |            |            |\n"
+     "| 10        | 16548      | 1992-02-11 |\n"
+     "| 10        | 20964      | 1992-04-05 |\n"
+     "| 10        | 55749      | 1992-05-09 |\n"
+     "| 11        |            |            |\n"
+     "| 12        |            |            |\n"
+     "| 13        | 16257      | 1992-05-11 |\n"
+     "| 13        | 57157      | 1992-03-03 |\n"
+     "| 14        | 11011      | 1992-05-19 |\n"
+     "| 14        | 15616      | 1992-03-29 |\n"
+     "| 15        |            |            |\n"
+     "| 16        |            |            |\n"
+     "| 17        |            |            |\n"
+     "| 18        |            |            |\n"
+     "| 19        | 16064      | 1992-01-10 |\n"
+     "| 20        | 15367      | 1992-03-21 |\n"
+     "| 20        | 56358      | 1992-03-07 |\n"
+     "| 21        |            |            |\n"
+     "| 22        | 36644      | 1992-05-19 |\n"
+     "| 23        |            |            |\n"
+     "| 24        |            |            |\n"
+     "| 25        | 56453      | 1992-04-17 |\n"
+     "| 26        |            |            |\n"
+     "| 27        |            |            |\n"
+     "| 28        | 45415      | 1992-03-12 |\n"
+     "| 29        | 19044      | 1992-04-17 |\n"
+     "| 29        | 42212      | 1992-04-28 |\n"
+     "+-----------+------------+------------+\n"},
+    // date_days_largest_count
+    {"SELECT o_orderkey, o_orderdate + 106751 AS far, o_orderdate - 106751 AS near FROM orders "
+     "WHERE o_orderkey < 5 ORDER BY o_orderkey",
+     "Results (4 rows):\n"
+     "+------------+------------+------------+\n"
+     "| o_orderkey | far        | near       |\n"
+     "+------------+------------+------------+\n"
+     "| 1          | 2288-04-11 | 1703-09-24 |\n"
+     "| 2          | 2289-03-11 | 1704-08-23 |\n"
+     "| 3          | 2286-01-22 | 1701-07-06 |\n"
+     "| 4          | 2288-01-19 | 1703-07-03 |\n"
+     "+------------+------------+------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F33: every other DATE arithmetic over a column is refused before GQE sees it: an INTERVAL
+ * (DuckDB's result is a TIMESTAMP), a BIGINT count (DuckDB has no DATE + BIGINT), a day count from
+ * a column, a count beyond 106751 days, a fractional interval count (G-CF r2) and a written call of
+ * the internal function.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsDateArithmeticOutsideDays)
+{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 6> cases{{
+    {"SELECT o_orderkey, o_orderdate + INTERVAL '5 days' AS p FROM orders WHERE o_orderkey < 5",
+     "DuckDB's DATE ± INTERVAL is a TIMESTAMP"},
+    {"SELECT o_orderkey, o_orderdate + CAST(5 AS BIGINT) AS p FROM orders WHERE o_orderkey < 5",
+     "DuckDB adds only an INTEGER number of days to a DATE"},
+    {"SELECT o_orderkey, o_orderdate + o_shippriority AS p FROM orders WHERE o_orderkey < 5",
+     "a day count that is not a constant"},
+    {"SELECT o_orderkey, o_orderdate + 106752 AS p FROM orders WHERE o_orderkey < 5",
+     "at most 106751 days"},
+    {"SELECT o_orderkey, o_orderdate + INTERVAL '0.5' MONTH AS p FROM orders WHERE o_orderkey < 5",
+     "it accepts only a written integer count of each unit"},
+    {"SELECT o_orderkey, gqe_date_add_days(o_orderdate, 5) AS p FROM orders WHERE o_orderkey < 5",
+     "GQE plans gqe_date_add_days only for DATE ± INTEGER"},
+  }};
+  for (auto const& [sql, message] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 namespace {
 
 /** @brief Sets an environment variable for gqe-cli for one scope and removes it afterwards. */

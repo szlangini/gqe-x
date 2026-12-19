@@ -442,16 +442,20 @@ async fn fractional_interval_counts_are_refused() {
     .await;
 }
 
-/// DATE + INTEGER over a column: DataFusion converts n days to n * 86400 seconds, which the
-/// Substrait interval literal that GQE receives holds in 32 bits (DuckDB adds n days). The
-/// reason says so (G-CF r1's R4 reason claimed a DuckDB overflow).
+/// DATE + INTEGER over a column: DataFusion converts n days to n * 86400 seconds and then to
+/// nanoseconds, which fit 64 bits up to 106751 days; F33 (crate::date_days) sends GQE the day
+/// count itself, so no 32-bit interval literal bounds it (before F33: 24855 days). The reason
+/// says so (G-CF r1's R4 reason claimed a DuckDB overflow).
 #[tokio::test]
 async fn date_plus_integer_beyond_the_interval_literal_is_refused() {
     assert_refused(
-        &[(
-            "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 24856",
-            "32-bit seconds of GQE's interval literal",
-        )],
+        &[
+            (
+                "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 106752",
+                "at most 106751 days",
+            ),
+            ("SELECT i FROM u WHERE dt - 106752 > DATE '2000-01-01'", "at most 106751 days"),
+        ],
         BOTH,
     )
     .await;
@@ -465,6 +469,8 @@ async fn reviewed_constants_plan() {
         "SELECT CAST(2147483647 AS BIGINT) + 1 AS k FROM u",
         "SELECT i FROM u WHERE dt = DATE '1900-01-01' + 36525",
         "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 24855",
+        "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 24856",
+        "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND b.dt > a.dt + 106751",
         "SELECT i FROM u WHERE dt BETWEEN CAST('2001-03-14' AS DATE) - INTERVAL '30' DAYS AND \
          CAST('2001-03-14' AS DATE) + INTERVAL '30' DAYS",
         "SELECT i FROM u WHERE dt BETWEEN '2002-02-16' AND (CAST('2002-02-16' AS DATE) + \
