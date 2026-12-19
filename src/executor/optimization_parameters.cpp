@@ -26,6 +26,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -276,6 +277,9 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.join_use_perfect_hash =
       parse_env_variable("GQE_JOIN_USE_PERFECT_HASH", p.join_use_perfect_hash);
 
+    p.join_probe_max_pairs =
+      parse_env_variable("GQE_JOIN_PROBE_MAX_PAIRS", p.join_probe_max_pairs);
+
     p.aggregation_use_perfect_hash =
       parse_env_variable("GQE_AGGREGATION_USE_PERFECT_HASH", p.aggregation_use_perfect_hash);
 
@@ -426,6 +430,12 @@ void validate_optimization_parameters(optimization_parameters const& parameters)
       parameters.join_materialization_threshold <= 1.0,
     "optimization_parameters: join_materialization_threshold must be finite and in [0, 1]",
     std::invalid_argument);
+
+  GQE_EXPECTS(parameters.join_probe_max_pairs >= 1 &&
+                parameters.join_probe_max_pairs <=
+                  static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+              "optimization_parameters: join_probe_max_pairs must be in [1, 2^31 - 1]",
+              std::invalid_argument);
 
   GQE_EXPECTS(!(parameters.serialize_tables_to_disk && parameters.deserialize_tables_from_disk),
               "optimization_parameters: serialize_tables_to_disk and deserialize_tables_from_disk "

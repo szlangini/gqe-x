@@ -55,6 +55,26 @@ struct mixed_join_candidate_layout {
 };
 
 /**
+ * @brief Marker a hash-join probe appends to an output whose residual it applied already.
+ *
+ * A probe whose candidate pairs exceed `join_probe_max_pairs` slices its probe rows and applies
+ * the residual per slice through its copy of the `filter_join_indices_task` (F41). It appends this
+ * marker as the last `task_private` slot, and the filter task that follows it in the plan passes
+ * the other slots through unchanged.
+ */
+struct join_residual_applied_state final : public task_private_state {};
+
+/**
+ * @brief Whether the last slot of `inputs` is a `join_residual_applied_state` marker.
+ */
+[[nodiscard]] bool is_join_residual_applied(state_container_view inputs);
+
+/**
+ * @brief Make the `join_residual_applied_state` marker slot.
+ */
+[[nodiscard]] shared_state make_join_residual_applied_marker();
+
+/**
  * @brief Filter hash-join candidate position lists with a residual predicate.
  *
  * The input is an unmasked indirect candidate table. Each row represents either a pair that
@@ -81,6 +101,9 @@ struct mixed_join_candidate_layout {
  * mappings select the columns returned in final projection order.
  * Left joins retain one null-extended row for each logical-left row with no candidate satisfying
  * the residual predicate.
+ *
+ * An input whose last slot is a `join_residual_applied_state` marker was filtered by the probe
+ * (F41). The task then returns the other slots unchanged.
  *
  * Inner joins support multiple underlying sources per logical side. Left joins require one source
  * per side and reject multiple-source input. A zero-row plain table with the candidate schema is
@@ -119,14 +142,35 @@ class filter_join_indices_task : public stateless_transform_task {
   /** @copydoc task::clone */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
+  /**
+   * @brief Apply the residual to one candidate batch, as `next` does, inside another task's call.
+   *
+   * Used by a hash-join probe for each of its slices (F41). It declares no evidence operator
+   * inventory of its own, so its device work stays in the caller's operator site.
+   *
+   * @throws std::logic_error If `inputs` carries the `join_residual_applied_state` marker.
+   */
+  [[nodiscard]] state_container filter_candidates(
+    state_container_view inputs,
+    query_stream const& stream_handle = query_stream::default_stream(),
+    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
+
  private:
+  /** @brief The body of `next` and `filter_candidates`. */
+  [[nodiscard]] state_container filter(state_container_view inputs,
+                                       query_stream const& stream_handle,
+                                       rmm::device_async_resource_ref mr,
+                                       bool declare_inventory) const;
+
+
   /** @brief Gather predicate operands, select candidate rows, and retain indirect output payloads.
    */
   [[nodiscard]] state_container filter_with_gathered_predicate_operands(
     state_container_view inputs,
     indirect_table_view const& candidates,
     query_stream const& stream_handle,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref mr,
+    bool declare_inventory) const;
 
   /** @brief Evaluate source columns through candidate positions and retain indirect output
    * payloads. */
@@ -136,7 +180,8 @@ class filter_join_indices_task : public stateless_transform_task {
     indirect_gather_source const& left_source,
     indirect_gather_source const& right_source,
     query_stream const& stream_handle,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref mr,
+    bool declare_inventory) const;
 
   join_type_type _join_type;
   std::unique_ptr<expression> _residual;

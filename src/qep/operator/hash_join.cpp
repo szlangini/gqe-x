@@ -17,6 +17,9 @@
 
 #include <gqe/qep/operator/hash_join.hpp>
 
+#include <gqe/qep/operator/filter_join_indices.hpp>
+#include <gqe/qep/shapes/indirect_table.hpp>
+
 #include "join_output.hpp"
 #include "materialized_chunks.hpp"
 
@@ -30,7 +33,12 @@
 #include <gqe/utility/evidence.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_view.hpp>
+#include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/join/hash_join.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -46,6 +54,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -154,13 +163,15 @@ class build_state : public task_private_state {
 probe_hash_join(cudf::hash_join const& join,
                 cudf::table_view probe_keys,
                 join_type_type join_type,
+                std::size_t output_size,
                 query_stream const& stream_handle,
                 rmm::device_async_resource_ref mr)
 {
+  // The size comes from `probe_hash_join_size`, so cuDF skips its own count.
   auto const stream = stream_handle.ref();
   switch (join_type) {
-    case join_type_type::inner: return join.inner_join(probe_keys, std::nullopt, stream, mr);
-    case join_type_type::left: return join.left_join(probe_keys, std::nullopt, stream, mr);
+    case join_type_type::inner: return join.inner_join(probe_keys, output_size, stream, mr);
+    case join_type_type::left: return join.left_join(probe_keys, output_size, stream, mr);
     default: throw std::logic_error("hash_join_probe_task: unsupported join type");
   }
 }
@@ -176,6 +187,243 @@ probe_hash_join(cudf::hash_join const& join,
     case join_type_type::left: return join.left_join_size(probe_keys, stream);
     default: throw std::logic_error("hash_join_probe_task: unsupported join type");
   }
+}
+
+constexpr auto size_type_max = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+
+/** @brief Whether two column views view the same device data. */
+[[nodiscard]] bool same_view(cudf::column_view const& lhs, cudf::column_view const& rhs)
+{
+  if (lhs.type() != rhs.type() || lhs.size() != rhs.size() || lhs.offset() != rhs.offset() ||
+      lhs.head() != rhs.head() || lhs.null_mask() != rhs.null_mask() ||
+      lhs.num_children() != rhs.num_children()) {
+    return false;
+  }
+  for (cudf::size_type i = 0; i < lhs.num_children(); ++i) {
+    if (!same_view(lhs.child(i), rhs.child(i))) { return false; }
+  }
+  return true;
+}
+
+/**
+ * @brief Whether two relation sources view the same columns. Each slice wraps the same build and
+ * probe column states in a relation source of its own.
+ */
+[[nodiscard]] bool same_relation(indirect_table_source_state const& lhs,
+                                 indirect_table_source_state const& rhs)
+{
+  if (&lhs == &rhs) { return true; }
+  if (lhs.num_columns() != rhs.num_columns() || lhs.row_count() != rhs.row_count()) {
+    return false;
+  }
+  for (cudf::size_type i = 0; i < lhs.num_columns(); ++i) {
+    if (!same_view(lhs.column(i), rhs.column(i))) { return false; }
+  }
+  return true;
+}
+
+/**
+ * @brief Concatenate the filtered outputs of the slices of one probe batch (F41).
+ *
+ * Every slice output comes from the same residual filter over the same build and probe sources,
+ * so its columns share gather sources in the same pattern, over the same relations and bounds
+ * policies. Each shared source becomes one source over the concatenated position lists.
+ */
+[[nodiscard]] state_container concatenate_slice_outputs(std::vector<state_container>&& slices,
+                                                        query_stream const& stream_handle,
+                                                        rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(!slices.empty(), "hash_join_probe_task::next: a sliced probe has no slices");
+  if (try_row_count(slices.front()).has_value()) {
+    std::size_t rows = 0;
+    for (auto const& slice : slices) {
+      auto const count = try_row_count(slice);
+      GQE_EXPECTS(count.has_value(), "hash_join_probe_task::next: slice output shapes differ");
+      rows += static_cast<std::size_t>(*count);
+    }
+    GQE_EXPECTS(rows <= size_type_max,
+                "hash_join_probe_task::next: the residual keeps more than 2^31 - 1 rows of one "
+                "probe batch",
+                std::overflow_error);
+    return make_row_count_container(static_cast<cudf::size_type>(rows));
+  }
+
+  // An empty plain slice output contributes no rows.
+  std::vector<indirect_table_view> indirect_slices;
+  std::vector<std::size_t> indirect_slice_indices;
+  for (std::size_t i = 0; i < slices.size(); ++i) {
+    if (auto view = indirect_table_view::try_from(slices[i]); view.has_value()) {
+      indirect_slices.push_back(std::move(*view));
+      indirect_slice_indices.push_back(i);
+    } else {
+      auto const plain = to_table_view(slices[i]);
+      GQE_EXPECTS(plain.has_value() && plain->num_rows() == 0,
+                  "hash_join_probe_task::next: a slice output is neither indirect nor empty");
+    }
+  }
+  if (indirect_slices.empty()) { return std::move(slices.front()); }
+
+  auto const column_state = [](indirect_table_view const& view, std::size_t column) {
+    return std::get<state_kind::indirect_column>(*view.columns[column]).state();
+  };
+  auto const& first        = indirect_slices.front();
+  auto const column_count  = first.columns.size();
+  // group[j]: the first column that shares column j's gather source.
+  auto const source_groups = [&](indirect_table_view const& view) {
+    std::vector<std::size_t> group(view.columns.size());
+    for (std::size_t j = 0; j < view.columns.size(); ++j) {
+      group[j] = j;
+      for (std::size_t i = 0; i < j; ++i) {
+        if (column_state(view, i)->gather_source() == column_state(view, j)->gather_source()) {
+          group[j] = group[i];
+          break;
+        }
+      }
+    }
+    return group;
+  };
+  auto const groups = source_groups(first);
+  for (auto const& view : indirect_slices) {
+    GQE_EXPECTS(view.columns.size() == column_count && source_groups(view) == groups,
+                "hash_join_probe_task::next: slice outputs share sources differently");
+    for (std::size_t j = 0; j < column_count; ++j) {
+      auto const& column   = *column_state(view, j);
+      auto const& expected = *column_state(first, j);
+      GQE_EXPECTS(column.source_column_index() == expected.source_column_index() &&
+                    same_relation(*column.gather_source()->relation_source(),
+                                  *expected.gather_source()->relation_source()) &&
+                    column.gather_source()->bounds_policy() ==
+                      expected.gather_source()->bounds_policy(),
+                  "hash_join_probe_task::next: slice outputs have different sources");
+    }
+  }
+
+  std::vector<indirect_gather_source> sources(column_count);
+  state_container output;
+  output.reserve(column_count);
+  for (std::size_t j = 0; j < column_count; ++j) {
+    if (groups[j] == j) {
+      std::vector<cudf::column_view> positions;
+      positions.reserve(indirect_slices.size());
+      std::size_t rows = 0;
+      for (auto const& view : indirect_slices) {
+        auto const& list = column_state(view, j)->gather_source()->position_list();
+        positions.push_back(list->column().view());
+        rows += static_cast<std::size_t>(list->column().size());
+      }
+      GQE_EXPECTS(rows <= size_type_max,
+                  "hash_join_probe_task::next: the residual keeps more than 2^31 - 1 rows of one "
+                  "probe batch",
+                  std::overflow_error);
+      auto const& source = column_state(first, j)->gather_source();
+      sources[j]         = indirect_gather_source_state::make(
+        source->relation_source(),
+        make_position_list(cudf::concatenate(positions, stream_handle.ref(), mr), stream_handle),
+        source->bounds_policy());
+    }
+    output.push_back(indirect_column_state::make(sources[groups[j]],
+                                                 column_state(first, j)->source_column_index()));
+  }
+  for (auto const& slice : slices) {
+    order_deallocation_after_stream_use(slice, stream_handle);
+  }
+  return output;
+}
+
+
+/**
+ * @brief Probe `probe_keys` in row slices of at most `max_pairs` matches and filter each slice with
+ * `filter` (F41). Returns the concatenated filtered output; `slice_count` receives the number of
+ * probed slices.
+ *
+ * The first split is into `ceil(match_count / max_pairs)` equal contiguous row ranges. A range with
+ * more than `max_pairs` matches is halved, first half first, so the slices keep probe-row order.
+ *
+ * @throws std::overflow_error If one probe row has more than `max_pairs` matches, or the residual
+ * keeps more than `2^31 - 1` rows.
+ */
+[[nodiscard]] state_container probe_slices(cudf::hash_join const& join,
+                                           cudf::table_view probe_keys,
+                                           std::size_t match_count,
+                                           join_type_type join_type,
+                                           std::size_t max_pairs,
+                                           filter_join_indices_task const& filter,
+                                           std::span<cudf::size_type const> projection_indices,
+                                           build_state const& build,
+                                           logical_table_view const& probe,
+                                           position_list_handle const& probe_rows,
+                                           cudf::out_of_bounds_policy build_policy,
+                                           std::size_t& slice_count,
+                                           query_stream const& stream_handle,
+                                           rmm::device_async_resource_ref mr)
+{
+  auto const rows = static_cast<std::size_t>(probe_keys.num_rows());
+  GQE_EXPECTS(max_pairs >= 1 && match_count > max_pairs && rows > 0,
+              "hash_join_probe_task::next: probe_slices needs more matches than max_pairs");
+  auto const initial = std::min(rows, (match_count + max_pairs - 1) / max_pairs);
+
+  // Pending row ranges, the next one at the back.
+  std::vector<std::pair<std::size_t, std::size_t>> pending;
+  pending.reserve(initial);
+  for (std::size_t i = initial; i > 0; --i) {
+    pending.emplace_back(rows * (i - 1) / initial, rows * i / initial);
+  }
+
+  std::vector<state_container> outputs;
+  slice_count = 0;
+  while (!pending.empty()) {
+    auto const [begin, end] = pending.back();
+    pending.pop_back();
+    if (begin == end) { continue; }
+    auto const slice_keys = cudf::slice(
+      probe_keys, {static_cast<cudf::size_type>(begin), static_cast<cudf::size_type>(end)});
+    auto const count = probe_hash_join_size(join, slice_keys.front(), join_type, stream_handle);
+    if (count > max_pairs) {
+      GQE_EXPECTS(end - begin > 1,
+                  "hash_join_probe_task::next: one probe row matches more than "
+                  "join_probe_max_pairs build rows",
+                  std::overflow_error);
+      auto const middle = begin + (end - begin) / 2;
+      pending.emplace_back(middle, end);
+      pending.emplace_back(begin, middle);
+      continue;
+    }
+    ++slice_count;
+    auto [probe_matches, build_matches] =
+      probe_hash_join(join, slice_keys.front(), join_type, count, stream_handle, mr);
+    GQE_EXPECTS(probe_matches != nullptr && build_matches != nullptr,
+                "hash_join_probe_task::next: cuDF returned null match vectors");
+    GQE_EXPECTS(probe_matches->size() == build_matches->size(),
+                "hash_join_probe_task::next: match-vector sizes differ");
+    auto build_positions = make_position_list(
+      std::make_unique<cudf::column>(std::move(*build_matches), rmm::device_buffer{}, 0),
+      stream_handle);
+    auto probe_positions = make_position_list(
+      std::make_unique<cudf::column>(std::move(*probe_matches), rmm::device_buffer{}, 0),
+      stream_handle);
+    // Slice positions address the slice's keys: map them to compacted rows, then to logical rows.
+    cudf::numeric_scalar<cudf::size_type> const first_row{
+      static_cast<cudf::size_type>(begin), true, stream_handle.ref(), mr};
+    auto const slice_rows = make_position_list(
+      cudf::sequence(static_cast<cudf::size_type>(end - begin), first_row, stream_handle.ref(), mr),
+      stream_handle);
+    probe_positions = compose_position_lists(slice_rows, probe_positions, stream_handle, mr);
+    if (probe_rows != nullptr) {
+      probe_positions = compose_position_lists(probe_rows, probe_positions, stream_handle, mr);
+    }
+    auto candidates = detail::make_join_indirect_output(projection_indices,
+                                                        build.build_column_states(),
+                                                        build.column_layout(),
+                                                        probe,
+                                                        build_positions,
+                                                        probe_positions,
+                                                        build_policy,
+                                                        stream_handle,
+                                                        mr);
+    outputs.push_back(filter.filter_candidates(candidates, stream_handle, mr));
+    order_deallocation_after_stream_use(candidates, stream_handle);
+  }
+  return concatenate_slice_outputs(std::move(outputs), stream_handle, mr);
 }
 
 }  // namespace
@@ -277,15 +525,23 @@ state_container hash_join_build_task::finalize(state_container&& accumulator,
     .build();
 }
 
-hash_join_probe_task::hash_join_probe_task(std::vector<cudf::size_type> probe_key_indices,
-                                           join_type_type join_type,
-                                           std::vector<cudf::size_type> projection_indices,
-                                           std::vector<cudf::data_type> output_data_types)
+hash_join_probe_task::hash_join_probe_task(
+  std::vector<cudf::size_type> probe_key_indices,
+  join_type_type join_type,
+  std::vector<cudf::size_type> projection_indices,
+  std::vector<cudf::data_type> output_data_types,
+  std::shared_ptr<filter_join_indices_task const> residual_filter,
+  std::size_t max_pairs)
   : _probe_key_indices{std::move(probe_key_indices)},
     _join_type{join_type},
     _projection_indices{std::move(projection_indices)},
-    _output_data_types{std::move(output_data_types)}
+    _output_data_types{std::move(output_data_types)},
+    _residual_filter{std::move(residual_filter)},
+    _max_pairs{max_pairs}
 {
+  GQE_EXPECTS(_max_pairs >= 1 && _max_pairs <= size_type_max,
+              "hash_join_probe_task: max_pairs must be in [1, 2^31 - 1]",
+              std::invalid_argument);
   GQE_EXPECTS(!_probe_key_indices.empty(),
               "hash_join_probe_task: probe_key_indices must be non-empty",
               std::invalid_argument);
@@ -312,8 +568,12 @@ hash_join_probe_task::hash_join_probe_task(std::vector<cudf::size_type> probe_ke
 
 std::unique_ptr<task> hash_join_probe_task::clone() const
 {
-  return std::make_unique<hash_join_probe_task>(
-    _probe_key_indices, _join_type, _projection_indices, _output_data_types);
+  return std::make_unique<hash_join_probe_task>(_probe_key_indices,
+                                                _join_type,
+                                                _projection_indices,
+                                                _output_data_types,
+                                                _residual_filter,
+                                                _max_pairs);
 }
 
 state_container hash_join_probe_task::initialize(state_container_view inputs,
@@ -365,6 +625,7 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
   });
   // Opt-in evidence: the probe compaction and gather sites, an uncached `hash_build`, the
   // `hash_probe`, then the row-position composition and the output compositions.
+  std::size_t evidence_sites_after_probe = 0;
   if (utility::evidence_enabled()) {
     bool const restores_rows = has_probe_projection && logical_probe->valid_mask().has_value();
     auto const evidence_output_sites =
@@ -372,6 +633,8 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
         ? std::size_t{0}
         : detail::evidence_join_output_op_count(
             _projection_indices, build.column_layout(), *logical_probe);
+    evidence_sites_after_probe =
+      _projection_indices.empty() ? 0 : (restores_rows ? 1 : 0) + evidence_output_sites;
     utility::evidence_op_inventory(
       evidence_materialization_op_count(*logical_probe,
                                         probe_column_layout.logical_indices(),
@@ -441,10 +704,58 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
   // kernels (retrieve_impl.cuh:57, join_utils.cu:60), so it keeps its range.
   bool const skips_probe = probe_keys.num_rows() == 0 ||
                            (_join_type == join_type_type::inner && build.build_key_rows() == 0);
+  auto const build_policy = _join_type == join_type_type::left
+                              ? cudf::out_of_bounds_policy::NULLIFY
+                              : cudf::out_of_bounds_policy::DONT_CHECK;
   utility::evidence_op_range evidence_probe;
   if (utility::evidence_op_plan_active()) { evidence_probe.open("hash_probe", skips_probe); }
+  // Count first (cuDF counts before every retrieval anyway), so the bound is checked before the
+  // match positions are allocated.
+  auto const match_count = probe_hash_join_size(*join, probe_keys, _join_type, stream_handle);
+  if (_residual_filter == nullptr) {
+    GQE_EXPECTS(match_count <= size_type_max,
+                "hash_join_probe_task::next: join result exceeds cudf::size_type",
+                std::overflow_error);
+  } else if (match_count > _max_pairs) {
+    // F41: slice the probe rows and apply the residual per slice. Their sites stay inert; all of
+    // their device work lies in this `hash_probe` site.
+    std::size_t slice_count = 0;
+    state_container output;
+    {
+      utility::evidence_op_plan_suspension const evidence_suspension;
+      output = probe_slices(*join,
+                            probe_keys,
+                            match_count,
+                            _join_type,
+                            _max_pairs,
+                            *_residual_filter,
+                            _projection_indices,
+                            build,
+                            *logical_probe,
+                            materialized_probe.row_positions(),
+                            build_policy,
+                            slice_count,
+                            stream_handle,
+                            mr);
+    }
+    gqe::utility::evidence_mark("join_probe_slices",
+                                gqe::utility::evidence_current_task_label(),
+                                gqe::utility::evidence_number(slice_count));
+    evidence_probe.close();
+    // Opt-in evidence: the row-position and output compositions ran per slice in `hash_probe`.
+    if (utility::evidence_op_plan_active()) {
+      for (std::size_t i = 0; i < evidence_sites_after_probe; ++i) {
+        utility::evidence_op_outcome("gather", "join_probe_sliced");
+      }
+    }
+    order_deallocation_after_stream_use(build.build_column_states(), stream_handle);
+    order_deallocation_after_stream_use(materialized_probe.states(), stream_handle);
+    order_deallocation_after_stream_use(inputs, stream_handle);
+    output.push_back(make_join_residual_applied_marker());
+    return output;
+  }
   auto [probe_matches, build_matches] =
-    probe_hash_join(*join, probe_keys, _join_type, stream_handle, mr);
+    probe_hash_join(*join, probe_keys, _join_type, match_count, stream_handle, mr);
   // Opt-in evidence: without matches cuDF skips the retrieve kernel after the count and the sizes
   // scan. The mark lies inside the open probe range.
   if (!skips_probe && probe_matches != nullptr && probe_matches->size() == 0) {
@@ -463,9 +774,6 @@ std::optional<state_container> hash_join_probe_task::next(state_container_view i
     std::make_unique<cudf::column>(std::move(*probe_matches), rmm::device_buffer{}, 0),
     stream_handle);
 
-  auto const build_policy = _join_type == join_type_type::left
-                              ? cudf::out_of_bounds_policy::NULLIFY
-                              : cudf::out_of_bounds_policy::DONT_CHECK;
   // cuDF match positions address compacted keys. Restore the original logical row coordinates
   // before composing them with existing payload indirection.
   if (auto const& rows = materialized_probe.row_positions(); rows != nullptr) {

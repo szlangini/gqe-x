@@ -22,11 +22,14 @@
 
 #include <cudf/types.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
 namespace gqe {
 namespace qep {
+
+class filter_join_indices_task;
 
 /**
  * @brief Materialize the build input and optionally cache its hash map.
@@ -173,6 +176,23 @@ class hash_join_build_task : public fold_task {
  * projected indirect probe sources, `next` takes `O(P * K + M * (S + 1))` expected work and
  * storage. Variable-width keys add their materialization and hashing costs. Duplicate keys can
  * produce `M = P * B` matches for `B` build rows.
+ *
+ * ## Bounded probing with a residual (F41)
+ *
+ * A probe followed by a residual (`filter_join_indices_task`) receives a copy of that filter. It
+ * counts the matches `C` of each batch first and passes `C` to cuDF's retrieval, so a batch with
+ * `C <= max_pairs` runs the same count and retrieval as before and emits the candidates for the
+ * filter task. A batch with `C > max_pairs` (Prod-DS query_87: 2.9e9 candidates in one batch,
+ * above `cudf::size_type`) is sliced by probe rows into `ceil(C / max_pairs)` contiguous slices; a
+ * slice with more than `max_pairs` matches is halved until it fits. Each slice is probed and
+ * filtered on its own, and the surviving position lists are concatenated. Every probe row lies in
+ * exactly one slice, so INNER results are the same multiset of pairs and the LEFT null extension of
+ * a row is decided over all of its candidates. The output then carries the
+ * `join_residual_applied_state` marker, and the filter task passes it through. Peak storage is one
+ * slice's candidates plus the survivors.
+ *
+ * Without a residual, a batch with more than `2^31 - 1` matches fails with `std::overflow_error`,
+ * as does a probe row with more than `max_pairs` matches, or survivors above `2^31 - 1`.
  */
 class hash_join_probe_task : public stateful_transform_task {
  public:
@@ -183,14 +203,19 @@ class hash_join_probe_task : public stateful_transform_task {
    * @param[in] join_type Join semantics. Only `inner` and `left` are supported.
    * @param[in] projection_indices Output column indices in the execution-order schema.
    * @param[in] output_data_types Expected projected output types in emission order.
+   * @param[in] residual_filter The residual filter task that follows this probe, or null.
+   * @param[in] max_pairs Bound on the candidate pairs of one slice when `residual_filter` is set.
    *
    * @throws std::invalid_argument If keys or projections are invalid, output metadata is
-   * inconsistent, an output type is nested, or `join_type` is unsupported.
+   * inconsistent, an output type is nested, `join_type` is unsupported, or `max_pairs` is outside
+   * [1, 2^31 - 1].
    */
   hash_join_probe_task(std::vector<cudf::size_type> probe_key_indices,
                        join_type_type join_type,
                        std::vector<cudf::size_type> projection_indices,
-                       std::vector<cudf::data_type> output_data_types);
+                       std::vector<cudf::data_type> output_data_types,
+                       std::shared_ptr<filter_join_indices_task const> residual_filter = nullptr,
+                       std::size_t max_pairs = std::size_t{1} << 28);
 
   /** @copydoc stateful_transform_task::initialize */
   [[nodiscard]] state_container initialize(
@@ -215,6 +240,8 @@ class hash_join_probe_task : public stateful_transform_task {
   join_type_type _join_type;
   std::vector<cudf::size_type> _projection_indices;
   std::vector<cudf::data_type> _output_data_types;
+  std::shared_ptr<filter_join_indices_task const> _residual_filter;
+  std::size_t _max_pairs;
 };
 
 }  // namespace qep

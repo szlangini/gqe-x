@@ -1202,6 +1202,20 @@ class qep_lowering_visitor : public physical::relation_visitor {
       std::move(build_task), rel, std::span<cudf::data_type const>{}, lowering_role::join_build);
     _qep_builder->add_successor(materialized_input.terminal, build_ptr);
 
+    // The residual filter follows the probe. A general hash probe gets a copy of it, so a batch with
+    // more than `join_probe_max_pairs` candidates applies it per probe slice (F41).
+    std::unique_ptr<filter_join_indices_task> filter;
+    if (is_mixed_join) {
+      filter = std::make_unique<filter_join_indices_task>(
+        rel->join_type(),
+        std::move(condition_analysis->residual),
+        left_column_count,
+        static_cast<cudf::size_type>(right_column_count_size),
+        std::move(*mixed_layout),
+        probe_output_data_types,
+        output_data_types);
+    }
+
     std::unique_ptr<stateful_transform_task> probe_task;
     if (is_semi_anti) {
       probe_task = std::make_unique<equality_semi_anti_join_probe_task>(
@@ -1221,10 +1235,17 @@ class qep_lowering_visitor : public physical::relation_visitor {
                                                            std::move(execution_projection_indices),
                                                            probe_output_data_types);
     } else {
+      std::shared_ptr<filter_join_indices_task const> residual_filter;
+      if (filter != nullptr) {
+        residual_filter = std::shared_ptr<filter_join_indices_task const>(
+          static_cast<filter_join_indices_task*>(filter->clone().release()));
+      }
       probe_task = std::make_unique<hash_join_probe_task>(std::move(streaming_key_indices),
                                                           rel->join_type(),
                                                           std::move(execution_projection_indices),
-                                                          probe_output_data_types);
+                                                          probe_output_data_types,
+                                                          std::move(residual_filter),
+                                                          _parameters.join_probe_max_pairs);
     }
     auto* probe_ptr =
       add_task(std::move(probe_task), rel, probe_output_data_types, lowering_role::join_probe);
@@ -1233,15 +1254,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
     _qep_builder->add_successor(streaming_input.terminal, probe_ptr);
 
     task* gather_input = probe_ptr;
-    if (is_mixed_join) {
-      auto filter = std::make_unique<filter_join_indices_task>(
-        rel->join_type(),
-        std::move(condition_analysis->residual),
-        left_column_count,
-        static_cast<cudf::size_type>(right_column_count_size),
-        std::move(*mixed_layout),
-        probe_output_data_types,
-        output_data_types);
+    if (filter != nullptr) {
       auto* filter_ptr = add_task(std::move(filter), rel, output_data_types, lowering_role::filter);
       _qep_builder->add_successor(probe_ptr, filter_ptr);
       gather_input = filter_ptr;

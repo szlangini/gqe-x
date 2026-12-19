@@ -105,6 +105,14 @@ struct optimization_parameters_data {
     false;  ///< Allow inner join to be optimized for unique build-side keys with perfect hashing.
             ///< Perfect hashing requires that both sides have no nulls. Both this option
             ///< and the physical plan must enable it. False always disables perfect hashing.
+  std::size_t join_probe_max_pairs =
+    std::size_t{1}
+    << 28;  ///< Bound on the candidate pairs one probe of a QEP hash join with a residual holds at
+            ///< once. A probe batch with more candidates is sliced by probe rows, each slice
+            ///< probed and filtered by the residual on its own (Prod-DS query_87). Default 2^28:
+            ///< about 4.3 GiB per slice for two 4-byte positions, two 8-byte residual operands
+            ///< and a mask per pair. Must be in [1, 2^31 - 1]. Overridable via
+            ///< GQE_JOIN_PROBE_MAX_PAIRS.
   bool join_use_mark_join =
     true;  // Allow semi and anti left joins to be optimized with the mark join algorithm when the
            // LHS input is smaller than the RHS. If disabled, falls back to cuDF.

@@ -82,6 +82,20 @@ struct logical_side_source {
 
 }  // namespace
 
+bool is_join_residual_applied(state_container_view inputs)
+{
+  if (inputs.empty() || inputs.back() == nullptr) { return false; }
+  auto const* private_state = std::get_if<state_kind::task_private>(inputs.back().get());
+  return private_state != nullptr &&
+         dynamic_cast<join_residual_applied_state const*>(private_state->data.get()) != nullptr;
+}
+
+shared_state make_join_residual_applied_marker()
+{
+  return make_shared_state(
+    state_kind::task_private{std::make_unique<join_residual_applied_state>()});
+}
+
 filter_join_indices_task::filter_join_indices_task(
   join_type_type join_type,
   std::unique_ptr<expression> residual,
@@ -206,6 +220,28 @@ std::optional<state_container> filter_join_indices_task::next(
 {
   utility::nvtx_scoped_range range{"qep::filter_join_indices_task::next"};
 
+  if (is_join_residual_applied(inputs)) {
+    // Opt-in evidence: the probe applied the residual per slice, so the call has no device work.
+    utility::evidence_op_inventory(0, "join_residual_applied_in_probe");
+    return state_container(inputs.begin(), inputs.end() - 1);
+  }
+  return filter(inputs, stream_handle, mr, /*declare_inventory=*/true);
+}
+
+state_container filter_join_indices_task::filter_candidates(state_container_view inputs,
+                                                            query_stream const& stream_handle,
+                                                            rmm::device_async_resource_ref mr) const
+{
+  GQE_EXPECTS(!is_join_residual_applied(inputs),
+              "filter_join_indices_task::filter_candidates: the residual was applied already");
+  return filter(inputs, stream_handle, mr, /*declare_inventory=*/false);
+}
+
+state_container filter_join_indices_task::filter(state_container_view inputs,
+                                                 query_stream const& stream_handle,
+                                                 rmm::device_async_resource_ref mr,
+                                                 bool declare_inventory) const
+{
   if (auto const plain = to_table_view(inputs); plain.has_value()) {
     GQE_EXPECTS(_join_type == join_type_type::inner,
                 "filter_join_indices_task: only an empty inner candidate table may be plain");
@@ -219,7 +255,7 @@ std::optional<state_container> filter_join_indices_task::next(
                   "filter_join_indices_task: empty candidate schema has the wrong type");
     }
 
-    utility::evidence_op_inventory(0, "empty_input");
+    if (declare_inventory) { utility::evidence_op_inventory(0, "empty_input"); }
     // Opt-in evidence: an empty input skips the join predicate.
     gqe::utility::evidence_mark("join_pred_outcome",
                                 gqe::utility::evidence_current_task_label(),
@@ -271,10 +307,11 @@ std::optional<state_container> filter_join_indices_task::next(
   bool const needs_gathered_predicate_operands =
     !has_single_source_per_side || has_nullifying_inner_source;
   if (needs_gathered_predicate_operands) {
-    return filter_with_gathered_predicate_operands(inputs, *indirect, stream_handle, mr);
+    return filter_with_gathered_predicate_operands(
+      inputs, *indirect, stream_handle, mr, declare_inventory);
   } else {
     return filter_with_source_positions(
-      inputs, *indirect, left_source, right_source, stream_handle, mr);
+      inputs, *indirect, left_source, right_source, stream_handle, mr, declare_inventory);
   }
 }
 
@@ -282,7 +319,8 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
   state_container_view inputs,
   indirect_table_view const& candidates,
   query_stream const& stream_handle,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref mr,
+  bool declare_inventory) const
 {
   auto const stream = stream_handle.ref();
   GQE_EXPECTS(_join_type == join_type_type::inner,
@@ -291,7 +329,7 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
   auto const logical = logical_table_view::try_from(inputs);
   // Opt-in evidence: the operand gather sites, the candidate sequence, its compaction, then one
   // composition per distinct output source. The predicate stays in its `gqe_join_pred` range.
-  if (utility::evidence_enabled()) {
+  if (declare_inventory && utility::evidence_enabled()) {
     std::size_t evidence_count = 0;
     try {
       std::unordered_set<indirect_gather_source_state const*> evidence_sources;
@@ -370,11 +408,12 @@ state_container filter_join_indices_task::filter_with_source_positions(
   indirect_gather_source const& left_source,
   indirect_gather_source const& right_source,
   query_stream const& stream_handle,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref mr,
+  bool declare_inventory) const
 {
   auto const stream = stream_handle.ref();
   // Opt-in evidence: every dispatch stays in the `gqe_join_pred` range; positions are reused.
-  utility::evidence_op_inventory(0, "join_pred_only");
+  if (declare_inventory) { utility::evidence_op_inventory(0, "join_pred_only"); }
   auto const left_relation  = left_source->relation_source()->contiguous_table_view();
   auto const right_relation = right_source->relation_source()->contiguous_table_view();
   for (std::size_t candidate_index = 0; candidate_index < _layout.logical_candidate_indices.size();
