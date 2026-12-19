@@ -6037,7 +6037,14 @@ INSTANTIATE_TEST_SUITE_P(
 /**
  * @brief Sets GQEX_LOAD_MANIFEST to the fixture's spatial manifest (the TPC-H tables and the two
  * spatial tables, whose geometry `g` is a DuckDB BLOB loaded as its VARCHAR by rule L3) and
- * creates and loads the spatial tables; drops them and restores the manifest on any exit.
+ * creates and loads the spatial tables. On any exit it stops the server and restores the
+ * manifest.
+ *
+ * The server keeps the parquet staging table `__pq_<table>_<n>` of every COPY, also after a DROP
+ * TABLE, and gqe-cli refuses a staging table whose target is not in its load manifest (l2.rs
+ * `server_table`). Under the default manifest every later gqe-cli call would fail, so the test
+ * ends this server session: the fixture's TearDown skips the backend restore of a stopped server,
+ * and the next test starts a fresh server that loads the TPC-H fixture again.
  */
 class scoped_spatial_tables {
  public:
@@ -6062,10 +6069,7 @@ class scoped_spatial_tables {
   }
   ~scoped_spatial_tables()
   {
-    for (auto const* table : {"gqex_spatial_points", "gqex_spatial_line"}) {
-      (void)run_sql(
-        g_config.client_bin, g_server.port(), std::format("DROP TABLE IF EXISTS {}", table));
-    }
+    g_server.stop();
     if (_previous.has_value()) {
       setenv("GQEX_LOAD_MANIFEST", _previous->c_str(), 1);
     } else {
@@ -6203,15 +6207,14 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPointFunctions)
      "+----+\n"
      "| 23 |\n"
      "+----+\n"},
-    // empty input
+    // empty input (gqe-cli prints an empty result without columns)
     {"SELECT k, ST_X(ST_GeomFromWKB(g)) AS x, ST_Distance(ST_GeomFromWKB(g), "
      "ST_GeomFromText('POINT (-111.7610 34.8697)')) AS d FROM gqex_spatial_points WHERE k < 0 "
      "ORDER BY k",
      "Results (0 rows):\n"
-     "+---+---+---+\n"
-     "| k | x | d |\n"
-     "+---+---+---+\n"
-     "+---+---+---+\n"},
+     "++\n"
+     "++\n"
+     "++\n"},
     // a projected geometry (ST_GeomFromWKB alone) under a CTE
     {"WITH p AS (SELECT k, ST_GeomFromWKB(g) AS geom FROM gqex_spatial_points WHERE k > 1) SELECT "
      "k, ST_X(geom) AS x, ST_Distance(geom, ST_GeomFromText('POINT (-111.7610 34.8697)')) AS d "

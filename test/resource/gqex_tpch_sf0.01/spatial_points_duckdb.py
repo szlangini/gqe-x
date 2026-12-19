@@ -107,6 +107,10 @@ def text(v):
 
 
 def pretty(columns, rows):
+    if not rows:
+        # gqe-cli receives no record batch for an empty result, so arrow's pretty format has no
+        # columns (as printed by build-087).
+        return ["Results (0 rows):", "++", "++", "++"]
     cells = [[text(v) for v in row] for row in rows]
     widths = [max([len(c)] + [len(r[i]) for r in cells]) for i, c in enumerate(columns)]
     line = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
