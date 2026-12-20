@@ -1848,6 +1848,29 @@ mod tests {
         });
     }
 
+    /// F42a: Prod-DS query_7's correlated `(SELECT 1.3 * avg(...) ... LIMIT 100)`. The LIMIT of
+    /// one row is removed before the coerced-plan check, which then sees query_44's accepted
+    /// shape. A LIMIT that can change the rows keeps the base refusal. DuckDB 1.5.6 returns 1
+    /// (and 0 for LIMIT 0) over the same rows.
+    #[test]
+    fn limited_avg_subquery_comparisons_are_accepted() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let sql = "SELECT count(*) FROM t WHERE d > \
+                       (SELECT 1.3 * avg(d) FROM t AS u WHERE u.k1 = t.k1 LIMIT 100)";
+            assert!(substrait(&gqe, sql).await.contains("Decimal"), "{sql}");
+            assert_eq!(rows(&gqe, sql).await, ["1"], "{sql}");
+            let sql = "SELECT count(*) FROM t WHERE d > \
+                       (SELECT 1.3 * avg(d) FROM t AS u WHERE u.k1 = t.k1 LIMIT 0)";
+            let error = planning_error(&gqe, sql).await;
+            assert!(
+                error.contains("GQE does not support a cast from Float64 to Decimal128("),
+                "{sql}: {error}"
+            );
+        });
+    }
+
     /// r5 B2: DataFusion reads a non-integer literal as FLOAT64 before planning, so its digits
     /// beyond FLOAT64 are checked in the SQL text. DuckDB 1.5.6 reads these as exact DECIMALs
     /// (`d < 0.25000000000000001` includes d = 0.25).

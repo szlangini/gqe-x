@@ -323,3 +323,107 @@ fn other_shapes_keep_the_base_error() {
         assert_eq!(&got, error, "{sql}");
     }
 }
+
+/// F42a: a scalar subquery whose root is `LIMIT n` (n >= 1, no OFFSET) over at most one row (an
+/// aggregate without grouping keys under projections, possibly with a HAVING), as Prod-DS
+/// query_7's correlated `(select 1.3 * avg(...) ... limit 100)`. The LIMIT returns that row, so
+/// GQE receives the plan of the same subquery without it. DataFusion 52.5 refuses the correlated
+/// form ("Correlated scalar subquery must be aggregated to return at most one row").
+const LIMITED_ONE_ROW: [(&str, &str); 6] = [
+    (
+        "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT 100) AS m FROM a",
+        "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k) AS m FROM a",
+    ),
+    (
+        "SELECT a.k, (SELECT count(*) FROM b WHERE b.k = a.k LIMIT 1) AS n FROM a",
+        "SELECT a.k, (SELECT count(*) FROM b WHERE b.k = a.k) AS n FROM a",
+    ),
+    (
+        "SELECT a.k FROM a WHERE 1 < (SELECT count(*) FROM b WHERE b.k = a.k LIMIT 2 OFFSET 0)",
+        "SELECT a.k FROM a WHERE 1 < (SELECT count(*) FROM b WHERE b.k = a.k)",
+    ),
+    (
+        "SELECT a.k FROM a WHERE a.k < (SELECT max(v) FROM b LIMIT 5)",
+        "SELECT a.k FROM a WHERE a.k < (SELECT max(v) FROM b)",
+    ),
+    (
+        "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT 100) AS m, (SELECT count(*) \
+         FROM b WHERE b.k = a.k LIMIT 100) AS n FROM a",
+        "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k) AS m, (SELECT count(*) FROM b \
+         WHERE b.k = a.k) AS n FROM a",
+    ),
+    (
+        "SELECT a.k FROM a WHERE a.k <= (SELECT 2 * max(b.k) FROM b WHERE b.k = a.k LIMIT 100) \
+         + 0",
+        "SELECT a.k FROM a WHERE a.k <= (SELECT 2 * max(b.k) FROM b WHERE b.k = a.k) + 0",
+    ),
+];
+
+/// The LIMIT of [`LIMITED_ONE_ROW`] leaves no trace: the plan GQE receives is the plan without it.
+#[test]
+fn limited_one_row_subqueries_plan_as_without_the_limit() {
+    let ctx = context();
+    for (limited, plain) in LIMITED_ONE_ROW {
+        let limited_plan = plan(&ctx, limited).unwrap_or_else(|e| panic!("{limited}: {e}"));
+        let plain_plan = plan(&ctx, plain).unwrap_or_else(|e| panic!("{plain}: {e}"));
+        assert_eq!(
+            format!("{}", limited_plan.display_indent_schema()),
+            format!("{}", plain_plan.display_indent_schema()),
+            "{limited}"
+        );
+    }
+}
+
+/// The rows of [`LIMITED_ONE_ROW`], DuckDB 1.5.6's over the same tables.
+#[test]
+fn limited_one_row_subqueries_compute_duckdb_rows() {
+    let ctx = context();
+    let expected: [&[&str]; 6] = [
+        &["1|5", "1|5", "2|NULL", "NULL|NULL"],
+        &["1|2", "1|2", "2|0", "NULL|0"],
+        &["1", "1"],
+        &["1", "1", "2"],
+        &["1|5|2", "1|5|2", "2|NULL|0", "NULL|NULL|0"],
+        &["1", "1"],
+    ];
+    for ((limited, _), rows) in LIMITED_ONE_ROW.iter().zip(expected) {
+        assert_eq!(execute(&ctx, limited), rows, "{limited}");
+    }
+}
+
+/// F42a: a LIMIT that can change the rows of a correlated subquery, or one over a plan that is
+/// not provably one row, keeps its base error byte for byte (recorded on 55f57a9). DuckDB 1.5.6
+/// returns NULL for every row of the LIMIT 0 and OFFSET 1 forms.
+#[test]
+fn other_correlated_limits_keep_the_base_error() {
+    let ctx = context();
+    let substrait = "This feature is not implemented: Cannot convert <subquery> to Substrait";
+    let cases: [(&str, &str); 5] = [
+        (
+            "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT 0) AS m FROM a",
+            "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nError during planning: \
+             single expression required.",
+        ),
+        (
+            "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT 1 OFFSET 1) AS m FROM a",
+            substrait,
+        ),
+        (
+            "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k GROUP BY b.w LIMIT 1) AS m FROM a",
+            substrait,
+        ),
+        (
+            "SELECT a.k, (SELECT max(b.v) AS x FROM b WHERE b.k = a.k ORDER BY x LIMIT 1) AS m \
+             FROM a",
+            substrait,
+        ),
+        (
+            "SELECT a.k, (SELECT b.v FROM b WHERE b.k = a.k LIMIT 1) AS m FROM a",
+            substrait,
+        ),
+    ];
+    for (sql, error) in cases {
+        let got = plan(&ctx, sql).map(|_| ()).unwrap_err().to_string();
+        assert_eq!(got, error, "{sql}");
+    }
+}
