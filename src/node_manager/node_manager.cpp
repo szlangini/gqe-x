@@ -1220,6 +1220,24 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
     tables.release(work.table_name);
     return result;
   };
+  // F27d: the one-row relation below the literal rows of a VirtualTable (VALUES, a FROM-less
+  // SELECT): an aggregate without grouping keys over an empty temporary table, which GQE computes
+  // on the task managers as one row (COUNT(*) = 0), as for any empty input. No row is made on the
+  // host; the table is registered empty and never written.
+  std::optional<gqe::work_table_binding> empty_table;
+  parser.set_one_row_handler([&]() -> std::unique_ptr<gqe::logical::relation> {
+    if (!empty_table) {
+      empty_table = recursive_tables.create({cudf::data_type(cudf::type_id::INT64)});
+    }
+    std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> measures;
+    measures.emplace_back(cudf::aggregation::Kind::COUNT_ALL,
+                          std::make_unique<gqe::literal_expression<int64_t>>(1));
+    return std::make_unique<gqe::logical::aggregate_relation>(
+      read_all(*empty_table),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::vector<std::unique_ptr<gqe::expression>>{},
+      std::move(measures));
+  });
   parser.set_recursive_query_handler(
     [&](gqe::recursive_query_command const& command) -> std::unique_ptr<gqe::logical::relation> {
       for (auto const& level : recursive_results) {

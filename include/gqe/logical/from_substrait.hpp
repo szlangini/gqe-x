@@ -101,6 +101,16 @@ class substrait_parser {
     std::function<std::unique_ptr<gqe::logical::relation>(recursive_query_command const&)>;
 
   /**
+   * @brief F27d: returns a relation of exactly one row and no meaningful column, computed by GQE
+   * operators on the task managers (the node manager installs it). The parser builds the literal
+   * rows of a Substrait `VirtualTable` over it.
+   */
+  using one_row_handler = std::function<std::unique_ptr<gqe::logical::relation>()>;
+
+  /// F27d: the most rows of a `VirtualTable` that GQE plans; more are refused.
+  static constexpr int max_virtual_table_rows = 64;
+
+  /**
    * @brief Construct a new substrait parser.
    *
    * @param tables_catalog Catalog containing input table metadata.
@@ -185,6 +195,12 @@ class substrait_parser {
   {
     _work_tables[id] = std::move(binding);
   }
+
+  /**
+   * @brief F27d: install the handler of literal rows (`VirtualTable` reads). Without one, a plan
+   * with a `VirtualTable` is rejected.
+   */
+  void set_one_row_handler(one_row_handler handler) { _one_row_handler = std::move(handler); }
 
   /// @brief F27: end the binding of @ref bind_work_table.
   void unbind_work_table(uint32_t id) const { _work_tables.erase(id); }
@@ -459,9 +475,14 @@ class substrait_parser {
   std::unique_ptr<gqe::logical::relation> parse_extension_leaf_relation(
     substrait::ExtensionLeafRel const& relation) const;
 
+  /// F27d: the literal rows of a `VirtualTable` read, each a projection of the one-row relation.
+  std::unique_ptr<gqe::logical::relation> parse_virtual_table(
+    substrait::ReadRel const& read_relation) const;
+
   catalog* _catalog;
   gqe::optimization_parameters const* _optimization_parameters;
   recursive_query_handler _recursive_query_handler;
+  one_row_handler _one_row_handler;
   mutable std::unordered_map<uint32_t, work_table_binding> _work_tables;
   std::unordered_map<uint32_t, std::string> function_reference_to_name;
 };
