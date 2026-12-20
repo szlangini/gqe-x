@@ -364,3 +364,71 @@ fn distinct_on_keys_through_other_boolean_columns_are_refused() {
         Err(e) => assert!(e.to_string().contains("whose predicate holds"), "{e}"),
     }
 }
+
+/// F27-U (SNB bi-15a/b, bi-20b): a DISTINCT ON whose select items are all ON or ORDER BY
+/// expressions reads the distinct rows of those keys, so rows that tie on every key (identical in
+/// the output, whichever DuckDB keeps) no longer make the engine's ROW_NUMBER raise. Ties of
+/// identical rows over BIGINT and VARCHAR keys, over a DOUBLE order key (whose NaN, infinities
+/// and -0.0 the engine refuses on the GPU), and an aliased select item; DuckDB's rows.
+#[test]
+fn distinct_on_over_identical_rows_reads_distinct_keys() {
+    let ctx = context();
+    let cases: [(&str, &str, &[&str]); 3] = [
+        (
+            "varchar_ties",
+            "SELECT DISTINCT ON (k) k, s FROM l ORDER BY k, s",
+            &["0|e", "1|a", "2|b", "3|NULL", "4|d", "NULL|c"],
+        ),
+        (
+            "double_ties",
+            "SELECT DISTINCT ON (k) k, x FROM (SELECT k, x FROM l UNION ALL SELECT k, x FROM l) AS \
+             u ORDER BY k, x DESC",
+            &["0|90.0", "1|75.0", "2|30.0", "3|60.0", "4|-1.5", "NULL|45.0"],
+        ),
+        (
+            "aliased",
+            "SELECT DISTINCT ON (s) s AS t FROM l ORDER BY s",
+            &["a", "b", "c", "d", "e", "NULL"],
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, sql, expected) in cases {
+        match plan(&ctx, sql) {
+            Ok(p) if !p.display_indent().to_string().contains("__gqe_distinct_on_key_0") => {
+                wrong.push(format!("{name}: no distinct keys:\n{}", p.display_indent()));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                wrong.push(format!("{name}: {e}"));
+                continue;
+            }
+        }
+        match execute(&ctx, sql) {
+            Ok(rows) if rows == expected => {}
+            Ok(rows) => wrong.push(format!("{name}: {rows:?} != {expected:?}")),
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// F27-U keeps F23b's plan when a select item (a BIGINT, a DOUBLE) is not an ON or ORDER BY
+/// expression: tied rows could differ in it, and the engine raises on the tie.
+#[test]
+fn distinct_on_with_other_select_items_keeps_the_row_number() {
+    let ctx = context();
+    for sql in [
+        "SELECT DISTINCT ON (k) k, v FROM l ORDER BY k, s",
+        "SELECT DISTINCT ON (k) k, s, x FROM l ORDER BY k, s",
+    ] {
+        match plan(&ctx, sql) {
+            Ok(p) => {
+                let text = p.display_indent().to_string();
+                assert!(!text.contains("__gqe_distinct_on_key"), "{sql}:\n{text}");
+                assert!(has_function(&p, "row_number"), "{sql}:\n{text}");
+            }
+            Err(e) => panic!("{sql}: {e}"),
+        }
+    }
+}
