@@ -156,6 +156,19 @@ pub async fn plan_statement(
             statement.clone(),
         )))
         .await;
+    // F27: a statement that DataFusion refuses is planned once more with its CTE column lists
+    // written as aliases (crate::recursive::name_cte_columns); its error stays the base's.
+    let planned = match planned {
+        Err(error) => match crate::recursive::name_cte_columns(statement) {
+            Some(named) => ctx
+                .state()
+                .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(named)))
+                .await
+                .map_err(|_| error),
+            None => Err(error),
+        },
+        planned => planned,
+    };
     let plan = match planned {
         Ok(plan) => plan,
         // An interval that DataFusion cannot read either: GQE's reason first.
@@ -263,6 +276,12 @@ pub async fn plan_sql(
 /// optimizer run as in `DataFrame::into_optimized_plan`, and the policies are decided between them
 /// on the written and the analyzed plan; a new shape of a policy that the query turned off fails.
 pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
+    // F27: recursive CTEs as GQE's extension nodes, after every check (crate::recursive).
+    gqe_plan_checked(df).and_then(crate::recursive::lower_recursive_queries)
+}
+
+/// [`gqe_plan`] before the recursive CTEs are lowered.
+fn gqe_plan_checked(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     crate::semi_anti::take_refused();
     // F16 (crate::decimal): plan with the deferral of computed DECIMAL keys. If a key was deferred
     // and the statement fails the gate, or the lowering or any later check fails, the statement
@@ -394,6 +413,7 @@ fn plan_for_gqe(
         crate::spatial::check_coerced(&coerced)?;
         let optimized = df.into_optimized_plan()?;
         crate::grouping_sets::check_expanded_plan(&written, &optimized)?;
+        crate::recursive::check_pruned_distinct(&coerced, &optimized)?;
         // F33: DATE ± INTEGER days as gqe_date_add_days (crate::date_days).
         let optimized = crate::date_days::lower_date_days(optimized)?;
         let plan = crate::timestamps::lower_timestamps(optimized)?;
@@ -447,6 +467,7 @@ fn plan_for_gqe(
         _ => state.optimizer().optimize(coerced.clone(), &state, |_, _| {})?,
     };
     crate::grouping_sets::check_expanded_plan(&query, &plan)?;
+    crate::recursive::check_pruned_distinct(&coerced, &plan)?;
     // The shapes that GQE receives: after the lowering, which removes casts of timestamps (Codex
     // framework r2 #1).
     // F33: DATE ± INTEGER days as gqe_date_add_days (crate::date_days).
@@ -1056,6 +1077,8 @@ fn check_plan_in_rule(plan: &LogicalPlan, pass: Pass) -> Result<()> {
 
 /// [`check_plan`]; with `defer`, the F16 deferral of [`check_plan_in_rule`].
 fn check_plan_deferring(plan: &LogicalPlan, pass: Pass, defer: bool) -> Result<()> {
+    // F27: the work tables of the plan's recursive queries are traced to their definitions.
+    let _scope = crate::recursive::Scope::enter(plan);
     let allowed_casts = if pass == Pass::Coerced {
         comparison_casts(plan)
     } else {

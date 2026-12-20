@@ -435,6 +435,23 @@ impl<'a> Tracer<'a> {
                     self.column(input, index, depth + 1)?;
                 }
             }
+            // F27: the values of a recursive query are those of its static and recursive terms.
+            // The column counts as checked while they are traced: a work table that the recursive
+            // term reads holds only values that the trace checks (coinduction).
+            LogicalPlan::RecursiveQuery(r) => {
+                self.checked.insert(key);
+                self.column(&r.static_term, index, depth + 1)?;
+                self.column(&r.recursive_term, index, depth + 1)?;
+            }
+            // F27: a work table holds the values of the recursive query that defines it.
+            LogicalPlan::TableScan(scan) if crate::recursive::work_table_name(scan).is_some() => {
+                let name = scan.table_name.table();
+                let source = scan.projection.as_ref().map_or(index, |p| p[index]);
+                match crate::recursive::definition(plan) {
+                    Some(definition) => self.column(&definition, source, depth + 1)?,
+                    None => return self.error(format!("the untraceable work table {name}")),
+                }
+            }
             LogicalPlan::TableScan(scan) => match scan.projected_schema.field(index).data_type() {
                 DataType::Decimal128(p, _) | DataType::Decimal64(p, _) | DataType::Decimal32(p, _)
                     if *p <= EXACT_DECIMAL_COLUMN_DIGITS => {}

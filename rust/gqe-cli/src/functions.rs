@@ -385,6 +385,9 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
                     .insert(i, Arc::new(crate::subqueries::HoistAggregateSubqueries::new()));
             }
         }
+        // F27: the Substrait producer encodes GQE's recursive CTE nodes (crate::recursive).
+        let builder =
+            builder.with_serializer_registry(Arc::new(crate::recursive::GqeSerializerRegistry));
         *state = builder.build();
         // DuckDB sorts NULLs last in both directions unless the query says otherwise
         // (`default_null_order`); DataFusion's default puts them first in descending order. The

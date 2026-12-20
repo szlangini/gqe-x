@@ -30,6 +30,7 @@ pub mod intervals;
 pub mod l2;
 pub mod left_mark;
 pub mod rank;
+pub mod recursive;
 pub mod regexp;
 pub mod semi_anti;
 pub mod server;

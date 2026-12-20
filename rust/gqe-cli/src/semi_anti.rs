@@ -217,6 +217,11 @@ pub(crate) fn correlated_unsound(
     }
     let mut found = None;
     let _ = subquery.subquery.apply_with_subqueries(|node| {
+        // F27: a node without an outer reference below it is the same for every outer row, and
+        // decorrelation keeps it whole (a LIMIT inside a CTE that the correlated filter reads).
+        if !has_outer_reference(node) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
         found = match node {
             LogicalPlan::Aggregate(a)
                 if a.group_expr.is_empty() || has_empty_grouping_set(&a.group_expr) =>
@@ -233,6 +238,21 @@ pub(crate) fn correlated_unsound(
         } else {
             TreeNodeRecursion::Continue
         })
+    });
+    found
+}
+
+/// Whether `plan` or any plan below it, subqueries included, has an outer reference column.
+fn has_outer_reference(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        let _ = node.apply_expressions(|e| {
+            e.apply(|x| {
+                found = matches!(x, Expr::OuterReferenceColumn(..));
+                Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })
+        });
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
 }
