@@ -84,36 +84,72 @@ async fn assert_refused(cases: &[(&str, &str)], sessions: &[bool]) {
 const BOTH: &[bool] = &[false, true];
 const BATCH: &[bool] = &[false];
 
+/// F27c (crate::division): DuckDB's `/` of two integers is a DOUBLE division, planned as
+/// `CAST(l AS DOUBLE) / CAST(r AS DOUBLE)`; a constant one folds to DuckDB's DOUBLE (1/10 is 0.1,
+/// 2 * 3 / 4 is 1.5, 7/2 is 3.5). Each `expected` text is in the plan.
 #[tokio::test]
-async fn integer_divisions_are_refused() {
+async fn integer_divisions_are_double_divisions() {
+    let cases = [
+        ("SELECT i FROM u WHERE x > 1/10", "u.x > Float64(0.1)"),
+        ("SELECT i, 1/10 AS r FROM u", "Float64(0.1) AS r"),
+        ("SELECT i, 2 * 3 / 4 AS r FROM u", "Float64(1.5) AS r"),
+        ("SELECT i / 2 AS h FROM u", "CAST(u.i AS Float64) / Float64(2) AS h"),
+        (
+            "WITH c AS (SELECT i / 2 AS h FROM u) SELECT h FROM c",
+            "CAST(u.i AS Float64) / Float64(2) AS h",
+        ),
+        (
+            "SELECT i FROM u WHERE x > (SELECT max(x) FROM u WHERE i > 7/2)",
+            "CAST(u.i AS Float64) > Float64(3.5)",
+        ),
+        (
+            "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND a.x > b.i / 2",
+            "a.x > CAST(b.i AS Float64) / Float64(2)",
+        ),
+        (
+            "SELECT i, sum(x) FROM u GROUP BY i HAVING sum(x) > 1/10",
+            "sum(u.x) > Float64(0.1)",
+        ),
+        (
+            "SELECT i, sum(x) OVER (PARTITION BY i / 2) AS w FROM u",
+            "PARTITION BY [CAST(u.i AS Float64) / Float64(2)]",
+        ),
+    ];
+    for &decimal in BOTH {
+        for (sql, expected) in cases {
+            match outcome(sql, decimal).await {
+                Ok(plan) => assert!(
+                    plan.contains(expected),
+                    "(decimal literals: {decimal}) {sql}: no {expected} in\n{plan}"
+                ),
+                Err(error) => panic!("refused (decimal literals: {decimal}): {sql}\n{error}"),
+            }
+        }
+    }
+}
+
+/// F27c: a division by anything but a positive integer literal stays refused (G-CF R1): it may
+/// give NaN, an infinity or -0.0, which DuckDB compares and orders unlike the GPU. Constant
+/// quotients outside the reviewed constant shapes stay refused for their own reasons.
+#[tokio::test]
+async fn other_integer_divisions_are_refused() {
     let reason = "integer division";
     assert_refused(
         &[
-            ("SELECT i FROM u WHERE x > 1/10", reason),
-            ("SELECT i, 1/10 AS r FROM u", reason),
-            ("SELECT i FROM u WHERE x < 2 * 3 / 4", reason),
-            ("SELECT CAST(1/2 AS DOUBLE) AS h FROM u", reason),
-            ("SELECT i / 2 AS h FROM u", reason),
             ("SELECT b / i AS h FROM u", reason),
+            ("SELECT i FROM u WHERE x > 1/0", reason),
+            ("SELECT i, 0/0 AS r FROM u", reason),
+            ("SELECT i / -2 AS h FROM u", reason),
+            // The quotient is DuckDB's, but a comparison with a computed DOUBLE constant stays
+            // refused (gqe_reject_unsupported_modifiers).
+            // A cast of the DOUBLE quotient is outside G-CF's grammar of constants.
             (
-                "WITH c AS (SELECT i / 2 AS h FROM u) SELECT h FROM c",
-                reason,
+                "SELECT CAST(1/2 AS DOUBLE) AS h FROM u",
+                "outside the reviewed grammar of constant expressions",
             ),
             (
-                "SELECT i FROM u WHERE x > (SELECT max(x) FROM u WHERE i > 7/2)",
-                reason,
-            ),
-            (
-                "SELECT a.i FROM u a JOIN u b ON a.i = b.i AND a.x > b.i / 2",
-                reason,
-            ),
-            (
-                "SELECT i, sum(x) FROM u GROUP BY i HAVING sum(x) > 1/10",
-                reason,
-            ),
-            (
-                "SELECT i, sum(x) OVER (PARTITION BY i / 2) AS w FROM u",
-                reason,
+                "SELECT i FROM u WHERE x < 2 * 3 / 4",
+                "a comparison with the constant Float64 expression",
             ),
         ],
         BOTH,

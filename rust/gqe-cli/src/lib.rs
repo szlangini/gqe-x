@@ -24,6 +24,7 @@ pub mod row_in;
 pub mod decimal;
 pub mod distinct;
 pub mod distinct_on;
+pub mod division;
 pub mod flight_ext;
 pub mod folding;
 pub mod functions;

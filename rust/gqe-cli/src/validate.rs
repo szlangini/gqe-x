@@ -197,6 +197,8 @@ pub async fn plan_statement(
     };
     // F29r: a MATERIALIZED CTE only with a deterministic body, then planned as any CTE.
     crate::materialized::check_statement(&ctx.state(), statement).await?;
+    // F27c: DuckDB's `/` of two integers, a DOUBLE division (crate::division).
+    let plan = crate::division::duckdb_divisions(plan)?;
     if let Some(collated) = &collated {
         // Resolve each marked key after the analyzer (type coercion), in a copy of the session
         // that knows the marker function.
