@@ -22,9 +22,9 @@
 //!   scope (with the earlier CTEs it can read) and must have, also in its subqueries: no volatile
 //!   expression, no LIMIT/OFFSET (no `Limit` node, no `Sort` or scan with a fetch), no window, only
 //!   the aggregates COUNT, SUM, AVG, MIN and MAX without an ORDER BY in the call, no DISTINCT ON,
-//!   no recursive query, no extension node and no view (a plan behind a scan). The statement has
-//!   no TABLESAMPLE, which DataFusion drops before any plan. A MATERIALIZED CTE with a column
-//!   list or `FROM` is refused.
+//!   no recursive query, no extension node and no view (a plan behind a scan). TABLESAMPLE, which
+//!   DataFusion drops before any plan, is refused in every statement (F45, `crate::sample`). A
+//!   MATERIALIZED CTE with a column list or `FROM` is refused.
 //!
 //! Not claimed: that two inlined copies round a FLOAT64 SUM of a DECIMAL alike; that is the base
 //! behavior of every plain CTE that DuckDB materializes by itself (design §2).
@@ -33,8 +33,8 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, plan_err};
 use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
-    Cte, CteAsMaterialized, PipeOperator, Query, Statement, TableAlias, TableAliasColumnDef,
-    TableFactor, Visit, Visitor, With,
+    Cte, CteAsMaterialized, Query, Statement, TableAlias, TableAliasColumnDef, Visit, Visitor,
+    With,
 };
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
@@ -165,11 +165,10 @@ fn parse_cte(parser: &mut Parser) -> Result<Cte, ParserError> {
 // ------------------------------------------------------------------------------------------------
 // Admission
 
-/// What a statement holds that matters here: a MATERIALIZED CTE, a sample.
+/// Whether a statement has a MATERIALIZED CTE.
 #[derive(Default)]
 struct Find {
     materialized: bool,
-    sample: bool,
 }
 
 impl Visitor for Find {
@@ -178,17 +177,6 @@ impl Visitor for Find {
     fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
         if let Some(with) = &query.with {
             self.materialized |= with.cte_tables.iter().any(|c| c.materialized.is_some());
-        }
-        self.sample |= query
-            .pipe_operators
-            .iter()
-            .any(|p| matches!(p, PipeOperator::TableSample { .. }));
-        std::ops::ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> std::ops::ControlFlow<()> {
-        if let TableFactor::Table { sample: Some(_), .. } = factor {
-            self.sample = true;
         }
         std::ops::ControlFlow::Continue(())
     }
@@ -204,12 +192,6 @@ pub async fn check_statement(
     let _ = statement.visit(&mut find);
     if !find.materialized {
         return Ok(());
-    }
-    if find.sample {
-        return plan_err!(
-            "GQE does not support TABLESAMPLE in a statement with a MATERIALIZED CTE: DataFusion \
-             drops the sample, and a sampled body is not deterministic"
-        );
     }
     let Statement::Query(query) = statement else {
         return plan_err!("GQE supports MATERIALIZED only in the WITH clause of a query");
