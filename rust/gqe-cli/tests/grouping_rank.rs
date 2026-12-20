@@ -31,7 +31,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::TableReference;
@@ -47,11 +49,13 @@ use gqe_cli::validate::{gqe_plan, plan_sql};
 enum Col {
     Varchar,
     Integer,
+    Smallint,
+    Bigint,
     /// A rule-L1 DECIMAL(p, 2), stored as DOUBLE.
     Money(u8),
 }
 
-use Col::{Integer, Money, Varchar};
+use Col::{Bigint, Integer, Money, Smallint, Varchar};
 
 /// F43b: the product tables share their columns.
 const PRODUCT_COLUMNS: &[(&str, Col)] = &[
@@ -61,7 +65,19 @@ const PRODUCT_COLUMNS: &[(&str, Col)] = &[
     ("ps_price", Money(7)),
 ];
 
-const TABLES: [(&str, &[(&str, Col)]); 7] = [
+/// F43b (Codex F43b r1): DuckDB's product widths: DECIMAL(9,2) * SMALLINT is DECIMAL(14,2),
+/// DECIMAL(8,2) * INTEGER DECIMAL(18,2); DECIMAL(9,2) * INTEGER (19 digits) is capped at
+/// DECIMAL(18,2) and fails at 10^18 units, a BIGINT factor gives DECIMAL(p + 19, s).
+const PRODUCT_TYPE_COLUMNS: &[(&str, Col)] = &[
+    ("pt_item", Varchar),
+    ("pt_small", Smallint),
+    ("pt_long", Bigint),
+    ("pt_quantity", Integer),
+    ("pt_price8", Money(8)),
+    ("pt_price9", Money(9)),
+];
+
+const TABLES: [(&str, &[(&str, Col)]); 9] = [
     (
         "web_sales",
         &[
@@ -91,6 +107,8 @@ const TABLES: [(&str, &[(&str, Col)]); 7] = [
     ("prod_sales", PRODUCT_COLUMNS),
     ("prod_big", PRODUCT_COLUMNS),
     ("prod_over", PRODUCT_COLUMNS),
+    ("prod_edge", PRODUCT_COLUMNS),
+    ("prod_types", PRODUCT_TYPE_COLUMNS),
 ];
 
 /// The load manifest of [`TABLES`].
@@ -111,6 +129,18 @@ fn manifest() -> String {
                         Integer => (
                             "INTEGER".to_string(),
                             "INTEGER",
+                            format!("\\\"{name}\\\""),
+                            "null",
+                        ),
+                        Smallint => (
+                            "SMALLINT".to_string(),
+                            "SMALLINT",
+                            format!("\\\"{name}\\\""),
+                            "null",
+                        ),
+                        Bigint => (
+                            "BIGINT".to_string(),
+                            "BIGINT",
                             format!("\\\"{name}\\\""),
                             "null",
                         ),
@@ -157,6 +187,8 @@ fn planning_schema(table: &str, types: Types) -> SchemaRef {
             let t = match (col, types) {
                 (Varchar, _) => DataType::Utf8,
                 (Integer, _) => DataType::Int32,
+                (Smallint, _) => DataType::Int16,
+                (Bigint, _) => DataType::Int64,
                 (Money(_), Types::Physical) => DataType::Float64,
                 (Money(_), Types::Server) => DataType::Decimal128(15, 2),
             };
@@ -302,8 +334,42 @@ const PROD_BIG: [(&str, Option<&str>, Option<i32>, Option<i128>); 4] = [
 ];
 
 /// F43b: 215 such rows in one group: N * max |K| = 215 * 21474834322516353 > 2^62 - 1, the
-/// run-time bound fails (DuckDB sums it in HUGEINT).
+/// run-time bound fails (DuckDB sums it in HUGEINT); `prod_edge` holds 214, the largest count
+/// that the bound admits ((2^62 - 1) / (21474834322516353 + 1) = 214).
 const PROD_OVER_ROWS: usize = 215;
+
+/// F43b: (item, small, long, quantity, price8 and price9 in cents). t1 sums one cent less than
+/// t2 in both products (equal DOUBLE values for the INTEGER product, 2^57.6 cents); t3's products
+/// are NULL but one (SMALLINT) or all (INTEGER).
+#[allow(clippy::type_complexity)]
+const PROD_TYPES: [(
+    &str,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+    Option<i128>,
+    Option<i128>,
+); 5] = [
+    (
+        "t1",
+        Some(32767),
+        Some(5),
+        Some(2147483647),
+        Some(99999999),
+        Some(999999999),
+    ),
+    ("t1", Some(-1), Some(1), Some(-1), Some(1), Some(1)),
+    (
+        "t2",
+        Some(32767),
+        Some(5),
+        Some(2147483647),
+        Some(99999999),
+        Some(999999999),
+    ),
+    ("t3", None, Some(7), Some(3), None, Some(100)),
+    ("t3", Some(2), None, None, Some(250), Some(250)),
+];
 
 enum Value {
     Str(Option<String>),
@@ -343,11 +409,25 @@ fn rows(table: &str) -> Vec<Vec<Value>> {
                 ]
             })
             .collect(),
-        "prod_sales" | "prod_big" | "prod_over" => {
+        "prod_types" => PROD_TYPES
+            .iter()
+            .map(|(item, small, long, q, price8, price9)| {
+                vec![
+                    s(Some(item)),
+                    Value::Int(*small),
+                    Value::Int(*long),
+                    Value::Int(*q),
+                    Value::Cents(*price8),
+                    Value::Cents(*price9),
+                ]
+            })
+            .collect(),
+        "prod_sales" | "prod_big" | "prod_over" | "prod_edge" => {
             let over = [("p0", Some("D"), Some(2147483647), Some(9999999))];
             let rows: Vec<_> = match table {
                 "prod_sales" => PROD_SALES.to_vec(),
                 "prod_big" => PROD_BIG.to_vec(),
+                "prod_edge" => over.repeat(PROD_OVER_ROWS - 1),
                 _ => over.repeat(PROD_OVER_ROWS),
             };
             rows.iter()
@@ -374,6 +454,22 @@ fn data_context() -> SessionContext {
                         rows.iter()
                             .map(|r| match &r[c] {
                                 Value::Int(v) => *v,
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Int16 => Arc::new(Int16Array::from(
+                        rows.iter()
+                            .map(|r| match &r[c] {
+                                Value::Int(v) => v.map(|v| i16::try_from(v).unwrap()),
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Int64 => Arc::new(Int64Array::from(
+                        rows.iter()
+                            .map(|r| match &r[c] {
+                                Value::Int(v) => v.map(i64::from),
                                 _ => unreachable!(),
                             })
                             .collect::<Vec<_>>(),
@@ -512,6 +608,23 @@ const BIG_SORT: &str = "SELECT k, rank() OVER (ORDER BY sum(v)) AS r FROM big GR
 const PRODUCT_OVER: &str = "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * \
      ps_quantity)) AS r FROM prod_over GROUP BY ps_item_sk";
 
+/// F43b: the same over 214 rows, which the bound admits.
+const PRODUCT_EDGE: &str = "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * \
+     ps_quantity)) AS r FROM prod_edge GROUP BY ps_item_sk";
+
+/// F43b: a COALESCE default other than 0 (5 is K = 500 at scale 2).
+const COALESCE_FIVE: &str = "SELECT ps_item_sk, sum(coalesce(ps_price * ps_quantity, 5)) AS s, \
+     rank() OVER (ORDER BY sum(coalesce(ps_price * ps_quantity, 5)) DESC) AS r FROM prod_sales \
+     GROUP BY ps_item_sk ORDER BY r, ps_item_sk";
+
+/// F43b: DECIMAL(9,2) * SMALLINT (DECIMAL(14,2)).
+const PRODUCT_SMALLINT: &str = "SELECT pt_item, rank() OVER (ORDER BY sum(pt_price9 * pt_small) \
+     DESC) AS r FROM prod_types GROUP BY pt_item ORDER BY r, pt_item";
+
+/// F43b: INTEGER * DECIMAL(8,2) (DECIMAL(18,2), the widest), ascending (NULLS LAST).
+const PRODUCT_WIDEST: &str = "SELECT pt_item, rank() OVER (ORDER BY sum(pt_quantity * \
+     pt_price8)) AS r FROM prod_types GROUP BY pt_item ORDER BY r, pt_item";
+
 /// DuckDB 1.5.6's rows (`$SP/f28r/oracle.py`; F43b:
 /// `test/resource/gqex_tpch_sf0.01/f43b_product_rank_duckdb.py`), its DECIMAL sums as DOUBLE.
 const QUERY_11_ROWS: [&str; 11] = [
@@ -580,6 +693,21 @@ const QUERY_35_ROWS: [&str; 10] = [
 const PRODUCT_BIG_ROWS: [&str; 3] = ["p8|1", "p7|2", "p9|3"];
 
 const BIG_SORT_ROWS: [&str; 3] = ["2|3", "1|2", "3|1"];
+
+const PRODUCT_EDGE_ROWS: [&str; 1] = ["p0|1"];
+
+const COALESCE_FIVE_ROWS: [&str; 6] = [
+    "p2|10.0|1",
+    "p3|10.0|1",
+    "p4|10.0|1",
+    "p1|4.0|4",
+    "p5|0.0|5",
+    "p6|-15.0|6",
+];
+
+const PRODUCT_SMALLINT_ROWS: [&str; 3] = ["t2|1", "t1|2", "t3|3"];
+
+const PRODUCT_WIDEST_ROWS: [&str; 3] = ["t1|1", "t2|2", "t3|3"];
 
 const BIG_ROWS: [&str; 5] = [
     "80000000000000.02|a|2|0|1",
@@ -654,6 +782,30 @@ fn rollup_ranks_as_duckdb() {
             "gqe_decimal_checked_sum",
             &BIG_SORT_ROWS[..],
         ),
+        (
+            "214 products, the bound",
+            PRODUCT_EDGE,
+            "gqe_decimal_checked_sum",
+            &PRODUCT_EDGE_ROWS[..],
+        ),
+        (
+            "COALESCE default 5",
+            COALESCE_FIVE,
+            "gqe_decimal_checked_sum",
+            &COALESCE_FIVE_ROWS[..],
+        ),
+        (
+            "DECIMAL(9,2) * SMALLINT",
+            PRODUCT_SMALLINT,
+            "gqe_decimal_checked_sum",
+            &PRODUCT_SMALLINT_ROWS[..],
+        ),
+        (
+            "INTEGER * DECIMAL(8,2)",
+            PRODUCT_WIDEST,
+            "gqe_decimal_checked_sum",
+            &PRODUCT_WIDEST_ROWS[..],
+        ),
     ] {
         let rows = execute(&ctx, sql, function).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(rows, expected, "{name}");
@@ -674,10 +826,11 @@ fn product_sums_beyond_the_bound_fail() {
     );
 }
 
-/// F43b: products outside the shape keep the base refusal: two DECIMALs, a DECIMAL of precision
-/// above 9 (its row product could leave INT64), an integer literal factor, a DOUBLE factor, a sum
-/// of products under the cast chains of F22a and F28, and the shapes planned with the stored
-/// FLOAT64 types.
+/// F43b: products outside the shape keep the base refusal: two DECIMALs, products wider than
+/// DuckDB's DECIMAL(18) (DECIMAL(15,2) or DECIMAL(9,2) times INTEGER: DuckDB fails at 10^18
+/// units; Codex F43b r1), a BIGINT factor, an integer literal factor, a DOUBLE factor, a sum of
+/// products under the cast chains of F22a and F28, a product SUM in a HAVING, and the shapes
+/// planned with the stored FLOAT64 types.
 #[test]
 fn other_products_are_refused() {
     let server = context(Types::Server);
@@ -713,11 +866,51 @@ fn other_products_are_refused() {
             "SELECT ps_cat, rank() OVER (ORDER BY CAST(CAST(sum(ps_price * ps_quantity) AS \
              DECIMAL(15,4)) AS DOUBLE)) AS r FROM prod_sales GROUP BY ROLLUP (ps_cat)",
         ),
+        (
+            &server,
+            "SELECT pt_item, rank() OVER (ORDER BY sum(pt_price9 * pt_quantity)) AS r FROM \
+             prod_types GROUP BY pt_item",
+        ),
+        (
+            &server,
+            "SELECT pt_item, rank() OVER (ORDER BY sum(pt_price8 * pt_long)) AS r FROM \
+             prod_types GROUP BY pt_item",
+        ),
+        (
+            &server,
+            "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * ps_quantity)) AS r FROM \
+             prod_sales GROUP BY ps_item_sk HAVING sum(ps_price * ps_quantity) > 1",
+        ),
+        (
+            &server,
+            "SELECT ps_item_sk, sum(ps_price * ps_quantity) + 1 AS s, rank() OVER (ORDER BY \
+             sum(ps_price * ps_quantity)) AS r FROM prod_sales GROUP BY ps_item_sk",
+        ),
         (&physical, QUERY_35),
         (&physical, PRODUCT_BIG),
     ] {
         let error = plan(ctx, sql).expect_err(sql).to_string();
         assert!(error.contains("ordered windows only"), "{sql}\n{error}");
+    }
+}
+
+/// F43b: a product SUM that no RANK orders by (a plain output, a sort key, next to a RANK over
+/// another SUM) is not lowered: the plan is the base's, without the F43b run-time bound.
+#[test]
+fn product_sums_outside_rank_keys_are_not_lowered() {
+    let server = context(Types::Server);
+    for sql in [
+        "SELECT ps_item_sk, sum(ps_price * ps_quantity) AS s FROM prod_sales GROUP BY ps_item_sk",
+        "SELECT ps_item_sk, sum(ps_price * ps_quantity) AS s FROM prod_sales GROUP BY ps_item_sk \
+         ORDER BY s",
+        "SELECT ps_item_sk, sum(ps_price * ps_quantity) AS s, rank() OVER (ORDER BY \
+         sum(ps_quantity)) AS r FROM prod_sales GROUP BY ps_item_sk",
+    ] {
+        let plan = plan(&server, sql).expect(sql).display_indent().to_string();
+        assert!(
+            !plan.contains("gqe_decimal_checked_sum") && !plan.contains("gqe_decimal_scale"),
+            "{sql}\n{plan}"
+        );
     }
 }
 

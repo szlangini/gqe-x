@@ -6,11 +6,11 @@
 
 Run: python -I f43b_product_rank_duckdb.py [FIXTURE_DIR] (default: this directory).
 
-First the rows of rust/gqe-cli/tests/grouping_rank.rs (the tables prod_sales, prod_big, prod_over
-and big, built here as that test builds them), then the `exact_case` entries (gqe-cli's arrow
-pretty table) of ExecutesProductSumRanks in flight_sql_tpch_test.cpp over the fixture, whose
-p_retailprice the F43b manifest (load_manifest_f43b.json) declares DECIMAL(7,2): its values fit
-(asserted), so DuckDB computes over exactly the declared type. Every ORDER BY is total.
+First the rows of rust/gqe-cli/tests/grouping_rank.rs (the tables prod_sales, prod_big, prod_over,
+prod_edge, prod_types and big, built here as that test builds them), then the `exact_case` entries
+(gqe-cli's arrow pretty table) of ExecutesProductSumRanks in flight_sql_tpch_test.cpp over the
+fixture, whose p_retailprice the F43b manifest (load_manifest_f43b.json) declares DECIMAL(7,2): its
+values fit (asserted), so DuckDB computes over exactly the declared type. Every ORDER BY is total.
 """
 
 import decimal
@@ -49,6 +49,25 @@ def rust_rows():
     c.execute("INSERT INTO big SELECT 'a', 3, -9000000000000.00 FROM range(8)")
     c.execute("INSERT INTO big VALUES ('a', 3, -8000000000000.00)")
     show("SELECT k, rank() OVER (ORDER BY sum(v)) AS r FROM big GROUP BY k ORDER BY sum(v) DESC, k")
+    # Codex F43b r1: the bound's edge (214 rows pass, 215 fail above), a COALESCE default of 5,
+    # and DuckDB's product widths (prod_types).
+    c.execute("CREATE TABLE prod_edge AS SELECT * FROM prod_over LIMIT 214")
+    show("SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * ps_quantity)) AS r FROM prod_edge GROUP BY ps_item_sk")
+    show("SELECT ps_item_sk, sum(coalesce(ps_price * ps_quantity, 5)) AS s, rank() OVER (ORDER BY sum(coalesce(ps_price * ps_quantity, 5)) DESC) AS r FROM prod_sales GROUP BY ps_item_sk ORDER BY r, ps_item_sk")
+    c.execute("CREATE TABLE prod_types(pt_item VARCHAR, pt_small SMALLINT, pt_long BIGINT, pt_quantity INTEGER, pt_price8 DECIMAL(8,2), pt_price9 DECIMAL(9,2))")
+    c.execute("""INSERT INTO prod_types VALUES
+     ('t1', 32767, 5, 2147483647, 999999.99, 9999999.99), ('t1', -1, 1, -1, 0.01, 0.01),
+     ('t2', 32767, 5, 2147483647, 999999.99, 9999999.99), ('t3', NULL, 7, 3, NULL, 1.00),
+     ('t3', 2, NULL, NULL, 2.50, 2.50)""")
+    show("SELECT typeof(any_value(pt_price9 * pt_small)), typeof(any_value(pt_quantity * pt_price8)), typeof(any_value(pt_price9 * pt_quantity)), typeof(any_value(pt_price8 * pt_long)) FROM prod_types")
+    show("SELECT pt_item, rank() OVER (ORDER BY sum(pt_price9 * pt_small) DESC) AS r FROM prod_types GROUP BY pt_item ORDER BY r, pt_item")
+    show("SELECT pt_item, rank() OVER (ORDER BY sum(pt_quantity * pt_price8)) AS r FROM prod_types GROUP BY pt_item ORDER BY r, pt_item")
+    show("SELECT pt_item, sum(pt_quantity * pt_price8) AS s, CAST(sum(pt_quantity * pt_price8) AS DOUBLE) AS d FROM prod_types GROUP BY pt_item ORDER BY 1")
+    try:
+        c.execute("SELECT pt_item, rank() OVER (ORDER BY sum(pt_price9 * pt_quantity)) AS r FROM prod_types GROUP BY pt_item").fetchall()
+        raise AssertionError("DECIMAL(9,2) * INTEGER did not overflow")
+    except duckdb.OutOfRangeException as e:
+        print("    DECIMAL(9,2) * INTEGER:", str(e).splitlines()[0])
 
 
 FLIGHT_CASES = [
