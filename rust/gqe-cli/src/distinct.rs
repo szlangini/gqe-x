@@ -1850,8 +1850,10 @@ mod tests {
 
     /// F42a: Prod-DS query_7's correlated `(SELECT 1.3 * avg(...) ... LIMIT 100)`. The LIMIT of
     /// one row is removed before the coerced-plan check, which then sees query_44's accepted
-    /// shape. A LIMIT that can change the rows keeps the base refusal. DuckDB 1.5.6 returns 1
-    /// (and 0 for LIMIT 0) over the same rows.
+    /// shape. A LIMIT that can change the rows stays and is refused. DuckDB 1.5.6 returns 1 (and
+    /// 0 for LIMIT 0) over the same rows. With F42b the LIMIT 0 form passes the comparison check
+    /// (its AVG product is a projection column below the coercion) and is refused by DataFusion's
+    /// decorrelation, as with physical types on 55f57a9.
     #[test]
     fn limited_avg_subquery_comparisons_are_accepted() {
         let gqe = context(true);
@@ -1864,9 +1866,11 @@ mod tests {
             let sql = "SELECT count(*) FROM t WHERE d > \
                        (SELECT 1.3 * avg(d) FROM t AS u WHERE u.k1 = t.k1 LIMIT 0)";
             let error = planning_error(&gqe, sql).await;
-            assert!(
-                error.contains("GQE does not support a cast from Float64 to Decimal128("),
-                "{sql}: {error}"
+            assert_eq!(
+                error,
+                "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nError during \
+                 planning: single expression required.",
+                "{sql}"
             );
         });
     }

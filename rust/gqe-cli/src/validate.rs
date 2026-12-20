@@ -1804,7 +1804,24 @@ fn is_avg_side(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> b
             (is_avg_term(&b.left, plan, budget) && is_exact_literal(&b.right))
                 || (is_exact_literal(&b.left) && is_avg_term(&b.right, plan, budget))
         }
-        e => is_avg_term(e, plan, budget),
+        e => is_avg_term(e, plan, budget) || is_avg_product_term(e, plan, budget),
+    }
+}
+
+/// F42b (Prod-DS query_12): whether `expr` is a column, possibly cast to a floating-point type,
+/// whose value a projection below computes as `AVG(c) * l` or `l * AVG(c)`
+/// ([`is_avg_product_column`]). One literal in total, as in the forms of [`is_avg_side`].
+fn is_avg_product_term(expr: &Expr, plan: Option<&LogicalPlan>, budget: &mut usize) -> bool {
+    let expr = match strip_alias(expr) {
+        Expr::Cast(c) if c.data_type == DataType::Float64 => strip_alias(&c.expr),
+        e => e,
+    };
+    match (expr, plan) {
+        (Expr::Column(column), Some(plan)) => plan
+            .schema()
+            .index_of_column(column)
+            .is_ok_and(|index| is_avg_product_column(plan, index, budget)),
+        _ => false,
     }
 }
 
@@ -1852,6 +1869,18 @@ fn is_plain_avg(f: &datafusion::logical_expr::expr::AggregateFunction, schema: &
 /// Whether output column `index` of `plan` passes a plain `AVG` aggregate output through
 /// unchanged ([`is_plain_avg`]).
 fn is_avg_column(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
+    avg_column(plan, index, false, budget)
+}
+
+/// Whether output column `index` of `plan` passes through unchanged the value of a projection
+/// expression `AVG * l` or `l * AVG` of [`is_avg_side`]'s multiplication form, whose AVG is a
+/// plain `AVG` or an [`is_avg_column`] of the projection's input (F42b).
+fn is_avg_product_column(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
+    avg_column(plan, index, true, budget)
+}
+
+/// [`is_avg_column`] (`product` false) and [`is_avg_product_column`] (`product` true).
+fn avg_column(plan: &LogicalPlan, index: usize, product: bool, budget: &mut usize) -> bool {
     use datafusion::logical_expr::Distinct;
     if *budget == 0 || index >= plan.schema().fields().len() {
         return false;
@@ -1863,9 +1892,16 @@ fn is_avg_column(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
                 .input
                 .schema()
                 .index_of_column(column)
-                .is_ok_and(|index| is_avg_column(&p.input, index, budget)),
+                .is_ok_and(|index| avg_column(&p.input, index, product, budget)),
+            Some(Expr::BinaryExpr(b)) if product && b.op == Operator::Multiply => {
+                let input = Some(p.input.as_ref());
+                (is_avg_term(&b.left, input, budget) && is_exact_literal(&b.right))
+                    || (is_exact_literal(&b.left) && is_avg_term(&b.right, input, budget))
+            }
             _ => false,
         },
+        // A product column must meet its projection first.
+        LogicalPlan::Aggregate(_) if product => false,
         LogicalPlan::Aggregate(a) => {
             // Grouping sets add an internal grouping id after the keys.
             if a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_))) {
@@ -1886,15 +1922,15 @@ fn is_avg_column(plan: &LogicalPlan, index: usize, budget: &mut usize) -> bool {
         | LogicalPlan::Distinct(Distinct::All(_)) => plan
             .inputs()
             .first()
-            .is_some_and(|input| is_avg_column(input, index, budget)),
+            .is_some_and(|input| avg_column(input, index, product, budget)),
         LogicalPlan::Join(j) => {
             let left = j.left.schema().fields().len();
             if matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti) {
-                is_avg_column(&j.right, index, budget)
+                avg_column(&j.right, index, product, budget)
             } else if index < left {
-                is_avg_column(&j.left, index, budget)
+                avg_column(&j.left, index, product, budget)
             } else if j.schema.fields().len() == left + j.right.schema().fields().len() {
-                is_avg_column(&j.right, index - left, budget)
+                avg_column(&j.right, index - left, product, budget)
             } else {
                 false
             }
