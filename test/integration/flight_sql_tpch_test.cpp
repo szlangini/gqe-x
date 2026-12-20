@@ -7535,6 +7535,116 @@ TEST_F(QepFlightSqlTpchTest, RejectsDistinctOnWithoutAUniqueOrder)
   }
 }
 
+/**
+ * @brief F44 (TSBS lastpoint): a correlated top-1 LATERAL subquery `JOIN LATERAL (SELECT ... FROM
+ * orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY o LIMIT 1) ON true`, which DataFusion
+ * leaves correlated and gqe-cli plans as F19a's ordered `ROW_NUMBER() OVER (PARTITION BY
+ * o_custkey ORDER BY o) = 1` joined on the key: the latest order per customer (INNER: customers
+ * without orders drop out), the last urgent order per customer (LEFT: customers without one are
+ * NULL-padded, not counted by count(b.o_orderkey)), and lastpoint's shape (a DISTINCT ON over the
+ * LATERAL). Every case has unique (key, ORDER BY) tuples. Expected rows from DuckDB 1.5.6 over
+ * gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/f44_lateral_top1_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLateralTopOne)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // l_latest_inner
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s, sum(c.c_custkey) AS k FROM customer AS c JOIN "
+     "LATERAL (SELECT o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY "
+     "o_orderdate DESC, o_orderkey LIMIT 1) AS b ON true",
+     "Results (1 rows):\n"
+     "+------+----------+--------+\n"
+     "| n    | s        | k      |\n"
+     "+------+----------+--------+\n"
+     "| 1000 | 29889782 | 750000 |\n"
+     "+------+----------+--------+\n"},
+    // l_urgent_left
+    {"SELECT count(*) AS n, count(b.o_orderkey) AS m, sum(b.o_orderkey) AS s, sum(b.k) AS k FROM "
+     "customer AS c LEFT JOIN LATERAL (SELECT o_orderkey, o_custkey AS k FROM orders AS o WHERE "
+     "o.o_custkey = c.c_custkey AND o.o_orderpriority = '1-URGENT' ORDER BY o_orderkey DESC LIMIT "
+     "1) AS b ON true",
+     "Results (1 rows):\n"
+     "+------+-----+----------+--------+\n"
+     "| n    | m   | s        | k      |\n"
+     "+------+-----+----------+--------+\n"
+     "| 1500 | 923 | 39486630 | 693631 |\n"
+     "+------+-----+----------+--------+\n"},
+    // l_lastpoint_shape
+    {"SELECT DISTINCT ON (c.c_nationkey) c.c_nationkey, c.c_custkey, b.o_orderdate, b.o_orderkey "
+     "FROM customer AS c INNER JOIN LATERAL (SELECT * FROM orders AS o WHERE o.o_custkey = "
+     "c.c_custkey ORDER BY o_orderkey DESC LIMIT 1) AS b ON true ORDER BY c.c_nationkey, "
+     "b.o_orderkey DESC",
+     "Results (25 rows):\n"
+     "+-------------+-----------+-------------+------------+\n"
+     "| c_nationkey | c_custkey | o_orderdate | o_orderkey |\n"
+     "+-------------+-----------+-------------+------------+\n"
+     "| 0           | 1453      | 1995-02-14  | 59843      |\n"
+     "| 1           | 229       | 1995-11-16  | 59973      |\n"
+     "| 2           | 340       | 1993-06-10  | 59943      |\n"
+     "| 3           | 898       | 1997-10-12  | 59968      |\n"
+     "| 4           | 140       | 1995-12-19  | 59911      |\n"
+     "| 5           | 358       | 1992-03-17  | 59842      |\n"
+     "| 6           | 667       | 1993-05-26  | 59877      |\n"
+     "| 7           | 1480      | 1994-11-01  | 59972      |\n"
+     "| 8           | 1171      | 1994-12-23  | 59845      |\n"
+     "| 9           | 1229      | 1997-10-22  | 59265      |\n"
+     "| 10          | 55        | 1995-03-09  | 59809      |\n"
+     "| 11          | 1409      | 1993-10-23  | 59655      |\n"
+     "| 12          | 799       | 1995-08-29  | 59846      |\n"
+     "| 13          | 826       | 1995-06-01  | 59971      |\n"
+     "| 14          | 970       | 1998-07-15  | 59970      |\n"
+     "| 15          | 1426      | 1995-04-21  | 60000      |\n"
+     "| 16          | 1210      | 1992-01-12  | 59969      |\n"
+     "| 17          | 1166      | 1994-03-10  | 59776      |\n"
+     "| 18          | 709       | 1996-06-25  | 59876      |\n"
+     "| 19          | 706       | 1993-12-22  | 59975      |\n"
+     "| 20          | 1414      | 1992-10-22  | 59941      |\n"
+     "| 21          | 928       | 1997-06-13  | 59778      |\n"
+     "| 22          | 1337      | 1998-01-19  | 59751      |\n"
+     "| 23          | 985       | 1994-12-29  | 59937      |\n"
+     "| 24          | 581       | 1994-02-09  | 59942      |\n"
+     "+-------------+-----------+-------------+------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F44: a top-1 LATERAL whose row DuckDB does not define fails instead of returning an
+ * arbitrary row: with ties in (key, ORDER BY) the engine's ordered window raises (also for ties
+ * below the first row: the check covers the whole partition). Outside the top-1 shape (LIMIT 2, no
+ * ORDER BY) the subquery stays correlated and the planner refuses it.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsLateralTopOneWithoutAUniqueOrder)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 3> cases{{
+    // l_ties: many orders per customer share an o_orderstatus
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY o_orderstatus LIMIT 1) "
+     "AS b ON true",
+     "need unique (PARTITION BY, ORDER BY) values"},
+    // l_limit_2
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY o_orderkey LIMIT 2) AS "
+     "b ON true",
+     "Unsupported plan type: <subquery>"},
+    // l_no_order_by
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey LIMIT 1) AS b ON true",
+     "Unsupported plan type: <subquery>"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
