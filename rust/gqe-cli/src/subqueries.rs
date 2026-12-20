@@ -29,6 +29,8 @@
 //!   column: projection pruning leaves one where a rewrite duplicated a hoisted join into a branch
 //!   that does not use it (query_72's DISTINCT expansion), and GQE cannot read its one-row
 //!   `VALUES` input (Codex F18 r1 #2).
+//! - [`OneRowSubqueryLimits`] (F42a, analyzer) removes a LIMIT at the root of a scalar subquery
+//!   whose input has at most one row (query_7's correlated `limit 100`).
 //!
 //! A subquery is admitted (Codex F18 design review #5-#8) if:
 //! - its root, under aliases and projections of plain output columns, is an aggregate without
@@ -42,16 +44,17 @@
 
 use std::sync::Arc;
 
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder,
-    Operator, Subquery, col,
+    Aggregate, BinaryExpr, Expr, ExprSchemable, FetchType, JoinType, LogicalPlan,
+    LogicalPlanBuilder, Operator, SkipType, Subquery, col,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
-use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+use datafusion::optimizer::{AnalyzerRule, OptimizerConfig, OptimizerRule};
 
 /// The name of DataFusion's rule, which [`ScalarSubqueriesToJoins`] replaces.
 pub const SCALAR_SUBQUERY_TO_JOIN: &str = "scalar_subquery_to_join";
@@ -352,5 +355,74 @@ impl OptimizerRule for RemoveUnusedOneRowJoins {
             }
             plan => Ok(Transformed::no(plan)),
         }
+    }
+}
+
+/// F42a (design `F42-DOUBLE-DECIMAL.md`): removes a `LIMIT` that is the root of a scalar
+/// subquery and returns the subquery's only row, Prod-DS query_7's correlated
+/// `(select 1.3 * avg(...) ... limit 100)`. DataFusion 52.5 refuses that correlated form
+/// ("Correlated scalar subquery must be aggregated to return at most one row"), and gqe-cli's
+/// comparison-coercion check expects the projection at the subquery's root.
+///
+/// The LIMIT is removed only if its OFFSET is absent or 0 and its fetch is absent or at least 1,
+/// and its input has at most one row by construction ([`at_most_one_row`]). On at most one row
+/// such a LIMIT returns its input, for every evaluation of a correlated subquery too (DuckDB
+/// evaluates the LIMIT per outer row). Every other LIMIT stays, with its plan and error.
+///
+/// It is an analyzer rule right after the written-plan check, so type coercion, the coerced-plan
+/// check and DataFusion's subquery invariants see the subquery without the LIMIT.
+#[derive(Debug, Default)]
+pub struct OneRowSubqueryLimits;
+
+impl AnalyzerRule for OneRowSubqueryLimits {
+    fn name(&self) -> &str {
+        "gqe_one_row_subquery_limits"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        Ok(plan
+            .transform_up_with_subqueries(|node| {
+                node.map_expressions(|expr| {
+                    expr.transform_up(|e| match e {
+                        Expr::ScalarSubquery(s) => Ok(match without_one_row_limit(&s.subquery) {
+                            Some(input) => Transformed::yes(Expr::ScalarSubquery(Subquery {
+                                subquery: input,
+                                ..s
+                            })),
+                            None => Transformed::no(Expr::ScalarSubquery(s)),
+                        }),
+                        e => Ok(Transformed::no(e)),
+                    })
+                })
+            })?
+            .data)
+    }
+}
+
+/// The input of `plan` if `plan` is a LIMIT that [`OneRowSubqueryLimits`] removes.
+fn without_one_row_limit(plan: &LogicalPlan) -> Option<Arc<LogicalPlan>> {
+    let LogicalPlan::Limit(limit) = plan else {
+        return None;
+    };
+    let returns_input = matches!(limit.get_skip_type(), Ok(SkipType::Literal(0)))
+        && matches!(
+            limit.get_fetch_type(),
+            Ok(FetchType::Literal(None | Some(1..)))
+        );
+    (returns_input && at_most_one_row(&limit.input)).then(|| Arc::clone(&limit.input))
+}
+
+/// Whether `plan` has at most one row by construction: an aggregate without grouping keys, with
+/// an optional filter (HAVING) directly above it, under aliases and projections (one row in, one
+/// row out).
+fn at_most_one_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => at_most_one_row(&p.input),
+        LogicalPlan::SubqueryAlias(a) => at_most_one_row(&a.input),
+        LogicalPlan::Filter(f) => {
+            matches!(f.input.as_ref(), LogicalPlan::Aggregate(a) if a.group_expr.is_empty())
+        }
+        LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        _ => false,
     }
 }
