@@ -402,6 +402,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.add_analyzer_rule(Arc::new(crate::timestamps::TimestampDateRanges));
     // Spatial T: AVG(TIMESTAMP - TIMESTAMP) as integer sums, before the coerced-plan check.
     ctx.add_analyzer_rule(Arc::new(crate::intervals::IntervalAverages));
+    // F23b: DISTINCT ON as an ordered ROW_NUMBER, before the coerced-plan checks.
+    ctx.add_analyzer_rule(Arc::new(crate::distinct_on::DistinctOnAsRowNumber));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));

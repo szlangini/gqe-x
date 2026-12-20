@@ -1776,7 +1776,8 @@ impl Tracer {
     /// A CASE predicate: `<VARCHAR> = '<text>'` (or `<>`), `<value> IS [NOT] NULL`, a
     /// comparison of a DATE or TIMESTAMP value with a DATE literal plus or minus whole days, or
     /// (F28, `CASE WHEN GROUPING(k) = 0 THEN ...`) a GROUPING() value ([`Self::grouping_value`])
-    /// `=` (or `<>`) an integer literal, exact in both engines. The value tested, for its provenance.
+    /// `=` (or `<>`) an integer literal, or (F23b) a truth value ([`Self::truth`]), exact in both
+    /// engines. The value tested, for its provenance.
     fn predicate(
         &mut self,
         p: &Expr,
@@ -1789,6 +1790,10 @@ impl Tracer {
         match p {
             Expr::IsNull(value) | Expr::IsNotNull(value) => {
                 self.value(value, plan, phase, depth + 1)
+            }
+            // F23b (SNB bi-14a/b): `CASE WHEN Flipped ...`, `CASE WHEN EXISTS (...) ...`.
+            Expr::Column(_) | Expr::Exists(_) | Expr::Not(_) | Expr::Literal(..) => {
+                self.truth(p, plan, phase, depth + 1)
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 for (value, literal) in [(left, right), (right, left)] {
@@ -1824,6 +1829,66 @@ impl Tracer {
                 Err(why!("the predicate {}", render(p)))
             }
             _ => Err(why!("the predicate {}", render(p))),
+        }
+    }
+
+    /// F23b (SNB bi-14a/b): a truth value both engines compute alike, as a CASE predicate: a
+    /// non-NULL boolean literal, EXISTS or NOT EXISTS (true or false; F25b plans it as a LeftMark
+    /// join, whose subquery the guard discovers on its own), NOT of one, or a column all of whose
+    /// definitions are one, through projections, filters, sorts, limits, aliases, joins and
+    /// UNIONs, or the mark of a LeftMark join (the lowered EXISTS). A column from the NULL side of
+    /// an outer join is NULL, which selects the ELSE branch in both engines (`cudf::copy_if_else`
+    /// takes a NULL mask element as false). Anything else, a comparison or a stored or aggregated
+    /// boolean included, stays outside. A truth value adds no provenance to the CASE.
+    fn truth(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        phase: Phase,
+        depth: usize,
+    ) -> Result<Value, String> {
+        self.visit(depth)?;
+        match e {
+            Expr::Alias(alias) => self.truth(&alias.expr, plan, phase, depth + 1),
+            Expr::Not(inner) => self.truth(inner, plan, phase, depth + 1),
+            Expr::Literal(ScalarValue::Boolean(Some(_)), _) | Expr::Exists(_) => {
+                Ok(Value::integer(INT64))
+            }
+            Expr::Column(column) => {
+                let index = self
+                    .index_of_column(plan.schema(), column)?
+                    .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
+                self.truth_column(plan, index, phase, depth + 1)
+                    .map_err(|why| why!("the predicate {}: {why}", render(e)))
+            }
+            _ => Err(why!("the predicate {}", render(e))),
+        }
+    }
+
+    /// The output `index` of `plan` is a truth value ([`Self::truth`]).
+    fn truth_column(
+        &mut self,
+        plan: &LogicalPlan,
+        index: usize,
+        phase: Phase,
+        depth: usize,
+    ) -> Result<Value, String> {
+        self.visit(depth)?;
+        if let LogicalPlan::Join(join) = plan {
+            if join.join_type == JoinType::LeftMark && index == join.left.schema().fields().len() {
+                return Ok(Value::integer(INT64));
+            }
+        }
+        match Self::definition(plan, index)? {
+            Definition::Expr(e, input) => self.truth(e, input, phase, depth + 1),
+            Definition::Column(input, index) => self.truth_column(input, index, phase, depth + 1),
+            Definition::Union(inputs, index) => {
+                for input in inputs {
+                    self.truth_column(input, index, phase, depth + 1)?;
+                }
+                Ok(Value::integer(INT64))
+            }
+            _ => Err(why!("a boolean output of a {} node", node_name(plan))),
         }
     }
 
