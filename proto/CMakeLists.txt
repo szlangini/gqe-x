@@ -22,6 +22,7 @@ set(PROTO_FILES
     data_type.proto
     type_id.proto
     ddl_extension.proto
+    recursive_extension.proto
     expression.proto
     gqe_in_memory_tables.proto
     log_stream.proto

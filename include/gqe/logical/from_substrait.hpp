@@ -31,6 +31,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace gqe {
@@ -68,8 +69,37 @@ struct parsed_query {
   std::vector<std::string> output_column_names;
 };
 
+/**
+ * @brief F27: a recursive CTE as gqe-cli sends it, an `ExtensionMultiRel` whose detail (type URL
+ * `gqe_recursive_query`) is a `gqe.proto.RecursiveQueryExtension`.
+ */
+struct recursive_query_command {
+  std::string name;          ///< The CTE's name (diagnostics only).
+  bool is_distinct = false;  ///< UNION (true) or UNION ALL (false) between the terms.
+  uint32_t id      = 0;      ///< The query's id; equal ids compute the same rows.
+  substrait::Rel const* static_term    = nullptr;  ///< The static term (input 0).
+  substrait::Rel const* recursive_term = nullptr;  ///< The recursive term (input 1).
+};
+
+/**
+ * @brief F27: the table that the work table of a recursive query currently is.
+ */
+struct work_table_binding {
+  std::string table_name;
+  std::vector<std::string> column_names;
+  std::vector<cudf::data_type> column_types;
+};
+
 class substrait_parser {
  public:
+  /**
+   * @brief F27: computes a recursive CTE and returns the relation that reads its rows.
+   *
+   * The parser has no engine; whoever executes the plan installs the handler (the node manager).
+   */
+  using recursive_query_handler =
+    std::function<std::unique_ptr<gqe::logical::relation>(recursive_query_command const&)>;
+
   /**
    * @brief Construct a new substrait parser.
    *
@@ -137,6 +167,27 @@ class substrait_parser {
    * @return The parsed relation
    */
   std::unique_ptr<gqe::logical::relation> parse_relation(substrait::Rel const& relation) const;
+
+  /**
+   * @brief F27: install the handler of recursive CTEs. Without one, a plan with a recursive CTE is
+   * rejected.
+   */
+  void set_recursive_query_handler(recursive_query_handler handler)
+  {
+    _recursive_query_handler = std::move(handler);
+  }
+
+  /**
+   * @brief F27: read the work table of the recursive query `id` from `binding` until
+   * @ref unbind_work_table. A work table that is not bound is rejected.
+   */
+  void bind_work_table(uint32_t id, work_table_binding binding) const
+  {
+    _work_tables[id] = std::move(binding);
+  }
+
+  /// @brief F27: end the binding of @ref bind_work_table.
+  void unbind_work_table(uint32_t id) const { _work_tables.erase(id); }
 
   /**
    * @brief Parse a Substrait DdlRel into a ddl_command.
@@ -400,8 +451,18 @@ class substrait_parser {
   std::unique_ptr<gqe::logical::relation> parse_set_relation(
     substrait::SetRel const& set_relation) const;
 
+  /// F27: parse a recursive CTE (`ExtensionMultiRel`) through the handler.
+  std::unique_ptr<gqe::logical::relation> parse_extension_multi_relation(
+    substrait::ExtensionMultiRel const& relation) const;
+
+  /// F27: parse a work-table read (`ExtensionLeafRel`) as a read of its bound table.
+  std::unique_ptr<gqe::logical::relation> parse_extension_leaf_relation(
+    substrait::ExtensionLeafRel const& relation) const;
+
   catalog* _catalog;
   gqe::optimization_parameters const* _optimization_parameters;
+  recursive_query_handler _recursive_query_handler;
+  mutable std::unordered_map<uint32_t, work_table_binding> _work_tables;
   std::unordered_map<uint32_t, std::string> function_reference_to_name;
 };
 }  // namespace gqe

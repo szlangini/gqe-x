@@ -51,6 +51,7 @@
 #include <ddl_extension.pb.h>
 #include <google/protobuf/any.pb.h>
 #include <google/protobuf/util/json_util.h>
+#include <recursive_extension.pb.h>
 #include <substrait/algebra.pb.h>
 
 #include <algorithm>
@@ -59,11 +60,11 @@
 #include <cstdint>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -1398,8 +1399,70 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_relation(
     return parse_aggregate_relation(relation.aggregate());
   else if (relation.has_set())
     return parse_set_relation(relation.set());
+  else if (relation.has_extension_multi())
+    return parse_extension_multi_relation(relation.extension_multi());
+  else if (relation.has_extension_leaf())
+    return parse_extension_leaf_relation(relation.extension_leaf());
   else
     throw std::invalid_argument("Unsupported relation type");
+}
+
+std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_extension_multi_relation(
+  substrait::ExtensionMultiRel const& relation) const
+{
+  if (!relation.has_detail() || relation.detail().type_url() != "gqe_recursive_query") {
+    throw std::invalid_argument(std::format(
+      "Unsupported extension relation `{}`",
+      relation.has_detail() ? relation.detail().type_url() : std::string("<no detail>")));
+  }
+  gqe::proto::RecursiveQueryExtension extension;
+  if (!extension.ParseFromString(relation.detail().value())) {
+    throw std::invalid_argument("Malformed RecursiveQueryExtension");
+  }
+  if (relation.inputs_size() != 2) {
+    throw std::invalid_argument(
+      std::format("The recursive CTE {} has {} inputs, not 2 (static and recursive term)",
+                  extension.name(),
+                  relation.inputs_size()));
+  }
+  if (!_recursive_query_handler) {
+    throw std::invalid_argument(std::format(
+      "The recursive CTE {} needs the node manager's recursive query handler", extension.name()));
+  }
+  recursive_query_command command;
+  command.name           = extension.name();
+  command.is_distinct    = extension.is_distinct();
+  command.id             = extension.id();
+  command.static_term    = &relation.inputs(0);
+  command.recursive_term = &relation.inputs(1);
+  return _recursive_query_handler(command);
+}
+
+std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_extension_leaf_relation(
+  substrait::ExtensionLeafRel const& relation) const
+{
+  if (!relation.has_detail() || relation.detail().type_url() != "gqe_work_table") {
+    throw std::invalid_argument(std::format(
+      "Unsupported extension relation `{}`",
+      relation.has_detail() ? relation.detail().type_url() : std::string("<no detail>")));
+  }
+  gqe::proto::WorkTableExtension extension;
+  if (!extension.ParseFromString(relation.detail().value())) {
+    throw std::invalid_argument("Malformed WorkTableExtension");
+  }
+  auto const binding = _work_tables.find(extension.id());
+  if (binding == _work_tables.end()) {
+    throw std::invalid_argument(std::format(
+      "The work table of the recursive CTE {} (id {}) is read outside its recursive term",
+      extension.name(),
+      extension.id()));
+  }
+  return std::make_unique<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    binding->second.column_names,
+    binding->second.column_types,
+    binding->second.table_name,
+    nullptr);
 }
 
 namespace {

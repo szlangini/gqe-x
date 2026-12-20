@@ -18,8 +18,17 @@
 #include <gqe/node_manager/node_manager.hpp>
 
 #include <gqe/catalog.hpp>
+#include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/literal.hpp>
+#include <gqe/logical/aggregate.hpp>
+#include <gqe/logical/filter.hpp>
 #include <gqe/logical/from_substrait.hpp>
+#include <gqe/logical/project.hpp>
+#include <gqe/logical/read.hpp>
 #include <gqe/logical/relation.hpp>
+#include <gqe/logical/set.hpp>
+#include <gqe/logical/write.hpp>
 #include <gqe/node_manager/log_drain.hpp>
 #include <gqe/node_manager/log_stream_service.hpp>
 #include <gqe/node_manager/nvshmem_bootstrap.hpp>
@@ -40,6 +49,7 @@
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/fault_injection.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/serialization.hpp>
@@ -57,10 +67,13 @@
 #include <arrow/type.h>
 #include <signal.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <format>
+#include <functional>
 #include <future>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -950,6 +963,154 @@ gqe::optimizer::optimization_configuration make_default_optimizer_rules()
     {});
 }
 
+/// F27: the most iterations of one recursive CTE; more fail the query, never truncate it (gqe-cli's
+/// `recursive::MAX_ITERATIONS`).
+constexpr std::size_t max_recursive_iterations = 10'000;
+
+/**
+ * @brief F27: the temporary tables of one query's recursive CTEs.
+ *
+ * They are in-memory tables (`shared_segment_memory`, the default of CREATE TABLE) that the
+ * iterations write on the task managers. Every table is dropped when the query ends. After a write
+ * whose completion is unconfirmed, a rank may still publish rows: the tables are then flagged
+ * unusable instead (as a failed COPY's table), and stay until the node restarts.
+ */
+class recursive_cte_tables {
+ public:
+  explicit recursive_cte_tables(gqe::catalog& catalog) : _catalog(catalog) {}
+  recursive_cte_tables(recursive_cte_tables const&)            = delete;
+  recursive_cte_tables& operator=(recursive_cte_tables const&) = delete;
+
+  ~recursive_cte_tables()
+  {
+    for (auto const& name : _names) {
+      if (_keep) {
+        mark_unusable_after_failed_write(_catalog, name);
+      } else {
+        drop(name);
+      }
+    }
+  }
+
+  /// Register a new empty table with `types`, named `c0, c1, ...`.
+  [[nodiscard]] gqe::work_table_binding create(std::vector<cudf::data_type> const& types)
+  {
+    static std::atomic<std::uint64_t> counter{0};
+    gqe::work_table_binding table;
+    do {
+      table.table_name = std::format("__gqe_recursive_{}", counter.fetch_add(1));
+    } while (_catalog.has_table(table.table_name));
+    std::vector<gqe::column_traits> columns;
+    for (std::size_t i = 0; i < types.size(); ++i) {
+      table.column_names.push_back(std::format("c{}", i));
+      columns.emplace_back(table.column_names.back(), types[i]);
+    }
+    table.column_types = types;
+    _catalog.register_table(table.table_name,
+                            columns,
+                            gqe::storage_kind::shared_segment_memory{},
+                            gqe::partitioning_schema_kind::none{});
+    _names.push_back(table.table_name);
+    return table;
+  }
+
+  /// Drop a table of this query before the query ends.
+  void release(std::string const& name)
+  {
+    if (_keep) { return; }
+    drop(name);
+    std::erase(_names, name);
+  }
+
+  /// Keep every table (flagged unusable) instead of dropping it, see the class.
+  void keep_unusable() noexcept { _keep = true; }
+
+ private:
+  void drop(std::string const& name) noexcept
+  {
+    try {
+      if (_catalog.has_table(name)) { _catalog.unregister_table(name); }
+    } catch (std::exception const& error) {
+      GQE_LOG_ERROR("Cannot drop the recursive CTE table '{}': {}", name, error.what());
+    } catch (...) {
+      GQE_LOG_ERROR("Cannot drop the recursive CTE table '{}'", name);
+    }
+  }
+
+  gqe::catalog& _catalog;
+  std::vector<std::string> _names;
+  bool _keep = false;
+};
+
+/// F27: one write of a recursive CTE's iteration, linked to the query in an evidence mark.
+struct recursive_cte_step {
+  utility::uuid query_id;  ///< The id of the write's own execution on the task managers.
+  uint32_t cte_id;         ///< The recursive CTE's id in the plan.
+  std::size_t iteration;   ///< 0 for the static term.
+  char const* kind;        ///< "term" (the iteration's rows) or "append" (to the CTE's result).
+  int64_t rows;            ///< Rows written.
+};
+
+/// F27: a read of all columns of `table`.
+std::unique_ptr<gqe::logical::relation> read_all(gqe::work_table_binding const& table)
+{
+  return std::make_unique<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    table.column_names,
+    table.column_types,
+    table.table_name,
+    nullptr);
+}
+
+/**
+ * @brief F27: the rows of `term` that are not in `accumulated`, each once (UNION between the
+ * terms of a recursive CTE).
+ *
+ * Only operators that GQE already runs: `Filter(min(tag) = 1)` over `Aggregate(all columns;
+ * min(tag))` over `Union ALL(accumulated with tag 0, term with tag 1)`. A grouping key matches
+ * NULL with NULL, as UNION's duplicate test does.
+ */
+std::shared_ptr<gqe::logical::relation> new_distinct_rows(
+  std::shared_ptr<gqe::logical::relation> term, gqe::work_table_binding const& accumulated)
+{
+  auto const width  = static_cast<cudf::size_type>(accumulated.column_types.size());
+  auto const tagged = [width](std::shared_ptr<gqe::logical::relation> input, int32_t tag) {
+    std::vector<std::unique_ptr<gqe::expression>> outputs;
+    for (cudf::size_type i = 0; i < width; ++i) {
+      outputs.push_back(std::make_unique<gqe::column_reference_expression>(i));
+    }
+    outputs.push_back(std::make_unique<gqe::literal_expression<int32_t>>(tag));
+    return std::make_shared<gqe::logical::project_relation>(
+      std::move(input), std::vector<std::shared_ptr<gqe::logical::relation>>{}, std::move(outputs));
+  };
+  auto both =
+    std::make_shared<gqe::logical::set_relation>(tagged(read_all(accumulated), 0),
+                                                 tagged(std::move(term), 1),
+                                                 gqe::logical::set_relation::set_union_all);
+  std::vector<std::unique_ptr<gqe::expression>> keys;
+  for (cudf::size_type i = 0; i < width; ++i) {
+    keys.push_back(std::make_unique<gqe::column_reference_expression>(i));
+  }
+  std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> measures;
+  measures.emplace_back(cudf::aggregation::Kind::MIN,
+                        std::make_unique<gqe::column_reference_expression>(width));
+  auto grouped = std::make_shared<gqe::logical::aggregate_relation>(
+    std::move(both),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::move(keys),
+    std::move(measures));
+  std::vector<cudf::size_type> columns(width);
+  std::iota(columns.begin(), columns.end(), 0);
+  auto only_new = std::make_unique<gqe::equal_expression>(
+    std::make_shared<gqe::column_reference_expression>(width),
+    std::make_shared<gqe::literal_expression<int32_t>>(1));
+  return std::make_shared<gqe::logical::filter_relation>(
+    std::move(grouped),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::move(only_new),
+    std::move(columns));
+}
+
 }  // namespace
 
 std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait_query(
@@ -959,6 +1120,117 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   _teardown.throw_if_begun();
 
   gqe::substrait_parser parser(_catalog.get(), &_config.opt_params);
+  // F27: recursive CTEs are computed while the plan is parsed, each once per id, into temporary
+  // tables that live until this query ends; the plan reads their rows.
+  recursive_cte_tables recursive_tables(*_catalog);
+  // The computed CTEs by id, one level per bound work table: a CTE computed in an iteration's
+  // recursive term may read that iteration's work table, so it is only reused within the
+  // iteration, and its tables are dropped after it.
+  std::vector<std::unordered_map<uint32_t, gqe::work_table_binding>> recursive_results(1);
+  std::vector<recursive_cte_step> recursive_steps;
+  // F27: computes one recursive CTE into a temporary table (see recursive_cte_tables): the static
+  // term, then the recursive term over the last iteration's rows until an iteration is empty.
+  std::function<gqe::work_table_binding(gqe::recursive_query_command const&)> materialize =
+    [&](gqe::recursive_query_command const& command) -> gqe::work_table_binding {
+    auto& tables = recursive_tables;
+    auto& steps  = recursive_steps;
+    // The static term first: a recursive CTE that it reads is materialized while it is parsed.
+    std::shared_ptr<gqe::logical::relation> static_term =
+      parser.parse_relation(*command.static_term);
+    auto const types = static_term->data_types();
+
+    // Writes `input` into `table` on the task managers, as COPY does; returns the rows written.
+    std::size_t iteration = 0;
+    auto const write      = [&](std::shared_ptr<gqe::logical::relation> input,
+                           gqe::work_table_binding const& table,
+                           char const* kind) -> int64_t {
+      std::shared_ptr<gqe::logical::relation> plan = std::make_shared<gqe::logical::write_relation>(
+        std::move(input), table.column_names, table.column_types, table.table_name);
+      auto rule_config = make_default_optimizer_rules();
+      gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
+      auto optimized = optimizer.optimize(plan);
+      gqe::physical_plan_builder plan_builder(_catalog.get(), &_config.opt_params);
+      auto physical_plan = plan_builder.build(optimized.get());
+      table_name_collector collector;
+      collector.collect(physical_plan.get());
+      refresh_stats_tables_if_stale(collector.table_names);
+      std::optional<utility::uuid> step_id;
+      execution_result result;
+      try {
+        result = execute_on_task_managers(physical_plan, nullptr, &step_id);
+      } catch (unconfirmed_completion_error const&) {
+        tables.keep_unusable();
+        throw;
+      }
+      int64_t const rows = result.write_stats ? result.write_stats->num_rows : 0;
+      if (result.write_stats) {
+        _catalog->append_table_statistics(table.table_name, *result.write_stats);
+      }
+      if (step_id) { steps.push_back({*step_id, command.id, iteration, kind, rows}); }
+      GQE_LOG_INFO("Recursive CTE {} (id {}): iteration {} {} wrote {} rows as query {}",
+                   command.name,
+                   command.id,
+                   iteration,
+                   kind,
+                   rows,
+                   step_id ? step_id->to_string() : std::string("<none>"));
+      return rows;
+    };
+
+    auto const result                             = tables.create(types);
+    auto work                                     = tables.create(types);
+    std::shared_ptr<gqe::logical::relation> first = std::move(static_term);
+    if (command.is_distinct) { first = new_distinct_rows(std::move(first), result); }
+    auto rows = write(std::move(first), work, "term");
+    if (rows > 0) { write(read_all(work), result, "append"); }
+
+    while (rows > 0) {
+      if (++iteration > max_recursive_iterations) {
+        throw std::runtime_error(std::format(
+          "The recursive CTE {} did not end within {} iterations; GQE does not truncate it",
+          command.name,
+          max_recursive_iterations));
+      }
+      parser.bind_work_table(command.id, work);
+      recursive_results.emplace_back();
+      std::shared_ptr<gqe::logical::relation> term;
+      try {
+        term = parser.parse_relation(*command.recursive_term);
+      } catch (...) {
+        parser.unbind_work_table(command.id);
+        throw;
+      }
+      parser.unbind_work_table(command.id);
+      if (term->data_types() != types) {
+        throw std::invalid_argument(std::format(
+          "The recursive term of the CTE {} has other column types than its static term",
+          command.name));
+      }
+      if (command.is_distinct) { term = new_distinct_rows(std::move(term), result); }
+      auto next = tables.create(types);
+      rows      = write(std::move(term), next, "term");
+      for (auto const& [id, inner] : recursive_results.back()) {
+        tables.release(inner.table_name);
+      }
+      recursive_results.pop_back();
+      if (rows > 0) { write(read_all(next), result, "append"); }
+      tables.release(work.table_name);
+      work = std::move(next);
+    }
+    tables.release(work.table_name);
+    return result;
+  };
+  parser.set_recursive_query_handler(
+    [&](gqe::recursive_query_command const& command) -> std::unique_ptr<gqe::logical::relation> {
+      for (auto const& level : recursive_results) {
+        if (auto const found = level.find(command.id); found != level.end()) {
+          return read_all(found->second);
+        }
+      }
+      auto result = materialize(command);
+      auto& level = recursive_results.back();
+      return read_all(level.emplace(command.id, std::move(result)).first->second);
+    });
   auto queries = parser.from_binary(data, size);
 
   if (queries.empty()) { return {}; }
@@ -992,7 +1264,20 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   collector.collect(physical_plan.get());
   refresh_stats_tables_if_stale(collector.table_names);
 
-  auto batches = execute_on_task_managers(physical_plan, nullptr, query_id).batches;
+  std::optional<utility::uuid> own_id;
+  auto* const id_out  = query_id != nullptr ? query_id : &own_id;
+  auto batches        = execute_on_task_managers(physical_plan, nullptr, id_out).batches;
+  auto const final_id = *id_out;
+  // F27: every iteration of a recursive CTE ran as its own plan; each is linked to the query.
+  for (auto const& step : recursive_steps) {
+    auto const parent = final_id ? final_id->to_string() : std::string("none");
+    auto const child  = step.query_id.to_string();
+    auto const id     = std::to_string(step.cte_id);
+    auto const k      = std::to_string(step.iteration);
+    auto const rows   = std::to_string(step.rows);
+    utility::evidence_mark("recursive_step", parent, child, id, k, step.kind, rows);
+    GQE_LOG_INFO("gqe_recursive_step:{}:{}:{}:{}:{}:{}", parent, child, id, k, step.kind, rows);
+  }
   for (auto& batch : batches) {
     batch = relabel_batch_columns(std::move(batch), query.output_column_names);
   }
