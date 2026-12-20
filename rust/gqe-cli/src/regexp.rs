@@ -31,6 +31,13 @@
 //! - deterministic: no quantified atom shares a character with what can follow it (the atoms up
 //!   to the first one that cannot match the empty string), so RE2's leftmost-first match and
 //!   cuDF's match are the one path of the leftmost start;
+//! - F43a (experiment/design/F43-HARD-SINGLES.md, ClickBench q28): a pattern anchored at both
+//!   ends (`^` first and an unescaped `$` last) needs no determinism, and a non-capturing group
+//!   whose body cannot match the empty string may carry a greedy `?` there. Such a pattern matches
+//!   the whole string or nothing, so the match is the same in both engines; the only choice left
+//!   is the capture of a back-reference, which RE2 and cuDF's Pike VM (`reprog_device::extract`:
+//!   priority-ordered threads, a greedy `?` tries its operand first, the first thread at an
+//!   instruction keeps its captures) both take by leftmost-first priority;
 //! - `^` only first, `$` only last; GQE passes `$` as cuDF's `\Z` (cuDF's `$` also matches before
 //!   a final newline, RE2's only at the end of the text);
 //! - the pattern cannot match the empty string (DuckDB inserts at every position then);
@@ -130,6 +137,8 @@ struct Parser<'a> {
     items: Vec<Item>,
     /// Per capture group: whether it can match the empty string.
     groups: Vec<bool>,
+    /// F43a: whether a non-capturing group carries `?` (admitted only when anchored at both ends).
+    optional_group: bool,
 }
 
 impl Parser<'_> {
@@ -165,14 +174,22 @@ impl Parser<'_> {
                         return None;
                     }
                     self.position += 1;
-                    // No quantified groups (Codex F21a r1): their repetitions can be ambiguous.
+                    // F43a: a greedy `?` on a non-capturing group with a non-empty body, which
+                    // `translate` admits only in a pattern anchored at both ends.
+                    let optional = capture.is_none() && !group_nullable && self.peek() == Some(b'?');
+                    if optional {
+                        self.position += 1;
+                        self.optional_group = true;
+                    }
+                    // No other quantified groups (Codex F21a r1): their repetitions can be
+                    // ambiguous.
                     if matches!(self.peek(), Some(b'*' | b'+' | b'?' | b'{')) {
                         return None;
                     }
                     if let Some(index) = capture {
                         self.groups[index] = group_nullable;
                     }
-                    nullable &= group_nullable;
+                    nullable &= group_nullable || optional;
                 }
                 _ => {
                     let set = self.atom()?;
@@ -299,8 +316,14 @@ pub fn translate(pattern: &str, replacement: &str, flags: Option<&str>) -> Optio
         position: usize::from(anchored),
         items: vec![],
         groups: vec![],
+        optional_group: false,
     };
-    if parser.sequence(false)? || !parser.deterministic() {
+    if parser.sequence(false)? {
+        return None;
+    }
+    // The parser stops before `$` only at the last character, outside a group, unescaped.
+    let end_anchored = parser.position + 1 == bytes.len();
+    if !(anchored && end_anchored) && (parser.optional_group || !parser.deterministic()) {
         return None;
     }
     let max_count = match flags {
@@ -321,7 +344,7 @@ pub fn translate(pattern: &str, replacement: &str, flags: Option<&str>) -> Optio
     }
     let pattern = match pattern.strip_suffix('$') {
         // The parser admits `$` only as the last character, unescaped.
-        Some(body) if parser.position == bytes.len() - 1 => format!("{body}\\Z"),
+        Some(body) if end_anchored => format!("{body}\\Z"),
         _ => pattern.to_string(),
     };
     Some(Translation {

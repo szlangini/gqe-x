@@ -176,6 +176,11 @@ namespace {
  * the empty string). Then every input character decides whether a quantifier repeats or the
  * pattern continues, a start position has one path, and RE2's leftmost-first (greedy) match is
  * cuDF's match.
+ *
+ * F43a (ClickBench q28): a pattern anchored at both ends (`^` first, `\Z` last) needs no
+ * determinism, and a non-capturing group whose body cannot match the empty string may carry a
+ * greedy `?` there. It matches the whole string or nothing, and the capture of a back-reference is
+ * the leftmost-first one in RE2 and in cuDF's Pike VM (`reprog_device::extract`).
  */
 class regexp_grammar {
  public:
@@ -192,7 +197,8 @@ class regexp_grammar {
     }
     if (_p[0] == '^') { ++_i; }
     auto const nullable = sequence(false);
-    return nullable.has_value() && !*nullable && _i == _p.size() && deterministic();
+    if (!nullable.has_value() || *nullable || _i != _p.size()) { return false; }
+    return (anchored() && _end_anchored) || (!_optional_group && deterministic());
   }
 
   [[nodiscard]] bool anchored() const noexcept { return !_p.empty() && _p[0] == '^'; }
@@ -254,6 +260,7 @@ class regexp_grammar {
         // `\Z` only as the last two characters, outside a group.
         if (in_group || _i + 2 != _p.size()) { return std::nullopt; }
         _i += 2;
+        _end_anchored = true;
         break;
       }
       if (peek() == '(') {
@@ -269,10 +276,17 @@ class regexp_grammar {
         auto const group_nullable = sequence(true);
         if (!group_nullable.has_value() || peek() != ')') { return std::nullopt; }
         ++_i;
-        // No quantified groups: their repetitions can be ambiguous (Codex F21a r1).
+        // F43a: a greedy `?` on a non-capturing group with a non-empty body, admitted by `check`
+        // only in a pattern anchored at both ends.
+        bool const optional = group < 0 && !*group_nullable && peek() == '?';
+        if (optional) {
+          ++_i;
+          _optional_group = true;
+        }
+        // No other quantified groups: their repetitions can be ambiguous (Codex F21a r1).
         if (is_quantifier_or_brace(peek())) { return std::nullopt; }
         if (group >= 0) { _groups[static_cast<std::size_t>(group)] = *group_nullable; }
-        nullable = nullable && *group_nullable;
+        nullable = nullable && (*group_nullable || optional);
       } else {
         auto const set = atom();
         if (!set.has_value()) { return std::nullopt; }
@@ -369,6 +383,8 @@ class regexp_grammar {
   std::size_t _i = 0;
   std::vector<item> _items;
   std::vector<bool> _groups;
+  bool _end_anchored   = false;  ///< The pattern ends with `\Z`.
+  bool _optional_group = false;  ///< A non-capturing group carries `?` (F43a).
 };
 
 }  // namespace
