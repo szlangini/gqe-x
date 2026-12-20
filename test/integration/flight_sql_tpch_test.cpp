@@ -6478,6 +6478,67 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSlicedResidualJoin)
 }
 
 /**
+ * @brief F42a (Prod-DS query_7): a scalar subquery whose root is LIMIT n (n >= 1, no OFFSET) over
+ * an aggregate without grouping keys has one row per evaluation, and gqe-cli removes the LIMIT.
+ * query_7's correlated `1.3 * avg(...)` LIMIT 100 compared with a stored DECIMAL, the same table
+ * correlated on an integer key with LIMIT 1, a correlated COUNT in the select list (0 through the
+ * count-bug CASE) and an uncorrelated LIMIT 5 OFFSET 0. Exact COUNT(*) and integer sums over the
+ * full result; no comparison has a near tie. The expected tables come from
+ * test/resource/gqex_tpch_sf0.01/f42_one_row_limits_duckdb.py (DuckDB 1.5.6), which also checks
+ * that each case equals the case without its LIMIT.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesOneRowSubqueryLimits)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // q7_shape
+    {"SELECT count(*) AS c, sum(o_orderkey) AS s FROM orders, customer WHERE c_custkey = o_custkey "
+     "AND c_nationkey < 10 AND o_totalprice > (SELECT 1.3 * avg(o2.o_totalprice) FROM orders AS o2 "
+     "WHERE o2.o_custkey = c_custkey AND o2.o_orderdate < DATE '1997-01-01' LIMIT 100)",
+     "Results (1 rows):\n"
+     "+------+----------+\n"
+     "| c    | s        |\n"
+     "+------+----------+\n"
+     "| 1846 | 54831010 |\n"
+     "+------+----------+\n"},
+    // same_table
+    {"SELECT count(*) AS c, sum(p_partkey) AS s FROM part WHERE p_retailprice > (SELECT "
+     "avg(p2.p_retailprice) * 1.03 FROM part AS p2 WHERE p2.p_size = part.p_size LIMIT 1)",
+     "Results (1 rows):\n"
+     "+-----+---------+\n"
+     "| c   | s       |\n"
+     "+-----+---------+\n"
+     "| 907 | 1150548 |\n"
+     "+-----+---------+\n"},
+    // count_projection
+    {"SELECT n_nationkey AS n, (SELECT count(*) FROM supplier WHERE s_nationkey = n_nationkey AND "
+     "s_acctbal > 9000 LIMIT 1) AS c FROM nation WHERE n_nationkey < 8 ORDER BY n",
+     "Results (8 rows):\n"
+     "+---+---+\n"
+     "| n | c |\n"
+     "+---+---+\n"
+     "| 0 | 1 |\n"
+     "| 1 | 0 |\n"
+     "| 2 | 1 |\n"
+     "| 3 | 1 |\n"
+     "| 4 | 0 |\n"
+     "| 5 | 0 |\n"
+     "| 6 | 1 |\n"
+     "| 7 | 1 |\n"
+     "+---+---+\n"},
+    // uncorrelated
+    {"SELECT count(*) AS c FROM orders WHERE o_totalprice > (SELECT 1.3 * avg(o_totalprice) FROM "
+     "orders LIMIT 5 OFFSET 0)",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| c    |\n"
+     "+------+\n"
+     "| 4575 |\n"
+     "+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * @brief Joins without a join condition (F6): cross joins, `ON TRUE` and uncorrelated scalar
  * subqueries, which DataFusion plans as JoinRels without an expression.
  *
