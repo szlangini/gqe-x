@@ -10075,4 +10075,107 @@ TEST_F(QepFlightSqlTpchTest, RejectsSpatialTemporalOutsideTheScope)
   }
 }
 
+/**
+ * @brief F27d: literal rows, which gqe-cli sends as a Substrait VirtualTable (VALUES, a FROM-less
+ * SELECT; SNB bi-15/bi-20's `srcs (f) AS (SELECT 15393162811012::BIGINT)` and
+ * `SELECT 1 WHERE EXISTS (...)`). GQE computes each row on the task managers as a projection of
+ * the literals over a keyless COUNT(*) of an empty temporary table; no row is made on the host.
+ * Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f27d_virtual_tables_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesVirtualTables)
+{
+  constexpr std::array<exact_case, 8> cases{{
+    // f27d_select_literals
+    {"SELECT 1 AS a, CAST(15393162811012 AS BIGINT) AS b, 'x' AS c",
+     "Results (1 rows):\n"
+     "+---+----------------+---+\n"
+     "| a | b              | c |\n"
+     "+---+----------------+---+\n"
+     "| 1 | 15393162811012 | x |\n"
+     "+---+----------------+---+\n"},
+    // f27d_values
+    {"SELECT k, s FROM (VALUES (1, 'a'), (2, 'b'), (3, NULL)) AS t(k, s) ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+---+\n"
+     "| k | s |\n"
+     "+---+---+\n"
+     "| 1 | a |\n"
+     "| 2 | b |\n"
+     "| 3 |   |\n"
+     "+---+---+\n"},
+    // f27d_values_date
+    {"SELECT k + 1 AS k1, d FROM (VALUES (1, DATE '2020-01-02'), (5, NULL)) AS t(k, d) ORDER BY k1",
+     "Results (2 rows):\n"
+     "+----+------------+\n"
+     "| k1 | d          |\n"
+     "+----+------------+\n"
+     "| 2  | 2020-01-02 |\n"
+     "| 6  |            |\n"
+     "+----+------------+\n"},
+    // f27d_cte_join
+    {"WITH s(f) AS (SELECT CAST(7 AS BIGINT)) SELECT n_name FROM nation, s WHERE n_nationkey = s.f",
+     "Results (1 rows):\n"
+     "+---------+\n"
+     "| n_name  |\n"
+     "+---------+\n"
+     "| GERMANY |\n"
+     "+---------+\n"},
+    // f27d_exists_right
+    {"SELECT count(*) AS n FROM nation WHERE EXISTS (SELECT 1 WHERE 1 = 1)",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| n  |\n"
+     "+----+\n"
+     "| 25 |\n"
+     "+----+\n"},
+    // f27d_exists_left
+    {"SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM nation WHERE n_nationkey = 3)",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| one |\n"
+     "+-----+\n"
+     "| 1   |\n"
+     "+-----+\n"},
+    // f27d_union
+    {"SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) AS u ORDER BY x",
+     "Results (2 rows):\n"
+     "+---+\n"
+     "| x |\n"
+     "+---+\n"
+     "| 1 |\n"
+     "| 2 |\n"
+     "+---+\n"},
+    // f27d_recursive
+    {"WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT count(*) "
+     "AS c, sum(n) AS s FROM t",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| c | s  |\n"
+     "+---+----+\n"
+     "| 5 | 15 |\n"
+     "+---+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27d: a VirtualTable of more than 64 rows is refused (each row is one projection under a
+ * UNION ALL).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsLargeVirtualTables)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  std::string sql = "SELECT count(*) AS n, sum(k) AS s FROM (VALUES ";
+  for (int i = 0; i < 65; ++i) {
+    sql += std::format("{}({})", i == 0 ? "" : ", ", i);
+  }
+  sql += ") AS t(k)";
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+  EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+  EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+  EXPECT_NE(output.find("of at most 64 rows, not 65"), std::string::npos) << sql << "\nOutput:\n"
+                                                                          << output;
+}
+
 }  // namespace gqe_test
