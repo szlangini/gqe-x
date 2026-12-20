@@ -21,6 +21,7 @@
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/logical/from_substrait.hpp>
+#include <gqe/logical/project.hpp>
 #include <gqe/task_manager_context.hpp>
 
 #include <gtest/gtest.h>
@@ -29,6 +30,11 @@
 #include <substrait/plan.pb.h>
 
 #include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -271,4 +277,112 @@ TEST_F(SubstraitIfThenTest, MultipleWhenClausesDifferentColumns)
 
   auto* inner_ite = dynamic_cast<gqe::if_then_else_expression*>(children[2]);
   ASSERT_NE(inner_ite, nullptr);
+}
+
+namespace {
+
+/** @brief A clause list as DataFusion encodes simple CASE: the operand first, without THEN. */
+substrait::Expression create_operand_if_then_expression(
+  substrait::Expression operand,
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> when_clauses,
+  std::optional<substrait::Expression> else_expr)
+{
+  substrait::Expression expr;
+  auto* if_then                      = expr.mutable_if_then();
+  *if_then->add_ifs()->mutable_if_() = std::move(operand);
+  for (auto& [value, result] : when_clauses) {
+    auto* clause            = if_then->add_ifs();
+    *clause->mutable_if_()  = std::move(value);
+    *clause->mutable_then() = std::move(result);
+  }
+  if (else_expr.has_value()) { *if_then->mutable_else_() = std::move(*else_expr); }
+  return expr;
+}
+
+/** @brief A ProjectRel with `expression` over a ReadRel of table `t(a INT64, s STRING)`. */
+substrait::Rel create_project_over_t(substrait::Expression expression)
+{
+  substrait::Rel rel;
+  auto* project = rel.mutable_project();
+  auto* read    = project->mutable_input()->mutable_read();
+  read->mutable_named_table()->add_names("t");
+  read->mutable_base_schema()->add_names("a");
+  read->mutable_base_schema()->add_names("s");
+  *project->add_expressions() = std::move(expression);
+  return rel;
+}
+
+}  // namespace
+
+/**
+ * F43c (port of F10 B-19, Prod-DS query_5): simple CASE. The then-less first clause is the
+ * operand; each WHEN becomes `operand = value`, all over one shared operand node.
+ */
+TEST_F(SubstraitIfThenTest, OperandFormComparesEachWhenWithTheOperand)
+{
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> when_clauses;
+  when_clauses.emplace_back(create_literal_expression(1), create_literal_expression(10));
+  when_clauses.emplace_back(create_literal_expression(2), create_literal_expression(20));
+  auto const substrait_expr = create_operand_if_then_expression(
+    create_field_reference_expression(0), std::move(when_clauses), create_literal_expression(30));
+
+  auto const parsed  = parser->parse_expression(substrait_expr, subquery_relations);
+  auto const operand = std::make_shared<gqe::column_reference_expression>(0);
+  gqe::if_then_else_expression const expected(
+    std::make_shared<gqe::equal_expression>(operand,
+                                            std::make_shared<gqe::literal_expression<int32_t>>(1)),
+    std::make_shared<gqe::literal_expression<int32_t>>(10),
+    std::make_shared<gqe::if_then_else_expression>(
+      std::make_shared<gqe::equal_expression>(
+        operand, std::make_shared<gqe::literal_expression<int32_t>>(2)),
+      std::make_shared<gqe::literal_expression<int32_t>>(20),
+      std::make_shared<gqe::literal_expression<int32_t>>(30)));
+  EXPECT_EQ(parsed->to_string(), expected.to_string());
+  EXPECT_TRUE(*parsed == expected);
+
+  auto const outer = parsed->children();
+  auto const inner = outer[2]->children();
+  EXPECT_EQ(outer[0]->children()[0], inner[0]->children()[0]) << "the operand is shared";
+}
+
+/** An operand without any WHEN clause, or a later clause without THEN, is malformed. */
+TEST_F(SubstraitIfThenTest, OperandWithoutWhenThrows)
+{
+  auto const lone_operand =
+    create_operand_if_then_expression(create_field_reference_expression(0), {}, std::nullopt);
+  EXPECT_THROW(std::ignore = parser->parse_expression(lone_operand, subquery_relations),
+               std::invalid_argument);
+
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> when_clauses;
+  when_clauses.emplace_back(create_literal_expression(1), create_literal_expression(10));
+  auto missing_then = create_operand_if_then_expression(
+    create_field_reference_expression(0), std::move(when_clauses), create_literal_expression(30));
+  *missing_then.mutable_if_then()->add_ifs()->mutable_if_() = create_literal_expression(2);
+  EXPECT_THROW(std::ignore = parser->parse_expression(missing_then, subquery_relations),
+               std::invalid_argument);
+}
+
+/** A simple CASE without ELSE in a projection: ELSE NULL of the THEN type (here STRING). */
+TEST_F(SubstraitIfThenTest, OperandFormWithoutElseIsNullOfTheThenType)
+{
+  catalog->register_table(
+    "t",
+    {{"a", cudf::data_type(cudf::type_id::INT64)}, {"s", cudf::data_type(cudf::type_id::STRING)}},
+    gqe::storage_kind::system_memory{},
+    gqe::partitioning_schema_kind::none{});
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> when_clauses;
+  when_clauses.emplace_back(create_field_reference_expression(0),
+                            create_field_reference_expression(1));
+  auto const relation = parser->parse_relation(create_project_over_t(create_operand_if_then_expression(
+    create_field_reference_expression(0), std::move(when_clauses), std::nullopt)));
+  auto const* project = dynamic_cast<gqe::logical::project_relation const*>(relation.get());
+  ASSERT_NE(project, nullptr);
+  auto const* case_expression = project->output_expressions_unsafe().front();
+  auto const otherwise        = case_expression->children()[2];
+  EXPECT_EQ(otherwise->to_string(), gqe::literal_expression<std::string>("", true).to_string())
+    << case_expression->to_string();
+  EXPECT_EQ(relation->data_types(),
+            (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING)}));
+  EXPECT_EQ(case_expression->children()[0]->type(), gqe::expression::expression_type::binary_op)
+    << case_expression->to_string();
 }

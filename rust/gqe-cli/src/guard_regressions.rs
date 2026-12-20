@@ -1496,9 +1496,17 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT side, stddev_pop(ln(price)) AS s FROM trades GROUP BY side",
         Fails(STDDEV),
     ),
+    // F43c: STDDEV_SAMP of an INTEGER column (Prod-DS query_5), not of a DECIMAL or a computed
+    // integer.
+    ("F43c stddev", "SELECT stddev(p_size) AS s FROM part", Plans),
     (
-        "F19 stddev",
-        "SELECT stddev(p_size) AS s FROM part",
+        "F43c stddev",
+        "SELECT stddev(p_retailprice) AS s FROM part",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT stddev(p_size + 1) AS s FROM part",
         Fails(STDDEV),
     ),
     (
@@ -1596,10 +1604,68 @@ const CASES: &[(&str, &str, Expect)] = &[
          GROUP BY side)",
         Fails(STDDEV),
     ),
+    // F43c: an inner join passes a STDDEV result on (tests/stddev_checks.rs), but no join
+    // condition, equality, zero literal or disjunction reads one.
     (
-        "Codex F19a r2 #3",
+        "Codex F19a r2 #3, F43c",
         "WITH v AS (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) \
          SELECT t.side, v.s FROM trades t JOIN v ON t.side = v.side",
+        Plans,
+    ),
+    (
+        "F43c stddev",
+        "WITH v AS (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) \
+         SELECT a.side, b.side AS other FROM v AS a JOIN v AS b ON a.s = b.s",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "WITH v AS (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) \
+         SELECT a.side, b.side AS other FROM v AS a JOIN v AS b ON a.side <> b.side AND a.s < b.s",
+        Fails(STDDEV),
+    ),
+    // F43c: the checked comparisons and sort keys are for STDDEVs of INTEGER columns only (the
+    // margin's measurement); a STDDEV of log returns stays an output.
+    (
+        "F43c stddev",
+        "SELECT side, s FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) t \
+         WHERE s > 0.0005",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT side, s FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) t \
+         ORDER BY side, s",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT side, s / 2 AS h FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY \
+         side) t",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT side, s FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) t \
+         WHERE s = 0.0005",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT side, s FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) t \
+         WHERE s > 0",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT side, s FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) t \
+         WHERE s > 0.0005 OR side = 'buy'",
+        Fails(STDDEV),
+    ),
+    (
+        "F43c stddev",
+        "SELECT side, s FROM (SELECT side, stddev(ln(price)) AS s FROM trades GROUP BY side) t \
+         WHERE s - 0.0005 > 0.0001",
         Fails(STDDEV),
     ),
     (
