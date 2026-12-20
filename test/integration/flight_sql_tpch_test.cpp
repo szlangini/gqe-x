@@ -1437,10 +1437,11 @@ namespace {
  */
 class scoped_f22_manifest {
  public:
-  scoped_f22_manifest()
+  /// `file`: a manifest of the fixture directory (F43b: `load_manifest_f43b.json`).
+  explicit scoped_f22_manifest(char const* file = "load_manifest_f22.json")
   {
     if (auto const* previous = std::getenv("GQEX_LOAD_MANIFEST")) { _previous = previous; }
-    auto const manifest = std::filesystem::path(g_config.data_path) / "load_manifest_f22.json";
+    auto const manifest = std::filesystem::path(g_config.data_path) / file;
     setenv("GQEX_LOAD_MANIFEST", manifest.c_str(), 1);
   }
   ~scoped_f22_manifest()
@@ -1832,6 +1833,86 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksOverRollups)
      "| 5  | 24 |\n"
      "| 6  | 25 |\n"
      "+----+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F43b (experiment/design/F43-HARD-SINGLES.md): RANK over the SUM of a DECIMAL(7,2) times an
+ * INTEGER (Prod-DS query_35's `sum(coalesce(ss_sales_price * ss_quantity, 0))`), the fixture's
+ * F43b manifest (load_manifest_f43b.json: the F22 manifest with p_retailprice declared
+ * DECIMAL(7,2); its values fit). gqe-cli sums the exact row integers K(p_retailprice) * p_size
+ * (|K| < 10^7, the factor < 2^31: below 2^62 per row) and checks per group at run time that
+ * N * max |K| stays below 2^62 (`gqe_decimal_checked_sum` over N - (2^62 - 1) / (max |K| + 1), at
+ * most 0); the RANK, its filter and the final ORDER BY use K, the output is K / 100 rounded once.
+ * The cases hold the ROLLUP's padding NULLs, NULL products under COALESCE, ties at 0 and both
+ * factor orders. The expected tables come from
+ * test/resource/gqex_tpch_sf0.01/f43b_product_rank_duckdb.py (DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
+{
+  scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  constexpr std::array<exact_case, 2> cases{{
+    // f43b_query35_shape
+    {"SELECT * FROM (SELECT p_mfgr, p_brand, sumsales, rank() OVER (PARTITION BY p_mfgr ORDER BY "
+     "sumsales DESC) AS rk FROM (SELECT p_mfgr, p_brand, sum(coalesce(p_retailprice * p_size, 0)) "
+     "AS sumsales FROM part GROUP BY ROLLUP (p_mfgr, p_brand)) AS dw1) AS dw2 WHERE rk <= 3 ORDER "
+     "BY p_mfgr, p_brand, sumsales, rk",
+     "Results (16 rows):\n"
+     "+----------------+----------+-------------+----+\n"
+     "| p_mfgr         | p_brand  | sumsales    | rk |\n"
+     "+----------------+----------+-------------+----+\n"
+     "| Manufacturer#1 | Brand#11 | 3139698.74  | 2  |\n"
+     "| Manufacturer#1 | Brand#12 | 3000758.47  | 3  |\n"
+     "| Manufacturer#1 |          | 14091407.75 | 1  |\n"
+     "| Manufacturer#2 | Brand#24 | 2919159.44  | 3  |\n"
+     "| Manufacturer#2 | Brand#25 | 2962672.62  | 2  |\n"
+     "| Manufacturer#2 |          | 13870149.28 | 1  |\n"
+     "| Manufacturer#3 | Brand#32 | 3148271.07  | 3  |\n"
+     "| Manufacturer#3 | Brand#35 | 3148433.81  | 2  |\n"
+     "| Manufacturer#3 |          | 15005934.95 | 1  |\n"
+     "| Manufacturer#4 | Brand#43 | 3095289.15  | 2  |\n"
+     "| Manufacturer#4 | Brand#45 | 2855501.07  | 3  |\n"
+     "| Manufacturer#4 |          | 13784197.72 | 1  |\n"
+     "| Manufacturer#5 | Brand#51 | 3190454.89  | 2  |\n"
+     "| Manufacturer#5 | Brand#52 | 3006722.38  | 3  |\n"
+     "| Manufacturer#5 |          | 14140357.27 | 1  |\n"
+     "|                |          | 70892046.97 | 1  |\n"
+     "+----------------+----------+-------------+----+\n"},
+    // f43b_null_products
+    {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
+     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON p_partkey "
+     "= n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
+     "Results (25 rows):\n"
+     "+----------------+----------+----+\n"
+     "| n_name         | s        | r  |\n"
+     "+----------------+----------+----+\n"
+     "| ARGENTINA      | 88970.53 | 1  |\n"
+     "| INDIA          | 70299.63 | 2  |\n"
+     "| EGYPT          | 68255.64 | 3  |\n"
+     "| INDONESIA      | 66534.65 | 4  |\n"
+     "| ETHIOPIA       | 58806.69 | 5  |\n"
+     "| ALGERIA        | 58651.69 | 6  |\n"
+     "| FRANCE         | 41755.78 | 7  |\n"
+     "| IRAN           | 41492.0  | 8  |\n"
+     "| GERMANY        | 28484.85 | 9  |\n"
+     "| BRAZIL         | 26515.86 | 10 |\n"
+     "| CANADA         | 7579.96  | 11 |\n"
+     "| CHINA          | 0.0      | 12 |\n"
+     "| IRAQ           | 0.0      | 12 |\n"
+     "| JAPAN          | 0.0      | 12 |\n"
+     "| JORDAN         | 0.0      | 12 |\n"
+     "| KENYA          | 0.0      | 12 |\n"
+     "| MOROCCO        | 0.0      | 12 |\n"
+     "| MOZAMBIQUE     | 0.0      | 12 |\n"
+     "| PERU           | 0.0      | 12 |\n"
+     "| ROMANIA        | 0.0      | 12 |\n"
+     "| RUSSIA         | 0.0      | 12 |\n"
+     "| SAUDI ARABIA   | 0.0      | 12 |\n"
+     "| UNITED KINGDOM | 0.0      | 12 |\n"
+     "| UNITED STATES  | 0.0      | 12 |\n"
+     "| VIETNAM        | 0.0      | 12 |\n"
+     "+----------------+----------+----+\n"},
   }};
   expect_exact_results(cases);
 }
