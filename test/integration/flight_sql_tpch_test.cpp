@@ -1194,11 +1194,12 @@ TEST_F(QepFlightSqlTpchTest, RejectsOrderedWindowsOutsideTheScope)
  * a deterministic pattern; re_url_newline checks that `$` does not match before a final newline.
  * F43a (f43a_anchored_regexp_duckdb.py): patterns anchored at both ends, ClickBench q28's optional
  * group (taken, absent, skipped by backtracking, taken once of two, no match, a final newline), a
- * greedy capture over an overlapping `.`, and q28's shape as a group key.
+ * greedy capture over an overlapping `.`, a greedy capture before an optional group, a non-ASCII
+ * host, and q28's shape as a group key.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
 {
-  constexpr std::array<exact_case, 11> cases{{
+  constexpr std::array<exact_case, 13> cases{{
     // re_prodds
     {"SELECT o_orderkey AS k, CAST(regexp_replace(CAST(o_orderkey - 3 AS TEXT), "
      "'[^0-9-]', '', 'g') AS BIGINT) AS v FROM orders WHERE o_orderkey < 6 ORDER BY k",
@@ -1337,6 +1338,28 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
      "| 1 | a/ARGENTINA/b |\n"
      "| 2 | a/BRAZIL/b    |\n"
      "| 3 | a/CANADA/b    |\n"
+     "+---+---------------+\n"},
+    // re_greedy_optional
+    {"SELECT n_nationkey AS k, regexp_replace('x' || n_name || 'abb', '^(.+)(?:ab)?b$', '\\1') AS "
+     "h FROM nation WHERE n_nationkey < 3 ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+--------------+\n"
+     "| k | h            |\n"
+     "+---+--------------+\n"
+     "| 0 | xALGERIAab   |\n"
+     "| 1 | xARGENTINAab |\n"
+     "| 2 | xBRAZILab    |\n"
+     "+---+--------------+\n"},
+    // re_url_non_ascii
+    {"SELECT n_nationkey AS k, regexp_replace('http://www.ä' || n_name || '.de/x', "
+     "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h FROM nation WHERE n_nationkey < 3 ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+---------------+\n"
+     "| k | h             |\n"
+     "+---+---------------+\n"
+     "| 0 | äALGERIA.de   |\n"
+     "| 1 | äARGENTINA.de |\n"
+     "| 2 | äBRAZIL.de    |\n"
      "+---+---------------+\n"},
     // re_url_group
     {"SELECT regexp_replace('https://www.r' || CAST(n_regionkey AS TEXT) || '.com/' || n_name, "

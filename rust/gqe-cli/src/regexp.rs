@@ -23,14 +23,16 @@
 //! The closed grammar (design note `F21-MLFE-REGEXP.md`, r2 after Codex F21a r1):
 //! - the pattern, the replacement and the flags are literals; the flags are absent or exactly `g`;
 //! - the pattern is printable ASCII of at most 128 bytes and a sequence of items: an atom with at
-//!   most one greedy quantifier `*`, `+` or `?`, or an unquantified group `(...)` / `(?:...)` of
-//!   such atoms (one level, no alternation, not empty); an atom is a literal character (not one
-//!   of `\ . ^ $ | ? * + ( ) [ ] { } < >`), an escaped character of
+//!   most one greedy quantifier `*`, `+` or `?`, or a group `(...)` / `(?:...)` of such atoms (one
+//!   level, no alternation, not empty) that is unquantified, except that (F43a) a non-capturing
+//!   group may carry a greedy `?` in a pattern anchored at both ends; an atom is a literal
+//!   character (not one of `\ . ^ $ | ? * + ( ) [ ] { } < >`), an escaped character of
 //!   `. \ ^ $ | ? * + ( ) [ ] { } / -`, `.`, or a class `[...]` or `[^...]` of literal characters
 //!   and ranges (no `[`, `]` or `\` inside, `-` only first or last, a non-empty range);
-//! - deterministic: no quantified atom shares a character with what can follow it (the atoms up
-//!   to the first one that cannot match the empty string), so RE2's leftmost-first match and
-//!   cuDF's match are the one path of the leftmost start;
+//! - deterministic, unless anchored at both ends (F43a, below): no quantified atom shares a
+//!   character with what can follow it (the atoms up to the first one that cannot match the empty
+//!   string), so RE2's leftmost-first match and cuDF's match are the one path of the leftmost
+//!   start;
 //! - F43a (experiment/design/F43-HARD-SINGLES.md, ClickBench q28): a pattern anchored at both
 //!   ends (`^` first and an unescaped `$` last) needs no determinism, and a non-capturing group
 //!   whose body cannot match the empty string may carry a greedy `?` there. Such a pattern matches
@@ -176,7 +178,8 @@ impl Parser<'_> {
                     self.position += 1;
                     // F43a: a greedy `?` on a non-capturing group with a non-empty body, which
                     // `translate` admits only in a pattern anchored at both ends.
-                    let optional = capture.is_none() && !group_nullable && self.peek() == Some(b'?');
+                    let optional =
+                        capture.is_none() && !group_nullable && self.peek() == Some(b'?');
                     if optional {
                         self.position += 1;
                         self.optional_group = true;
@@ -591,6 +594,11 @@ mod tests {
         assert_eq!(ok("^[0-9]*[0-9]$", "x", Some("g")).max_count, -1);
         assert_eq!(ok("^(?:ab)?c$", "", Some("g")).pattern, r"^(?:ab)?c\Z");
         assert_eq!(ok("^(?:a?b)?(c)$", r"\1", None).pattern, r"^(?:a?b)?(c)\Z");
+        // F43a review: a greedy capture before an optional group (DuckDB: `xab` of `xabb`).
+        assert_eq!(
+            ok("^(.+)(?:ab)?b$", r"\1", None).pattern,
+            r"^(.+)(?:ab)?b\Z"
+        );
     }
 
     #[test]
@@ -661,6 +669,8 @@ mod tests {
             ("^(?:ab)??c$", "", None),
             ("^(?:ab)?(c)?$", r"\1", None),
             ("^(?:(a)b)?c$", "", None),
+            // F43a review: still no nullable referenced group, also anchored at both ends.
+            ("^(.*)(?:ab)?b$", r"\1", None),
             ("24?(?:[0-9][0-9])+", "0", Some("g")),
             ("-?(?:[0-9]*,?)+[0-9]", "9", Some("g")),
             ("(?:ab)+", "", Some("g")),
