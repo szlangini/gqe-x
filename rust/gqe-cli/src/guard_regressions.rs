@@ -714,11 +714,12 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT id FROM t ORDER BY round(0.285,2)*id-0.285*id, id LIMIT 1",
         Fails(GCF_GRAMMAR),
     ),
+    // F27b admits FROM-less SELECTs as literal sources; the DECIMAL literals stay outside.
     (
         "framework r2 #6",
         "SELECT id FROM t, (SELECT MIN(a) AS m FROM (SELECT 0.285 AS a UNION ALL SELECT 0.29)) q \
          ORDER BY m * id - 0.285 * id, id LIMIT 1",
-        Fails(MANIFEST),
+        Fails(SORT),
     ),
     // #10: places through casts.
     (
@@ -797,11 +798,13 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),2) FROM (VALUES (1), (2)) v(x)",
         Fails(MANIFEST),
     ),
+    // F27b: a FROM-less SELECT is one row of literals (F27d computes it on the GPU); the COUNT is
+    // over the manifest table t.
     (
         "framework r3 #5",
         "SELECT ROUND(CAST(c AS DOUBLE),2) FROM (SELECT COUNT(*) AS c FROM t) q, (SELECT 1 AS one) \
          o",
-        Fails(MANIFEST),
+        Plans,
     ),
     // #6 (an exhausted budget without a surviving new shape), #7 (charged walks) and #8 (the
     // renderer): tracing_is_memoized_and_bounded.
@@ -858,10 +861,12 @@ const CASES: &[(&str, &str, Expect)] = &[
         Plans,
     ),
     // Adversarial r4: the analyzer's widening of an INTEGER to BIGINT is an implicit coercion.
+    // F27b (SNB bi-20 `e.w + p.w`) admits the widening of a bare narrower integer column, as F24
+    // does under SUM; a widening of a computed integer stays outside (F24 nested, below).
     (
         "framework r4",
         "SELECT g FROM (SELECT g, COUNT(*) AS c FROM l1 GROUP BY g) q ORDER BY c + g, g",
-        Fails(SORT),
+        Plans,
     ),
     // Adversarial r4: a DOUBLE MIN, a key over an AVG, a literal in integer arithmetic.
     (
