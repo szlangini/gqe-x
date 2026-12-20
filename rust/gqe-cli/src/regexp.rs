@@ -549,6 +549,27 @@ mod tests {
         assert_eq!(ok("[-a]b", "x", Some("g")).pattern, "[-a]b");
     }
 
+    /// F43a: a pattern anchored at both ends matches the whole string or nothing, so it needs no
+    /// determinism, and a non-capturing group with a non-empty body may be optional (`?`).
+    #[test]
+    fn patterns_anchored_at_both_ends() {
+        // ClickBench q28.
+        assert_eq!(
+            ok(r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", None),
+            Translation {
+                pattern: r"^https?://(?:www\.)?([^/]+)/.*\Z".into(),
+                replacement: r"\1".into(),
+                max_count: 1
+            }
+        );
+        // A greedy capture whose `.` overlaps what follows it.
+        assert_eq!(ok("^(.+)/.*$", r"\1", None).pattern, r"^(.+)/.*\Z");
+        assert_eq!(ok("^a?a$", "", None).pattern, r"^a?a\Z");
+        assert_eq!(ok("^[0-9]*[0-9]$", "x", Some("g")).max_count, -1);
+        assert_eq!(ok("^(?:ab)?c$", "", Some("g")).pattern, r"^(?:ab)?c\Z");
+        assert_eq!(ok("^(?:a?b)?(c)$", r"\1", None).pattern, r"^(?:a?b)?(c)\Z");
+    }
+
     #[test]
     fn the_end_anchor_is_an_unescaped_backslash_z() {
         assert!(ends_with_end_anchor(r"a\Z"));
@@ -603,7 +624,20 @@ mod tests {
             ("a", r"\\", Some("g")),
             // Codex F21a r1: quantified groups, quantified atoms that overlap what follows them,
             // nullable referenced groups and overlong patterns.
-            (r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", None),
+            // F43a: only patterns anchored at both ends skip the determinism condition and may
+            // have an optional group: not one anchored at one end only, an escaped final `$`, a
+            // repeated group, a quantified capture group, a nullable optional body, a lazy `??`.
+            (r"^https?://(?:www\.)?([^/]+)/", r"\1", None),
+            (r"https?://(?:www\.)?([^/]+)/.*$", r"\1", Some("g")),
+            (r"^a?a\$", "", None),
+            ("^(?:ab)+c$", "", None),
+            ("^(?:ab)*c$", "", None),
+            ("^(ab)?c$", "", None),
+            ("^(?:a?)?b$", "", None),
+            ("^(?:ab)?$", "", None),
+            ("^(?:ab)??c$", "", None),
+            ("^(?:ab)?(c)?$", r"\1", None),
+            ("^(?:(a)b)?c$", "", None),
             ("24?(?:[0-9][0-9])+", "0", Some("g")),
             ("-?(?:[0-9]*,?)+[0-9]", "9", Some("g")),
             ("(?:ab)+", "", Some("g")),

@@ -1192,10 +1192,13 @@ TEST_F(QepFlightSqlTpchTest, RejectsOrderedWindowsOutsideTheScope)
  * replace_with_backrefs, and CAST(VARCHAR AS BIGINT) of [+-]digits within range. The expected
  * tables are DuckDB 1.5.6's on the fixture. re_url is a back-reference with `$` (cuDF `\Z`) over
  * a deterministic pattern; re_url_newline checks that `$` does not match before a final newline.
+ * F43a (f43a_anchored_regexp_duckdb.py): patterns anchored at both ends, ClickBench q28's optional
+ * group (taken, absent, skipped by backtracking, taken once of two, no match, a final newline), a
+ * greedy capture over an overlapping `.`, and q28's shape as a group key.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
 {
-  constexpr std::array<exact_case, 7> cases{{
+  constexpr std::array<exact_case, 11> cases{{
     // re_prodds
     {"SELECT o_orderkey AS k, CAST(regexp_replace(CAST(o_orderkey - 3 AS TEXT), "
      "'[^0-9-]', '', 'g') AS BIGINT) AS v FROM orders WHERE o_orderkey < 6 ORDER BY k",
@@ -1287,7 +1290,69 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
      "| 1 | 19 | 9 |\n"
      "| 2 | 16 | 6 |\n"
      "+---+----+---+\n"},
-
+    // re_url_optional
+    {"SELECT n_nationkey AS k, regexp_replace(CASE WHEN n_regionkey = 0 THEN 'http://www.' || "
+     "n_name || '/p/q' WHEN n_regionkey = 1 THEN 'https://' || n_name || '/' WHEN n_regionkey = 2 "
+     "THEN 'https://www.www.' || n_name || '/x' WHEN n_regionkey = 3 THEN 'http://www./' || n_name "
+     "ELSE 'http://www.' || n_name || '.com' END, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h "
+     "FROM nation WHERE n_nationkey < 12 ORDER BY k",
+     "Results (12 rows):\n"
+     "+----+----------------------+\n"
+     "| k  | h                    |\n"
+     "+----+----------------------+\n"
+     "| 0  | ALGERIA              |\n"
+     "| 1  | ARGENTINA            |\n"
+     "| 2  | BRAZIL               |\n"
+     "| 3  | CANADA               |\n"
+     "| 4  | http://www.EGYPT.com |\n"
+     "| 5  | ETHIOPIA             |\n"
+     "| 6  | www.                 |\n"
+     "| 7  | www.                 |\n"
+     "| 8  | www.INDIA            |\n"
+     "| 9  | www.INDONESIA        |\n"
+     "| 10 | http://www.IRAN.com  |\n"
+     "| 11 | http://www.IRAQ.com  |\n"
+     "+----+----------------------+\n"},
+    // re_url_optional_newline
+    {"SELECT n_nationkey AS k, strlen(regexp_replace('http://www.' || n_name || '/p' || '\n', "
+     "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1')) AS l, strlen(regexp_replace('http://www.' || "
+     "n_name || '/p', '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')) AS m FROM nation WHERE "
+     "n_nationkey < 3 ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+----+---+\n"
+     "| k | l  | m |\n"
+     "+---+----+---+\n"
+     "| 0 | 21 | 7 |\n"
+     "| 1 | 23 | 9 |\n"
+     "| 2 | 20 | 6 |\n"
+     "+---+----+---+\n"},
+    // re_greedy_capture
+    {"SELECT n_nationkey AS k, regexp_replace('a/' || n_name || '/b/c', '^(.+)/.*$', '\\1') AS h "
+     "FROM nation WHERE n_nationkey < 4 ORDER BY k",
+     "Results (4 rows):\n"
+     "+---+---------------+\n"
+     "| k | h             |\n"
+     "+---+---------------+\n"
+     "| 0 | a/ALGERIA/b   |\n"
+     "| 1 | a/ARGENTINA/b |\n"
+     "| 2 | a/BRAZIL/b    |\n"
+     "| 3 | a/CANADA/b    |\n"
+     "+---+---------------+\n"},
+    // re_url_group
+    {"SELECT regexp_replace('https://www.r' || CAST(n_regionkey AS TEXT) || '.com/' || n_name, "
+     "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h, count(*) AS c, sum(strlen('https://www.r' "
+     "|| CAST(n_regionkey AS TEXT) || '.com/' || n_name)) AS l, min(n_name) AS m FROM nation GROUP "
+     "BY h ORDER BY h",
+     "Results (5 rows):\n"
+     "+--------+---+-----+-----------+\n"
+     "| h      | c | l   | m         |\n"
+     "+--------+---+-----+-----------+\n"
+     "| r0.com | 5 | 132 | ALGERIA   |\n"
+     "| r1.com | 5 | 133 | ARGENTINA |\n"
+     "| r2.com | 5 | 126 | CHINA     |\n"
+     "| r3.com | 5 | 135 | FRANCE    |\n"
+     "| r4.com | 5 | 126 | EGYPT     |\n"
+     "+--------+---+-----+-----------+\n"},
   }};
   expect_exact_results(cases);
 }
@@ -1306,9 +1371,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsRegexpAndCastsOutsideTheGrammar)
     std::string_view error;
   };
   constexpr std::array<rejected_case, 9> cases{{
-    // Codex F21a r1: ClickBench q28's optional group before an overlapping class, and an ambiguous
-    // quantified group, stay outside the grammar.
-    {"SELECT regexp_replace('http://www.' || n_name || '/', '^https?://(?:www\\.)?([^/]+)/.*$', "
+    // Codex F21a r1 / F43a: an optional group before an overlapping class in a pattern anchored
+    // at one end only, and an ambiguous quantified group, stay outside the grammar.
+    {"SELECT regexp_replace('http://www.' || n_name || '/', '^https?://(?:www\\.)?([^/]+)/', "
      "'\\1') AS h FROM nation",
      "Cannot find matching multi-argument scalar function \\\"regexp_replace\\\" with 3 arguments"},
     {"SELECT regexp_replace(CAST(n_nationkey + 2451000 AS TEXT), '24?(?:[0-9][0-9])+', '0', 'g') "

@@ -176,8 +176,58 @@ async fn an_escaped_backslash_before_z_is_a_literal() {
     assert_eq!(got, rows(&[&["7", "_bin"]]));
 }
 
-/// Codex F21a r1 majors 1 and 3: ClickBench q28's optional group before an overlapping class, a
-/// quantified group whose repetitions are ambiguous (cuDF's matcher can extend the match beyond
+/// F43a: ClickBench q28's pattern is anchored at both ends, so its optional group before an
+/// overlapping class goes to GQE; so does a greedy capture whose `.` overlaps the `/` after it.
+#[tokio::test]
+async fn patterns_anchored_at_both_ends_go_to_gqe() {
+    let ctx = context();
+    let (substrait, got) = plan_and_rows(
+        &ctx,
+        r"SELECT k, REGEXP_REPLACE(u, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS h FROM t ORDER BY k",
+    )
+    .await;
+    assert!(substrait.contains("gqe_regexp_replace"), "{substrait}");
+    assert!(
+        substrait.contains(r#"(?:www\\.)?([^/]+)/.*\\Z""#),
+        "{substrait}"
+    );
+    // DuckDB 1.5.6: the optional group is taken (rows 1, 3: once of two) or absent (row 2); the
+    // newline row does not match.
+    assert_eq!(
+        got,
+        rows(&[
+            &["1", "example.com"],
+            &["2", "example.org"],
+            &["3", "www.x.net"],
+            &["4", "http://x.com/p\n"],
+            &["5", "ftp://x.com/p"],
+            &["6", "NULL"],
+            &["7", r"C:\Zbin"],
+        ])
+    );
+    let (substrait, got) = plan_and_rows(
+        &ctx,
+        r"SELECT k, regexp_replace(u, '^(.+)/.*$', '\1') AS h FROM t ORDER BY k",
+    )
+    .await;
+    assert!(substrait.contains("gqe_regexp_replace"), "{substrait}");
+    // DuckDB 1.5.6: the longest prefix before a `/`.
+    assert_eq!(
+        got,
+        rows(&[
+            &["1", "http://www.example.com/a"],
+            &["2", "https://example.org"],
+            &["3", "https://www.www.x.net"],
+            &["4", "http://x.com/p\n"],
+            &["5", "ftp://x.com"],
+            &["6", "NULL"],
+            &["7", r"C:\Zbin"],
+        ])
+    );
+}
+
+/// Codex F21a r1 majors 1 and 3 (F43a: outside patterns anchored at both ends): an optional group
+/// before an overlapping class, a quantified group whose repetitions are ambiguous (cuDF's matcher can extend the match beyond
 /// RE2's), a repeated nullable group (cuDF's regcomp can recurse without end), a quantified atom
 /// that overlaps what follows it, a nullable referenced group and an overlong pattern stay
 /// `regexp_replace`.
@@ -189,7 +239,9 @@ async fn ambiguous_patterns_are_sent_as_written() {
         "a".repeat(129)
     );
     let sqls = [
-        r"SELECT REGEXP_REPLACE(u, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS h FROM t",
+        r"SELECT REGEXP_REPLACE(u, '^https?://(?:www\.)?([^/]+)/', '\1') AS h FROM t",
+        r"SELECT REGEXP_REPLACE(u, 'https?://(?:www\.)?([^/]+)/.*$', '\1', 'g') AS h FROM t",
+        r"SELECT REGEXP_REPLACE(u, '^(?:ab)+c$', 'x') AS h FROM t",
         "SELECT CAST(regexp_replace(CAST(n AS TEXT), '24?(?:[0-9][0-9])+', '0', 'g') AS BIGINT) \
          AS v FROM t",
         "SELECT regexp_replace(CAST(n AS TEXT), '-?(?:[0-9]*,?)+[0-9]', '9', 'g') AS v FROM t",

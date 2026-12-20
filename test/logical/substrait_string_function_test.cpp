@@ -322,7 +322,15 @@ TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
          {"a-b", "x", -1},
          {"[-a]", "", -1},
          {"[a-]", "", -1},
-         {R"(x\Z)", "", -1}}) {
+         {R"(x\Z)", "", -1},
+         // F43a: anchored at both ends, no determinism condition; an optional non-capturing group
+         // (ClickBench q28).
+         {R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", 1},
+         {R"(^(.+)/.*\Z)", R"(\1)", 1},
+         {R"(^a?a\Z)", "", 1},
+         {R"(^[0-9]*[0-9]\Z)", "x", -1},
+         {R"(^(?:ab)?c\Z)", "", -1},
+         {R"(^(?:a?b)?(c)\Z)", R"(\1)", 1}}) {
     gqe::regexp_replace_expression const expression(column, pattern, replacement, max_count);
     EXPECT_EQ(expression.pattern(), pattern);
     EXPECT_EQ(expression.uses_backreference(), replacement == R"(\1)");
@@ -368,8 +376,19 @@ TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
          // Codex F21a r1: quantified groups (ambiguous repetitions, repeated nullable groups),
          // quantified atoms that overlap what follows them, nullable referenced groups, and
          // patterns longer than 128 bytes.
-         {R"(^https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1},
          {"24?(?:[0-9][0-9])+", "0", -1},
+         // F43a: only patterns anchored at both ends skip the determinism condition and may have
+         // an optional group.
+         {R"(^https?://(?:www\.)?([^/]+)/)", R"(\1)", 1},
+         {R"(https?://(?:www\.)?([^/]+)/.*\Z)", R"(\1)", -1},
+         {R"(^a?a\$)", "", 1},
+         {R"(^(?:ab)+c\Z)", "", 1},
+         {R"(^(?:ab)*c\Z)", "", 1},
+         {R"(^(ab)?c\Z)", "", 1},
+         {R"(^(?:a?)?b\Z)", "", 1},
+         {R"(^(?:ab)?\Z)", "", 1},
+         {R"(^(?:ab)??c\Z)", "", 1},
+         {R"(^(?:ab)?(c)?\Z)", R"(\1)", 1},
          {"-?(?:[0-9]*,?)+[0-9]", "9", -1},
          {"(?:ab)+", "", -1},
          {"(?:ab)?c", "", -1},
