@@ -418,7 +418,7 @@ fn summand_input(e: &Expr, input: &LogicalPlan, depth: usize, written: bool) -> 
     if integer_source(e, input, depth, written) {
         return Some(Input::Integer);
     }
-    product(e, input, depth, written).map(|(s, _, _)| Input::Product(s))
+    product(e, input, depth, written).map(|(s, ..)| Input::Product(s))
 }
 
 /// A stored DECIMAL ([`source`]; in the `written` plan [`plain_source`], without any cast).
@@ -446,13 +446,8 @@ fn integer_factor<'e>(
             let DataType::Decimal128(p, 0) = cast.data_type else {
                 return None;
             };
-            let digits = match cast.expr.get_type(input.schema()).ok()? {
-                DataType::Int8 => 3,
-                DataType::Int16 => 5,
-                DataType::Int32 => 10,
-                _ => return None,
-            };
-            (p >= digits && integer_source(&cast.expr, input, depth, written))
+            let digits = integer_digits(&cast.expr.get_type(input.schema()).ok()?)?;
+            (u32::from(p) >= digits && integer_source(&cast.expr, input, depth, written))
                 .then_some(strip_alias(&cast.expr))
         }
         _ => None,
@@ -460,18 +455,22 @@ fn integer_factor<'e>(
 }
 
 /// F43b (experiment/design/F43-HARD-SINGLES.md, Prod-DS query_35): `d * i` or `i * d` of a stored
-/// DECIMAL d of scale s and precision p <= 9 ([`decimal_operand`]) and an integer source i
-/// ([`integer_factor`]). DuckDB multiplies them exactly (DECIMAL(p + 10, s) at most), and a SUM of
-/// the products is their exact DECIMAL(38, s) sum. The row's scaled integer K(d) * i is exact in
-/// INT64 (|K(d)| <= 10^9 - 1, |i| <= 2^31: below 2^61); the static bound of a SUM's count would
-/// admit only ~200 rows, so the lowering checks each group's bound at run time instead
-/// ([`Lowering::aggregate`]). Returns (d's source, d, i).
+/// DECIMAL d of scale s and precision p ([`decimal_operand`]) and an integer source i
+/// ([`integer_factor`]) of q decimal digits (DuckDB's DECIMAL width of TINYINT 3, SMALLINT 5,
+/// INTEGER 10) with p + q <= 18 ([`PRODUCT_DIGITS`]). DuckDB multiplies them as DECIMAL(p + q, s)
+/// without an overflow check (it caps a wider product at DECIMAL(18, s) and fails at |K| >= 10^18,
+/// Codex F43b r1), and a SUM of the products is their exact DECIMAL(38, s) sum. The row's scaled
+/// integer K(d) * i has |K| < 10^p * 10^q <= 10^18 < 2^60, exact in INT64; the static bound of a
+/// SUM's count would admit only a few rows, so the lowering checks each group's bound at run time
+/// instead ([`Lowering::aggregate`]). Returns (d's source, d, i, the plan over which d and i are
+/// expressions: `input`, or the input of the projection that computes the product as a common
+/// subexpression).
 fn product<'e>(
     e: &'e Expr,
     input: &'e LogicalPlan,
     depth: usize,
     written: bool,
-) -> Option<(Source, &'e Expr, &'e Expr)> {
+) -> Option<Factors<'e>> {
     // In the coerced plan, a value-preserving DECIMAL cast of the product (the common type of a
     // COALESCE with an integer literal): the same scale, at least the product's precision.
     if let Expr::Cast(cast) = strip_alias(e)
@@ -502,20 +501,33 @@ fn product<'e>(
     else {
         return None;
     };
-    let ordered = |d: &'e Expr, i: &'e Expr| -> Option<(Source, &'e Expr, &'e Expr)> {
+    let ordered = |d: &'e Expr, i: &'e Expr| -> Option<Factors<'e>> {
         let s = decimal_operand(d, input, depth + 1, written)?;
-        // The row product K(d) * i stays exact in INT64: |K(d)| <= 10^9 - 1, |i| <= 2^31.
-        if s.precision > PRODUCT_PRECISION {
-            return None;
-        }
         let i = integer_factor(i, input, depth + 1, written)?;
-        Some((s, d, i))
+        // DuckDB's product type DECIMAL(p + q, s) holds every product (p + q <= 18).
+        let digits = integer_digits(&i.get_type(input.schema()).ok()?)?;
+        (s.precision + digits <= PRODUCT_DIGITS).then_some((s, d, i, input))
     };
     ordered(left, right).or_else(|| ordered(right, left))
 }
 
-/// The largest precision of the DECIMAL factor of a [`product`]: (10^9 - 1) * 2^31 < 2^61.
-const PRODUCT_PRECISION: u32 = 9;
+/// A [`product`]'s DECIMAL source, its DECIMAL and integer factors, and the plan over which they
+/// are expressions.
+type Factors<'e> = (Source, &'e Expr, &'e Expr, &'e LogicalPlan);
+
+/// The widest DECIMAL product that DuckDB computes without an overflow check (its DECIMAL(18)
+/// limit, the INT64 representation): the digits of a [`product`]'s factors.
+const PRODUCT_DIGITS: u32 = 18;
+
+/// DuckDB's decimal digits of an integer type (its DECIMAL width in a DECIMAL product).
+fn integer_digits(t: &DataType) -> Option<u32> {
+    match t {
+        DataType::Int8 => Some(3),
+        DataType::Int16 => Some(5),
+        DataType::Int32 => Some(10),
+        _ => None,
+    }
+}
 
 /// The integer `v` over `input` as BIGINT.
 fn bigint(v: &Expr, input: &LogicalPlan) -> Option<Expr> {
@@ -529,14 +541,19 @@ fn bigint(v: &Expr, input: &LogicalPlan) -> Option<Expr> {
     }
 }
 
-/// F43b: the row integers K(d) * i of the [`product`] `e` over `input` (BIGINT, exact).
-fn product_k(e: &Expr, input: &LogicalPlan, s: Source) -> Option<Expr> {
-    let (found, d, i) = product(e, input, 0, false)?;
-    if found != s || matches!(strip_alias(e), Expr::Column(_)) {
+/// F43b: the row integers K(d) * i of the [`product`] `e` over `input` (BIGINT, exact), and the
+/// plan over which they are expressions ([`product`]'s fourth component, Codex F43b r1).
+fn product_k<'e>(
+    e: &'e Expr,
+    input: &'e LogicalPlan,
+    s: Source,
+) -> Option<(Expr, &'e LogicalPlan)> {
+    let (found, d, i, over) = product(e, input, 0, false)?;
+    if found != s {
         return None;
     }
     let d = scale(Expr::Column(source_column(d)?.clone()), s.scale);
-    Some(d * bigint(i, input)?)
+    Some((d * bigint(i, over)?, over))
 }
 
 /// The stored DECIMAL source of `e` over `input` without any cast in its lineage (columns through
@@ -2371,7 +2388,9 @@ impl Lowering {
                     return Some((k, c, s.bound(), s.scale, Low::Avg, false));
                 }
                 let s = summed_key(f, &input, 0, false)?;
-                let k = self.summand_k(&f.params.args[0], &input, &mut below)?;
+                let (k, pushed) = self.summand_k(&f.params.args[0], &input)?;
+                // Codex F43b r1: pushed only once nothing can fail any more.
+                below.extend(pushed);
                 let low = Low::Sum { scale: s.scale };
                 Some((k.clone(), k, s.bound, s.scale, low, s.product))
             });
@@ -2513,27 +2532,34 @@ impl Lowering {
         Ok((LogicalPlan::Projection(projection), out))
     }
 
-    /// The integers K of an admitted summand `e` over `input` (BIGINT). F43b: the K of a product
-    /// that DataFusion computes in the projection `input` (a common subexpression) is computed
-    /// there too: its expression over that projection's input is pushed to `below`, and K reads
-    /// it as a column.
-    fn summand_k(&mut self, e: &Expr, input: &LogicalPlan, below: &mut Vec<Expr>) -> Option<Expr> {
+    /// The integers K of an admitted summand `e` over `input` (BIGINT), and (F43b) the expression
+    /// that the projection `input` must add. The K of a product is evaluated over the plan in
+    /// which [`product`] found its factors (Codex F43b r1): `input` itself, or the input of the
+    /// projection `input` that computes the product as a common subexpression; then K is computed
+    /// in that projection and read as a column. Any other lineage is refused.
+    fn summand_k(&mut self, e: &Expr, input: &LogicalPlan) -> Option<(Expr, Option<Expr>)> {
         let (i, default) = summand_parts(e, input, 0, false)?;
         let value = match default {
             None => e,
             Some(_) => defaulted(e, input)?.0,
         };
+        let mut below = None;
         let product_k = match i {
-            Input::Product(s) => Some(match (strip_alias(value), input) {
-                (Expr::Column(c), LogicalPlan::Projection(p)) => {
-                    let definition = p.expr.get(p.schema.index_of_column(c).ok()?)?;
-                    let k = product_k(definition, &p.input, s)?;
-                    let name = self.name("pk");
-                    below.push(k.alias(name.clone()));
-                    Expr::Column(Column::from_name(name))
+            Input::Product(s) => {
+                let (k, over) = product_k(value, input, s)?;
+                if std::ptr::eq(over, input) {
+                    Some(k)
+                } else {
+                    match input {
+                        LogicalPlan::Projection(p) if std::ptr::eq(over, p.input.as_ref()) => {
+                            let name = self.name("pk");
+                            below = Some(k.alias(name.clone()));
+                            Some(Expr::Column(Column::from_name(name)))
+                        }
+                        _ => return None,
+                    }
                 }
-                _ => product_k(value, input, s)?,
-            }),
+            }
             _ => None,
         };
         let k_of = |v: &Expr, i: Input| -> Option<Expr> {
@@ -2543,7 +2569,7 @@ impl Lowering {
                 Input::Product(_) => product_k.clone(),
             }
         };
-        match default {
+        let k = match default {
             None => k_of(e, i),
             Some(c) => {
                 let s = match i {
@@ -2562,7 +2588,8 @@ impl Lowering {
                     .otherwise(lit(k))
                     .ok()
             }
-        }
+        }?;
+        Some((k, below))
     }
 }
 
