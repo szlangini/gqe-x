@@ -391,14 +391,27 @@ fn limited_one_row_subqueries_compute_duckdb_rows() {
     }
 }
 
-/// F42a: a LIMIT that can change the rows of a correlated subquery, or one over a plan that is
-/// not provably one row, keeps its base error byte for byte (recorded on 55f57a9). DuckDB 1.5.6
+/// F42a: a LIMIT that can change the rows of a correlated subquery, one over a plan that is not
+/// provably one row, or one with a NULL LIMIT or OFFSET, keeps its base error byte for byte
+/// (recorded on 55f57a9). DuckDB 1.5.6
 /// returns NULL for every row of the LIMIT 0 and OFFSET 1 forms.
 #[test]
 fn other_correlated_limits_keep_the_base_error() {
     let ctx = context();
     let substrait = "This feature is not implemented: Cannot convert <subquery> to Substrait";
-    let cases: [(&str, &str); 5] = [
+    let refused = "Invalid (non-executable) plan after Analyzer\ncaused by\nError during \
+                   planning: Correlated scalar subquery must be aggregated to return at most one \
+                   row";
+    let cases: [(&str, &str); 7] = [
+        // F42 review r1: a NULL LIMIT or OFFSET keeps the LIMIT (conservative).
+        (
+            "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT NULL) AS m FROM a",
+            refused,
+        ),
+        (
+            "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT 5 OFFSET NULL) AS m FROM a",
+            refused,
+        ),
         (
             "SELECT a.k, (SELECT max(b.v) FROM b WHERE b.k = a.k LIMIT 0) AS m FROM a",
             "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nError during planning: \

@@ -1878,8 +1878,11 @@ mod tests {
     /// F42b: Prod-DS query_12's `avg(ctr_total_return)*1.2 AS avg_total_return` computed in a
     /// derived table and compared with a SUM column one join above. DuckDB 1.5.6 computes the
     /// product in DOUBLE and compares `CAST(total AS DOUBLE)` with it, as GQE does in FLOAT64; its
-    /// rows over the same data are the expected ones. Near misses keep the base refusal: two
-    /// literals (DuckDB multiplies them in DECIMAL), `+`, and a MAX instead of the AVG.
+    /// rows over the same data are the expected ones. Near misses keep the base refusal (the
+    /// grammar admits exactly one literal factor over a plain AVG): two literals (`avg * 1.1 *
+    /// 1.1` associates left and is DOUBLE in DuckDB as well, but is outside the grammar), a
+    /// product stacked over a second derived table, `+`, a MAX instead of the AVG, and an AVG of a
+    /// BIGINT (not exact in FLOAT64, [`is_plain_avg`]).
     #[test]
     fn derived_avg_products_are_accepted() {
         let gqe = context(true);
@@ -1904,6 +1907,17 @@ mod tests {
                 shape("avg(total) * 1.1 * 1.1", ">"),
                 shape("avg(total) * 1.1 + 0.5", ">"),
                 shape("max(total) * 1.1", ">"),
+                "WITH r AS (SELECT k1, k2, sum(d) AS total FROM t GROUP BY k1, k2) \
+                 SELECT r1.k1, r1.k2, r1.total FROM r AS r1, \
+                 (SELECT k1, a * 1.1 AS a2 FROM \
+                 (SELECT k1, avg(total) * 1.2 AS a FROM r GROUP BY k1) AS x) AS ra \
+                 WHERE r1.k1 = ra.k1 AND r1.total > ra.a2 ORDER BY r1.k1, r1.k2"
+                    .to_string(),
+                "WITH r AS (SELECT k1, k2, sum(d) AS total, sum(big) AS sb FROM t GROUP BY k1, k2) \
+                 SELECT r1.k1, r1.k2, r1.total FROM r AS r1, \
+                 (SELECT k1, avg(sb) * 1.1 AS a FROM r GROUP BY k1) AS ra \
+                 WHERE r1.k1 = ra.k1 AND r1.total > ra.a ORDER BY r1.k1, r1.k2"
+                    .to_string(),
             ] {
                 let error = planning_error(&gqe, &sql).await;
                 assert!(

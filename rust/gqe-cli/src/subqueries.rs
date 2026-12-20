@@ -46,11 +46,11 @@ use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, Result};
+use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Expr, ExprSchemable, FetchType, JoinType, LogicalPlan,
-    LogicalPlanBuilder, Operator, SkipType, Subquery, col,
+    Aggregate, BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Operator, Subquery, col,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
@@ -364,10 +364,12 @@ impl OptimizerRule for RemoveUnusedOneRowJoins {
 /// ("Correlated scalar subquery must be aggregated to return at most one row"), and gqe-cli's
 /// comparison-coercion check expects the projection at the subquery's root.
 ///
-/// The LIMIT is removed only if its OFFSET is absent or 0 and its fetch is absent or at least 1,
-/// and its input has at most one row by construction ([`at_most_one_row`]). On at most one row
-/// such a LIMIT returns its input, for every evaluation of a correlated subquery too (DuckDB
-/// evaluates the LIMIT per outer row). Every other LIMIT stays, with its plan and error.
+/// The LIMIT is removed only if it is the subquery's root (no alias above it), its OFFSET is
+/// absent or the integer literal 0, its fetch is absent or an integer literal of at least 1 (a
+/// NULL OFFSET or LIMIT keeps it), and its input has at most one row by construction
+/// ([`at_most_one_row`]). On at most one row such a LIMIT returns its input, for every evaluation
+/// of a correlated subquery too (DuckDB evaluates the LIMIT per outer row). Every other LIMIT
+/// stays, with its plan and error.
 ///
 /// It is an analyzer rule right after the written-plan check, so type coercion, the coerced-plan
 /// check and DataFusion's subquery invariants see the subquery without the LIMIT.
@@ -404,12 +406,19 @@ fn without_one_row_limit(plan: &LogicalPlan) -> Option<Arc<LogicalPlan>> {
     let LogicalPlan::Limit(limit) = plan else {
         return None;
     };
-    let returns_input = matches!(limit.get_skip_type(), Ok(SkipType::Literal(0)))
-        && matches!(
-            limit.get_fetch_type(),
-            Ok(FetchType::Literal(None | Some(1..)))
-        );
-    (returns_input && at_most_one_row(&limit.input)).then(|| Arc::clone(&limit.input))
+    // Only written integer literals: a NULL OFFSET or LIMIT (which DataFusion reads as 0 or as
+    // no limit) keeps the LIMIT, conservatively (F42 review r1).
+    let skip_zero = match limit.skip.as_deref() {
+        None => true,
+        Some(Expr::Literal(ScalarValue::Int64(Some(0)), _)) => true,
+        Some(_) => false,
+    };
+    let fetch_some = match limit.fetch.as_deref() {
+        None => true,
+        Some(Expr::Literal(ScalarValue::Int64(Some(n)), _)) => *n >= 1,
+        Some(_) => false,
+    };
+    (skip_zero && fetch_some && at_most_one_row(&limit.input)).then(|| Arc::clone(&limit.input))
 }
 
 /// Whether `plan` has at most one row by construction: an aggregate without grouping keys, with
@@ -424,5 +433,49 @@ fn at_most_one_row(plan: &LogicalPlan) -> bool {
         }
         LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::common::ScalarValue;
+    use datafusion::functions_aggregate::expr_fn::count;
+    use datafusion::logical_expr::{Limit, lit};
+
+    /// F42 review r1: a typed NULL OFFSET or LIMIT (DataFusion reads them as 0 and as no limit)
+    /// keeps the LIMIT; SQL text reaches the rule with an untyped NULL, which also keeps it.
+    #[test]
+    fn null_offsets_and_limits_keep_the_limit() {
+        let one_row = LogicalPlanBuilder::empty(true)
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1i64))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let limit = |skip: Option<Expr>, fetch: Option<Expr>| {
+            LogicalPlan::Limit(Limit {
+                skip: skip.map(Box::new),
+                fetch: fetch.map(Box::new),
+                input: Arc::new(one_row.clone()),
+            })
+        };
+        let null = || lit(ScalarValue::Int64(None));
+        for (skip, fetch, removed) in [
+            (None, Some(lit(5i64)), true),
+            (Some(lit(0i64)), Some(lit(1i64)), true),
+            (Some(lit(0i64)), None, true),
+            (Some(null()), Some(lit(5i64)), false),
+            (None, Some(null()), false),
+            (Some(lit(ScalarValue::Null)), Some(lit(5i64)), false),
+            (None, Some(lit(0i64)), false),
+            (Some(lit(1i64)), Some(lit(5i64)), false),
+        ] {
+            let plan = limit(skip.clone(), fetch.clone());
+            assert_eq!(
+                without_one_row_limit(&plan).is_some(),
+                removed,
+                "skip {skip:?}, fetch {fetch:?}"
+            );
+        }
     }
 }
