@@ -330,7 +330,8 @@ TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
          {R"(^a?a\Z)", "", 1},
          {R"(^[0-9]*[0-9]\Z)", "x", -1},
          {R"(^(?:ab)?c\Z)", "", -1},
-         {R"(^(?:a?b)?(c)\Z)", R"(\1)", 1}}) {
+         {R"(^(?:a?b)?(c)\Z)", R"(\1)", 1},
+         {R"(^(.+)(?:ab)?b\Z)", R"(\1)", 1}}) {
     gqe::regexp_replace_expression const expression(column, pattern, replacement, max_count);
     EXPECT_EQ(expression.pattern(), pattern);
     EXPECT_EQ(expression.uses_backreference(), replacement == R"(\1)");
@@ -389,6 +390,7 @@ TEST(RegexpReplaceExpressionTest, ConstructorChecksTheGrammar)
          {R"(^(?:ab)?\Z)", "", 1},
          {R"(^(?:ab)??c\Z)", "", 1},
          {R"(^(?:ab)?(c)?\Z)", R"(\1)", 1},
+         {R"(^(.*)(?:ab)?b\Z)", R"(\1)", 1},
          {"-?(?:[0-9]*,?)+[0-9]", "9", -1},
          {"(?:ab)+", "", -1},
          {"(?:ab)?c", "", -1},

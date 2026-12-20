@@ -11,7 +11,8 @@ assignment is an engine choice; RE2 (DuckDB) takes the leftmost-first (greedy, b
 priority) one. The cases cover ClickBench q28's pattern `^https?://(?:www\\.)?([^/]+)/.*$`: the
 optional group taken (`x.com`), skipped by backtracking (`http://www./FRANCE` gives `www.`), taken
 once of two (`www.www.INDIA` gives `www.INDIA`), no match (no `/`, a final newline), and a greedy
-capture `^(.+)/.*$` whose `.` overlaps the `/` after it (the longest prefix before the last `/`).
+capture `^(.+)/.*$` whose `.` overlaps the `/` after it (the longest prefix before the last `/`),
+a greedy capture before an optional group (`^(.+)(?:ab)?b$`) and a non-ASCII host.
 The script asserts these properties on DuckDB's rows before printing them.
 """
 
@@ -37,6 +38,13 @@ CASES = [
      f"n_name || '/p', '{Q28}', '\\1')) AS m FROM nation WHERE n_nationkey < 3 ORDER BY k"),
     ("re_greedy_capture", "SELECT n_nationkey AS k, regexp_replace('a/' || n_name || '/b/c', "
      "'^(.+)/.*$', '\\1') AS h FROM nation WHERE n_nationkey < 4 ORDER BY k"),
+    # F43a review: a greedy capture before the optional group (`.+` keeps `ab`, the group is
+    # skipped); `(.*)` is outside the grammar (a nullable referenced group)
+    ("re_greedy_optional", "SELECT n_nationkey AS k, regexp_replace('x' || n_name || 'abb', "
+     "'^(.+)(?:ab)?b$', '\\1') AS h FROM nation WHERE n_nationkey < 3 ORDER BY k"),
+    # F43a review: a non-ASCII host (classes match code points in both engines)
+    ("re_url_non_ascii", f"SELECT n_nationkey AS k, regexp_replace('http://www.\u00e4' || n_name "
+     f"|| '.de/x', '{Q28}', '\\1') AS h FROM nation WHERE n_nationkey < 3 ORDER BY k"),
     # q28's shape: the replaced string as a group key, with COUNT, a byte-length SUM and a MIN
     ("re_url_group", f"SELECT regexp_replace('https://www.r' || CAST(n_regionkey AS TEXT) || "
      f"'.com/' || n_name, '{Q28}', '\\1') AS h, count(*) AS c, sum(strlen('https://www.r' || "
@@ -77,6 +85,10 @@ def main():
     assert h[4] == "http://www.EGYPT.com", h  # no match
     assert all(l > m for _, l, m in results["re_url_optional_newline"][1])
     assert dict(results["re_greedy_capture"][1])[0] == "a/ALGERIA/b"
+    assert all(h == "x" + n + "ab" for (_, h), n in zip(results["re_greedy_optional"][1],
+                                                         ["ALGERIA", "ARGENTINA", "BRAZIL"]))
+    assert all(h.startswith("\u00e4") and h.endswith(".de")
+               for _, h in results["re_url_non_ascii"][1])
     assert [r[0] for r in results["re_url_group"][1]] == [f"r{i}.com" for i in range(5)]
     for name, sql in CASES:
         print(f"    // {name}")
