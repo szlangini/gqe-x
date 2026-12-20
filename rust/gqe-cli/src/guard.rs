@@ -502,6 +502,11 @@ enum Class {
     Decimal,
     Date,
     Timestamp,
+    /// F44a: a rule-L2 `TIMESTAMP WITH TIME ZONE` column, stored as BIGINT microseconds since
+    /// 1970-01-01 UTC. Equality and order of DuckDB's TIMESTAMPTZ compare the instants, whatever
+    /// the session time zone, so it is a key; nothing else (its DATE parts and arithmetic depend
+    /// on the session time zone).
+    TimestampTz,
     Varchar,
 }
 
@@ -594,7 +599,7 @@ impl Value {
         use Class::*;
         !self.stored
             && !self.float_aggregate
-            && matches!(self.class, Integer | Date | Timestamp | Varchar)
+            && matches!(self.class, Integer | Date | Timestamp | TimestampTz | Varchar)
     }
 }
 
@@ -660,6 +665,11 @@ fn source_value(field: &Field) -> Result<Value, String> {
         ("DATE", "none", "DATE") if *t == DataType::Date32 => Class::Date,
         ("TIMESTAMP", "L2", "BIGINT") if *t == DataType::Timestamp(TimeUnit::Microsecond, None) => {
             Class::Timestamp
+        }
+        ("TIMESTAMP WITH TIME ZONE" | "TIMESTAMPTZ", "L2", "BIGINT")
+            if *t == DataType::Timestamp(TimeUnit::Microsecond, Some(crate::l2::UTC.into())) =>
+        {
+            Class::TimestampTz
         }
         ("VARCHAR", "none", "VARCHAR")
             if matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8) =>
