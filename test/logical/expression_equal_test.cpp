@@ -245,6 +245,27 @@ TEST_F(ExpressionEqualTest, DecimalScalarFunctions)
   EXPECT_EQ(*checked, *checked->clone());
 }
 
+// F43c: margin_check compares its literal and margin, tie_check only its input.
+TEST_F(ExpressionEqualTest, StddevChecks)
+{
+  auto const margin      = std::make_unique<gqe::stddev_check_expression>(col_0, 2.0, 1e-9);
+  auto const other_input = std::make_unique<gqe::stddev_check_expression>(col_1, 2.0, 1e-9);
+  auto const other_c     = std::make_unique<gqe::stddev_check_expression>(col_0, -2.0, 1e-9);
+  auto const other_m     = std::make_unique<gqe::stddev_check_expression>(col_0, 2.0, 1e-8);
+  auto const tie_0       = std::make_unique<gqe::stddev_check_expression>(col_0);
+  auto const tie_1       = std::make_unique<gqe::stddev_check_expression>(col_1);
+
+  EXPECT_FALSE(*margin == *other_input);
+  EXPECT_FALSE(*margin == *other_c);
+  EXPECT_FALSE(*margin == *other_m);
+  EXPECT_FALSE(*margin == *tie_0);
+  EXPECT_FALSE(*tie_0 == *tie_1);
+  EXPECT_EQ(*margin, *margin->clone());
+  EXPECT_EQ(*tie_0, *tie_0->clone());
+  EXPECT_EQ(margin->to_string(),
+            "margin_check(" + col_0->to_string() + ", 2, 1.0000000000000001e-09)");
+}
+
 TEST_F(ExpressionEqualTest, DecimalAverageAndRange)
 {
   using kind   = gqe::scalar_function_expression::function_kind;

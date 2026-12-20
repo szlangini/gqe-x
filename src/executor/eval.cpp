@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -60,6 +61,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -651,6 +653,13 @@ constexpr std::array<char const*, 2> decimal_range_dispatches{"minmax", "cast_co
  * DATE column and a duration_D scalar.
  */
 constexpr std::array<char const*, 2> date_add_days_dispatches{"minmax", "binary_operation"};
+/**
+ * @brief F43c: `margin_check` is a `compute_column` of the margin predicate, its `reduce` (ANY)
+ * and the copy of its input; `tie_check` a `minmax` check and the copy of its input.
+ */
+constexpr std::array<char const*, 3> margin_check_dispatches{
+  "compute_column", "reduce", "cast_copy"};
+constexpr std::array<char const*, 2> tie_check_dispatches{"minmax", "cast_copy"};
 
 /**
  * @brief Spatial S0/S1: each point function is one launch of `spatial_point_kernel` (it decodes
@@ -858,6 +867,101 @@ std::unique_ptr<cudf::column> decimal_range(cudf::column_view const& input,
   // A same-type cast copies the column.
   utility::evidence_expr_dispatch(decimal_range_dispatches[1]);
   return cudf::cast(input, int64, stream, mr);
+}
+
+/**
+ * @brief F43c `margin_check(x; c, m)`: the FLOAT64 x, if no non-NULL x is NaN or lies within the
+ * comparison margin of the literal c (|x - c| <= m * |c|). gqe-cli puts it around a STDDEV-derived
+ * value compared with c: GQE's value can differ from DuckDB's in its last bits, so outside the
+ * margin both compare alike, and within it the query fails instead of guessing. NULL rows stay
+ * NULL (a NULL comparison is NULL in both engines).
+ *
+ * @throws std::logic_error If `input` is not FLOAT64, c is not finite or m is not in (0, 1).
+ * @throws std::domain_error If a value is NaN or within the margin.
+ */
+std::unique_ptr<cudf::column> margin_check(cudf::column_view const& input,
+                                           double literal,
+                                           double margin,
+                                           cuda::stream_ref stream,
+                                           rmm::device_async_resource_ref mr)
+{
+  using cudf::ast::ast_operator;
+  auto const float64 = cudf::data_type{cudf::type_id::FLOAT64};
+  GQE_EXPECTS(input.type() == float64,
+              "margin_check() is supported for DOUBLE only, not for " +
+                gqe::utility::data_type_to_string(input.type()),
+              std::logic_error);
+  GQE_EXPECTS(std::isfinite(literal) && margin > 0.0 && margin < 1.0,
+              "margin_check() needs a finite literal and a margin in (0, 1)",
+              std::logic_error);
+  double const bound = margin * std::abs(literal);
+  // Non-const for `cudf::ast::literal`.
+  cudf::numeric_scalar<double> c{literal, true, stream, mr};
+  cudf::numeric_scalar<double> limit{bound, true, stream, mr};
+  cudf::ast::tree tree;
+  auto const& x        = tree.push(cudf::ast::column_reference(0));
+  auto const& distance = tree.push(cudf::ast::operation(
+    ast_operator::ABS,
+    tree.push(cudf::ast::operation(ast_operator::SUB, x, tree.push(cudf::ast::literal(c))))));
+  auto const& near     = tree.push(
+    cudf::ast::operation(ast_operator::LESS_EQUAL, distance, tree.push(cudf::ast::literal(limit))));
+  // NaN is the only value unequal to itself.
+  auto const& nan = tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, x, x));
+  tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, near, nan));
+  utility::evidence_expr_dispatch(margin_check_dispatches[0]);
+  auto const flags = cudf::compute_column(cudf::table_view{{input}}, tree.back(), stream, mr);
+  utility::evidence_expr_dispatch(margin_check_dispatches[1]);
+  auto const any = cudf::reduce(flags->view(),
+                                *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
+                                cudf::data_type(cudf::type_id::BOOL8),
+                                stream,
+                                mr);
+  if (any->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream)) {
+    // The shortest text that reads back as the same DOUBLE (as gqe-cli prints the literal).
+    auto const shortest = [](double value) {
+      std::array<char, 32> buffer{};
+      auto const [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+      return error == std::errc{} ? std::string(buffer.data(), end) : std::to_string(value);
+    };
+    throw std::domain_error(
+      "margin_check(): a STDDEV-derived value is NaN or within the comparison margin of " +
+      shortest(literal) + " (|x - " + shortest(literal) + "| <= " + shortest(margin) + " * " +
+      shortest(std::abs(literal)) +
+      "); GQE's STDDEV can differ from DuckDB's in its last bits, so the comparison could decide "
+      "differently");
+  }
+  // A same-type cast copies the column.
+  utility::evidence_expr_dispatch(margin_check_dispatches[2]);
+  return cudf::cast(input, float64, stream, mr);
+}
+
+/**
+ * @brief F43c `tie_check(n)`: the INT64 n, if no non-NULL n exceeds 1. gqe-cli computes n as the
+ * number of rows that share the exact sort keys before a STDDEV-derived sort key: then that key
+ * never decides the order (its last bits can differ from DuckDB's).
+ *
+ * @throws std::logic_error If `count` is not INT64.
+ * @throws std::domain_error If a count exceeds 1.
+ */
+std::unique_ptr<cudf::column> tie_check(cudf::column_view const& count,
+                                        cuda::stream_ref stream,
+                                        rmm::device_async_resource_ref mr)
+{
+  auto const int64 = cudf::data_type{cudf::type_id::INT64};
+  GQE_EXPECTS(count.type() == int64,
+              "tie_check() is supported for BIGINT only, not for " +
+                gqe::utility::data_type_to_string(count.type()),
+              std::logic_error);
+  utility::evidence_expr_dispatch(tie_check_dispatches[0]);
+  if (auto const range = column_range<std::int64_t>(count, stream, mr);
+      range.has_value() && range->second > 1) {
+    throw std::domain_error("tie_check(): " + std::to_string(range->second) +
+                            " rows share the sort keys before a STDDEV-derived sort key; GQE's "
+                            "STDDEV can differ from DuckDB's in its last bits, so their order "
+                            "could differ");
+  }
+  utility::evidence_expr_dispatch(tie_check_dispatches[1]);
+  return cudf::cast(count, int64, stream, mr);
 }
 
 /**
@@ -1907,6 +2011,19 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                   : decimal_range(input, decimal_expr->parameter(), _stream, output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::margin_check:
+            case gqe::scalar_function_expression::function_kind::tie_check: {
+              auto const* check = dynamic_cast<gqe::stddev_check_expression*>(scalar_func);
+              GQE_EXPECTS(check != nullptr,
+                          "A STDDEV check must be a `stddev_check_expression`",
+                          std::logic_error);
+              auto const& input = table.column(col_ref->column_idx());
+              append_result(
+                scalar_func->fn_kind() == gqe::scalar_function_expression::function_kind::tie_check
+                  ? tie_check(input, _stream, output_mr)
+                  : margin_check(input, check->literal(), check->margin(), _stream, output_mr));
+              break;
+            }
             case gqe::scalar_function_expression::function_kind::date_add_days: {
               auto const* shift = dynamic_cast<gqe::date_add_days_expression*>(scalar_func);
               append_result(date_add_days(
@@ -2289,6 +2406,13 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::decimal_range:
               plan.insert(
                 plan.end(), decimal_range_dispatches.begin(), decimal_range_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::margin_check:
+              plan.insert(
+                plan.end(), margin_check_dispatches.begin(), margin_check_dispatches.end());
+              break;
+            case gqe::scalar_function_expression::function_kind::tie_check:
+              plan.insert(plan.end(), tie_check_dispatches.begin(), tie_check_dispatches.end());
               break;
             case gqe::scalar_function_expression::function_kind::date_add_days: {
               // F33 r1: none for an all-NULL input column (`date_add_days` dispatches nothing

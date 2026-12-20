@@ -36,6 +36,7 @@ pub mod server;
 pub mod spatial;
 pub mod spatial_polygons;
 pub mod sql_dialect;
+pub mod stddev_checks;
 pub mod string_case;
 pub mod subqueries;
 mod subquery_join;

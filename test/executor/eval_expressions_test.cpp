@@ -412,6 +412,61 @@ TEST_P(EvalExpressionsTest, DecimalCheckedSumFailsAboveItsCount)
                std::overflow_error);
 }
 
+// F43c `margin_check(x; c, m)`: x unchanged (NULL stays NULL) while every non-NULL x satisfies
+// |x - c| > m * |c|; it throws for an x at the bound, inside it (both signs of c) or NaN.
+TEST_P(EvalExpressionsTest, MarginCheckFailsWithinTheMarginOfItsLiteral)
+{
+  // The evaluation owns its result columns: the caller keeps it while it reads them.
+  auto const run = [this](cudf::column_view const& values, double literal) {
+    auto const check = gqe::stddev_check_expression(
+      std::make_shared<gqe::column_reference_expression>(0), literal, 1e-9);
+    std::vector<gqe::expression const*> const expressions{&check};
+    auto const table = cudf::table_view{{values}};
+    return gqe::evaluate_expressions(
+      optimization_params, gqe::expression_input(table), expressions);
+  };
+  // 2 * 1e-9 = 2e-9: 2 +- 3e-9 is outside, 2 +- 1.9e-9 inside.
+  auto outside = column_wrapper<double>({1.999999997, 2.000000003, 0.0, 1e300, -2.0},
+                                        {true, true, true, true, false});
+  {
+    auto const evaluated = run(outside, 2.0);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(outside, evaluated.evaluated_result[0]);
+  }
+  auto negative = column_wrapper<double>({-1.999999997, -2.000000003, 2.0});
+  {
+    auto const evaluated = run(negative, -2.0);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(negative, evaluated.evaluated_result[0]);
+  }
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  for (double const inside : {2.0, 2.0000000019, 1.9999999981, nan}) {
+    auto values = column_wrapper<double>({1.0, inside});
+    EXPECT_THROW(std::ignore = run(values, 2.0), std::domain_error) << inside;
+  }
+  auto values = column_wrapper<double>({-2.0000000019});
+  EXPECT_THROW(std::ignore = run(values, -2.0), std::domain_error);
+  // Only DOUBLE inputs.
+  auto integers = column_wrapper<std::int64_t>({1, 2});
+  EXPECT_ANY_THROW(std::ignore = run(integers, 5.0));
+}
+
+// F43c `tie_check(n)`: n unchanged (NULL stays NULL) while no n exceeds 1.
+TEST_P(EvalExpressionsTest, TieCheckFailsAboveOne)
+{
+  auto const check =
+    gqe::stddev_check_expression(std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> const expressions{&check};
+  auto counts = column_wrapper<std::int64_t>({1, 1, 0}, {true, true, false});
+  auto table  = cudf::table_view{{counts}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(counts, evaluated.evaluated_result[0]);
+  auto ties       = column_wrapper<std::int64_t>({1, 2, 1});
+  auto ties_table = cudf::table_view{{ties}};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 optimization_params, gqe::expression_input(ties_table), expressions),
+               std::domain_error);
+}
+
 // F22a (experiment/design/F22-DECIMAL-RANK.md): DuckDB 1.5.6 averages a DECIMAL(p, s) as
 // `(double)((long double)S / (long double)(N * 10^s))` over the exact sum S of the scaled
 // integers: on x86-64 an x87 division rounded to 64 bits, then rounded to 53 bits. These pairs are

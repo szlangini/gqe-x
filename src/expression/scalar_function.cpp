@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -124,6 +126,30 @@ bool gqe::decimal_function_expression::operator==(const expression& other) const
     return false;
   }
   return utility::compare_pointer_vectors(this->children(), other_decimal->children());
+}
+
+bool gqe::stddev_check_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_check = dynamic_cast<const stddev_check_expression*>(&other);
+  // The parameters compare bit for bit (std::bit_cast is not needed: both are finite).
+  if (other_check == nullptr || other_check->fn_kind() != fn_kind() ||
+      other_check->literal() != _literal || other_check->margin() != _margin) {
+    return false;
+  }
+  return utility::compare_pointer_vectors(this->children(), other_check->children());
+}
+
+std::string gqe::stddev_check_expression::to_string() const noexcept
+{
+  if (fn_kind() == function_kind::tie_check) {
+    return "tie_check(" + children()[0]->to_string() + ")";
+  }
+  std::ostringstream text;
+  text.precision(17);
+  text << "margin_check(" << children()[0]->to_string() << ", " << _literal << ", " << _margin
+       << ")";
+  return text.str();
 }
 
 bool gqe::date_add_days_expression::operator==(const expression& other) const

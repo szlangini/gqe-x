@@ -25,6 +25,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -115,7 +116,13 @@ class scalar_function_expression : public expression {
     // Spatial S2b (gqe-cli `spatial.rs`, `spatial_polygon_dwithin_expression`):
     // st_polygon_dwithin(g; polygon, r): BOOL8 DuckDB ST_DWithin of a 2D POINT g (STRING rule-L3
     // text) and a constant POLYGON with the constant distance r
-    st_polygon_dwithin
+    st_polygon_dwithin,
+    // F43c (gqe-cli `stddev_checks.rs`, `stddev_check_expression`): the run-time checks that
+    // confine a STDDEV-derived DOUBLE value, which can differ from DuckDB's in its last bits.
+    // margin_check(x; c, m): FLOAT64 x; fails if a non-NULL x is NaN or |x - c| <= m * |c|
+    margin_check,
+    // tie_check(n): INT64 n; fails if a non-NULL n exceeds 1
+    tie_check
   };
 
   /**
@@ -997,6 +1004,96 @@ class spatial_polygon_dwithin_expression : public scalar_function_expression {
   std::vector<double> _x;
   std::vector<double> _y;
   double _limit;
+};
+
+/**
+ * @brief F43c (gqe-cli `stddev_checks.rs`, experiment/design/F43-HARD-SINGLES.md, Prod-DS query_5):
+ * the run-time checks of a STDDEV-derived DOUBLE value. GQE's two-pass STDDEV can differ from
+ * DuckDB's in the last bits (DuckDB's own result depends on its thread count), so gqe-cli admits
+ * such a value in a comparison or a sort key only behind these checks; each returns its input and
+ * fails the query (no result) where the value could decide differently from DuckDB.
+ *
+ * - `margin_check(x; c, m)` (a comparison `x <op> c`): fails if a non-NULL FLOAT64 x is NaN or
+ *   |x - c| <= m * |c|, for a finite literal c and a margin 0 < m < 1.
+ * - `tie_check(n)` (a sort key): fails if a non-NULL INT64 n, the number of rows that share the
+ *   exact sort keys before the STDDEV-derived one, exceeds 1.
+ */
+class stddev_check_expression : public scalar_function_expression {
+ public:
+  /**
+   * @brief `margin_check(input; literal, margin)`
+   *
+   * @throw std::invalid_argument for a null input, a non-finite literal or a margin outside (0, 1)
+   */
+  stddev_check_expression(std::shared_ptr<expression> input, double literal, double margin)
+    : scalar_function_expression(function_kind::margin_check, {checked_input(std::move(input))}),
+      _literal(literal),
+      _margin(margin)
+  {
+    if (!std::isfinite(literal) || !(margin > 0.0 && margin < 1.0)) {
+      throw std::invalid_argument("stddev_check_expression: margin_check needs a finite literal "
+                                  "and a margin in (0, 1)");
+    }
+  }
+
+  /**
+   * @brief `tie_check(count)`
+   *
+   * @throw std::invalid_argument for a null input
+   */
+  explicit stddev_check_expression(std::shared_ptr<expression> count)
+    : scalar_function_expression(function_kind::tie_check, {checked_input(std::move(count))})
+  {
+  }
+
+  /** @brief The literal c of `margin_check` (0 for `tie_check`). */
+  [[nodiscard]] double literal() const noexcept { return _literal; }
+
+  /** @brief The relative margin m of `margin_check` (0 for `tie_check`). */
+  [[nodiscard]] double margin() const noexcept { return _margin; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   *
+   * @throw std::invalid_argument if the input is not FLOAT64 (`margin_check`) or INT64
+   * (`tie_check`)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    auto const expected = cudf::data_type(
+      fn_kind() == function_kind::margin_check ? cudf::type_id::FLOAT64 : cudf::type_id::INT64);
+    if (children()[0]->data_type(column_types) != expected) {
+      throw std::invalid_argument(
+        "stddev_check_expression: margin_check needs a FLOAT64 input, tie_check an INT64 one");
+    }
+    return expected;
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<stddev_check_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
+  {
+    if (input == nullptr) { throw std::invalid_argument("stddev_check_expression: null input"); }
+    return input;
+  }
+
+  double _literal = 0.0;
+  double _margin  = 0.0;
 };
 
 }  // namespace gqe

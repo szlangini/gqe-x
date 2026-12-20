@@ -329,6 +329,18 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
           return std::make_unique<interval_function_expression>(
             fn_kind, std::move(arguments), msg.int64_parameter());
         }
+        case scalar_function_expression::function_kind::margin_check:
+          // The constructor checks the literal and the margin.
+          GQE_EXPECTS(msg.arguments_size() == 1 && msg.double_parameters_size() == 2,
+                      "margin_check expects 1 argument and 2 double parameters",
+                      std::invalid_argument);
+          return std::make_unique<stddev_check_expression>(
+            deserialize_unary_argument(), msg.double_parameters(0), msg.double_parameters(1));
+        case scalar_function_expression::function_kind::tie_check:
+          GQE_EXPECTS(msg.arguments_size() == 1,
+                      "tie_check expects 1 argument",
+                      std::invalid_argument);
+          return std::make_unique<stddev_check_expression>(deserialize_unary_argument());
         case scalar_function_expression::function_kind::st_polygon_dwithin: {
           // double_parameters: the distance, the ring count k, the k ring ends, then x and y of
           // every vertex.

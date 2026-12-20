@@ -198,6 +198,7 @@ pub async fn plan_statement(
     crate::date_days::check_statement_functions(statement)?;
     crate::spatial::check_statement_functions(statement)?;
     crate::intervals::check_statement_functions(statement)?;
+    crate::stddev_checks::check_statement_functions(statement)?;
     let (mut state, plan) = ctx.execute_logical_plan(plan).await?.into_parts();
     state
         .config_mut()
@@ -471,6 +472,11 @@ fn plan_for_gqe(
             None => return Ok(None),
         },
         Attempt::Base => plan,
+    };
+    // F43c: the run-time checks of the admitted uses of STDDEV results (crate::stddev_checks).
+    let plan = match decisions.stddev_checks() {
+        true => crate::stddev_checks::lower(plan)?,
+        false => plan,
     };
     check_lowered(&plan, &query, attempt)?;
     // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).

@@ -483,6 +483,42 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripDateAddDays)
   EXPECT_EQ(second->days(), -106751);
 }
 
+// F43c: margin_check keeps its literal and margin bit for bit (proto field `double_parameters`),
+// tie_check its input; the types are the input's (FLOAT64, INT64).
+TEST(PhysicalPlanSerdesTest, Project_RoundTripStddevChecks)
+{
+  auto const value = std::make_shared<column_reference_expression>(0);
+  auto const count = std::make_shared<column_reference_expression>(1);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<stddev_check_expression>(value, -0.1, 1e-9));
+  outputs.push_back(std::make_unique<stddev_check_expression>(count));
+  auto const read = std::make_shared<physical::read_relation>(
+    std::vector<std::shared_ptr<physical::relation>>{},
+    std::vector<std::string>{"x", "n"},
+    "t",
+    nullptr,
+    std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64),
+                                 cudf::data_type(cudf::type_id::INT64)});
+  auto original = std::make_shared<physical::project_relation>(
+    read, std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::FLOAT64),
+                                                    cudf::data_type(cudf::type_id::INT64)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 2u);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]) << i;
+  }
+  auto const* margin = dynamic_cast<stddev_check_expression const*>(restored_outputs[0]);
+  ASSERT_NE(margin, nullptr);
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(margin->literal()), std::bit_cast<std::uint64_t>(-0.1));
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(margin->margin()), std::bit_cast<std::uint64_t>(1e-9));
+}
+
 // Spatial S0/S1: the point functions keep their kind and geometry through the RPC plan, and
 // st_distance / st_dwithin their constant point and distance bit for bit (proto field
 // `double_parameters`), including POINT EMPTY's NaN coordinates, -0.0 and an infinite distance.
