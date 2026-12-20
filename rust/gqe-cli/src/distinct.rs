@@ -1865,6 +1865,72 @@ mod tests {
         });
     }
 
+    /// F42a: Prod-DS query_7's correlated `(SELECT 1.3 * avg(...) ... LIMIT 100)`. The LIMIT of
+    /// one row is removed before the coerced-plan check, which then sees query_44's accepted
+    /// shape. A LIMIT that can change the rows stays and is refused. DuckDB 1.5.6 returns 1 (and
+    /// 0 for LIMIT 0) over the same rows. With F42b the LIMIT 0 form passes the comparison check
+    /// (its AVG product is a projection column below the coercion) and is refused by DataFusion's
+    /// decorrelation, as with physical types on 55f57a9.
+    #[test]
+    fn limited_avg_subquery_comparisons_are_accepted() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let sql = "SELECT count(*) FROM t WHERE d > \
+                       (SELECT 1.3 * avg(d) FROM t AS u WHERE u.k1 = t.k1 LIMIT 100)";
+            assert!(substrait(&gqe, sql).await.contains("Decimal"), "{sql}");
+            assert_eq!(rows(&gqe, sql).await, ["1"], "{sql}");
+            let sql = "SELECT count(*) FROM t WHERE d > \
+                       (SELECT 1.3 * avg(d) FROM t AS u WHERE u.k1 = t.k1 LIMIT 0)";
+            let error = planning_error(&gqe, sql).await;
+            assert_eq!(
+                error,
+                "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nError during \
+                 planning: single expression required.",
+                "{sql}"
+            );
+        });
+    }
+
+    /// F42b: Prod-DS query_12's `avg(ctr_total_return)*1.2 AS avg_total_return` computed in a
+    /// derived table and compared with a SUM column one join above. DuckDB 1.5.6 computes the
+    /// product in DOUBLE and compares `CAST(total AS DOUBLE)` with it, as GQE does in FLOAT64; its
+    /// rows over the same data are the expected ones. Near misses keep the base refusal: two
+    /// literals (DuckDB multiplies them in DECIMAL), `+`, and a MAX instead of the AVG.
+    #[test]
+    fn derived_avg_products_are_accepted() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let shape = |product: &str, comparison: &str| {
+            format!(
+                "WITH r AS (SELECT k1, k2, sum(d) AS total FROM t GROUP BY k1, k2) \
+                 SELECT r1.k1, r1.k2, r1.total FROM r AS r1, \
+                 (SELECT k1, {product} AS a FROM r GROUP BY k1) AS ra \
+                 WHERE r1.k1 = ra.k1 AND r1.total {comparison} ra.a ORDER BY r1.k1, r1.k2"
+            )
+        };
+        runtime.block_on(async {
+            for (sql, expected) in [
+                (shape("avg(total) * 1.1", ">"), ["1|a|4.45"]),
+                (shape("0.9 * avg(total)", "<="), ["1|NULL|3.00"]),
+            ] {
+                assert!(substrait(&gqe, &sql).await.contains("Decimal"), "{sql}");
+                assert_eq!(rows(&gqe, &sql).await, expected, "{sql}");
+            }
+            for sql in [
+                shape("avg(total) * 1.1 * 1.1", ">"),
+                shape("avg(total) * 1.1 + 0.5", ">"),
+                shape("max(total) * 1.1", ">"),
+            ] {
+                let error = planning_error(&gqe, &sql).await;
+                assert!(
+                    error.contains("GQE does not support a cast from Float64 to Decimal128("),
+                    "{sql}: {error}"
+                );
+            }
+        });
+    }
+
     /// r5 B2: DataFusion reads a non-integer literal as FLOAT64 before planning, so its digits
     /// beyond FLOAT64 are checked in the SQL text. DuckDB 1.5.6 reads these as exact DECIMALs
     /// (`d < 0.25000000000000001` includes d = 0.25).

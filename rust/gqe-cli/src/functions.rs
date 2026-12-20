@@ -362,6 +362,9 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         // F38b r2: EXTRACT plans GQE's date_part, before DataFusion's planners.
         builder.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(DuckDbExtract));
         if let Some(analyzer) = builder.analyzer() {
+            // F42a: right after the written-plan check, a scalar subquery's LIMIT over its only
+            // row is removed (crate::subqueries), before type coercion and the coerced check.
+            analyzer.rules.insert(0, Arc::new(crate::subqueries::OneRowSubqueryLimits));
             analyzer.rules.insert(0, Arc::new(RejectUnsupportedModifiers::written()));
             // GROUPING() becomes a literal per grouping set before DataFusion's analyzer resolves it.
             analyzer.rules.insert(0, Arc::new(ResolveGroupingPerSet));
