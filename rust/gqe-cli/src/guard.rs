@@ -473,8 +473,12 @@ fn whole_day_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -> b
 // ------------------------------------------------------------------------------------------------
 // The grammar.
 
-/// The deepest plan and expression nesting (together) that the guard follows.
-const MAX_DEPTH: usize = 256;
+/// The deepest plan and expression nesting (together) that the guard follows. F27-U: 512 (was
+/// 256). A key of SNB bi-20's DISTINCT ON reaches depth 256 through the recursive CTE (the static
+/// and recursive terms, the toExplore and found subqueries, the distinct keys), its shape over the
+/// TPC-H nations 257. The tracer's stack grows by about 370 bytes per level (95 KB at depth 257,
+/// release build), about 190 KB at 512, far below a 2 MiB thread stack.
+const MAX_DEPTH: usize = 512;
 
 /// The visits of one query: plan nodes, expression nodes, alternatives, join conjuncts and plan
 /// columns of both phases.
@@ -997,6 +1001,9 @@ struct Tracer {
     nullif_operand: bool,
     /// F27b: the recursive query columns whose truth ([`Tracer::truth_column`]) is being traced.
     truths: HashSet<ColumnKey>,
+    /// F27-U: the DISTINCT nodes below a filtered ROW_NUMBER that orders by each of their DOUBLE
+    /// columns ([`deduplications`]).
+    dedups: HashSet<*const LogicalPlan>,
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -1163,17 +1170,27 @@ impl Tracer {
                 }),
             Ok(Definition::Column(input, index)) => self.column(input, index, phase, depth + 1),
             Ok(Definition::Union(inputs, index)) => self.union(inputs, index, phase, depth),
-            Ok(Definition::Distinct(node, input, index)) => self
-                .node_keys(node, phase, depth, |tracer| {
+            Ok(Definition::Distinct(node, input, index)) => {
+                // F27-U: below its ROW_NUMBER, a DOUBLE column computed row by row.
+                let dedup = self.dedups.contains(&(node as *const LogicalPlan));
+                self.node_keys(node, phase, depth, |tracer| {
                     let width = input.schema().fields().len();
                     (0..width).try_for_each(|i| {
                         match tracer.column(input, i, phase, depth + 1)? {
                             v if v.is_key() => Ok(()),
+                            v if dedup
+                                && v.class == Class::Double
+                                && !v.stored
+                                && !v.float_aggregate =>
+                            {
+                                Ok(())
+                            }
                             _ => Err("a DISTINCT over a column that is not a key".to_string()),
                         }
                     })
                 })
-                .and_then(|()| self.column(input, index, phase, depth + 1)),
+                .and_then(|()| self.column(input, index, phase, depth + 1))
+            }
         };
         // An exhausted budget fails the whole query; nothing more is traced.
         if !self.exhausted {
@@ -2368,7 +2385,10 @@ impl Tracer {
         }
         match Self::definition(plan, index)? {
             Definition::Expr(e, input) => self.truth(e, input, phase, depth + 1),
-            Definition::Column(input, index) => self.truth_column(input, index, phase, depth + 1),
+            // F27-U: a DISTINCT keeps its input's values.
+            Definition::Column(input, index) | Definition::Distinct(_, input, index) => {
+                self.truth_column(input, index, phase, depth + 1)
+            }
             Definition::Union(inputs, index) => {
                 for input in inputs {
                     self.truth_column(input, index, phase, depth + 1)?;
@@ -2484,6 +2504,7 @@ pub fn decide(
     let _coerced_scope = crate::recursive::Scope::enter(coerced);
     let mut tracer = Tracer {
         intervals,
+        dedups: deduplications(written).chain(deduplications(coerced)).collect(),
         ..Tracer::default()
     };
     // The manifest first, whatever the tracer reaches (Codex framework r3).
@@ -2531,6 +2552,72 @@ thread_local! {
     pub static WORK: std::cell::Cell<Work> = const {
         std::cell::Cell::new(Work { visits: 0, inspected: 0 })
     };
+}
+
+/// F27-U (crate::distinct_on): the DISTINCT nodes of `plan` (subqueries included) that are the
+/// input of a ROW_NUMBER window whose row number a filter above it compares with 1, and whose
+/// ORDER BY has each DOUBLE column of the DISTINCT as a bare column. The engine checks a FLOAT64
+/// order key of the window on the GPU for NaN, infinities and -0.0 over all of its input, so a
+/// DOUBLE value that GQE's DISTINCT groups unlike DuckDB's fails the query; the filter keeps the
+/// window in the plan.
+fn deduplications(plan: &LogicalPlan) -> impl Iterator<Item = *const LogicalPlan> {
+    let mut found = vec![];
+    let _ = plan.apply_with_subqueries(|node| {
+        let LogicalPlan::Filter(filter) = node else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let LogicalPlan::Window(window) = filter.input.as_ref() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let distinct = window.input.as_ref();
+        if !matches!(distinct, LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(_))) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        // `CAST(rn AS Int64) = 1` or `rn = 1`.
+        let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = &filter.predicate
+        else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let rn = match left.as_ref() {
+            Expr::Cast(cast) if cast.data_type == DataType::Int64 => cast.expr.as_ref(),
+            e => e,
+        };
+        let (Expr::Column(rn), Some(1)) = (rn, integer_literal(right)) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let width = distinct.schema().fields().len();
+        let Ok(rn_index) = window.schema.index_of_column(rn) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Some(Expr::WindowFunction(function)) =
+            rn_index.checked_sub(width).and_then(|i| window.window_expr.get(i)).map(strip_alias)
+        else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        if function.fun.name() != "row_number" || !is_ordered_window(function) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let ordered: Vec<usize> = function
+            .params
+            .order_by
+            .iter()
+            .filter_map(|s| match &s.expr {
+                Expr::Column(c) => distinct.schema().index_of_column(c).ok(),
+                _ => None,
+            })
+            .collect();
+        let covered = distinct
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .all(|(i, f)| !f.data_type().is_floating() || ordered.contains(&i));
+        if covered {
+            found.push(distinct as *const LogicalPlan);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found.into_iter()
 }
 
 /// Every leaf relation of `plan` (subqueries included) is a scan of a table whose every column

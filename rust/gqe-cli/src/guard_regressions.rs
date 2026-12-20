@@ -2452,12 +2452,12 @@ fn tracing_is_memoized_and_bounded() {
                 &error[..error.len().min(400)]
             );
             bounded(&error);
-            // 275 nested subquery aliases, as a chain of CTEs (the SQL parser limits nesting).
-            let ctes = (1..275)
+            // 550 nested subquery aliases, as a chain of CTEs (the SQL parser limits nesting).
+            let ctes = (1..550)
                 .map(|i| format!("a{i} AS (SELECT x FROM a{} q{i})", i - 1))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let nested = format!("WITH a0 AS (SELECT x FROM t), {ctes} SELECT x FROM a274");
+            let nested = format!("WITH a0 AS (SELECT x FROM t), {ctes} SELECT x FROM a549");
             let error = plan(
                 &ctx,
                 &format!("SELECT ROUND(x, 2) FROM ({nested}) q"),
