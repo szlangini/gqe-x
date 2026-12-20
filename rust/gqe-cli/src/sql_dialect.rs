@@ -370,6 +370,13 @@ impl Dialect for GqeDialect {
         std::any::TypeId::of::<GenericDialect>()
     }
 
+    /// F29r: a statement whose top-level WITH has a CTE `AS MATERIALIZED`, parsed as sqlparser's
+    /// PostgreSQL dialect parses it (`crate::materialized`); every other statement as the Generic
+    /// dialect parses it.
+    fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+        crate::materialized::parse_statement(parser)
+    }
+
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         let token = parser.peek_token_ref();
         let Token::Word(word) = &token.token else {

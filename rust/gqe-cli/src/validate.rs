@@ -177,6 +177,8 @@ pub async fn plan_statement(
             return Err(error);
         }
     };
+    // F29r: a MATERIALIZED CTE only with a deterministic body, then planned as any CTE.
+    crate::materialized::check_statement(&ctx.state(), statement).await?;
     if let Some(collated) = &collated {
         // Resolve each marked key after the analyzer (type coercion), in a copy of the session
         // that knows the marker function.

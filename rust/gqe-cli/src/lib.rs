@@ -30,6 +30,7 @@ pub mod guard;
 pub mod intervals;
 pub mod l2;
 pub mod lateral;
+pub mod materialized;
 pub mod left_mark;
 pub mod rank;
 pub mod recursive;
