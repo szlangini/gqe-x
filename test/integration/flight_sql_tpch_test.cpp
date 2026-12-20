@@ -7415,6 +7415,138 @@ TEST_F(QepFlightSqlTpchTest, RejectsExistsInExpressionsOutsideMarks)
   }
 }
 
+/**
+ * @brief F27: WITH RECURSIVE (SNB bi-15, bi-19, bi-20). gqe-cli sends each recursive CTE as an
+ * extension relation; the node manager writes the static term and then each iteration of the
+ * recursive term over the last iteration's rows into temporary tables on the task managers, until
+ * an iteration is empty, and the query reads the CTE's table. The cases: UNION ALL, UNION
+ * (distinct) whose iterations end only because the rows found again are not new, a VARCHAR column
+ * with a NULL (UNION matches NULL with NULL), duplicates in the static term, a CTE read twice (one
+ * computation), a CTE that reads another one in both terms, and a sort with a fetch in the
+ * recursive term. Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f27_recursive_cte_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRecursiveCtes)
+{
+  constexpr std::array<exact_case, 6> cases{{
+    // f27_union_all_chain
+    {"WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 3 UNION ALL "
+     "SELECT n.n_nationkey, t.d + 1 FROM t JOIN nation AS n ON n.n_nationkey = t.k + 5) SELECT "
+     "count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
+     "Results (1 rows):\n"
+     "+----+-----+----+----+\n"
+     "| n  | sk  | sd | md |\n"
+     "+----+-----+----+----+\n"
+     "| 15 | 165 | 30 | 4  |\n"
+     "+----+-----+----+----+\n"},
+    // f27_union_reachable
+    {"WITH RECURSIVE r(k) AS (SELECT n_regionkey FROM nation WHERE n_nationkey IN (1, 2, 3) UNION "
+     "SELECT n.n_nationkey FROM r JOIN nation AS n ON n.n_regionkey = r.k) SELECT k FROM r ORDER "
+     "BY k",
+     "Results (15 rows):\n"
+     "+----+\n"
+     "| k  |\n"
+     "+----+\n"
+     "| 1  |\n"
+     "| 2  |\n"
+     "| 3  |\n"
+     "| 6  |\n"
+     "| 7  |\n"
+     "| 8  |\n"
+     "| 9  |\n"
+     "| 12 |\n"
+     "| 17 |\n"
+     "| 18 |\n"
+     "| 19 |\n"
+     "| 21 |\n"
+     "| 22 |\n"
+     "| 23 |\n"
+     "| 24 |\n"
+     "+----+\n"},
+    // f27_union_null_varchar
+    {"WITH RECURSIVE w(k, nm) AS (SELECT n_nationkey, CASE WHEN n_nationkey = 0 THEN NULL ELSE "
+     "n_name END FROM nation WHERE n_nationkey < 2 UNION SELECT n.n_regionkey, CASE WHEN "
+     "n.n_regionkey = 0 THEN NULL ELSE r.r_name END FROM w JOIN nation AS n ON n.n_nationkey = w.k "
+     "JOIN region AS r ON r.r_regionkey = n.n_regionkey) SELECT k, nm FROM w ORDER BY k, nm NULLS "
+     "FIRST",
+     "Results (3 rows):\n"
+     "+---+-----------+\n"
+     "| k | nm        |\n"
+     "+---+-----------+\n"
+     "| 0 |           |\n"
+     "| 1 | AMERICA   |\n"
+     "| 1 | ARGENTINA |\n"
+     "+---+-----------+\n"},
+    // f27_read_twice
+    {"WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 3 UNION ALL "
+     "SELECT n.n_nationkey, t.d + 1 FROM t JOIN nation AS n ON n.n_nationkey = t.k + 5) SELECT "
+     "count(*) AS n, sum(a.d + b.d) AS s FROM t AS a JOIN t AS b ON a.k = b.k",
+     "Results (1 rows):\n"
+     "+----+----+\n"
+     "| n  | s  |\n"
+     "+----+----+\n"
+     "| 15 | 60 |\n"
+     "+----+----+\n"},
+    // f27_two_ctes
+    {"WITH RECURSIVE a(k) AS (SELECT n_nationkey FROM nation WHERE n_nationkey < 3 UNION ALL "
+     "SELECT k + 5 FROM a WHERE k + 5 < 25), b(k, d) AS (SELECT k, 0 FROM a WHERE k < 5 UNION ALL "
+     "SELECT b.k + 1, b.d + 1 FROM b JOIN a ON a.k = b.k + 1 WHERE b.d < 3) SELECT count(*) AS n, "
+     "sum(k) AS sk, sum(d) AS sd FROM b",
+     "Results (1 rows):\n"
+     "+---+----+----+\n"
+     "| n | sk | sd |\n"
+     "+---+----+----+\n"
+     "| 6 | 8  | 4  |\n"
+     "+---+----+----+\n"},
+    // f27_sorted_fetch
+    {"WITH RECURSIVE p(k, r) AS (SELECT n_nationkey, n_regionkey FROM nation WHERE n_nationkey = 0 "
+     "UNION ALL SELECT x.k, x.r FROM (SELECT n.n_nationkey AS k, n.n_regionkey AS r FROM p JOIN "
+     "nation AS n ON n.n_regionkey = p.r AND n.n_nationkey > p.k ORDER BY n.n_nationkey LIMIT 1) "
+     "AS x) SELECT k, r FROM p ORDER BY k",
+     "Results (5 rows):\n"
+     "+----+---+\n"
+     "| k  | r |\n"
+     "+----+---+\n"
+     "| 0  | 0 |\n"
+     "| 5  | 0 |\n"
+     "| 14 | 0 |\n"
+     "| 15 | 0 |\n"
+     "| 16 | 0 |\n"
+     "+----+---+\n"},
+  }};
+  expect_exact_results(cases);
+  // Run once more: the temporary tables of the first runs are gone, and a CTE is computed anew.
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27: a LIMIT without ORDER BY inside a recursive term is refused while planning: gqe-cli
+ * may inline a CTE that the recursive term reads several times, and the evaluations could keep
+ * different rows.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRecursiveCtesOutsideTheScope)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 1> cases{{
+    // f27_limit_unsorted
+    {"WITH RECURSIVE p(k, r) AS (SELECT n_nationkey, n_regionkey FROM nation WHERE n_nationkey = 0 "
+     "UNION ALL SELECT x.k, x.r FROM (SELECT n.n_nationkey AS k, n.n_regionkey AS r FROM p JOIN "
+     "nation AS n ON n.n_regionkey = p.r AND n.n_nationkey > p.k LIMIT 1) AS x) SELECT k, r FROM p "
+     "ORDER BY k",
+     "a LIMIT without ORDER BY inside a recursive CTE"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
