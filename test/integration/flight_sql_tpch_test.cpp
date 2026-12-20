@@ -7618,6 +7618,46 @@ TEST_F(QepFlightSqlTpchTest, RejectsMaterializedCtesOutsideDeterminism)
 }
 
 /**
+ * @brief F45: TABLESAMPLE is refused in every statement (DataFusion drops the sample while
+ * planning, so the engine would read every row where DuckDB reads a sample), also in a derived
+ * table and a CTE; the word in a string literal or a comment is no sample (the plain COUNT(*) of
+ * the fixture's 15000 orders, DuckDB 1.5.6).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsTableSample)
+{
+  constexpr std::array<std::string_view, 3> refused{{
+    "SELECT count(*) AS c FROM orders TABLESAMPLE (10 ROWS)",
+    "SELECT count(*) AS c FROM (SELECT o_orderkey FROM orders TABLESAMPLE SYSTEM (10 PERCENT)) AS s",
+    "WITH t AS (SELECT o_orderkey FROM orders TABLESAMPLE BERNOULLI (10)) SELECT count(*) AS c "
+    "FROM t",
+  }};
+  for (auto const sql : refused) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("GQE does not support TABLESAMPLE"), std::string::npos)
+      << sql << "\nOutput:\n" << output;
+  }
+  constexpr std::array<exact_case, 2> cases{{
+    {"SELECT count(*) AS c FROM orders WHERE o_comment <> 'TABLESAMPLE (10 ROWS)'",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| c     |\n"
+     "+-------+\n"
+     "| 15000 |\n"
+     "+-------+\n"},
+    {"SELECT count(*) AS c FROM orders /* TABLESAMPLE (10 ROWS) */",
+     "Results (1 rows):\n"
+     "+-------+\n"
+     "| c     |\n"
+     "+-------+\n"
+     "| 15000 |\n"
+     "+-------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * @brief F25b: an EXISTS or NOT EXISTS subquery in a SELECT list or an aggregate (SNB bi-13
  * `sum(CASE WHEN EXISTS ...)`, bi-14 `CASE WHEN EXISTS ...`), which DataFusion leaves as an
  * expression and gqe-cli plans as F25a's LeftMark join (lowered to a left join with the distinct

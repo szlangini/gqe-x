@@ -145,6 +145,8 @@ pub async fn plan_statement(
     // F38 (MLFE uc08): `<column> COLLATE "C"` as an ORDER BY item is the column's byte order.
     let collated = crate::collate::strip_c(statement)?;
     let statement = collated.as_ref().map_or(statement, |c| &c.stripped);
+    // F45: DataFusion drops a TABLESAMPLE; refused in every statement.
+    crate::sample::check_no_sample(statement)?;
     check_statement_literals(std::slice::from_ref(statement))?;
     crate::grouping_sets::check_written_set_count(statement)?;
     // F19 (MLFE): the manifest's two-part table names (`train."order"` -> `train_order`), on
