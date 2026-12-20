@@ -1871,6 +1871,45 @@ mod tests {
         });
     }
 
+    /// F42b: Prod-DS query_12's `avg(ctr_total_return)*1.2 AS avg_total_return` computed in a
+    /// derived table and compared with a SUM column one join above. DuckDB 1.5.6 computes the
+    /// product in DOUBLE and compares `CAST(total AS DOUBLE)` with it, as GQE does in FLOAT64; its
+    /// rows over the same data are the expected ones. Near misses keep the base refusal: two
+    /// literals (DuckDB multiplies them in DECIMAL), `+`, and a MAX instead of the AVG.
+    #[test]
+    fn derived_avg_products_are_accepted() {
+        let gqe = context(true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let shape = |product: &str, comparison: &str| {
+            format!(
+                "WITH r AS (SELECT k1, k2, sum(d) AS total FROM t GROUP BY k1, k2) \
+                 SELECT r1.k1, r1.k2, r1.total FROM r AS r1, \
+                 (SELECT k1, {product} AS a FROM r GROUP BY k1) AS ra \
+                 WHERE r1.k1 = ra.k1 AND r1.total {comparison} ra.a ORDER BY r1.k1, r1.k2"
+            )
+        };
+        runtime.block_on(async {
+            for (sql, expected) in [
+                (shape("avg(total) * 1.1", ">"), ["1|a|4.45"]),
+                (shape("0.9 * avg(total)", "<="), ["1|NULL|3.00"]),
+            ] {
+                assert!(substrait(&gqe, &sql).await.contains("Decimal"), "{sql}");
+                assert_eq!(rows(&gqe, &sql).await, expected, "{sql}");
+            }
+            for sql in [
+                shape("avg(total) * 1.1 * 1.1", ">"),
+                shape("avg(total) * 1.1 + 0.5", ">"),
+                shape("max(total) * 1.1", ">"),
+            ] {
+                let error = planning_error(&gqe, &sql).await;
+                assert!(
+                    error.contains("GQE does not support a cast from Float64 to Decimal128("),
+                    "{sql}: {error}"
+                );
+            }
+        });
+    }
+
     /// r5 B2: DataFusion reads a non-integer literal as FLOAT64 before planning, so its digits
     /// beyond FLOAT64 are checked in the SQL text. DuckDB 1.5.6 reads these as exact DECIMALs
     /// (`d < 0.25000000000000001` includes d = 0.25).
