@@ -7352,6 +7352,102 @@ TEST_F(QepFlightSqlTpchTest, RejectsMarkJoinsOutsideExistsSemantics)
   }
 }
 
+/**
+ * @brief F29r (Prod-DS q51, q93, q12, q76): `WITH t AS MATERIALIZED (...)`, which gqe-cli admits
+ * only for a deterministic body and then plans as any CTE (one inlined copy per reference; DuckDB
+ * evaluates the body once, which gives the same rows for a deterministic body): q51's shape (an
+ * aggregating body read twice, slices on a key column), a UNION ALL body with one reference, a
+ * lower-case keyword after a plain CTE the body reads, and an empty body. Expected rows from
+ * DuckDB 1.5.6 over gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/f29r_materialized_duckdb.py,
+ * which also checks DuckDB's rows without the keyword).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesMaterializedCtes)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // m_two_slices
+    {"WITH t AS MATERIALIZED (SELECT o_custkey AS k, o_orderstatus AS st, count(*) AS n, "
+     "max(o_orderkey) AS m FROM orders GROUP BY o_custkey, o_orderstatus) SELECT count(*) AS c, "
+     "sum(a.n) AS na, sum(b.n) AS nb, sum(b.m) AS mb FROM t AS a, t AS b WHERE a.k = b.k AND a.st "
+     "= 'F' AND b.st = 'O'",
+     "Results (1 rows):\n"
+     "+-----+------+------+----------+\n"
+     "| c   | na   | nb   | mb       |\n"
+     "+-----+------+------+----------+\n"
+     "| 994 | 7295 | 7315 | 50893395 |\n"
+     "+-----+------+------+----------+\n"},
+    // m_union_one_ref
+    {"WITH t AS MATERIALIZED (SELECT c_nationkey AS k, count(*) AS n, 'c' AS src FROM customer "
+     "GROUP BY c_nationkey UNION ALL SELECT s_nationkey AS k, count(*) AS n, 's' AS src FROM "
+     "supplier GROUP BY s_nationkey) SELECT src, count(*) AS g, sum(n) AS n, min(k) AS lo, max(k) "
+     "AS hi FROM t GROUP BY src ORDER BY src",
+     "Results (2 rows):\n"
+     "+-----+----+------+----+----+\n"
+     "| src | g  | n    | lo | hi |\n"
+     "+-----+----+------+----+----+\n"
+     "| c   | 25 | 1500 | 0  | 24 |\n"
+     "| s   | 25 | 100  | 0  | 24 |\n"
+     "+-----+----+------+----+----+\n"},
+    // m_chain_lower
+    {"with a as (select o_custkey, o_orderkey from orders where o_orderpriority = '1-URGENT'), b "
+     "as materialized (select o_custkey, count(*) as n, max(o_orderkey) as m from a group by "
+     "o_custkey) select count(*) as c, sum(n) as sn, sum(m) as sm from b",
+     "Results (1 rows):\n"
+     "+-----+------+----------+\n"
+     "| c   | sn   | sm       |\n"
+     "+-----+------+----------+\n"
+     "| 923 | 3020 | 39486630 |\n"
+     "+-----+------+----------+\n"},
+    // m_empty
+    {"WITH t AS MATERIALIZED (SELECT o_custkey AS k, count(*) AS n FROM orders WHERE o_orderkey < "
+     "0 GROUP BY o_custkey) SELECT count(*) AS c, count(t.n) AS m FROM customer LEFT JOIN t ON t.k "
+     "= c_custkey",
+     "Results (1 rows):\n"
+     "+------+---+\n"
+     "| c    | m |\n"
+     "+------+---+\n"
+     "| 1500 | 0 |\n"
+     "+------+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F29r: a MATERIALIZED CTE whose body is not deterministic (a LIMIT, an order-dependent
+ * aggregate, TABLESAMPLE, which the planner would otherwise drop) is refused while planning, as is
+ * NOT MATERIALIZED: one inlined copy per reference could read other rows than DuckDB's single
+ * evaluation.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsMaterializedCtesOutsideDeterminism)
+{
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 4> cases{{
+    // m_limit
+    {"WITH t AS MATERIALIZED (SELECT o_orderkey FROM orders ORDER BY o_totalprice LIMIT 10) SELECT "
+     "count(*) AS c FROM t AS a, t AS b WHERE a.o_orderkey = b.o_orderkey",
+     "MATERIALIZED CTE only if its body is deterministic"},
+    // m_any_value
+    {"WITH t AS MATERIALIZED (SELECT o_custkey, any_value(o_orderkey) AS k FROM orders GROUP BY "
+     "o_custkey) SELECT count(*) AS c FROM t",
+     "MATERIALIZED CTE only if its body is deterministic"},
+    // m_tablesample
+    {"WITH t AS MATERIALIZED (SELECT o_orderkey FROM orders TABLESAMPLE (10 ROWS)) SELECT count(*) "
+     "AS c FROM t",
+     "TABLESAMPLE"},
+    // m_not_materialized
+    {"WITH t AS NOT MATERIALIZED (SELECT o_orderkey FROM orders) SELECT count(*) AS c FROM t",
+     "NOT MATERIALIZED"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
