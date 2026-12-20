@@ -260,8 +260,10 @@ REJECTIONS = {
         "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
     "SELECT k, extract(year FROM date_trunc('minute', ts)) FROM t WHERE ts >= TIMESTAMP '1678-01-01' AND ts < TIMESTAMP '2261-12-31'":
         "GQE supports date_part only of a column, not of date_trunc(Utf8(\"minute\"",
-    "SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL":
-        "GQE supports date_part only of a timestamp, not Date32",
+    "SELECT k, extract(dow FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL":
+        "GQE supports date_part of a DATE in a query on timestamp columns only with the units [\"year\", \"month\"], not 'dow'",
+    "SELECT k, extract(day FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL":
+        "GQE supports date_part of a DATE in a query on timestamp columns only with the units [\"year\", \"month\"], not 'day'",
     "SELECT k, extract(hour FROM tz) FROM t":
         "GQE does not support date_part of a TIMESTAMP WITH TIME ZONE: DuckDB com",
     "SELECT k, extract(minute FROM tz) FROM t":
@@ -489,7 +491,15 @@ reject("SELECT k, date_part('y', ts) FROM t")
 reject("SELECT k, extract(year FROM tz) FROM t")
 reject("SELECT k, extract(month FROM tz) FROM t")
 reject(f"SELECT k, extract(year FROM date_trunc('minute', ts)) FROM t WHERE {IN_RANGE}")
-reject("SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL")
+# F25b (SNB bi-13): YEAR and MONTH of a DATE next to timestamp columns, as in a query without them
+# (F38b's date_part); every other part of a DATE stays rejected there.
+ok("SELECT k, extract(year FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL")
+ok("SELECT k, extract(month FROM DATE '2016-03-31'), date_part('year', DATE '1999-12-31'), "
+   "date_part('month', DATE '1999-12-31') FROM t WHERE ts IS NOT NULL")
+ok(f"SELECT k, 12 * extract(year FROM DATE '2012-11-09') + extract(month FROM DATE '2012-11-09') - "
+   f"(12 * extract(year FROM ts) + extract(month FROM ts)) + 1 FROM t WHERE {IN_RANGE}")
+reject("SELECT k, extract(dow FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL")
+reject("SELECT k, extract(day FROM DATE '2016-01-01') FROM t WHERE ts IS NOT NULL")
 reject("SELECT k, extract(hour FROM tz) FROM t")
 reject("SELECT k, extract(minute FROM tz) FROM t")
 # Conversions and arithmetic, also of constants that DataFusion would fold.

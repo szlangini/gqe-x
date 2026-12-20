@@ -369,6 +369,14 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
         // F18: DataFusion's scalar_subquery_to_join is replaced in place by GQE's (several
         // correlated scalar subqueries), with the aggregate-argument hoist right before it.
         if let Some(optimizer) = builder.optimizer() {
+            // F25b: EXISTS in SELECT lists and aggregates as marks, before DataFusion decorrelates
+            // the filters (crate::left_mark).
+            let name = crate::left_mark::DECORRELATE_PREDICATE_SUBQUERY;
+            if let Some(i) = optimizer.rules.iter().position(|r| r.name() == name) {
+                optimizer
+                    .rules
+                    .insert(i, Arc::new(crate::left_mark::MarkExistsInExpressions::new()));
+            }
             let name = crate::subqueries::SCALAR_SUBQUERY_TO_JOIN;
             if let Some(i) = optimizer.rules.iter().position(|r| r.name() == name) {
                 optimizer.rules[i] = Arc::new(crate::subqueries::ScalarSubqueriesToJoins::new());

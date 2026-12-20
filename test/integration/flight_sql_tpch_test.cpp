@@ -7291,6 +7291,130 @@ TEST_F(QepFlightSqlTpchTest, RejectsMarkJoinsOutsideExistsSemantics)
   }
 }
 
+/**
+ * @brief F25b: an EXISTS or NOT EXISTS subquery in a SELECT list or an aggregate (SNB bi-13
+ * `sum(CASE WHEN EXISTS ...)`, bi-14 `CASE WHEN EXISTS ...`), which DataFusion leaves as an
+ * expression and gqe-cli plans as F25a's LeftMark join (lowered to a left join with the distinct
+ * right keys). The cases cover NULL keys on both sides, duplicate right keys, NOT, the mark in a
+ * grouping key, a VARCHAR key, two outer columns with a nested EXISTS, and an empty right input.
+ * Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f25b_exists_expressions_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesExistsInExpressions)
+{
+  constexpr std::array<exact_case, 6> cases{{
+    // f25b_sum_exists
+    {"SELECT count(*) AS n, sum(CASE WHEN EXISTS (SELECT 1 FROM (SELECT CASE WHEN o_orderpriority "
+     "= '5-LOW' THEN NULL ELSE o_custkey END AS ck, o_orderkey, o_orderstatus FROM orders) AS o "
+     "WHERE o.ck = c.k) THEN 1 ELSE 0 END) AS m, sum(c.c_nationkey) AS s FROM (SELECT CASE WHEN "
+     "c_mktsegment = 'BUILDING' THEN NULL ELSE c_custkey END AS k, c_nationkey, c_mktsegment FROM "
+     "customer) AS c",
+     "Results (1 rows):\n"
+     "+------+-----+-------+\n"
+     "| n    | m   | s     |\n"
+     "+------+-----+-------+\n"
+     "| 1500 | 753 | 17784 |\n"
+     "+------+-----+-------+\n"},
+    // f25b_grouped_not_exists
+    {"SELECT c.c_mktsegment, count(*) AS n, sum(CASE WHEN NOT EXISTS (SELECT 1 FROM (SELECT CASE "
+     "WHEN o_orderpriority = '5-LOW' THEN NULL ELSE o_custkey END AS ck, o_orderkey, o_orderstatus "
+     "FROM orders) AS o WHERE o.ck = c.k) THEN c.c_nationkey ELSE 0 END) AS s FROM (SELECT CASE "
+     "WHEN c_mktsegment = 'BUILDING' THEN NULL ELSE c_custkey END AS k, c_nationkey, c_mktsegment "
+     "FROM customer) AS c GROUP BY c.c_mktsegment ORDER BY c.c_mktsegment",
+     "Results (5 rows):\n"
+     "+--------------+-----+------+\n"
+     "| c_mktsegment | n   | s    |\n"
+     "+--------------+-----+------+\n"
+     "| AUTOMOBILE   | 302 | 1288 |\n"
+     "| BUILDING     | 337 | 4061 |\n"
+     "| FURNITURE    | 279 | 1102 |\n"
+     "| HOUSEHOLD    | 294 | 1294 |\n"
+     "| MACHINERY    | 288 | 1353 |\n"
+     "+--------------+-----+------+\n"},
+    // f25b_exists_key
+    {"SELECT CASE WHEN EXISTS (SELECT 1 FROM (SELECT CASE WHEN o_orderpriority = '5-LOW' THEN NULL "
+     "ELSE o_custkey END AS ck, o_orderkey, o_orderstatus FROM orders) AS o WHERE o.ck = c.k) THEN "
+     "1 ELSE 0 END AS e, count(*) AS n, sum(c.c_nationkey) AS s FROM (SELECT CASE WHEN "
+     "c_mktsegment = 'BUILDING' THEN NULL ELSE c_custkey END AS k, c_nationkey, c_mktsegment FROM "
+     "customer) AS c GROUP BY e ORDER BY e",
+     "Results (2 rows):\n"
+     "+---+-----+------+\n"
+     "| e | n   | s    |\n"
+     "+---+-----+------+\n"
+     "| 0 | 747 | 9098 |\n"
+     "| 1 | 753 | 8686 |\n"
+     "+---+-----+------+\n"},
+    // f25b_varchar_select
+    {"SELECT count(*) AS n, sum(x.m) AS s FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM (SELECT "
+     "CASE WHEN n_nationkey < 6 THEN NULL ELSE n_name END AS nm FROM nation WHERE n_regionkey <> "
+     "2) AS y WHERE y.nm = n.n_name) THEN n.n_nationkey ELSE 100 END AS m FROM nation AS n) AS x",
+     "Results (1 rows):\n"
+     "+----+------+\n"
+     "| n  | s    |\n"
+     "+----+------+\n"
+     "| 25 | 1317 |\n"
+     "+----+------+\n"},
+    // f25b_nested
+    {"SELECT count(*) AS n, sum(x.score) AS s FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM orders "
+     "AS o WHERE o.o_custkey = c.c_custkey AND o.o_orderpriority = c.p AND EXISTS (SELECT 1 FROM "
+     "customer AS c2 WHERE c2.c_custkey = o.o_custkey AND c2.c_mktsegment = 'MACHINERY')) THEN 4 "
+     "ELSE 0 END + CASE WHEN EXISTS (SELECT 1 FROM orders AS o WHERE o.o_custkey = c.c_custkey AND "
+     "o.o_orderstatus = 'P') THEN 10 ELSE 0 END AS score FROM (SELECT c_custkey, CASE WHEN "
+     "c_nationkey < 8 THEN '1-URGENT' WHEN c_nationkey < 16 THEN '2-HIGH' ELSE NULL END AS p FROM "
+     "customer) AS c) AS x",
+     "Results (1 rows):\n"
+     "+------+------+\n"
+     "| n    | s    |\n"
+     "+------+------+\n"
+     "| 1500 | 3492 |\n"
+     "+------+------+\n"},
+    // f25b_empty_right
+    {"SELECT count(*) AS n, sum(CASE WHEN EXISTS (SELECT 1 FROM orders WHERE o_custkey = "
+     "c.c_custkey AND o_orderpriority = 'NONE') THEN 1 ELSE 0 END) AS m FROM customer AS c",
+     "Results (1 rows):\n"
+     "+------+---+\n"
+     "| n    | m |\n"
+     "+------+---+\n"
+     "| 1500 | 0 |\n"
+     "+------+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F25b: an EXISTS in a SELECT list or an aggregate outside F25a's mark guards is refused
+ * while planning, as inside a filter: without an equality key, with a further condition, or over an
+ * ungrouped aggregate (DuckDB: every row has a count(*) row, decorrelation loses it).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsExistsInExpressionsOutsideMarks)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 3> cases{{
+    // f25b_uncorrelated
+    {"SELECT count(*) AS n, sum(CASE WHEN EXISTS (SELECT 1 FROM orders WHERE o_totalprice > "
+     "500000) THEN 1 ELSE 0 END) AS m FROM customer AS c",
+     "only on equality keys"},
+    // f25b_residual
+    {"SELECT count(*) AS n, sum(CASE WHEN EXISTS (SELECT 1 FROM orders WHERE o_custkey = "
+     "c.c_custkey AND o_totalprice > c.c_acctbal) THEN 1 ELSE 0 END) AS m FROM customer AS c",
+     "only on equality keys"},
+    // f25b_correlated_count
+    {"SELECT count(*) AS n, sum(CASE WHEN EXISTS (SELECT count(*) FROM orders WHERE o_custkey = "
+     "c.c_custkey) THEN 1 ELSE 0 END) AS m FROM customer AS c",
+     "a correlated subquery over an ungrouped aggregate"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
