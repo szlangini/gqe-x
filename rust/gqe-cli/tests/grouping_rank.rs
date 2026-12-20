@@ -53,7 +53,15 @@ enum Col {
 
 use Col::{Integer, Money, Varchar};
 
-const TABLES: [(&str, &[(&str, Col)]); 4] = [
+/// F43b: the product tables share their columns.
+const PRODUCT_COLUMNS: &[(&str, Col)] = &[
+    ("ps_item_sk", Varchar),
+    ("ps_cat", Varchar),
+    ("ps_quantity", Integer),
+    ("ps_price", Money(7)),
+];
+
+const TABLES: [(&str, &[(&str, Col)]); 7] = [
     (
         "web_sales",
         &[
@@ -80,6 +88,9 @@ const TABLES: [(&str, &[(&str, Col)]); 4] = [
             ("ss_net_profit", Money(7)),
         ],
     ),
+    ("prod_sales", PRODUCT_COLUMNS),
+    ("prod_big", PRODUCT_COLUMNS),
+    ("prod_over", PRODUCT_COLUMNS),
 ];
 
 /// The load manifest of [`TABLES`].
@@ -265,6 +276,35 @@ const STORE_SALES: [(&str, Option<i32>, Option<i128>, Option<i128>); 9] = [
     ("s6", Some(-5), Some(300), None),
 ];
 
+/// F43b (Prod-DS query_35's `sum(coalesce(ss_sales_price * ss_quantity, 0))`): (item, category,
+/// quantity, price in cents). A ties B's p3 and p4 at 5.00 (a NULL quantity and a NULL price count
+/// 0); the NULL category is a data NULL next to the ROLLUP's padding, and its subtotal -15.00 ties
+/// p6.
+const PROD_SALES: [(&str, Option<&str>, Option<i32>, Option<i128>); 9] = [
+    ("p1", Some("A"), Some(3), Some(100)),
+    ("p1", Some("A"), Some(1), Some(100)),
+    ("p2", Some("A"), Some(4), Some(250)),
+    ("p3", Some("B"), Some(2), Some(250)),
+    ("p3", Some("B"), None, Some(500)),
+    ("p4", Some("B"), Some(7), None),
+    ("p4", Some("B"), Some(5), Some(100)),
+    ("p5", None, Some(0), Some(300)),
+    ("p6", None, Some(-5), Some(300)),
+];
+
+/// F43b: p7 and p8 sum to 214748343225163.53 and .54 (9999999 * 2147483647 cents, p8 one cent
+/// more), whose DOUBLE values are equal; p9 is the negative of p7.
+const PROD_BIG: [(&str, Option<&str>, Option<i32>, Option<i128>); 4] = [
+    ("p7", Some("C"), Some(2147483647), Some(9999999)),
+    ("p8", Some("C"), Some(2147483647), Some(9999999)),
+    ("p8", Some("C"), Some(1), Some(1)),
+    ("p9", Some("C"), Some(-2147483647), Some(9999999)),
+];
+
+/// F43b: 215 such rows in one group: N * max |K| = 215 * 21474834322516353 > 2^62 - 1, the
+/// run-time bound fails (DuckDB sums it in HUGEINT).
+const PROD_OVER_ROWS: usize = 215;
+
 enum Value {
     Str(Option<String>),
     Int(Option<i32>),
@@ -303,6 +343,19 @@ fn rows(table: &str) -> Vec<Vec<Value>> {
                 ]
             })
             .collect(),
+        "prod_sales" | "prod_big" | "prod_over" => {
+            let over = [("p0", Some("D"), Some(2147483647), Some(9999999))];
+            let rows: Vec<_> = match table {
+                "prod_sales" => PROD_SALES.to_vec(),
+                "prod_big" => PROD_BIG.to_vec(),
+                _ => over.repeat(PROD_OVER_ROWS),
+            };
+            rows.iter()
+                .map(|(item, cat, q, price)| {
+                    vec![s(Some(item)), s(*cat), Value::Int(*q), Value::Cents(*price)]
+                })
+                .collect()
+        }
         _ => unreachable!(),
     }
 }
@@ -440,7 +493,27 @@ const INTEGER_SUM_SORT: &str = "SELECT item, q, r FROM (SELECT ss_item_sk AS ite
      sum(ss_quantity) AS q, rank() OVER (ORDER BY avg(ss_net_profit)) AS r FROM store_sales \
      GROUP BY ss_item_sk) v ORDER BY q, item";
 
-/// DuckDB 1.5.6's rows (`$SP/f28r/oracle.py`), its DECIMAL sums as DOUBLE.
+/// F43b: Prod-DS query_35's shape: RANK by `sum(coalesce(d * i, 0))` within a ROLLUP partition.
+const QUERY_35: &str = "SELECT * FROM (SELECT ps_cat, ps_item_sk, sumsales, rank() OVER \
+     (PARTITION BY ps_cat ORDER BY sumsales DESC) AS rk FROM (SELECT ps_cat, ps_item_sk, \
+     sum(coalesce(ps_price * ps_quantity, 0)) AS sumsales FROM prod_sales GROUP BY ROLLUP \
+     (ps_cat, ps_item_sk)) AS dw1) AS dw2 WHERE rk <= 3 ORDER BY ps_cat, ps_item_sk, sumsales, rk";
+
+/// F43b: the factors in the other order; the sums differ by one cent with equal DOUBLE values.
+const PRODUCT_BIG: &str = "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_quantity * ps_price) \
+     DESC) AS r FROM prod_big GROUP BY ps_item_sk ORDER BY r";
+
+/// F43b: the final ORDER BY over a ranked SUM orders by its exact DECIMAL: (a, 2) sums one cent
+/// more than (a, 1), with an equal DOUBLE (by DOUBLE, the tie would fall to k).
+const BIG_SORT: &str = "SELECT k, rank() OVER (ORDER BY sum(v)) AS r FROM big GROUP BY k ORDER BY \
+     sum(v) DESC, k";
+
+/// F43b: a group beyond the run-time bound.
+const PRODUCT_OVER: &str = "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * \
+     ps_quantity)) AS r FROM prod_over GROUP BY ps_item_sk";
+
+/// DuckDB 1.5.6's rows (`$SP/f28r/oracle.py`; F43b:
+/// `test/resource/gqex_tpch_sf0.01/f43b_product_rank_duckdb.py`), its DECIMAL sums as DOUBLE.
 const QUERY_11_ROWS: [&str; 11] = [
     "74.5|NULL|NULL|2|1",
     "37.0|Books|NULL|1|1",
@@ -490,6 +563,23 @@ const AVG_THEN_SUM_NO_HAVING_ROWS: [&str; 6] = ["s5|1", "s3|2", "s1|3", "s2|3", 
 
 const INTEGER_SUM_SORT_ROWS: [&str; 6] =
     ["s5|0|1", "s6|0|6", "s3|2|2", "s1|4|2", "s2|4|2", "s4|7|2"];
+
+const QUERY_35_ROWS: [&str; 10] = [
+    "A|p1|4.0|3",
+    "A|p2|10.0|2",
+    "A|NULL|14.0|1",
+    "B|p3|5.0|2",
+    "B|p4|5.0|2",
+    "B|NULL|10.0|1",
+    "NULL|p5|0.0|2",
+    "NULL|p6|-15.0|3",
+    "NULL|NULL|-15.0|3",
+    "NULL|NULL|9.0|1",
+];
+
+const PRODUCT_BIG_ROWS: [&str; 3] = ["p8|1", "p7|2", "p9|3"];
+
+const BIG_SORT_ROWS: [&str; 3] = ["2|3", "1|2", "3|1"];
 
 const BIG_ROWS: [&str; 5] = [
     "80000000000000.02|a|2|0|1",
@@ -546,9 +636,88 @@ fn rollup_ranks_as_duckdb() {
             "gqe_decimal_avg",
             &INTEGER_SUM_SORT_ROWS[..],
         ),
+        (
+            "query_35",
+            QUERY_35,
+            "gqe_decimal_checked_sum",
+            &QUERY_35_ROWS[..],
+        ),
+        (
+            "product, one cent apart",
+            PRODUCT_BIG,
+            "gqe_decimal_checked_sum",
+            &PRODUCT_BIG_ROWS[..],
+        ),
+        (
+            "sort by a ranked SUM",
+            BIG_SORT,
+            "gqe_decimal_checked_sum",
+            &BIG_SORT_ROWS[..],
+        ),
     ] {
         let rows = execute(&ctx, sql, function).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(rows, expected, "{name}");
+    }
+}
+
+/// F43b: a group whose sum of products could leave the exact INT64 range fails loudly at run time
+/// (N * max |K| > 2^62 - 1), where DuckDB still sums it; the plan bounds it per group.
+#[test]
+fn product_sums_beyond_the_bound_fail() {
+    let ctx = data_context();
+    let error = execute(&ctx, PRODUCT_OVER, "gqe_decimal_checked_sum").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("a DECIMAL sum outside the exact INT64 range"),
+        "{error}"
+    );
+}
+
+/// F43b: products outside the shape keep the base refusal: two DECIMALs, a DECIMAL of precision
+/// above 9 (its row product could leave INT64), an integer literal factor, a DOUBLE factor, a sum
+/// of products under the cast chains of F22a and F28, and the shapes planned with the stored
+/// FLOAT64 types.
+#[test]
+fn other_products_are_refused() {
+    let server = context(Types::Server);
+    let physical = context(Types::Physical);
+    for (ctx, sql) in [
+        (
+            &server,
+            "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * ps_price)) AS r FROM \
+             prod_sales GROUP BY ps_item_sk",
+        ),
+        (
+            &server,
+            "SELECT g, rank() OVER (ORDER BY sum(v * k)) AS r FROM big GROUP BY g",
+        ),
+        (
+            &server,
+            "SELECT ps_item_sk, rank() OVER (ORDER BY sum(ps_price * 3)) AS r FROM prod_sales \
+             GROUP BY ps_item_sk",
+        ),
+        (
+            &server,
+            "SELECT ps_item_sk, rank() OVER (ORDER BY sum(CAST(ps_price AS DOUBLE) * \
+             ps_quantity)) AS r FROM prod_sales GROUP BY ps_item_sk",
+        ),
+        // The cast chains of F22a and F28 keep the base's refusal of a sum of products.
+        (
+            &server,
+            "SELECT ps_item_sk, rank() OVER (ORDER BY CAST(sum(ps_price * ps_quantity) AS \
+             DOUBLE)) AS r FROM prod_sales GROUP BY ps_item_sk",
+        ),
+        (
+            &server,
+            "SELECT ps_cat, rank() OVER (ORDER BY CAST(CAST(sum(ps_price * ps_quantity) AS \
+             DECIMAL(15,4)) AS DOUBLE)) AS r FROM prod_sales GROUP BY ROLLUP (ps_cat)",
+        ),
+        (&physical, QUERY_35),
+        (&physical, PRODUCT_BIG),
+    ] {
+        let error = plan(ctx, sql).expect_err(sql).to_string();
+        assert!(error.contains("ordered windows only"), "{sql}\n{error}");
     }
 }
 
