@@ -266,7 +266,7 @@ fn distinct_on_plans_as_row_number() {
 }
 
 /// Refused: a DISTINCT ON without ORDER BY (DuckDB returns any row of each group), an order key
-/// outside F19a's grammar keys (a DOUBLE), and an ordered `first_value` that is not a DISTINCT ON.
+/// outside the grammar (a DOUBLE aggregate), and an ordered `first_value` that is not a DISTINCT ON.
 #[test]
 fn distinct_on_outside_the_row_number_shape_is_refused() {
     let ctx = context();
@@ -276,9 +276,12 @@ fn distinct_on_outside_the_row_number_shape_is_refused() {
             "SELECT DISTINCT ON (k) k, v FROM l",
             "DISTINCT ON only with an ORDER BY",
         ),
+        // F27b admits a DOUBLE order key, which the engine checks on the GPU, but not one computed
+        // by a DOUBLE aggregate.
         (
-            "double_order_key",
-            "SELECT DISTINCT ON (k) k, v FROM l ORDER BY k, x",
+            "double_aggregate_order_key",
+            "WITH m AS (SELECT k, max(x) AS x FROM l GROUP BY k) SELECT DISTINCT ON (k) k FROM m \
+             ORDER BY k, x",
             "ordered windows only as RANK or ROW_NUMBER",
         ),
         (
