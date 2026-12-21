@@ -78,12 +78,16 @@ FLIGHT_CASES = [
      "sumsales DESC) AS rk FROM (SELECT p_mfgr, p_brand, sum(coalesce(p_retailprice * p_size, 0)) "
      "AS sumsales FROM part GROUP BY ROLLUP (p_mfgr, p_brand)) AS dw1) AS dw2 WHERE rk <= 3 ORDER "
      "BY p_mfgr, p_brand, sumsales, rk"),
-    # NULL products (the LEFT JOIN matches parts 1990..2000 only): COALESCE gives 0, the 14 nations
-    # without a part tie at 0; the integer factor first; the final ORDER BY over the ranked sum.
+    # NULL products (the LEFT JOIN on the keys matches the parts 1..24 smaller than 25 only):
+    # COALESCE gives 0, the 13 nations without a part tie at 0; the integer factor first; the final
+    # ORDER BY over the ranked sum. (r2, build-092: the former `ON p_partkey = n_nationkey + 1990`
+    # is a LEFT join on a computed key, which GQE's keyless broadcast join refuses; Prod-DS
+    # query_35 joins inner on columns.)
     ("f43b_null_products",
      "SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
-     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON p_partkey "
-     "= n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name"),
+     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN (SELECT "
+     "p_partkey, p_size, p_retailprice FROM part WHERE p_size < 25) AS p ON p_partkey = "
+     "n_nationkey GROUP BY n_name ORDER BY s DESC, n_name"),
 ]
 
 

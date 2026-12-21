@@ -1845,8 +1845,9 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksOverRollups)
  * (|K| < 10^7, the factor < 2^31: below 2^62 per row) and checks per group at run time that
  * N * max |K| stays below 2^62 (`gqe_decimal_checked_sum` over N - (2^62 - 1) / (max |K| + 1), at
  * most 0); the RANK, its filter and the final ORDER BY use K, the output is K / 100 rounded once.
- * The cases hold the ROLLUP's padding NULLs, NULL products under COALESCE, ties at 0 and both
- * factor orders. The expected tables come from
+ * The cases hold the ROLLUP's padding NULLs, NULL products under COALESCE (a LEFT join on the
+ * keys; r2: GQE refuses a LEFT join on a computed key, which query_35 does not have), ties at 0
+ * and both factor orders. The expected tables come from
  * test/resource/gqex_tpch_sf0.01/f43b_product_rank_duckdb.py (DuckDB 1.5.6).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
@@ -1881,37 +1882,38 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
      "+----------------+----------+-------------+----+\n"},
     // f43b_null_products
     {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
-     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON p_partkey "
-     "= n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
+     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN (SELECT p_partkey, "
+     "p_size, p_retailprice FROM part WHERE p_size < 25) AS p ON p_partkey = n_nationkey GROUP BY "
+     "n_name ORDER BY s DESC, n_name",
      "Results (25 rows):\n"
      "+----------------+----------+----+\n"
      "| n_name         | s        | r  |\n"
      "+----------------+----------+----+\n"
-     "| ARGENTINA      | 88970.53 | 1  |\n"
-     "| INDIA          | 70299.63 | 2  |\n"
-     "| EGYPT          | 68255.64 | 3  |\n"
-     "| INDONESIA      | 66534.65 | 4  |\n"
-     "| ETHIOPIA       | 58806.69 | 5  |\n"
-     "| ALGERIA        | 58651.69 | 6  |\n"
-     "| FRANCE         | 41755.78 | 7  |\n"
-     "| IRAN           | 41492.0  | 8  |\n"
-     "| GERMANY        | 28484.85 | 9  |\n"
-     "| BRAZIL         | 26515.86 | 10 |\n"
-     "| CANADA         | 7579.96  | 11 |\n"
-     "| CHINA          | 0.0      | 12 |\n"
-     "| IRAQ           | 0.0      | 12 |\n"
-     "| JAPAN          | 0.0      | 12 |\n"
-     "| JORDAN         | 0.0      | 12 |\n"
-     "| KENYA          | 0.0      | 12 |\n"
-     "| MOROCCO        | 0.0      | 12 |\n"
-     "| MOZAMBIQUE     | 0.0      | 12 |\n"
-     "| PERU           | 0.0      | 12 |\n"
-     "| ROMANIA        | 0.0      | 12 |\n"
-     "| RUSSIA         | 0.0      | 12 |\n"
-     "| SAUDI ARABIA   | 0.0      | 12 |\n"
-     "| UNITED KINGDOM | 0.0      | 12 |\n"
-     "| UNITED STATES  | 0.0      | 12 |\n"
-     "| VIETNAM        | 0.0      | 12 |\n"
+     "| CANADA         | 18963.0  | 1  |\n"
+     "| UNITED STATES  | 18480.4  | 2  |\n"
+     "| RUSSIA         | 17518.38 | 3  |\n"
+     "| PERU           | 14672.16 | 4  |\n"
+     "| ETHIOPIA       | 13575.0  | 5  |\n"
+     "| EGYPT          | 12656.0  | 6  |\n"
+     "| INDONESIA      | 10908.0  | 7  |\n"
+     "| ARGENTINA      | 6307.0   | 8  |\n"
+     "| FRANCE         | 3624.0   | 9  |\n"
+     "| MOZAMBIQUE     | 1832.02  | 10 |\n"
+     "| JORDAN         | 913.01   | 11 |\n"
+     "| BRAZIL         | 902.0    | 12 |\n"
+     "| ALGERIA        | 0.0      | 13 |\n"
+     "| CHINA          | 0.0      | 13 |\n"
+     "| GERMANY        | 0.0      | 13 |\n"
+     "| INDIA          | 0.0      | 13 |\n"
+     "| IRAN           | 0.0      | 13 |\n"
+     "| IRAQ           | 0.0      | 13 |\n"
+     "| JAPAN          | 0.0      | 13 |\n"
+     "| KENYA          | 0.0      | 13 |\n"
+     "| MOROCCO        | 0.0      | 13 |\n"
+     "| ROMANIA        | 0.0      | 13 |\n"
+     "| SAUDI ARABIA   | 0.0      | 13 |\n"
+     "| UNITED KINGDOM | 0.0      | 13 |\n"
+     "| VIETNAM        | 0.0      | 13 |\n"
      "+----------------+----------+----+\n"},
   }};
   expect_exact_results(cases);
