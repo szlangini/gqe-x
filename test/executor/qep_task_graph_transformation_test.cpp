@@ -63,6 +63,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <cstdlib>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -1502,5 +1503,250 @@ TEST_F(QepTaskGraphTransformTest, ZippedSourcesUseSameSplitCountWithDifferentWor
       EXPECT_EQ(first_ranges->size(), expected_count);
       EXPECT_EQ(second_ranges->size(), expected_count);
     }
+  }
+}
+
+namespace {
+
+/** @brief Iterate task that emits one chunk `[k, v]` of INT64 columns, row r = (r % keys, r). */
+class key_value_iterate_task : public gqe::qep::iterate_task {
+ public:
+  key_value_iterate_task(int64_t rows, int64_t keys) : _rows(rows), _keys(keys) {}
+
+  gqe::qep::state_container initialize(gqe::qep::state_container_view,
+                                       gqe::context_reference,
+                                       gqe::query_stream const&,
+                                       rmm::device_async_resource_ref) const override
+  {
+    return {};
+  }
+
+  std::optional<gqe::qep::state_container> next(gqe::qep::state_container_view,
+                                                gqe::context_reference,
+                                                gqe::query_stream const&,
+                                                rmm::device_async_resource_ref) const override
+  {
+    if (_emitted) { return std::nullopt; }
+    _emitted = true;
+    std::vector<int64_t> keys(static_cast<std::size_t>(_rows));
+    std::vector<int64_t> values(static_cast<std::size_t>(_rows));
+    for (int64_t row = 0; row < _rows; ++row) {
+      keys[static_cast<std::size_t>(row)]   = row % _keys;
+      values[static_cast<std::size_t>(row)] = row;
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(int64_column_wrapper(keys.begin(), keys.end()).release());
+    columns.push_back(int64_column_wrapper(values.begin(), values.end()).release());
+    return gqe::qep::state_container_builder()
+      .add_state(cudf::table{std::move(columns)}, gqe::query_stream::default_stream())
+      .build();
+  }
+
+  std::unique_ptr<gqe::qep::task> clone() const override
+  {
+    return std::make_unique<key_value_iterate_task>(_rows, _keys);
+  }
+
+ private:
+  int64_t _rows;
+  int64_t _keys;
+  mutable bool _emitted = false;
+};
+
+/** @brief How the pivot's partial aggregate reads its grouping key. */
+enum class pivot_key { passthrough, computed };
+
+/**
+ * @brief The uc08 pivot shape (experiment/design/UC08-OOM.md, E1 r4) over `[k, v]`: a fold
+ * `SUM(v) GROUP BY k`, a project `[k', s * 1, ..., s * width]` (k' is k, or k + 0 for a computed
+ * key), a hash partial `MAX` of each product grouped by k', and its final hash aggregate.
+ */
+struct pivot_plan {
+  gqe::qep::query_execution_plan plan;
+  gqe::qep::task_output_data_types output_data_types;
+};
+
+[[nodiscard]] pivot_plan make_pivot_plan(int64_t rows, int64_t keys, int width, pivot_key key)
+{
+  namespace qep      = gqe::qep;
+  auto const int64   = cudf::data_type{cudf::type_id::INT64};
+  using value_config = std::vector<std::pair<cudf::aggregation::Kind, cudf::size_type>>;
+
+  auto source       = std::make_unique<key_value_iterate_task>(rows, keys);
+  auto fold_partial = std::make_unique<qep::hash_partial_aggregate_task>(
+    std::vector<cudf::size_type>{0}, value_config{{cudf::aggregation::SUM, 1}});
+  auto fold = std::make_unique<qep::hash_aggregate_task>(std::vector<cudf::size_type>{0},
+                                                         value_config{{cudf::aggregation::SUM, 1}},
+                                                         std::vector<cudf::data_type>{int64, int64});
+  std::vector<std::unique_ptr<gqe::expression>> expressions;
+  if (key == pivot_key::passthrough) {
+    expressions.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  } else {
+    expressions.push_back(std::make_unique<gqe::add_expression>(
+      std::make_shared<gqe::column_reference_expression>(0),
+      std::make_shared<gqe::literal_expression<int64_t>>(0)));
+  }
+  value_config pivot_values;
+  value_config final_values;
+  for (int column = 1; column <= width; ++column) {
+    expressions.push_back(std::make_unique<gqe::multiply_expression>(
+      std::make_shared<gqe::column_reference_expression>(1),
+      std::make_shared<gqe::literal_expression<int64_t>>(column)));
+    pivot_values.emplace_back(cudf::aggregation::MAX, column);
+    final_values.emplace_back(cudf::aggregation::MAX, column);
+  }
+  auto project = std::make_unique<qep::project_task>(std::move(expressions));
+  auto partial =
+    std::make_unique<qep::hash_partial_aggregate_task>(std::vector<cudf::size_type>{0}, pivot_values);
+  auto final_aggregate = std::make_unique<qep::hash_aggregate_task>(
+    std::vector<cudf::size_type>{0},
+    final_values,
+    std::vector<cudf::data_type>(static_cast<std::size_t>(width) + 1, int64));
+
+  auto const* source_ptr       = source.get();
+  auto const* fold_partial_ptr = fold_partial.get();
+  auto const* fold_ptr         = fold.get();
+  auto const* project_ptr      = project.get();
+  auto const* partial_ptr      = partial.get();
+  auto const* final_ptr        = final_aggregate.get();
+  auto plan                    = qep::query_execution_plan_builder()
+                .add_task(std::move(source))
+                .add_task(std::move(fold_partial))
+                .add_task(std::move(fold))
+                .add_task(std::move(project))
+                .add_task(std::move(partial))
+                .add_task(std::move(final_aggregate))
+                .add_successor(source_ptr, fold_partial_ptr)
+                .add_successor(fold_partial_ptr, fold_ptr)
+                .add_successor(fold_ptr, project_ptr)
+                .add_successor(project_ptr, partial_ptr)
+                .add_successor(partial_ptr, final_ptr)
+                .build();
+  auto const wide = std::vector<cudf::data_type>(static_cast<std::size_t>(width) + 1, int64);
+  qep::task_output_data_types types{{source_ptr, {int64, int64}},
+                                    {fold_partial_ptr, {int64, int64}},
+                                    {fold_ptr, {int64, int64}},
+                                    {project_ptr, wide},
+                                    {partial_ptr, wide},
+                                    {final_ptr, wide}};
+  return {std::move(plan), std::move(types)};
+}
+
+/** @brief The rows of `make_pivot_plan`'s result: `[k, s_k * 1, ..., s_k * width]`. */
+[[nodiscard]] cudf::table expected_pivot_rows(int64_t rows, int64_t keys, int width)
+{
+  std::vector<int64_t> sums(static_cast<std::size_t>(keys), 0);
+  for (int64_t row = 0; row < rows; ++row) {
+    sums[static_cast<std::size_t>(row % keys)] += row;
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  std::vector<int64_t> key_values(static_cast<std::size_t>(keys));
+  std::iota(key_values.begin(), key_values.end(), int64_t{0});
+  columns.push_back(int64_column_wrapper(key_values.begin(), key_values.end()).release());
+  for (int column = 1; column <= width; ++column) {
+    std::vector<int64_t> products(sums.size());
+    std::transform(
+      sums.begin(), sums.end(), products.begin(), [&](int64_t sum) { return sum * column; });
+    columns.push_back(int64_column_wrapper(products.begin(), products.end()).release());
+  }
+  return cudf::table{std::move(columns)};
+}
+
+/** @brief The largest number of stage roots (lowered chains of one stage) of `graph`. */
+[[nodiscard]] std::size_t widest_stage(gqe::task_graph const& graph)
+{
+  std::size_t widest = 0;
+  for (auto const& stage : graph.stage_root_tasks) {
+    widest = std::max(widest, stage.size());
+  }
+  return widest;
+}
+
+/** @brief Execute `graph` and compare its result with `expected`, in key order. */
+void expect_pivot_result(gqe::task_graph const& graph, cudf::table_view expected)
+{
+  execute_all_stages(graph);
+  ASSERT_EQ(graph.root_tasks.size(), 1u);
+  auto state = graph.root_tasks.front()->qep_state_result();
+  ASSERT_TRUE(state.has_value());
+  auto result = gqe::qep::to_table_view(*state);
+  ASSERT_TRUE(result.has_value());
+  auto sorted_result   = cudf::sort(*result);
+  auto sorted_expected = cudf::sort(expected);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(sorted_result->view(), sorted_expected->view());
+}
+
+/** @brief Set an environment variable for the scope of a test. */
+class scoped_environment {
+ public:
+  scoped_environment(char const* name, char const* value) : _name(name)
+  {
+    setenv(name, value, /*overwrite=*/1);
+  }
+  ~scoped_environment() { unsetenv(_name); }
+  scoped_environment(scoped_environment const&)            = delete;
+  scoped_environment& operator=(scoped_environment const&) = delete;
+
+ private:
+  char const* _name;
+};
+
+}  // namespace
+
+/**
+ * UC08 E1 (experiment/design/UC08-OOM.md, E1 r4): the reader of a fold that feeds a byte-amplifying
+ * project and hash partial aggregate (here 16 B per fold row become 8 + 10 * 8 projected plus
+ * 10 * 8 sparse partial bytes, 10.5x) lowers into 16 key-partitioned split chains, whatever
+ * `num_partitions` is (4 here). Small inputs stay unpartitioned (split 0 reads everything), and
+ * the rows are exactly the rows of the single-chunk plan. Before E1 the reader is one
+ * `single_output` adapter.
+ */
+TEST_F(QepTaskGraphTransformTest, WidePivotReaderLowersIntoSixteenKeyPartitionedSplits)
+{
+  constexpr int64_t rows = 3000;
+  constexpr int64_t keys = 1000;
+  constexpr int width    = 10;
+  auto const pivot       = make_pivot_plan(rows, keys, width, pivot_key::passthrough);
+  auto graph             = normalize_and_lower(ctx_ref, pivot.plan, pivot.output_data_types);
+  ASSERT_NE(graph, nullptr);
+  EXPECT_EQ(widest_stage(*graph), 16u);
+  expect_pivot_result(*graph, expected_pivot_rows(rows, keys, width).view());
+}
+
+/**
+ * UC08 E1: with a budget of one byte (test-only override), the gated reader partitions its input
+ * by key into 16 chains, and the concatenated partials give exactly the single-chunk rows.
+ */
+TEST_F(QepTaskGraphTransformTest, WidePivotPartitionedByKeyKeepsTheRows)
+{
+  constexpr int64_t rows = 3000;
+  constexpr int64_t keys = 1000;
+  constexpr int width    = 10;
+  scoped_environment const budget("GQE_TEST_KEY_PARTITION_BUDGET_BYTES", "1");
+  scoped_environment const check("GQE_TEST_CHECK_KEY_DISJOINT", "1");
+  auto const pivot = make_pivot_plan(rows, keys, width, pivot_key::passthrough);
+  auto graph       = normalize_and_lower(ctx_ref, pivot.plan, pivot.output_data_types);
+  ASSERT_NE(graph, nullptr);
+  EXPECT_EQ(widest_stage(*graph), 16u);
+  expect_pivot_result(*graph, expected_pivot_rows(rows, keys, width).view());
+}
+
+/**
+ * UC08 E1: readers outside the gate keep today's single `single_output` adapter: a project that
+ * does not amplify the row bytes 8-fold (one product: 8 + 8 projected plus 8 sparse bytes against
+ * 16 fold bytes), and a grouping key the project computes (`k + 0`), even with a forced budget.
+ */
+TEST_F(QepTaskGraphTransformTest, OtherPivotReadersKeepOneAdapter)
+{
+  constexpr int64_t rows = 3000;
+  constexpr int64_t keys = 1000;
+  scoped_environment const budget("GQE_TEST_KEY_PARTITION_BUDGET_BYTES", "1");
+  for (auto const& [width, key] : {std::pair{1, pivot_key::passthrough},
+                                   std::pair{10, pivot_key::computed}}) {
+    auto const pivot = make_pivot_plan(rows, keys, width, key);
+    auto graph       = normalize_and_lower(ctx_ref, pivot.plan, pivot.output_data_types);
+    ASSERT_NE(graph, nullptr);
+    EXPECT_EQ(widest_stage(*graph), 1u) << width;
+    expect_pivot_result(*graph, expected_pivot_rows(rows, keys, width).view());
   }
 }
