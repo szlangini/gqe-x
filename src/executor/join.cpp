@@ -454,12 +454,14 @@ bool is_separate_mixed_hash_map_supported(join_type_type join_type, bool mark_jo
  * @brief Utility function for parsing predicates.
  * @param predicates Residual predicates to combine.
  * @param predicate_expr First residual predicate.
- * @param num_cols Number of logical-left columns present in the combined expression.
+ * @param left Left table of the AST, read by identity (its width is the logical-left width).
+ * @param right Right table of the AST, read by identity.
  * @return An owned cuDF predicate whose AST and literal scalars share its lifetime.
  */
 detail::join_predicate parse_predicates(std::vector<expression const*> const& predicates,
                                         std::unique_ptr<expression> predicate_expr,
-                                        cudf::size_type num_cols)
+                                        cudf::table_view const& left,
+                                        cudf::table_view const& right)
 {
   // Have at least one join condition that is not equality condition
   // Concatenate all non-equality join conditions
@@ -468,8 +470,14 @@ detail::join_predicate parse_predicates(std::vector<expression const*> const& pr
                                                               predicates[predicate_idx]->clone());
   }
 
-  return detail::make_join_predicate(
-    *predicate_expr, num_cols, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  // b094 r3: the AST reads `left` and `right` by identity; binding them gives the rewriter the
+  // column types it widens narrow integer arithmetic by.
+  return detail::make_join_predicate(*predicate_expr,
+                                     left.num_columns(),
+                                     expression_input(left),
+                                     expression_input(right),
+                                     cudf::get_default_stream(),
+                                     cudf::get_current_device_resource_ref());
 }
 
 /**
@@ -693,7 +701,7 @@ void join_task::execute()
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> probe_indices;
 
     auto const predicate_ast =
-      parse_predicates(predicates, predicates[0]->clone(), left_view.num_columns());
+      parse_predicates(predicates, predicates[0]->clone(), left_view, right_view);
 
     std::tie(probe_indices, build_indices) = impl.probe_mixed(
       probe_keys, probe_mask_view, left_view, right_view, &predicate_ast.root(), _join_type);
@@ -821,7 +829,7 @@ void join_task::execute()
     } else {
       // Convert the non-equality join condition into a cuDF AST expression
       auto const predicate_ast =
-        parse_predicates(predicates, predicates[0]->clone(), left_view.num_columns());
+        parse_predicates(predicates, predicates[0]->clone(), left_view, right_view);
 
       if (!left_keys.is_empty()) {
         // Have both equality and non-equality join conditions

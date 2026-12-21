@@ -32,20 +32,23 @@
 //!
 //! [`DisambiguateCorrelatedColumns`] runs before those rules. In every subquery whose correlated
 //! filter conjuncts read inner columns of one name, or an inner column with the name of an output
-//! column (any kind of subquery, above), it renames each such correlated column below the filter: a projection over the filter's input passes every
-//! column through and gives each colliding one a new name under its own qualifier
-//! (`r.creatorpersonid__gqe_r`). The filter and every node above it read the new name, as do the
-//! outer references of subqueries nested in them (bi-14's
+//! column (any kind of subquery, above), it renames each such correlated column below the filter:
+//! a projection over the filter's input passes every column through and gives each colliding one
+//! a new name under its own qualifier (`r.creatorpersonid__gqe_r`). The filter and every node
+//! above it read the new name, as do the outer references of subqueries nested in them (bi-14's
 //! `EXISTS (SELECT 1 FROM PPC x WHERE x.Person1Id = r.CreatorPersonId)`), except within a nested
-//! subquery that binds the same qualified column itself (it shadows the outer one).
+//! subquery that binds the same qualified column itself (it shadows the outer one). A derived
+//! table within the nested subquery binds its relations for itself only (b094 r3:
+//! `EXISTS (SELECT 1 FROM (SELECT r.k FROM t r) x WHERE x.k = r.k)` reads the outer r).
 //!
 //! Names are kept (b094 r2): a projection, aggregate or window expression whose name the renaming
 //! changes is aliased to its original qualified name, and a subquery whose output names would still
 //! differ gets a projection to them, so a scalar subquery's or an IN's output column keeps its
 //! name. The renamed columns are visible between the filter and the first such node, which is where
 //! the decorrelation pulls the predicates up from. A subquery in which another kind of node (a
-//! subquery alias, a union, ...) would read a renamed column is left unchanged: DataFusion pulls
-//! correlated predicates up through filters, projections, aggregates and limits only. The rows are
+//! subquery alias, a union, ...) would read a renamed column is refused (b094 r3): DataFusion
+//! pulls correlated predicates up through filters, projections, aggregates and limits only, and
+//! the unrenamed subquery would decorrelate into the colliding join condition. The rows are
 //! unchanged; only the decorrelated join condition now names the columns it means. A subquery
 //! without such a collision is not changed.
 
@@ -53,7 +56,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, Result};
+use datafusion::common::{Column, Result, plan_err};
 use datafusion::logical_expr::expr::{Exists, InSubquery};
 use datafusion::logical_expr::expr_rewriter::{NamePreserver, replace_col};
 use datafusion::logical_expr::utils::{expr_to_columns, split_conjunction};
@@ -216,7 +219,7 @@ fn disambiguate(subquery: Subquery) -> Result<Transformed<Subquery>> {
     } = subquery;
     let new_names: HashSet<&Column> = map.values().collect();
     let replace: HashMap<&Column, &Column> = map.iter().collect();
-    let mut unsupported = false;
+    let mut unsupported: Option<String> = None;
     let plan = original.as_ref().clone().transform_up(|node| {
         // A filter over an input that has a colliding column renames it in a projection below.
         let node = match node {
@@ -250,7 +253,7 @@ fn disambiguate(subquery: Subquery) -> Result<Transformed<Subquery>> {
                     | LogicalPlan::Join(_)
             )
         {
-            unsupported = true;
+            unsupported.get_or_insert_with(|| node.display().to_string());
             return Ok(Transformed::no(node));
         }
         let preserver = NamePreserver::new(&node);
@@ -268,12 +271,15 @@ fn disambiguate(subquery: Subquery) -> Result<Transformed<Subquery>> {
             .recompute_schema()?;
         Ok(Transformed::yes(node))
     })?;
-    if unsupported {
-        return Ok(Transformed::no(Subquery {
-            subquery: original,
-            outer_ref_columns,
-            spans,
-        }));
+    if let Some(node) = unsupported {
+        let mut columns: Vec<String> = map.keys().map(|c| c.flat_name()).collect();
+        columns.sort();
+        return plan_err!(
+            "gqe_disambiguate_correlated_columns: the correlated columns {} of a subquery share a \
+             name, and a renamed one reaches `{node}`, which cannot read it renamed; its \
+             decorrelation would join on one column of that name only",
+            columns.join(", ")
+        );
     }
     let mut plan = plan.data;
     // The output names of the subquery are its own (an IN's or a scalar subquery's column).
@@ -321,8 +327,8 @@ fn rename_below(input: LogicalPlan, map: &HashMap<Column, Column>) -> Result<Log
 
 /// `e` with the outer references to the columns of `map` renamed in every subquery it holds, at
 /// any depth, and in the subqueries' lists of outer columns. A nested subquery that binds a column
-/// of `map` itself (`FROM nation r` again) shadows it: its references to that column, at any depth
-/// below it, are its own and stay.
+/// of `map` itself (`FROM nation r` again, outside a derived table) shadows it: its references to
+/// that column, at any depth below it, are its own and stay.
 fn rename_outer_references(e: Expr, map: &HashMap<Column, Column>) -> Result<Transformed<Expr>> {
     e.transform_up(|x| match x {
         Expr::OuterReferenceColumn(field, column) => Ok(rename_outer(field, column, map)),
@@ -353,9 +359,14 @@ fn rename_in_subquery(
     map: &HashMap<Column, Column>,
 ) -> Result<Transformed<Subquery>> {
     let mut local = map.clone();
+    // A subquery alias (a derived table) binds the relations below it for itself only: its own
+    // columns shadow, those below it do not (b094 r3).
     subquery.subquery.apply(|node| {
         local.retain(|column, _| !node.schema().has_column(column));
-        Ok(TreeNodeRecursion::Continue)
+        Ok(match node {
+            LogicalPlan::SubqueryAlias(_) => TreeNodeRecursion::Jump,
+            _ => TreeNodeRecursion::Continue,
+        })
     })?;
     if local.is_empty() {
         return Ok(Transformed::no(subquery));

@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -147,6 +148,9 @@ class predicate_rewriter : public expression_visitor {
 
   [[nodiscard]] cudf::ast::expression const* result() const noexcept { return _result; }
 
+  /** @brief The type of the result, if the inputs' column types are known. */
+  [[nodiscard]] std::optional<cudf::data_type> result_type() const noexcept { return _type; }
+
   void visit(column_reference_expression const* expression) override
   {
     auto const column_index = expression->column_idx();
@@ -161,6 +165,7 @@ class predicate_rewriter : public expression_visitor {
     retain(std::make_unique<cudf::ast::column_reference>(
       physical_index,
       is_left ? cudf::ast::table_reference::LEFT : cudf::ast::table_reference::RIGHT));
+    if (input != nullptr) { _type = input->table().column(physical_index).type(); }
   }
 
   void visit(binary_op_expression const* expression) override
@@ -168,10 +173,36 @@ class predicate_rewriter : public expression_visitor {
     auto const children = expression->children();
     GQE_EXPECTS(children.size() == 2,
                 "make_join_predicate: binary expression must have two children");
-    auto const* lhs = rewrite(*children[0]);
-    auto const* rhs = rewrite(*children[1]);
-    retain(std::make_unique<cudf::ast::operation>(
-      cudf_to_ast_operator(expression->binary_operator()), *lhs, *rhs));
+    auto [lhs, lhs_type] = rewrite_typed(*children[0]);
+    auto [rhs, rhs_type] = rewrite_typed(*children[1]);
+    // b094 r3: GQE types integer `+`, `-`, `*` and `/` INT64 (`arithmetic_output_type`), as the
+    // expression evaluator computes them. cuDF's AST computes in the operands' C++ type
+    // (`decltype(a * b)`), so two operands of one narrower integer type wrapped (INT32 * INT32).
+    // With both types known (bound inputs), the integer operands of arithmetic, and the integer
+    // operands of a comparison of two integer types (cuDF's AST requires one type; the widened
+    // arithmetic is INT64), are widened to INT64 first: every narrower integer converts exactly.
+    auto const op       = expression->binary_operator();
+    bool const is_arith = op == cudf::binary_operator::ADD || op == cudf::binary_operator::SUB ||
+                          op == cudf::binary_operator::MUL || op == cudf::binary_operator::DIV;
+    bool const integers = lhs_type.has_value() && rhs_type.has_value() &&
+                          cudf::is_integral_not_bool(*lhs_type) &&
+                          cudf::is_integral_not_bool(*rhs_type);
+    auto const int64  = cudf::data_type{cudf::type_id::INT64};
+    bool const widens = integers && (is_arith || *lhs_type != *rhs_type);
+    auto const widen  = [&](cudf::ast::expression const* operand,
+                           std::optional<cudf::data_type> const& type) {
+      if (!widens || *type == int64) { return operand; }
+      return retain_node(
+        std::make_unique<cudf::ast::operation>(cudf::ast::ast_operator::CAST_TO_INT64, *operand));
+    };
+    lhs = widen(lhs, lhs_type);
+    rhs = widen(rhs, rhs_type);
+    retain(std::make_unique<cudf::ast::operation>(cudf_to_ast_operator(op), *lhs, *rhs));
+    if (integers && is_arith) {
+      _type = int64;
+    } else if (is_arith && lhs_type.has_value() && lhs_type == rhs_type) {
+      _type = lhs_type;
+    }
   }
 
   void visit(unary_op_expression const* expression) override
@@ -214,9 +245,11 @@ class predicate_rewriter : public expression_visitor {
     if (cudf::is_integral(type)) {
       retain(
         std::make_unique<cudf::ast::operation>(cudf::ast::ast_operator::CAST_TO_INT64, *child));
+      _type = cudf::data_type{cudf::type_id::INT64};
     } else if (cudf::is_floating_point(type) || cudf::is_fixed_point(type)) {
       retain(
         std::make_unique<cudf::ast::operation>(cudf::ast::ast_operator::CAST_TO_FLOAT64, *child));
+      _type = cudf::data_type{cudf::type_id::FLOAT64};
     } else {
       throw std::logic_error("make_join_predicate: unsupported cast expression");
     }
@@ -250,17 +283,31 @@ class predicate_rewriter : public expression_visitor {
  private:
   [[nodiscard]] cudf::ast::expression const* rewrite(expression const& expression)
   {
+    return rewrite_typed(expression).first;
+  }
+
+  /** @brief The AST of `expression`, and its type if the inputs' column types are known. */
+  [[nodiscard]] std::pair<cudf::ast::expression const*, std::optional<cudf::data_type>>
+  rewrite_typed(expression const& expression)
+  {
     predicate_rewriter child(_left_num_columns, _left, _right, _objects, _stream, _mr);
     expression.accept(child);
     GQE_EXPECTS(child.result() != nullptr,
                 "make_join_predicate: expression visitor produced no AST node");
-    return child.result();
+    return {child.result(), child.result_type()};
+  }
+
+  /** @brief Own `node` without making it the result. */
+  cudf::ast::expression const* retain_node(std::unique_ptr<cudf::ast::expression> node)
+  {
+    auto const* raw = node.get();
+    _objects->push_back(std::move(node));
+    return raw;
   }
 
   void retain(std::unique_ptr<cudf::ast::expression> node)
   {
-    _result = node.get();
-    _objects->push_back(std::move(node));
+    _result = retain_node(std::move(node));
   }
 
   template <typename T>
@@ -280,6 +327,9 @@ class predicate_rewriter : public expression_visitor {
     _result   = node.get();
     _objects->push_back(std::move(scalar));
     _objects->push_back(std::move(node));
+    if constexpr (cudf::is_integral<T>() || cudf::is_floating_point<T>()) {
+      _type = cudf::data_type{cudf::type_to_id<T>()};
+    }
   }
 
   cudf::size_type _left_num_columns;
@@ -290,6 +340,7 @@ class predicate_rewriter : public expression_visitor {
   cuda::stream_ref _stream;
   rmm::device_async_resource_ref _mr;
   cudf::ast::expression const* _result{};
+  std::optional<cudf::data_type> _type;  ///< Known only with bound inputs (and some nodes).
 };
 
 }  // namespace
