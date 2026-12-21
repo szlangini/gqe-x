@@ -11313,4 +11313,133 @@ TEST_F(QepFlightSqlTpchTest, RejectsLateralTopOneOverTiedOrNonFiniteDoubles)
   }
 }
 
+
+/**
+ * @brief b094 triage (SNB bi-13): a CASE whose THEN and ELSE values GQE types differently. The
+ * producer (DataFusion) coerces them to one type, then GQE widens FLOAT32 arithmetic to FLOAT64
+ * and integer arithmetic to INT64 (`arithmetic_output_type`): bi-13's `CASE WHEN t > 0 THEN
+ * z::float / t ELSE 0 END` failed with "Column types of cast(...) / cast(...) and literal(float
+ * 0.000000) must be equal". The cases are bi-13's shape over columns and over an aggregate, an
+ * INT32 sum against an INT32 literal, and a CASE without ELSE whose THEN values differ. DuckDB's
+ * FLOAT is 32-bit; GQE's widened quotients are within the comparator's tolerance (rows from
+ * `test/resource/gqex_tpch_sf0.01/b094_case_branch_types_duckdb.py`).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 4> cases{{
+    // b094_case_float_quotient
+    {"SELECT n_nationkey, CASE WHEN n_regionkey > 0 THEN CAST(n_nationkey AS FLOAT) / "
+     "CAST(n_regionkey AS FLOAT) ELSE 0 END AS s FROM nation WHERE n_regionkey IN (0, 1, 2, 4) "
+     "ORDER BY n_nationkey",
+     "Results (20 rows):\n"
+     "+-------------+------+\n"
+     "| n_nationkey | s    |\n"
+     "+-------------+------+\n"
+     "| 0           | 0.0  |\n"
+     "| 1           | 1.0  |\n"
+     "| 2           | 2.0  |\n"
+     "| 3           | 3.0  |\n"
+     "| 4           | 1.0  |\n"
+     "| 5           | 0.0  |\n"
+     "| 8           | 4.0  |\n"
+     "| 9           | 4.5  |\n"
+     "| 10          | 2.5  |\n"
+     "| 11          | 2.75 |\n"
+     "| 12          | 6.0  |\n"
+     "| 13          | 3.25 |\n"
+     "| 14          | 0.0  |\n"
+     "| 15          | 0.0  |\n"
+     "| 16          | 0.0  |\n"
+     "| 17          | 17.0 |\n"
+     "| 18          | 9.0  |\n"
+     "| 20          | 5.0  |\n"
+     "| 21          | 10.5 |\n"
+     "| 24          | 24.0 |\n"
+     "+-------------+------+\n"},
+    // b094_case_aggregate_quotient
+    {"SELECT n_regionkey, CASE WHEN count(*) > 0 THEN CAST(sum(CASE WHEN n_nationkey % 2 = 0 THEN "
+     "1 ELSE 0 END) AS FLOAT) / count(*) ELSE 0 END AS score FROM nation GROUP BY n_regionkey "
+     "ORDER BY score DESC, n_regionkey",
+     "Results (5 rows):\n"
+     "+-------------+--------------------+\n"
+     "| n_regionkey | score              |\n"
+     "+-------------+--------------------+\n"
+     "| 0           | 0.6000000238418579 |\n"
+     "| 2           | 0.6000000238418579 |\n"
+     "| 4           | 0.6000000238418579 |\n"
+     "| 1           | 0.4000000059604645 |\n"
+     "| 3           | 0.4000000059604645 |\n"
+     "+-------------+--------------------+\n"},
+    // b094_case_int_sum
+    {"SELECT n_nationkey, CASE WHEN n_regionkey > 1 THEN CAST(n_nationkey AS INTEGER) + "
+     "CAST(n_regionkey AS INTEGER) ELSE 0 END AS t FROM nation ORDER BY n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+----+\n"
+     "| n_nationkey | t  |\n"
+     "+-------------+----+\n"
+     "| 0           | 0  |\n"
+     "| 1           | 0  |\n"
+     "| 2           | 0  |\n"
+     "| 3           | 0  |\n"
+     "| 4           | 8  |\n"
+     "| 5           | 0  |\n"
+     "| 6           | 9  |\n"
+     "| 7           | 10 |\n"
+     "| 8           | 10 |\n"
+     "| 9           | 11 |\n"
+     "| 10          | 14 |\n"
+     "| 11          | 15 |\n"
+     "| 12          | 14 |\n"
+     "| 13          | 17 |\n"
+     "| 14          | 0  |\n"
+     "| 15          | 0  |\n"
+     "| 16          | 0  |\n"
+     "| 17          | 0  |\n"
+     "| 18          | 20 |\n"
+     "| 19          | 22 |\n"
+     "| 20          | 24 |\n"
+     "| 21          | 23 |\n"
+     "| 22          | 25 |\n"
+     "| 23          | 26 |\n"
+     "| 24          | 0  |\n"
+     "+-------------+----+\n"},
+    // b094_case_without_else
+    {"SELECT n_nationkey, CASE WHEN n_regionkey = 1 THEN CAST(n_nationkey AS FLOAT) / CAST(2 AS "
+     "FLOAT) WHEN n_regionkey = 2 THEN CAST(n_nationkey AS FLOAT) END AS h FROM nation ORDER BY "
+     "n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+------+\n"
+     "| n_nationkey | h    |\n"
+     "+-------------+------+\n"
+     "| 0           |      |\n"
+     "| 1           | 0.5  |\n"
+     "| 2           | 1.0  |\n"
+     "| 3           | 1.5  |\n"
+     "| 4           |      |\n"
+     "| 5           |      |\n"
+     "| 6           |      |\n"
+     "| 7           |      |\n"
+     "| 8           | 8.0  |\n"
+     "| 9           | 9.0  |\n"
+     "| 10          |      |\n"
+     "| 11          |      |\n"
+     "| 12          | 12.0 |\n"
+     "| 13          |      |\n"
+     "| 14          |      |\n"
+     "| 15          |      |\n"
+     "| 16          |      |\n"
+     "| 17          | 8.5  |\n"
+     "| 18          | 18.0 |\n"
+     "| 19          |      |\n"
+     "| 20          |      |\n"
+     "| 21          | 21.0 |\n"
+     "| 22          |      |\n"
+     "| 23          |      |\n"
+     "| 24          | 12.0 |\n"
+     "+-------------+------+\n"},
+  }};
+  expect_close_results(cases);
+}
+
 }  // namespace gqe_test
