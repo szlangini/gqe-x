@@ -1719,6 +1719,39 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_window_func
     aggr_func = cudf::aggregation::Kind::MIN;
     arguments.push_back(
       parse_expression(window_function_expression.arguments().Get(0).value(), subquery_relations));
+  } else if (function_name == "count") {
+    // b093: `COUNT(x) OVER (PARTITION BY k)`, F43c's tie check in gqe-cli
+    // (rust/gqe-cli/src/stddev_checks.rs: `count(1)` over the exact sort keys, the whole partition
+    // as its frame). It is the partition's count, which plan_window computes as an aggregate joined
+    // back on the partition keys (NULL keys form one partition), as for SUM, AVG, MIN and MAX. The
+    // argument reads as for the `count` aggregate (parse_aggregate_function): none or a non-null
+    // literal counts every row (COUNT_ALL), anything else its non-null values (COUNT_VALID). An
+    // ordered, running or bounded count, a count over the whole input (`OVER ()`, no partition
+    // branch in plan_window) and `COUNT(DISTINCT x) OVER (...)` (the window relation has no
+    // distinct mode) are rejected.
+    bool const partition_only =
+      window_function_expression.partitions_size() > 0 &&
+      window_function_expression.sorts_size() == 0 && !is_distinct &&
+      std::holds_alternative<window_frame_bound::unbounded>(window_lower_bound) &&
+      std::holds_alternative<window_frame_bound::unbounded>(window_upper_bound);
+    if (nargs > 1 || !partition_only) {
+      throw std::invalid_argument(
+        "SubstraitParser supports window function \"count\" only with at most one argument, a "
+        "PARTITION BY, no ORDER BY, no DISTINCT and the whole partition as its frame");
+    }
+    if (nargs == 0 ||
+        (window_function_expression.arguments().Get(0).value().has_literal() &&
+         window_function_expression.arguments().Get(0).value().literal().literal_type_case() !=
+           substrait::Expression_Literal::LiteralTypeCase::kNull)) {
+      aggr_func = cudf::aggregation::Kind::COUNT_ALL;
+      // Use int64_t, as the `count` aggregate does: expression evaluation specializes a fixed set
+      // of literal types.
+      arguments.push_back(std::make_unique<gqe::literal_expression<int64_t>>(1));
+    } else {
+      aggr_func = cudf::aggregation::Kind::COUNT_VALID;
+      arguments.push_back(parse_expression(window_function_expression.arguments().Get(0).value(),
+                                           subquery_relations));
+    }
   } else {
     throw std::invalid_argument("SubstraitParser cannot parse aggr/window function \"" +
                                 function_name + "\"");

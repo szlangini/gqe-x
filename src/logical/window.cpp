@@ -172,6 +172,13 @@ std::vector<cudf::data_type> window_relation::data_types() const
     data_types.emplace_back(cudf::type_id::INT64);
     return data_types;
   }
+  // b093: a partition-only COUNT window is the BIGINT count of the aggregate that plan_window
+  // joins back (cuDF's INT32 partial counts, summed to INT64, aggregate_relation_base), as in
+  // DuckDB 1.5.6 and DataFusion.
+  if (_aggr_func == cudf::aggregation::COUNT_ALL || _aggr_func == cudf::aggregation::COUNT_VALID) {
+    data_types.emplace_back(cudf::type_id::INT64);
+    return data_types;
+  }
   if (_aggr_func == cudf::aggregation::LAG) {
     if (args.size() != 1) { throw std::runtime_error("LAG window needs exactly one argument."); }
     auto const argument_type = args[0]->data_type(data_types);
