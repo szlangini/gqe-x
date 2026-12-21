@@ -782,3 +782,106 @@ fn integer_stddev_arguments_reach_gqe_as_double() {
 /// STDDEV_SAMP of a SMALLINT column (a derived table's cast; the fixture has no SMALLINT).
 const SMALLINT_STDDEV: &str = "SELECT wh, stddev_samp(q16) AS sd FROM (SELECT wh, CAST(q AS \
                                SMALLINT) AS q16 FROM inv) AS d GROUP BY wh ORDER BY wh";
+
+/// The window functions of `value` (a Substrait plan as JSON) with their extension names.
+fn window_functions(
+    value: &serde_json::Value,
+    names: &[(u64, String)],
+    out: &mut Vec<(String, serde_json::Value)>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if key == "windowFunction" {
+                    let reference = child
+                        .get("functionReference")
+                        .and_then(|r| r.as_u64())
+                        .unwrap_or(0);
+                    let name = names
+                        .iter()
+                        .find(|(anchor, _)| *anchor == reference)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_default();
+                    out.push((name, child.clone()));
+                }
+                window_functions(child, names, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                window_functions(item, names, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// b093: the tie check's `count(*) OVER (PARTITION BY run)` reaches GQE as the `count` window
+/// that GQE's Substrait parser takes (`SubstraitAggregateTest.TieCheckCountWindowLowersToQep` in
+/// test/logical/substrait_aggregate_test.cpp parses this exact expression): one non-null integer
+/// literal argument (COUNT_ALL), a PARTITION BY of the run's keys, no ORDER BY, no DISTINCT and
+/// the whole partition as its frame. build-093 failed every tie-checked query with "SubstraitParser
+/// cannot parse aggr/window function \"count\"": the window was only ever executed by DataFusion
+/// after a Substrait round trip here.
+#[test]
+fn the_tie_check_is_a_partitioned_count_window() {
+    let ctx = context();
+    let sql =
+        coefficients("1") + "SELECT wh, item, moy, cov FROM c ORDER BY wh, item, moy, cov DESC";
+    let planned = plan(&ctx, &sql).unwrap_or_else(|e| panic!("{e}"));
+    let substrait = runtime()
+        .block_on(async { to_substrait_plan(&planned, &ctx.state()) })
+        .unwrap();
+    let json = serde_json::to_value(&substrait).unwrap();
+    let names: Vec<(u64, String)> = json["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let f = &e["extensionFunction"];
+            (
+                f.get("functionAnchor")
+                    .and_then(|a| a.as_u64())
+                    .unwrap_or(0),
+                f["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let mut windows = vec![];
+    window_functions(&json, &names, &mut windows);
+    assert_eq!(windows.len(), 1, "{json}");
+    let (name, window) = &windows[0];
+    assert_eq!(name, "count", "{window}");
+    assert_eq!(
+        window["arguments"],
+        serde_json::json!([{"value": {"literal": {"i64": "1"}}}]),
+        "{window}"
+    );
+    assert_eq!(
+        window["partitions"].as_array().map(Vec::len),
+        Some(3),
+        "{window}"
+    );
+    assert!(
+        window
+            .get("sorts")
+            .is_none_or(|s| s.as_array().is_some_and(Vec::is_empty)),
+        "{window}"
+    );
+    assert!(
+        window
+            .get("invocation")
+            .is_none_or(|i| i != "AGGREGATION_INVOCATION_DISTINCT"),
+        "{window}"
+    );
+    assert_eq!(
+        window["lowerBound"],
+        serde_json::json!({"unbounded": {}}),
+        "{window}"
+    );
+    assert_eq!(
+        window["upperBound"],
+        serde_json::json!({"unbounded": {}}),
+        "{window}"
+    );
+}

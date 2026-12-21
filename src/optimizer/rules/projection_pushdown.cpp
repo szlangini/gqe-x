@@ -46,6 +46,28 @@ namespace {
   return relation;
 }
 
+/**
+ * @brief `true` if `parent`, whose child is the empty project `empty_project`, reads that child's
+ * input instead.
+ *
+ * Over an empty project, a project (its output expressions) and an aggregate (its keys and
+ * measures) can reference no input column, only the row count, which the empty project's input
+ * shares. A project always skips it. An aggregate skips it unless the input is a filter or join:
+ * there the pushdown below makes the filter or join count-only, as for `SELECT count(*) FROM t
+ * WHERE ...`. Every other relation passes its input's columns through (fetch, sort, filter, window)
+ * or addresses several inputs by concatenated column positions (join, set), so it keeps the empty
+ * project.
+ */
+[[nodiscard]] bool skips_the_empty_project(gqe::logical::relation const& parent,
+                                           gqe::logical::project_relation const& empty_project)
+{
+  using relation_type = gqe::logical::relation::relation_type;
+  if (parent.type() == relation_type::project) return true;
+  if (parent.type() != relation_type::aggregate) return false;
+  auto const input_type = empty_project.children_unsafe()[0]->type();
+  return input_type != relation_type::filter && input_type != relation_type::join;
+}
+
 }  // namespace
 
 class projection_pushdown::apply_visitor : public gqe::logical::relation_visitor {
@@ -73,8 +95,10 @@ class projection_pushdown::apply_visitor : public gqe::logical::relation_visitor
       // references none of its columns, only its row count. Its input has the same row count, so
       // the parent reads that input instead. DataFusion emits such a project above a FetchRel or
       // SortRel (Prod-DS query_49: `FROM reason WHERE ... LIMIT 100` as the left input of a
-      // keyless join, which F6 wraps in a key project); a 0-column project task fails.
-      if (rel->type() == relation_t::project && is_empty_project(*project)) {
+      // keyless join, which F6 wraps in a key project); a 0-column project task fails. The same
+      // holds below an aggregate: `SELECT count(*) FROM (SELECT ... ORDER BY ...) AS x` is an
+      // ungrouped COUNT(*) over an empty project above the subquery's SortRel.
+      if (is_empty_project(*project) && skips_the_empty_project(*rel, *project)) {
         projection_pushdown::replace_child_at(rel, i, skip_empty_projects(grandchild));
         _rule_applied = true;
         continue;

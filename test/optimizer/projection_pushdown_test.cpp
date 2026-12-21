@@ -23,6 +23,7 @@
 #include <gqe/expression/expression.hpp>
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/logical/aggregate.hpp>
 #include <gqe/logical/fetch.hpp>
 #include <gqe/logical/filter.hpp>
 #include <gqe/logical/project.hpp>
@@ -455,6 +456,19 @@ std::shared_ptr<gqe::logical::relation> make_literal_project(
     std::move(expressions));
 }
 
+/** @brief `SELECT count(*) FROM input` (DataFusion's ungrouped COUNT(*): COUNT_ALL of 1). */
+std::shared_ptr<gqe::logical::relation> make_count_all(std::shared_ptr<gqe::logical::relation> input)
+{
+  std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> measures;
+  measures.emplace_back(cudf::aggregation::COUNT_ALL,
+                        std::make_unique<gqe::literal_expression<int64_t>>(1));
+  return std::make_shared<gqe::logical::aggregate_relation>(
+    std::move(input),
+    std::vector<std::shared_ptr<gqe::logical::relation>>(),
+    std::vector<std::unique_ptr<gqe::expression>>(),
+    std::move(measures));
+}
+
 }  // namespace
 
 class EmptyProjectBelowProject : public gqe::test::BaseFixture {
@@ -501,7 +515,8 @@ TEST_F(EmptyProjectBelowProject, InnerProjectReadsTheEmptyProjectsInput)
 
 TEST_F(EmptyProjectBelowProject, EmptyProjectBelowAnotherRelationIsKept)
 {
-  // Only a project ignores its input's columns; other parents keep the empty project.
+  // Only a project or an aggregate ignores its input's columns; other parents keep the empty
+  // project.
   auto const plan =
     std::make_shared<gqe::logical::fetch_relation>(make_empty_project(make_limited_read()), 0, 10);
   auto const optimized = optimize(plan);
@@ -509,4 +524,26 @@ TEST_F(EmptyProjectBelowProject, EmptyProjectBelowAnotherRelationIsKept)
   EXPECT_EQ(*optimized,
             *std::make_shared<gqe::logical::fetch_relation>(
               make_empty_project(make_limited_read()), 0, 10));
+}
+
+// F23b / build-092 (RejectsDistinctOnWithoutAUniqueOrder): `SELECT count(*) FROM (SELECT DISTINCT
+// ON (k) ... ORDER BY ...) AS x` is an ungrouped COUNT(*) over an empty project above the
+// subquery's SortRel. An aggregate's output does not depend on its input's columns, so it reads
+// the empty project's input; a 0-column project task fails ("output expressions must not be
+// empty").
+TEST_F(EmptyProjectBelowProject, RootAggregateReadsTheEmptyProjectsInput)
+{
+  auto const optimized = optimize(make_count_all(make_empty_project(make_limited_read())));
+  EXPECT_EQ(rule_count(), 1u);
+  EXPECT_EQ(*optimized, *make_count_all(make_limited_read()));
+}
+
+TEST_F(EmptyProjectBelowProject, InnerAggregateReadsTheEmptyProjectsInput)
+{
+  // Below a project (query shape `SELECT count(*) AS n`), through a chain of empty projects.
+  auto const plan = make_literal_project(
+    make_count_all(make_empty_project(make_empty_project(make_limited_read()))));
+  auto const optimized = optimize(plan);
+  EXPECT_EQ(rule_count(), 1u);
+  EXPECT_EQ(*optimized, *make_literal_project(make_count_all(make_limited_read())));
 }

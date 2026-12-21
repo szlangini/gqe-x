@@ -25,12 +25,13 @@ RATIO = ("CAST(max(CASE WHEN c_mktsegment = '{a}' THEN c_acctbal END) AS DOUBLE)
 R1 = RATIO.format(a="MACHINERY", b="BUILDING")
 R2 = RATIO.format(a="HOUSEHOLD", b="AUTOMOBILE")
 
-# query_76's CTE: two branches with a text constant column, a MAX of a DECIMAL per (brand,
-# size), CASE predicates with AND and an INTEGER key against an integer literal.
-CTE = ("WITH yt AS (SELECT p_brand AS brand, p_size AS size, max(p_retailprice) AS m, 's' AS t "
-       "FROM part WHERE p_partkey % 2 = 0 GROUP BY p_brand, p_size UNION ALL SELECT p_brand AS "
-       "brand, p_size AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey % 2 = 1 "
-       "GROUP BY p_brand, p_size) ")
+# query_76's CTE: two branches (p_partkey <= 1000 and > 1000) with a text constant column, a MAX
+# of a DECIMAL per (manufacturer, size), CASE predicates with AND and an INTEGER key against an
+# integer literal. (No `%`: GQE's Substrait parser has no modulus.)
+CTE = ("WITH yt AS (SELECT p_mfgr AS mfgr, p_size AS size, max(p_retailprice) AS m, 's' AS t "
+       "FROM part WHERE p_partkey <= 1000 GROUP BY p_mfgr, p_size UNION ALL SELECT p_mfgr AS "
+       "mfgr, p_size AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey > 1000 "
+       "GROUP BY p_mfgr, p_size) ")
 CTE_RATIO = ("CAST(max(CASE WHEN t = '{t}' AND size = 2 THEN m END) AS DOUBLE) / "
              "CAST(NULLIF(max(CASE WHEN t = '{t}' AND size = 1 THEN m END), 0) AS DOUBLE)")
 C1 = CTE_RATIO.format(t="w")
@@ -38,8 +39,8 @@ C2 = CTE_RATIO.format(t="s")
 
 CASES = [
     ("n_q76_cte",
-     CTE + "SELECT brand FROM yt GROUP BY brand HAVING max(CASE WHEN t = 's' AND size = 1 THEN m "
-     f"END) > 0 AND {C1} > {C2} ORDER BY brand"),
+     CTE + "SELECT mfgr FROM yt GROUP BY mfgr HAVING max(CASE WHEN t = 's' AND size = 1 THEN m "
+     f"END) > 0 AND {C1} > {C2} ORDER BY mfgr"),
     ("n_q76_shape",
      "SELECT c_nationkey FROM customer GROUP BY c_nationkey HAVING max(CASE WHEN c_mktsegment = "
      f"'BUILDING' THEN c_acctbal END) > 0 AND {R1} > {R2} ORDER BY c_nationkey"),
@@ -90,7 +91,7 @@ def main():
     con.execute(f"CREATE VIEW customer AS SELECT * FROM read_parquet('{fixture}/customer/*.parquet')")
     gaps = con.execute(f"SELECT {R1} AS a, {R2} AS b FROM customer GROUP BY c_nationkey").fetchall()
     con.execute(f"CREATE VIEW part AS SELECT * FROM read_parquet('{fixture}/part/*.parquet')")
-    gaps += con.execute(CTE + f"SELECT {C1} AS a, {C2} AS b FROM yt GROUP BY brand").fetchall()
+    gaps += con.execute(CTE + f"SELECT {C1} AS a, {C2} AS b FROM yt GROUP BY mfgr").fetchall()
     rel = [abs(a - b) / max(abs(a), abs(b)) for a, b in gaps if a is not None and b is not None]
     assert min(rel) >= 1e-9, min(rel)
     print(f"// smallest relative gap of the ratios: {min(rel):.3g} over {len(rel)} groups")

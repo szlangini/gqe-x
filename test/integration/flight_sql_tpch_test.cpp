@@ -1920,6 +1920,55 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
 }
 
 /**
+ * b093: build-093 ran the plain computed-key LEFT join of RejectsComputedKeyLeftJoins on
+ * legacy_task_graph (that test did not select its backend), which evaluates the computed key as
+ * a join key and returned DuckDB 1.5.6's rows (f43b_product_rank_duckdb.py, LEGACY_CASES). The
+ * rows are checked here on legacy_task_graph. Since F27e gqe-cli projects the computed key below
+ * the join (crate::join_keys), and qep_task_graph executes both former RejectsComputedKeyLeftJoins
+ * queries (ExecutesComputedKeyLeftJoins).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoinsOnTheLegacyBackend)
+{
+  scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  constexpr std::array<exact_case, 1> cases{{
+    // b093_computed_key_left_join
+    {"SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER BY "
+     "n_name",
+     "Results (25 rows):\n"
+     "+----------------+--------+\n"
+     "| n_name         | p_size |\n"
+     "+----------------+--------+\n"
+     "| ALGERIA        | 31     |\n"
+     "| ARGENTINA      | 47     |\n"
+     "| BRAZIL         | 14     |\n"
+     "| CANADA         | 4      |\n"
+     "| CHINA          |        |\n"
+     "| EGYPT          | 36     |\n"
+     "| ETHIOPIA       | 31     |\n"
+     "| FRANCE         | 22     |\n"
+     "| GERMANY        | 15     |\n"
+     "| INDIA          | 37     |\n"
+     "| INDONESIA      | 35     |\n"
+     "| IRAN           | 46     |\n"
+     "| IRAQ           |        |\n"
+     "| JAPAN          |        |\n"
+     "| JORDAN         |        |\n"
+     "| KENYA          |        |\n"
+     "| MOROCCO        |        |\n"
+     "| MOZAMBIQUE     |        |\n"
+     "| PERU           |        |\n"
+     "| ROMANIA        |        |\n"
+     "| RUSSIA         |        |\n"
+     "| SAUDI ARABIA   |        |\n"
+     "| UNITED KINGDOM |        |\n"
+     "| UNITED STATES  |        |\n"
+     "| VIETNAM        |        |\n"
+     "+----------------+--------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::legacy_task_graph);
+}
+
+/**
  * F31 (experiment/design/F31-SUM-MINUS-WINDOW-AVG.md): `sum_sales - avg_monthly_sales`, a DECIMAL
  * SUM minus the partition-only window AVG of such SUMs (Prod-DS query_42, query_56, query_70), as a
  * sort key and in the filter `CASE WHEN avg <> 0 (avg > 0) THEN CAST(ABS(sum - avg) AS DOUBLE) /
@@ -8080,8 +8129,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsMaterializedCtesOutsideDeterminism)
  * DECIMAL or its MIN/MAX, here MAX/MIN of a CASE over c_acctbal), which DuckDB compares with zero
  * exactly and GQE as FLOAT64 (0 exactly when the DECIMAL is): query_76's HAVING comparison of two
  * ratios, also over its UNION ALL CTE with text constant columns and CASE predicates with AND and
- * an INTEGER key (no near-tie: smallest relative gap 0.0189), and NULL groups of a MIN. The
- * DECIMALs are rule-L1 sources (the fixture's F22 manifest). Expected rows from
+ * an INTEGER key (over part, split by p_partkey <= 1000; the engine has no `%`), with no near-tie
+ * (smallest relative gap 0.00694), and NULL groups of a MIN. The DECIMALs are rule-L1 sources (the
+ * fixture's F22 manifest). Expected rows from
  * DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f30_nullif_decimal_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesNullIfOfExactDecimals)
@@ -8089,22 +8139,22 @@ TEST_F(QepFlightSqlTpchTest, ExecutesNullIfOfExactDecimals)
   scoped_f22_manifest const manifest;
   constexpr std::array<exact_case, 3> cases{{
     // n_q76_cte
-    {"WITH yt AS (SELECT p_brand AS brand, p_size AS size, max(p_retailprice) AS m, 's' AS t FROM "
-     "part WHERE p_partkey % 2 = 0 GROUP BY p_brand, p_size UNION ALL SELECT p_brand AS brand, "
-     "p_size AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey % 2 = 1 GROUP BY "
-     "p_brand, p_size) SELECT brand FROM yt GROUP BY brand HAVING max(CASE WHEN t = 's' AND size = "
-     "1 THEN m END) > 0 AND CAST(max(CASE WHEN t = 'w' AND size = 2 THEN m END) AS DOUBLE) / "
+    {"WITH yt AS (SELECT p_mfgr AS mfgr, p_size AS size, max(p_retailprice) AS m, 's' AS t FROM "
+     "part WHERE p_partkey <= 1000 GROUP BY p_mfgr, p_size UNION ALL SELECT p_mfgr AS mfgr, p_size "
+     "AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey > 1000 GROUP BY p_mfgr, "
+     "p_size) SELECT mfgr FROM yt GROUP BY mfgr HAVING max(CASE WHEN t = 's' AND size = 1 THEN m "
+     "END) > 0 AND CAST(max(CASE WHEN t = 'w' AND size = 2 THEN m END) AS DOUBLE) / "
      "CAST(NULLIF(max(CASE WHEN t = 'w' AND size = 1 THEN m END), 0) AS DOUBLE) > CAST(max(CASE "
      "WHEN t = 's' AND size = 2 THEN m END) AS DOUBLE) / CAST(NULLIF(max(CASE WHEN t = 's' AND "
-     "size = 1 THEN m END), 0) AS DOUBLE) ORDER BY brand",
+     "size = 1 THEN m END), 0) AS DOUBLE) ORDER BY mfgr",
      "Results (3 rows):\n"
-     "+----------+\n"
-     "| brand    |\n"
-     "+----------+\n"
-     "| Brand#23 |\n"
-     "| Brand#42 |\n"
-     "| Brand#53 |\n"
-     "+----------+\n"},
+     "+----------------+\n"
+     "| mfgr           |\n"
+     "+----------------+\n"
+     "| Manufacturer#1 |\n"
+     "| Manufacturer#2 |\n"
+     "| Manufacturer#3 |\n"
+     "+----------------+\n"},
     // n_q76_shape
     {"SELECT c_nationkey FROM customer GROUP BY c_nationkey HAVING max(CASE WHEN c_mktsegment = "
      "'BUILDING' THEN c_acctbal END) > 0 AND CAST(max(CASE WHEN c_mktsegment = 'MACHINERY' THEN "
@@ -8455,6 +8505,59 @@ TEST_F(QepFlightSqlTpchTest, RejectsDistinctOnWithoutAUniqueOrder)
     EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
   }
+}
+
+/**
+ * @brief build-092: `SELECT count(*) FROM (SELECT ... ORDER BY ... [LIMIT n]) AS x` reads no column
+ * of the subquery, which DataFusion plans as an ungrouped COUNT(*) over a project without output
+ * expressions above the subquery's SortRel. The aggregate reads the sort instead (a project task
+ * needs an output expression): a top-n subquery, F23b's DISTINCT ON, an empty subquery (COUNT over
+ * no rows is 0), and as a control two counts over a subquery whose ORDER BY DataFusion drops (an
+ * empty project above a filter, which stays count-only). Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/b092_count_over_ordered_subqueries_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCountOverOrderedSubqueries)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 4> cases{{
+    // top_n
+    {"SELECT count(*) AS n FROM (SELECT o_custkey FROM orders ORDER BY o_totalprice DESC LIMIT "
+     "100) AS x",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| n   |\n"
+     "+-----+\n"
+     "| 100 |\n"
+     "+-----+\n"},
+    // distinct_on
+    {"SELECT count(*) AS n FROM (SELECT DISTINCT ON (o_custkey) o_custkey, o_orderkey FROM orders "
+     "ORDER BY o_custkey, o_orderkey DESC) AS x",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| n    |\n"
+     "+------+\n"
+     "| 1000 |\n"
+     "+------+\n"},
+    // two_counts
+    {"SELECT count(*) + 1 AS n, count(*) AS m FROM (SELECT c_custkey FROM customer WHERE "
+     "c_nationkey = 7 ORDER BY c_acctbal) AS x",
+     "Results (1 rows):\n"
+     "+----+----+\n"
+     "| n  | m  |\n"
+     "+----+----+\n"
+     "| 58 | 57 |\n"
+     "+----+----+\n"},
+    // empty
+    {"SELECT count(*) AS n FROM (SELECT o_custkey FROM orders WHERE o_custkey < 0 ORDER BY "
+     "o_totalprice LIMIT 10) AS x",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| n |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+  }};
+  expect_exact_results(cases);
 }
 
 /**
@@ -9393,8 +9496,10 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
   auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), mixed);
   EXPECT_NE(exit_code, 0) << mixed << "\nOutput:\n" << output;
   EXPECT_EQ(output.find("Results ("), std::string::npos) << mixed << "\nOutput:\n" << output;
-  EXPECT_NE(output.find("GQE supports date_part of a DATE in a query on timestamp columns only "
-                        "with the units [\"year\", \"month\"], not 'dow'"),
+  // gqe-cli prints the planning error with Rust's Debug formatting, which escapes the quotes of
+  // the unit list (build-093: `[\"year\", \"month\"]`, a backslash before each quote).
+  EXPECT_NE(output.find(R"(GQE supports date_part of a DATE in a query on timestamp columns only )"
+                        R"(with the units [\"year\", \"month\"], not 'dow')"),
             std::string::npos)
     << mixed << "\nOutput:\n"
     << output;
@@ -10881,7 +10986,8 @@ TEST_F(QepFlightSqlTpchTest, ExecutesWeightedSearches)
  * @brief F43b r2 / F27e: a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
  * former f43b_null_products case), which GQE's join analysis leaves as a residual and its keyless
  * broadcast join refused (RejectsComputedKeyLeftJoins, build-092). gqe-cli now projects the key
- * below the join (`__gqe_join_key_0`), and GQE hashes it. The F43b manifest
+ * below the join (`__gqe_join_key_0`), and GQE hashes it; the test selects qep_task_graph
+ * (ExecutesComputedKeyLeftJoinsOnTheLegacyBackend covers legacy_task_graph). The F43b manifest
  * (load_manifest_f43b.json). Expected rows from DuckDB 1.5.6
  * (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
  */
@@ -10957,7 +11063,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoins)
      "| VIETNAM        |        |\n"
      "+----------------+--------+\n"},
   }};
-  expect_exact_results(cases);
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
 }
 
 }  // namespace gqe_test
