@@ -3457,6 +3457,19 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepartIsoWeek)
     column_wrapper<int64_t>(weeks.begin(), weeks.end(), finite.begin()),
     result.evaluated_result[0]);
 
+  // build-093b (memcheck): NULL rows whose stored days are far outside cuDF's calendar, the
+  // infinities and a NULL first row; only checked finite days reach cuDF's day_of_year.
+  auto far_nulls = dates_of({std::numeric_limits<int32_t>::min(), 8401, infinity - 1, -infinity,
+                             -infinity + 1, 0, infinity},
+                            {false, true, false, true, false, true, true});
+  auto far_nulls_table = cudf::table_view{{far_nulls}};
+  std::vector<gqe::expression const*> const week_only{&week};
+  auto far_result = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(far_nulls_table), week_only);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>({0, 53, 0, 0, 0, 1, 0}, {false, true, false, false, false, true, false}),
+    far_result.evaluated_result[0]);
+
   // One day beyond -32767-01-04 or 32767-12-28 fails loudly, also next to a valid day.
   for (auto const beyond : {11248735, -12687426, 11248737, -12687428, infinity - 1}) {
     SCOPED_TRACE(beyond);
@@ -4400,8 +4413,8 @@ TEST(EvalExpressionsEvidenceTest, DecimalAverageAndRangeDispatchTheirKernels)
 /**
  * F43d: `lower` dispatches `count_bytes`, `count_characters`, `binary_operation`, `reduce` and
  * `to_lower`; the WEEK of a DATE `compute_column` (finite), `compute_column` and `reduce` (range),
- * `compute_column` (Thursday), `cast`, `day_of_year`, `compute_column` (week) and
- * `copy_if_else`. The plan declares exactly the dispatched kinds in that order.
+ * `copy_if_else` (the finite days, others as day 0), `compute_column` (Thursday), `cast`,
+ * `day_of_year`, `compute_column` (week) and `copy_if_else`. The plan declares exactly the dispatched kinds in that order.
  */
 TEST(EvalExpressionsEvidenceTest, LowerAndIsoWeekDispatchTheirKernels)
 {
@@ -4441,8 +4454,8 @@ TEST(EvalExpressionsEvidenceTest, LowerAndIsoWeekDispatchTheirKernels)
   for (auto const& [ordinal, kinds] : std::vector<std::pair<std::string, std::string>>{
          {"0", ":count_bytes:count_characters:binary_operation:reduce:to_lower"},
          {"1",
-          ":compute_column:compute_column:reduce:compute_column:cast:day_of_year:compute_column:"
-          "copy_if_else"}}) {
+          ":compute_column:compute_column:reduce:copy_if_else:compute_column:cast:day_of_year:"
+          "compute_column:copy_if_else"}}) {
     SCOPED_TRACE(ordinal);
     std::string const site = "r3.project#0:" + ordinal;
     auto const plan        = std::find_if(events.begin(), events.end(), [&](auto const& event) {
