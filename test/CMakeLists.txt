@@ -630,6 +630,18 @@ target_link_libraries(qep_intermediate_state_read_task_test
 add_test(NAME qep_intermediate_state_read
          COMMAND qep_intermediate_state_read_task_test)
 
+add_executable(qep_key_partitioned_read_task_test
+               qep/operator/key_partitioned_read_task_test.cpp)
+target_include_directories(qep_key_partitioned_read_task_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_key_partitioned_read_task_test PUBLIC gqe)
+target_link_libraries(qep_key_partitioned_read_task_test
+                      PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(qep_key_partitioned_read_task_test
+                      PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
+add_test(NAME qep_key_partitioned_read
+         COMMAND qep_key_partitioned_read_task_test)
+
 add_executable(qep_union_all_task_test qep/operator/union_all_task_test.cpp)
 target_include_directories(qep_union_all_task_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

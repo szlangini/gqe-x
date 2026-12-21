@@ -41,6 +41,7 @@
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -126,6 +127,18 @@ struct task_manager_context {
    * @return A reference to the shared-memory segment.
    */
   shared_segment& shared_memory_segment();
+
+  /**
+   * @brief The size of the query memory pool, if this context knows it.
+   *
+   * UC08 E1: the key-partitioned reader derives its per-chunk budget from it
+   * (`key_partitioned_read_task`). The base context wraps an arbitrary resource and returns
+   * `std::nullopt`; the multi-process context returns the size of its PGAS pool.
+   */
+  [[nodiscard]] virtual std::optional<std::size_t> query_memory_pool_bytes() const noexcept
+  {
+    return std::nullopt;
+  }
 
   /**
    * @brief Get the statistics adaptor that wraps the query memory resource.
@@ -367,6 +380,9 @@ struct multi_process_task_manager_context : public task_manager_context {
    * @return The local base pointer of the PGAS memory resource.
    */
   void* pgas_base_ptr() const;
+
+  /** @copydoc task_manager_context::query_memory_pool_bytes */
+  [[nodiscard]] std::optional<std::size_t> query_memory_pool_bytes() const noexcept override;
 
   /**
    * @brief Get the task-migration gRPC server address.

@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -444,4 +445,127 @@ TEST(QepHashAggregateTaskTest, Decimal128SumAligns16Bytes)
     int64_column_wrapper{{4, 2, 4, 0, 0, 0, 0, 0, 0}}.release(),
     decimal128_column_wrapper{{12, 6, 8, 0, 0, 0, 0, 0, 0}, decimal_scale}.release());
   expect_tables_equal_unordered(result, expected.view());
+}
+
+// UC08 E1 (S1, experiment/design/UC08-OOM.md, E1 r4): the concat finalize of key-disjoint partials.
+
+namespace {
+
+/** @brief Set an environment variable for one scope. */
+class scoped_environment {
+ public:
+  scoped_environment(char const* name, char const* value) : _name(name)
+  {
+    setenv(name, value, /*overwrite=*/1);
+  }
+  ~scoped_environment() { unsetenv(_name); }
+  scoped_environment(scoped_environment const&)            = delete;
+  scoped_environment& operator=(scoped_environment const&) = delete;
+
+ private:
+  char const* _name;
+};
+
+/** @brief Partials of SUM, MIN, MAX and COUNT of [k, v] for one chunk. */
+[[nodiscard]] qep::state_container disjoint_partial(std::initializer_list<int32_t> keys,
+                                                    std::initializer_list<int32_t> values)
+{
+  qep::hash_partial_aggregate_task partial{{0},
+                                           {{cudf::aggregation::SUM, 1},
+                                            {cudf::aggregation::MIN, 1},
+                                            {cudf::aggregation::MAX, 1},
+                                            {cudf::aggregation::COUNT_ALL, 1}}};
+  auto chunk  = make_table(int32_column_wrapper(keys).release(),
+                          int32_column_wrapper(values).release());
+  auto result = partial.next(chunk, gqe::context_reference{});
+  EXPECT_TRUE(result.has_value());
+  return std::move(*result);
+}
+
+/** @brief The final over `disjoint_partial`: SUM to INT64, MIN, MAX, COUNT summed to INT64. */
+[[nodiscard]] qep::hash_aggregate_task disjoint_final(bool key_disjoint)
+{
+  qep::hash_aggregate_task task{{0},
+                                {{cudf::aggregation::SUM, 1},
+                                 {cudf::aggregation::MIN, 2},
+                                 {cudf::aggregation::MAX, 3},
+                                 {cudf::aggregation::SUM, 4}},
+                                {int32_type(),
+                                 int64_type(),
+                                 int32_type(),
+                                 int32_type(),
+                                 int64_type()}};
+  task.set_key_disjoint_partials(key_disjoint);
+  return task;
+}
+
+}  // namespace
+
+/** The concat finalize equals the regroup, widens SUM and COUNT exactly, drops empty partials. */
+TEST(QepHashAggregateTaskTest, KeyDisjointPartialsConcatenateLikeTheRegroup)
+{
+  scoped_environment check{"GQE_TEST_CHECK_KEY_DISJOINT", "1"};
+  auto const partial1 = disjoint_partial({1, 2, 1}, {5, 8, 7});
+  auto const empty    = disjoint_partial({}, {});
+  auto const partial2 = disjoint_partial({3, 4, 3}, {4, 2147483647, 2147483647});
+  EXPECT_EQ(result_table(partial1).column(1).type(), int64_type());
+
+  auto const disjoint = disjoint_final(true);
+  auto const regroup  = disjoint_final(false);
+  auto const clone    = disjoint.clone();
+  EXPECT_TRUE(dynamic_cast<qep::hash_aggregate_task const&>(*clone).key_disjoint_partials());
+
+  auto const concatenated = run_fold(disjoint, {empty, partial1, empty, partial2});
+  auto const regrouped    = run_fold(regroup, {empty, partial1, empty, partial2});
+  // Key 3 sums past INT32_MAX: the SUM partial is INT64 already.
+  std::initializer_list<int64_t> const sums{12, 8, 2147483651LL, 2147483647LL};
+  auto const expected =
+    make_cudf_table(int32_column_wrapper{1, 2, 3, 4}.release(),
+                    int64_column_wrapper(sums).release(),
+                    int32_column_wrapper{5, 8, 4, 2147483647}.release(),
+                    int32_column_wrapper{7, 8, 2147483647, 2147483647}.release(),
+                    int64_column_wrapper{2, 1, 2, 1}.release());
+  expect_tables_equal_unordered(result_table(concatenated), expected.view());
+  expect_tables_equal_unordered(result_table(regrouped), expected.view());
+}
+
+/** All partials empty: the empty table of the final types. */
+TEST(QepHashAggregateTaskTest, KeyDisjointAllEmptyPartialsGiveTheEmptyTable)
+{
+  auto const empty  = disjoint_partial({}, {});
+  auto const result = run_fold(disjoint_final(true), {empty, empty});
+  auto const table  = result_table(result);
+  EXPECT_EQ(table.num_rows(), 0);
+  ASSERT_EQ(table.num_columns(), 5);
+  EXPECT_EQ(table.column(1).type(), int64_type());
+  EXPECT_EQ(table.column(4).type(), int64_type());
+}
+
+/** Check 5: partials that share a key throw under the check. */
+TEST(QepHashAggregateTaskTest, KeyDisjointCheckRejectsSharedKeys)
+{
+  scoped_environment check{"GQE_TEST_CHECK_KEY_DISJOINT", "1"};
+  auto const partial1 = disjoint_partial({1, 2}, {5, 8});
+  auto const partial2 = disjoint_partial({2, 3}, {4, 9});
+  EXPECT_THROW((void)run_fold(disjoint_final(true), {partial1, partial2}), std::logic_error);
+}
+
+/**
+ * Check 3: a combining kind that does not return a group's one value (here PRODUCT; COUNT over a
+ * partial would count it) regroups, so overlapping keys still combine and nothing throws.
+ */
+TEST(QepHashAggregateTaskTest, KeyDisjointOtherKindsFallBackToTheRegroup)
+{
+  scoped_environment check{"GQE_TEST_CHECK_KEY_DISJOINT", "1"};
+  auto const partial1 =
+    make_table(int32_column_wrapper{1, 2}.release(), int64_column_wrapper{5, 8}.release());
+  auto const partial2 =
+    make_table(int32_column_wrapper{2, 3}.release(), int64_column_wrapper{4, 9}.release());
+  qep::hash_aggregate_task final_task{
+    {0}, {{cudf::aggregation::PRODUCT, 1}}, {int32_type(), int64_type()}};
+  final_task.set_key_disjoint_partials(true);
+  auto const result   = run_fold(final_task, {partial1, partial2});
+  auto const expected = make_cudf_table(int32_column_wrapper{1, 2, 3}.release(),
+                                        int64_column_wrapper{5, 32, 9}.release());
+  expect_tables_equal_unordered(result_table(result), expected.view());
 }

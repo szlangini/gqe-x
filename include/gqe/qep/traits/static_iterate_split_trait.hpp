@@ -88,6 +88,21 @@ class static_split_trait {
   }
 
   /**
+   * @brief A split count that the builder uses as is, instead of selecting one.
+   *
+   * UC08 E1 (`key_partitioned_read_task`): a task whose splits partition its work by a run-time
+   * decision needs the same number of chains for every query configuration, so the count is not
+   * capped by `num_partitions`. The builder validates the count against `[1, max_splits()]`.
+   * Ignored when `required_split_count_from_fold_input()` returns an index.
+   *
+   * @return The fixed count, or `std::nullopt` (the default) to select it as described above.
+   */
+  [[nodiscard]] virtual std::optional<cudf::size_type> fixed_split_count() const noexcept
+  {
+    return std::nullopt;
+  }
+
+  /**
    * @brief Upper bound on the static split count.
    *
    * This caps a configuration-selected count or validates a required fold-input count,

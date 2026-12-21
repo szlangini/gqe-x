@@ -77,6 +77,18 @@ project_task::project_task(std::vector<std::unique_ptr<gqe::expression>> output_
   _expression_binding       = expression_binding(_computed_column_indices);
 }
 
+std::optional<cudf::size_type> project_task::passthrough_input_column(
+  std::size_t output_index) const noexcept
+{
+  if (output_index >= _output_expressions.size()) { return std::nullopt; }
+  auto const* expression = _output_expressions[output_index].get();
+  if (expression == nullptr ||
+      expression->type() != gqe::expression::expression_type::column_reference) {
+    return std::nullopt;
+  }
+  return static_cast<gqe::column_reference_expression const*>(expression)->column_idx();
+}
+
 std::unique_ptr<task> project_task::clone() const
 {
   return std::make_unique<project_task>(clone_expressions(_output_expressions));

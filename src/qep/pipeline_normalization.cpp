@@ -21,8 +21,14 @@
 #include <gqe/qep/operator/gather.hpp>
 #include <gqe/qep/operator/intermediate_state_read.hpp>
 #include <gqe/qep/operator/intermediate_state_write.hpp>
+#include <gqe/qep/operator/hash_aggregate.hpp>
+#include <gqe/qep/operator/key_partitioned_read.hpp>
+#include <gqe/qep/operator/project.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
+#include <gqe/utility/logger.hpp>
+
+#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -150,6 +156,149 @@ struct derived_order_result {
   }
   return std::make_unique<intermediate_state_read_task>(
     intermediate_state_read_task::single_output);
+}
+
+/** @brief The amplification (W_proj + A) / W_in at or above which a reader is gated (E1 r4). */
+constexpr std::size_t key_partition_min_amplification = 8;
+
+/** @brief Static row bytes of `types`: fixed-width sizes, STRING as 16; nullopt for others. */
+[[nodiscard]] std::optional<std::size_t> static_row_bytes(std::span<cudf::data_type const> types)
+{
+  std::size_t bytes = 0;
+  for (auto const type : types) {
+    if (type.id() == cudf::type_id::STRING) {
+      bytes += 16;
+    } else if (cudf::is_fixed_width(type)) {
+      bytes += cudf::size_of(type);
+    } else {
+      return std::nullopt;
+    }
+  }
+  return bytes;
+}
+
+/** @brief The key-partitioned reads that normalization inserts (UC08 E1, E1 r4). */
+struct key_partition_gates {
+  /** Source fold whose reader is key-partitioned, with the reader's spec. */
+  std::unordered_map<task const*, key_partition_spec> readers;
+  /** Source final hash aggregates whose partials are key-disjoint (S1). */
+  std::unordered_set<task const*> disjoint_finals;
+};
+
+/**
+ * @brief Find the folds whose inserted reader is key-partitioned (UC08 E1, E1 r4).
+ *
+ * A candidate is a fold F whose only consumer is a chain of zero or more `project_task`s (one
+ * input and one output each) ending in a `hash_partial_aggregate_task` whose only consumer is a
+ * `hash_aggregate_task` with that one input. It is gated if F is unordered, no morsel bound is
+ * set, every grouping key of the partial passes through the projects unchanged to a column of F,
+ * every type has a static width, and (W_proj + A) >= 8 * W_in. Every candidate is logged (R7).
+ */
+[[nodiscard]] key_partition_gates find_key_partition_gates(
+  query_execution_plan const& plan,
+  std::unordered_map<task const*, bool> const& ordered,
+  task_output_data_types const& output_data_types,
+  std::optional<cudf::size_type> morsel_max_rows)
+{
+  key_partition_gates gates;
+  for (auto const* fold : plan.tasks()) {
+    if (!fold->is_pipeline_breaker() || classify(*fold) != task_family::fold) { continue; }
+    auto successors = plan.successors(fold);
+    if (successors.size() != 1) { continue; }
+    std::vector<project_task const*> projects;
+    task const* current = successors.front();
+    while (auto const* project = dynamic_cast<project_task const*>(current)) {
+      if (plan.predecessors(current).size() != 1 || plan.successors(current).size() != 1) {
+        break;
+      }
+      projects.push_back(project);
+      current = plan.successors(current).front();
+    }
+    auto const* partial = dynamic_cast<hash_partial_aggregate_task const*>(current);
+    if (partial == nullptr || plan.predecessors(partial).size() != 1 ||
+        plan.successors(partial).size() != 1) {
+      continue;
+    }
+    auto const* final_task = plan.successors(partial).front();
+    if (dynamic_cast<hash_aggregate_task const*>(final_task) == nullptr ||
+        plan.predecessors(final_task).size() != 1) {
+      continue;
+    }
+
+    auto const miss = [&](char const* reason) {
+      GQE_LOG_INFO("E1 key-partition gate: miss ({})", reason);
+      utility::evidence_mark("key_partition_gate", "miss", reason);
+    };
+    if (auto const found = ordered.find(fold); found != ordered.end() && found->second) {
+      miss("ordered fold result");
+      continue;
+    }
+    if (morsel_max_rows.has_value()) {
+      miss("morsel_max_rows is set");
+      continue;
+    }
+    // Trace each grouping key back through the projects to a column of F.
+    std::vector<cudf::size_type> key_columns;
+    bool traced = true;
+    for (auto const key : partial->key_indices()) {
+      std::optional<cudf::size_type> column = key;
+      for (auto it = projects.rbegin(); it != projects.rend() && column.has_value(); ++it) {
+        column = (*it)->passthrough_input_column(static_cast<std::size_t>(*column));
+      }
+      if (!column.has_value()) {
+        traced = false;
+        break;
+      }
+      key_columns.push_back(*column);
+    }
+    if (!traced) {
+      miss("a grouping key is computed");
+      continue;
+    }
+    task const* projected = projects.empty() ? fold : projects.back();
+    auto const fold_types      = output_data_types.find(fold);
+    auto const projected_types = output_data_types.find(projected);
+    auto const partial_types   = output_data_types.find(partial);
+    if (fold_types == output_data_types.end() || projected_types == output_data_types.end() ||
+        partial_types == output_data_types.end() ||
+        partial_types->second.size() < partial->key_indices().size()) {
+      miss("output types are missing");
+      continue;
+    }
+    if (std::ranges::any_of(key_columns, [&](cudf::size_type column) {
+          return column < 0 || static_cast<std::size_t>(column) >= fold_types->second.size();
+        })) {
+      miss("a key column is out of range");
+      continue;
+    }
+    auto const input_bytes     = static_row_bytes(fold_types->second);
+    auto const projected_bytes = static_row_bytes(projected_types->second);
+    auto const sparse_bytes    = static_row_bytes(std::span<cudf::data_type const>(
+      partial_types->second.begin() +
+        static_cast<std::ptrdiff_t>(partial->key_indices().size()),
+      partial_types->second.end()));
+    if (!input_bytes || !projected_bytes || !sparse_bytes || *input_bytes == 0) {
+      miss("a column type has no static width");
+      continue;
+    }
+    bool const amplifies =
+      *projected_bytes + *sparse_bytes >= key_partition_min_amplification * *input_bytes;
+    GQE_LOG_INFO("E1 key-partition gate: {} W_in={} W_proj={} A={} keys={} projects={}",
+                 amplifies ? "hit" : "miss (below 8x amplification)",
+                 *input_bytes,
+                 *projected_bytes,
+                 *sparse_bytes,
+                 key_columns.size(),
+                 projects.size());
+    utility::evidence_mark(
+      "key_partition_gate", amplifies ? "hit" : "miss", amplifies ? "" : "below_8x");
+    if (!amplifies) { continue; }
+    gates.readers.emplace(
+      fold,
+      key_partition_spec{std::move(key_columns), *input_bytes, *projected_bytes, *sparse_bytes});
+    gates.disjoint_finals.insert(final_task);
+  }
+  return gates;
 }
 
 /**
@@ -469,6 +618,7 @@ class normalizer {
         "to preserve row order.",
         *_morsel_max_rows);
     }
+    _gates = find_key_partition_gates(*_source, _ordered, *_output_data_types, _morsel_max_rows);
     clone_tasks(tasks);
     rewire_edges(tasks);
     complete_terminals(tasks);
@@ -497,6 +647,14 @@ class normalizer {
                                       ? std::make_unique<intermediate_state_read_task>(
                                           intermediate_state_read_task::single_output)
                                       : original->clone();
+      // UC08 E1 (S1): the final aggregate of a key-partitioned chain concatenates its partials.
+      if (_gates.disjoint_finals.contains(original)) {
+        auto* final_aggregate = dynamic_cast<hash_aggregate_task*>(clone.get());
+        GQE_EXPECTS(final_aggregate != nullptr,
+                    "pipeline_normalization: a key-disjoint final is not a hash aggregate",
+                    std::logic_error);
+        final_aggregate->set_key_disjoint_partials(true);
+      }
       auto* clone_ptr             = clone.get();
       _clones[original]           = clone_ptr;
       if (auto const types = _output_data_types->find(original);
@@ -595,7 +753,13 @@ class normalizer {
       return found->second;
     }
 
-    auto reader      = make_reader(_ordered.at(predecessor), _morsel_max_rows);
+    // UC08 E1: a gated fold is read in key-disjoint chunks.
+    std::unique_ptr<task> reader;
+    if (auto const gate = _gates.readers.find(predecessor); gate != _gates.readers.end()) {
+      reader = std::make_unique<key_partitioned_read_task>(gate->second);
+    } else {
+      reader = make_reader(_ordered.at(predecessor), _morsel_max_rows);
+    }
     auto* reader_ptr = reader.get();
     _builder.add_task(std::move(reader));
     auto const* reader_input = predecessor->is_pipeline_breaker()
@@ -642,6 +806,7 @@ class normalizer {
   task_stable_keys const* _stable_keys;
   std::optional<cudf::size_type> _morsel_max_rows;
   std::unordered_map<task const*, bool> _ordered;
+  key_partition_gates _gates;
   task_output_data_types _normalized_output_types;
   query_execution_plan_builder _builder;
   std::unordered_map<task const*, task const*> _clones;

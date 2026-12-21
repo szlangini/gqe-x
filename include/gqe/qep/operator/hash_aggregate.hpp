@@ -74,6 +74,19 @@ class hash_partial_aggregate_task : public stateless_transform_task {
   /** @copydoc gqe::qep::task::clone */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
+  /** @brief Data-column indices of the grouping keys (UC08 E1: read by pipeline normalization). */
+  [[nodiscard]] std::vector<cudf::size_type> const& key_indices() const noexcept
+  {
+    return _key_indices;
+  }
+
+  /** @brief `(aggregation kind, data-column index)` pairs (UC08 E1: read by normalization). */
+  [[nodiscard]] std::vector<std::pair<cudf::aggregation::Kind, cudf::size_type>> const&
+  value_indices() const noexcept
+  {
+    return _value_indices;
+  }
+
  private:
   std::vector<cudf::size_type> _key_indices;
   std::vector<std::pair<cudf::aggregation::Kind, cudf::size_type>> _value_indices;
@@ -141,10 +154,32 @@ class hash_aggregate_task : public fold_task {
   /** @copydoc gqe::qep::task::clone */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
+  /**
+   * @brief Declare that the partial chunks are key-disjoint (UC08 E1, S1).
+   *
+   * Pipeline normalization sets this only when every partial comes from one
+   * `hash_partial_aggregate_task` fed by a `key_partitioned_read_task` on the partial's grouping
+   * keys (experiment/design/UC08-OOM.md, E1 r4). No key then occurs in two partials, and each
+   * partial has unique keys, so `finalize` may concatenate the partials instead of regrouping
+   * them. `finalize` still regroups if a partial value column cannot be widened exactly to its
+   * final type. Debug builds, and tests with `GQE_TEST_CHECK_KEY_DISJOINT=1`, check that the
+   * concatenated keys are unique and throw `std::logic_error` otherwise. `clone` keeps the flag.
+   */
+  void set_key_disjoint_partials(bool key_disjoint) noexcept { _key_disjoint = key_disjoint; }
+
+  /** @brief Whether the partial chunks are declared key-disjoint. */
+  [[nodiscard]] bool key_disjoint_partials() const noexcept { return _key_disjoint; }
+
  private:
   std::vector<cudf::size_type> _key_indices;
   std::vector<std::pair<cudf::aggregation::Kind, cudf::size_type>> _value_indices;
+  /** @brief The concat finalize of key-disjoint partials (UC08 E1, checks 4 and 5). */
+  [[nodiscard]] state_container finalize_key_disjoint(std::vector<state_container>& chunks,
+                                                      query_stream const& stream_handle,
+                                                      rmm::device_async_resource_ref mr) const;
+
   std::vector<cudf::data_type> _final_output_types;
+  bool _key_disjoint = false;
 };
 
 }  // namespace qep
