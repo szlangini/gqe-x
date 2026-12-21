@@ -133,9 +133,21 @@ fn schema() -> SchemaRef {
     Arc::new(gqe_cli::client::all_nullable(&schema))
 }
 
+thread_local! {
+    /// F43c r2: plan as gqe-cli's Flight client does, which parses `0.4` as a DECIMAL literal
+    /// (`datafusion.sql_parser.parse_float_as_decimal`), in this test's thread.
+    static DECIMAL_LITERALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The session configuration of this test's thread.
+fn config() -> SessionConfig {
+    let decimal = DECIMAL_LITERALS.with(|d| d.get()).to_string();
+    SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", &decimal)
+}
+
 /// The batch client's planning context (schema only).
 fn context() -> SessionContext {
-    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    let ctx = SessionContext::new_with_config(config());
     gqe_cli::functions::register_gqe_functions(&ctx);
     gqe_cli::client::register_planning_table(&ctx, TableReference::bare("inv"), &schema(), None)
         .unwrap();
@@ -144,7 +156,7 @@ fn context() -> SessionContext {
 
 /// The table with its rows.
 fn data_context() -> SessionContext {
-    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    let ctx = SessionContext::new_with_config(config());
     gqe_cli::functions::register_gqe_functions(&ctx);
     let (mut wh, mut item, mut moy, mut q, mut name) = (vec![], vec![], vec![], vec![], vec![]);
     let (mut p, mut big) = (vec![], vec![]);
@@ -582,4 +594,79 @@ fn ill_conditioned_groups_fail_the_query() {
             "1|1|1", "1|1|2", "1|2|1", "1|2|2", "2|1|1", "2|1|2", "3|1|1", "3|1|2",
         ],
     );
+}
+
+/// F43c r2 (build-092, Flight ExecutesStddevComparisons): gqe-cli's Flight client parses `0.4` as
+/// a DECIMAL literal, and DataFusion compares a DOUBLE with it by casting the DOUBLE to
+/// DECIMAL(30, 15). DuckDB 1.5.6 compares both as DOUBLE (`0.1::DOUBLE * 3 > 0.3` is true), as GQE
+/// does, which holds DECIMAL as FLOAT64: the comparisons of STDDEV-derived values with DECIMAL
+/// literals run with their checks and answer as with DOUBLE literals (the rows above, DuckDB's);
+/// a value within the margin still fails the query, and other DOUBLE comparisons with a DECIMAL
+/// literal keep their refusal.
+#[test]
+fn decimal_literals_as_the_flight_client_parses_them() {
+    DECIMAL_LITERALS.with(|d| d.set(true));
+    let sql = query_5_shape("1.5");
+    let planned = plan(&context(), &sql).unwrap_or_else(|e| panic!("{e}"));
+    let text = planned.display_indent().to_string();
+    assert_eq!(text.matches(MARGIN_CHECK).count(), 2, "{text}");
+    expect_rows(
+        &sql,
+        &["2|1|1|3.3333333333333335|1.7320508075688772|2|0.7777777777777778|3.0"],
+    );
+    expect_failure(
+        &query_5_shape("2.000000001"),
+        "within the comparison margin of 2.000000001",
+    );
+    expect_failure(&query_5_shape("2.0"), "within the comparison margin of 2");
+    expect_rows(&query_5_shape("2.000000004"), &[]);
+    expect_rows(
+        &(coefficients("1.999999996")
+            + "SELECT wh, item, moy, cov FROM c WHERE moy = 1 ORDER BY wh, item, moy"),
+        &["1|1|1|2.0", "3|1|1|2.8284271247461903"],
+    );
+    expect_rows(
+        &(coefficients("1")
+            + "SELECT wh, item, moy, cov FROM c WHERE cov < 2.5 AND moy = 1 ORDER BY wh, item, moy"),
+        &["1|1|1|2.0", "2|1|1|1.7320508075688772"],
+    );
+    let sql = divisors(
+        "SELECT wh, item, moy, sd / CAST(n AS DOUBLE) AS r FROM s WHERE sd / CAST(n AS DOUBLE) > \
+         0.5 AND sd / CAST(moy AS DOUBLE) > 1 AND sd / CAST(t AS DOUBLE) > 0.2 AND sd / mean < \
+         2.9 ORDER BY wh, item, moy",
+    );
+    let planned = plan(&context(), &sql).unwrap_or_else(|e| panic!("{e}"));
+    let text = planned.display_indent().to_string();
+    assert_eq!(text.matches(MARGIN_CHECK).count(), 4, "{text}");
+    expect_rows(
+        &sql,
+        &[
+            "1|1|1|1.0",
+            "1|1|2|2.8284271247461903",
+            "1|2|1|0.7071067811865476",
+            "2|1|1|1.9245008972987525",
+            "3|1|1|2.8284271247461903",
+        ],
+    );
+    for (sql, why) in [
+        (
+            coefficients("1") + "SELECT wh FROM c WHERE cov = 2.5",
+            "STDDEV",
+        ),
+        (
+            coefficients("1") + "SELECT wh FROM c WHERE cov > 0.0",
+            "STDDEV",
+        ),
+        (
+            "SELECT wh FROM inv WHERE p > 0.4".to_string(),
+            "a cast from Float64 to Decimal128(30, 15)",
+        ),
+        (
+            "SELECT wh FROM inv GROUP BY wh HAVING sum(p) > 0.4".to_string(),
+            "a cast from Float64 to Decimal128(30, 15)",
+        ),
+    ] {
+        let error = refusal(&sql);
+        assert!(error.contains(why), "{sql}\n{error}");
+    }
 }
