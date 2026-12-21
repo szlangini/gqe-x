@@ -256,6 +256,15 @@ class serialize_expression_visitor : public expression_visitor {
         msg->set_int64_parameter(iv->part());
         break;
       }
+      case scalar_function_expression::function_kind::margin_check: {
+        auto const* check = static_cast<stddev_check_expression const*>(expr);
+        msg->add_double_parameters(check->literal());
+        msg->add_double_parameters(check->margin());
+        break;
+      }
+      case scalar_function_expression::function_kind::tie_check:
+        // No parameters besides the count.
+        break;
       case scalar_function_expression::function_kind::st_polygon_dwithin: {
         auto const* pd = static_cast<spatial_polygon_dwithin_expression const*>(expr);
         msg->add_double_parameters(pd->limit());

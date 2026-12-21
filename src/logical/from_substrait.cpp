@@ -455,17 +455,44 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_if_then_expression
     throw std::invalid_argument("IfThen expression must have at least one if clause");
   }
 
-  // The ELSE expression (default value), then the clauses from the last to the first (the order
-  // in which subquery relations are collected).
+  // Simple CASE (F10 B-19, ported in F43c for Prod-DS query_5): DataFusion's producer
+  // (datafusion-substrait 52, logical_plan/producer/expr/if_then.rs) encodes `CASE x WHEN a THEN
+  // ...` with the operand `x` as a first clause without THEN. Each WHEN value is compared with the
+  // operand by SQL equality, so a NULL operand or WHEN value matches nothing (the ELSE applies).
+  // The conditions share the operand node; GQE expressions have no side effects and are
+  // deterministic, so evaluating `x` once per WHEN gives the values of evaluating it once.
+  // DataFusion's type coercion is already applied to `x` and the WHEN values (explicit casts).
+  int const first_when = if_then_expression.ifs(0).has_then() ? 0 : 1;
+  if (first_when == 1 && num_ifs < 2) {
+    throw std::invalid_argument("IfThen expression with an operand must have a WHEN clause");
+  }
+  for (int i = first_when; i < num_ifs; ++i) {
+    if (!if_then_expression.ifs(i).has_then()) {
+      throw std::invalid_argument("IfThen clause " + std::to_string(i) + " has no THEN value");
+    }
+  }
+
+  // The ELSE expression (default value), then the clauses from the last to the first and the
+  // operand (the order in which subquery relations are collected).
   std::unique_ptr<gqe::expression> else_expr;
   if (if_then_expression.has_else_()) {
     else_expr = parse_expression(if_then_expression.else_(), subquery_relations);
   }
-  std::vector<std::unique_ptr<gqe::expression>> conditions(num_ifs);
-  std::vector<std::unique_ptr<gqe::expression>> values(num_ifs);
-  for (int i = num_ifs - 1; i >= 0; --i) {
-    conditions[i] = parse_expression(if_then_expression.ifs(i).if_(), subquery_relations);
-    values[i]     = parse_expression(if_then_expression.ifs(i).then(), subquery_relations);
+  auto const num_whens = static_cast<std::size_t>(num_ifs - first_when);
+  std::vector<std::unique_ptr<gqe::expression>> conditions(num_whens);
+  std::vector<std::unique_ptr<gqe::expression>> values(num_whens);
+  for (int i = num_ifs - 1; i >= first_when; --i) {
+    auto const k  = static_cast<std::size_t>(i - first_when);
+    conditions[k] = parse_expression(if_then_expression.ifs(i).if_(), subquery_relations);
+    values[k]     = parse_expression(if_then_expression.ifs(i).then(), subquery_relations);
+  }
+  if (first_when == 1) {
+    std::shared_ptr<gqe::expression> const operand =
+      parse_expression(if_then_expression.ifs(0).if_(), subquery_relations);
+    for (auto& condition : conditions) {
+      condition = std::make_unique<gqe::equal_expression>(
+        operand, std::shared_ptr<gqe::expression>(std::move(condition)));
+    }
   }
 
   // Without an ELSE, SQL's CASE yields NULL: a NULL literal of the CASE's type, which is the type
@@ -495,9 +522,9 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_if_then_expression
   // For CASE WHEN c1 THEN v1 WHEN c2 THEN v2 WHEN c3 THEN v3 ELSE default:
   // Build: IF c1 THEN v1 ELSE (IF c2 THEN v2 ELSE (IF c3 THEN v3 ELSE default))
   std::unique_ptr<gqe::expression> current_else = std::move(else_expr);
-  for (int i = num_ifs - 1; i >= 0; --i) {
+  for (auto k = num_whens; k-- > 0;) {
     current_else = std::make_unique<gqe::if_then_else_expression>(
-      std::move(conditions[i]), std::move(values[i]), std::move(current_else));
+      std::move(conditions[k]), std::move(values[k]), std::move(current_else));
   }
 
   return current_else;
@@ -932,7 +959,10 @@ name_to_fkind_map() noexcept
     // Spatial T: TIMESTAMP - TIMESTAMP and its AVG (gqe-cli `intervals.rs`).
     {"gqe_ts_diff", gqe::scalar_function_expression::function_kind::ts_diff},
     {"gqe_interval_avg", gqe::scalar_function_expression::function_kind::interval_avg},
-    {"gqe_interval_micros", gqe::scalar_function_expression::function_kind::interval_micros}};
+    {"gqe_interval_micros", gqe::scalar_function_expression::function_kind::interval_micros},
+    // F43c: the run-time checks of a STDDEV-derived value (gqe-cli `stddev_checks.rs`).
+    {"gqe_margin_check", gqe::scalar_function_expression::function_kind::margin_check},
+    {"gqe_tie_check", gqe::scalar_function_expression::function_kind::tie_check}};
   return map;
 }
 
@@ -1167,6 +1197,35 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
       case gqe::scalar_function_expression::function_kind::st_distance:
       case gqe::scalar_function_expression::function_kind::st_dwithin:
         return parse_spatial_point_function(function_name, fn_kind, parsed_arguments);
+      case gqe::scalar_function_expression::function_kind::margin_check: {
+        // F43c: gqe_margin_check(x, n, mean, sd, c, m) with non-NULL DOUBLE literals c and m; the
+        // constructor checks their range, data_type() the inputs' types.
+        GQE_EXPECTS(
+          nargs == 6,
+          "gqe_margin_check() expects 6 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        auto const parameter = [&](std::size_t i) {
+          auto const* value =
+            dynamic_cast<gqe::literal_expression<double> const*>(parsed_arguments[i].get());
+          GQE_EXPECTS(value != nullptr && !value->is_null(),
+                      "gqe_margin_check() expects non-NULL DOUBLE literals as its literal and "
+                      "margin",
+                      std::invalid_argument);
+          return value->value();
+        };
+        return std::make_unique<gqe::stddev_check_expression>(parsed_arguments[0],
+                                                              parsed_arguments[1],
+                                                              parsed_arguments[2],
+                                                              parsed_arguments[3],
+                                                              parameter(4),
+                                                              parameter(5));
+      }
+      case gqe::scalar_function_expression::function_kind::tie_check:
+        GQE_EXPECTS(
+          nargs == 1,
+          "gqe_tie_check() expects 1 argument. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        return std::make_unique<gqe::stddev_check_expression>(parsed_arguments[0]);
       case gqe::scalar_function_expression::function_kind::ts_diff:
       case gqe::scalar_function_expression::function_kind::interval_avg:
       case gqe::scalar_function_expression::function_kind::interval_micros: {

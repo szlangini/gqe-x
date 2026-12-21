@@ -102,6 +102,7 @@ message ScalarFunctionExpr {
   // st_distance: the constant point (x, y); st_dwithin: (x, y, distance). Bit-exact doubles; both
   // coordinates NaN is POINT EMPTY. st_polygon_dwithin: the distance, the ring count k, the k ring
   // ends (exclusive vertex indices), the x of every vertex, then the y of every vertex.
+  // margin_check (F43c): the literal and the relative margin.
   repeated double double_parameters = 12;
 
   bool sunday_zero = 13;         // datepart: F38b, DuckDB's DOW (WEEKDAY with Sunday = 0)

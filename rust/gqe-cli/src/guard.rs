@@ -2066,6 +2066,12 @@ impl Decisions {
         active(policy) && self.reason(policy).is_none()
     }
 
+    /// F43c: whether the admitted uses of STDDEV results get their run-time checks
+    /// ([`crate::stddev_checks::lower`]).
+    pub fn stddev_checks(&self) -> bool {
+        self.is_on(Policy::Stddev)
+    }
+
     fn turn_off(&mut self, policy: Policy, why: String) {
         if self.is_on(policy) {
             self.off.push((policy, why));
@@ -2329,7 +2335,7 @@ const LN_SHAPE: &str = "GQE supports ln only of a DOUBLE column, the midpoint c1
 
 /// The reason of the Stddev policy (F19a).
 const STDDEV_SHAPE: &str = "GQE supports STDDEV only as STDDEV_SAMP of ln(a) - ln(b) or ln(a) of \
-                            the forms that ln admits, grouped by keys";
+                            the forms that ln admits or of an INTEGER column, grouped by keys";
 
 /// F19a: a window that GQE computes in the ordered-window task: RANK, ROW_NUMBER or LAG with an
 /// ORDER BY. Every other ordered window keeps the base behavior (the engine refuses it).
@@ -2803,8 +2809,23 @@ fn verified_stddev(
         }
     }
     match params.args.as_slice() {
+        [argument] if integer_argument(argument, &aggregate.input, phase) => Ok(()),
         [argument] => log_return(argument, &aggregate.input, phase, tracer, depth + 1),
         _ => Err("not one argument".into()),
+    }
+}
+
+/// F43c (Prod-DS query_5): a STDDEV argument that is an integer column of at most 32 bits (in the
+/// coerced plan under DataFusion's cast to DOUBLE). DuckDB's STDDEV_SAMP casts it to DOUBLE, which
+/// is exact; GQE's two-pass STDDEV differs from DuckDB's in the last bits only (as for a log
+/// return), which [`check_stddev_outputs`] confines.
+fn integer_argument(e: &Expr, plan: &LogicalPlan, phase: Phase) -> bool {
+    match without_coercions(e, phase) {
+        e @ Expr::Column(_) => matches!(
+            e.get_type(plan.schema()),
+            Ok(DataType::Int8 | DataType::Int16 | DataType::Int32)
+        ),
+        _ => false,
     }
 }
 
@@ -3399,35 +3420,13 @@ pub fn check_shapes(plan: &LogicalPlan, decisions: &Decisions) -> Result<()> {
     }
 }
 
-/// With Stddev on (Codex F19a r1 #3, r2): every STDDEV of the final plan is a plain output.
-/// GQE's two-pass STDDEV can differ from DuckDB's Welford update in the last bits (and gives equal
-/// values where DuckDB's differ), so nothing may read its result: an allowlist, not a list of
-/// consumers. The final plan has at most one STDDEV aggregate, it is on the output spine (from the
-/// root through projections, sorts, limits and subquery aliases only, never in a subquery), every
-/// projection on the way passes a STDDEV result on only as a bare column (or an alias of one), and
-/// no sort key reads one. DISTINCT, computed projections, filters, joins, groupings, windows,
-/// aggregates and subqueries over a STDDEV result are refused, also after decorrelation.
+/// F43c: the STDDEV results of the final plan go only where [`crate::stddev_checks`] admits them
+/// (outputs, a few derived values, checked comparisons with literals and checked sort keys); the
+/// lowering ([`crate::stddev_checks::lower`]) adds the run-time checks.
 fn check_stddev_outputs(plan: &LogicalPlan) -> Result<()> {
-    let mut aggregates = 0usize;
-    plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Aggregate(aggregate) = node
-            && aggregate.aggr_expr.iter().any(is_stddev_aggregate)
-        {
-            aggregates += 1;
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if aggregates == 0 {
-        return Ok(());
-    }
-    let refused = |why: String| plan_err!("{STDDEV_SHAPE}, as a plain output: {why}");
-    if aggregates > 1 {
-        return refused("several STDDEV aggregates".into());
-    }
-    match stddev_outputs(plan)? {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => refused("a STDDEV below a node other than a projection, sort or limit".into()),
-        Err(why) => refused(why),
+    match crate::stddev_checks::check(plan)? {
+        None => Ok(()),
+        Some(why) => plan_err!("{STDDEV_SHAPE}, as an output or a checked comparison: {why}"),
     }
 }
 
@@ -3459,74 +3458,6 @@ fn stddev_in_subquery(plan: &LogicalPlan) -> bool {
 /// Whether `e` is a STDDEV aggregate (aliased or not).
 fn is_stddev_aggregate(e: &Expr) -> bool {
     matches!(strip_alias(e), Expr::AggregateFunction(f) if is_stddev(f.func.name()))
-}
-
-/// The output columns of `node` that are STDDEV results, if `node` is on the output spine above
-/// the STDDEV aggregate (`Ok(None)`: the aggregate is not reached through admitted nodes), or why
-/// a node on the spine reads a STDDEV result.
-fn stddev_outputs(node: &LogicalPlan) -> Result<Result<Option<Vec<usize>>, String>> {
-    let input_columns = |input: &LogicalPlan, e: &Expr, stddev: &[usize]| -> Result<bool> {
-        for column in e.column_refs() {
-            if stddev.contains(&input.schema().index_of_column(column)?) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    Ok(Ok(match node {
-        LogicalPlan::Aggregate(aggregate) => {
-            let groups = aggregate.group_expr.len();
-            let stddev: Vec<usize> = aggregate
-                .aggr_expr
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| is_stddev_aggregate(e))
-                .map(|(j, _)| groups + j)
-                .collect();
-            match stddev.is_empty() {
-                true => None,
-                false => Some(stddev),
-            }
-        }
-        LogicalPlan::Projection(projection) => {
-            let stddev = match stddev_outputs(&projection.input)? {
-                Ok(Some(stddev)) => stddev,
-                other => return Ok(other),
-            };
-            let mut outputs = vec![];
-            for (i, e) in projection.expr.iter().enumerate() {
-                if !input_columns(&projection.input, e, &stddev)? {
-                    continue;
-                }
-                if !matches!(strip_alias(e), Expr::Column(_)) {
-                    return Ok(Err(why!(
-                        "{}, which computes with a STDDEV result",
-                        render(e)
-                    )));
-                }
-                outputs.push(i);
-            }
-            Some(outputs)
-        }
-        LogicalPlan::Sort(sort) => {
-            let stddev = match stddev_outputs(&sort.input)? {
-                Ok(Some(stddev)) => stddev,
-                other => return Ok(other),
-            };
-            for key in &sort.expr {
-                if input_columns(&sort.input, &key.expr, &stddev)? {
-                    return Ok(Err(why!(
-                        "the sort key {}, a STDDEV result",
-                        render(&key.expr)
-                    )));
-                }
-            }
-            Some(stddev)
-        }
-        LogicalPlan::Limit(limit) => return stddev_outputs(&limit.input),
-        LogicalPlan::SubqueryAlias(alias) => return stddev_outputs(&alias.input),
-        _ => None,
-    }))
 }
 
 /// With NullIf on: every `nullif` of the final plan still has query_40's form after the

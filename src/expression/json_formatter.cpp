@@ -313,6 +313,14 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
       add_expression_type_key_value_pair("st_polygon_dwithin_expression");
       add_key_value_pair("polygon", expression->to_string());
       break;
+    case gqe::scalar_function_expression::function_kind::margin_check:
+    case gqe::scalar_function_expression::function_kind::tie_check:
+      add_expression_type_key_value_pair(
+        expression->fn_kind() == gqe::scalar_function_expression::function_kind::margin_check
+          ? "margin_check_expression"
+          : "tie_check_expression");
+      add_key_value_pair("check", expression->to_string());
+      break;
     default: expression_visitor::visit(expression);
   }
   const auto children = expression->children();

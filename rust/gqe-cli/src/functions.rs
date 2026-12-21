@@ -344,6 +344,9 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     ctx.register_udf(crate::regexp::regexp_replace_udf());
     // F33: DATE ± INTEGER days (crate::date_days); SQL cannot call it.
     ctx.register_udf(crate::date_days::date_add_days_udf());
+    // F43c: the run-time checks of STDDEV results (crate::stddev_checks); SQL cannot call them.
+    ctx.register_udf(crate::stddev_checks::margin_check_udf());
+    ctx.register_udf(crate::stddev_checks::tie_check_udf());
     // Spatial T: TIMESTAMP - TIMESTAMP and its AVG (crate::intervals); SQL cannot call them.
     for udf in crate::intervals::interval_udfs() {
         ctx.register_udf(udf);

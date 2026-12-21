@@ -245,6 +245,40 @@ TEST_F(ExpressionEqualTest, DecimalScalarFunctions)
   EXPECT_EQ(*checked, *checked->clone());
 }
 
+// F43c: margin_check compares its four inputs, literal and margin, tie_check only its input.
+TEST_F(ExpressionEqualTest, StddevChecks)
+{
+  auto const check = [this](std::shared_ptr<gqe::expression> x,
+                            std::shared_ptr<gqe::expression> n,
+                            double c,
+                            double m) {
+    return std::make_unique<gqe::stddev_check_expression>(x, n, col_1, col_0, c, m);
+  };
+  auto const margin      = check(col_0, col_1, 2.0, 1e-9);
+  auto const other_input = check(col_1, col_1, 2.0, 1e-9);
+  auto const other_count = check(col_0, col_0, 2.0, 1e-9);
+  auto const other_c     = check(col_0, col_1, -2.0, 1e-9);
+  auto const other_m     = check(col_0, col_1, 2.0, 1e-8);
+  auto const tie_0       = std::make_unique<gqe::stddev_check_expression>(col_0);
+  auto const tie_1       = std::make_unique<gqe::stddev_check_expression>(col_1);
+
+  EXPECT_FALSE(*margin == *other_input);
+  EXPECT_FALSE(*margin == *other_count);
+  EXPECT_FALSE(*margin == *other_c);
+  EXPECT_FALSE(*margin == *other_m);
+  EXPECT_FALSE(*margin == *tie_0);
+  EXPECT_FALSE(*tie_0 == *tie_1);
+  EXPECT_EQ(*margin, *margin->clone());
+  EXPECT_EQ(*tie_0, *tie_0->clone());
+  EXPECT_EQ(margin->to_string(),
+            "margin_check(" + col_0->to_string() + ", " + col_1->to_string() + ", " +
+              col_1->to_string() + ", " + col_0->to_string() + ", 2, 1.0000000000000001e-09)");
+  // A margin below 2^-48 (twice the bound of an exact 0) or not below 1 is refused.
+  EXPECT_THROW(std::ignore = check(col_0, col_1, 2.0, 0x1p-49), std::invalid_argument);
+  EXPECT_THROW(std::ignore = check(col_0, col_1, 2.0, 1.0), std::invalid_argument);
+  EXPECT_NO_THROW(std::ignore = check(col_0, col_1, 2.0, 0x1p-48));
+}
+
 TEST_F(ExpressionEqualTest, DecimalAverageAndRange)
 {
   using kind   = gqe::scalar_function_expression::function_kind;

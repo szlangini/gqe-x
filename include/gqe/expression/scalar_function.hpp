@@ -25,6 +25,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -115,7 +116,14 @@ class scalar_function_expression : public expression {
     // Spatial S2b (gqe-cli `spatial.rs`, `spatial_polygon_dwithin_expression`):
     // st_polygon_dwithin(g; polygon, r): BOOL8 DuckDB ST_DWithin of a 2D POINT g (STRING rule-L3
     // text) and a constant POLYGON with the constant distance r
-    st_polygon_dwithin
+    st_polygon_dwithin,
+    // F43c (gqe-cli `stddev_checks.rs`, `stddev_check_expression`): the run-time checks that
+    // confine a STDDEV-derived DOUBLE value, which can differ from DuckDB's in its last bits.
+    // margin_check(x, n, mean, sd; c, m): FLOAT64 x; fails if a non-NULL x is NaN or
+    // |x - c| <= m * |c|, or if the error bound of its group (n rows, mean, sd) exceeds m / 2
+    margin_check,
+    // tie_check(n): INT64 n; fails if a non-NULL n exceeds 1
+    tie_check
   };
 
   /**
@@ -997,6 +1005,123 @@ class spatial_polygon_dwithin_expression : public scalar_function_expression {
   std::vector<double> _x;
   std::vector<double> _y;
   double _limit;
+};
+
+/**
+ * @brief F43c (gqe-cli `stddev_checks.rs`, experiment/design/F43-HARD-SINGLES.md, Prod-DS query_5):
+ * the run-time checks of a STDDEV-derived DOUBLE value. GQE's two-pass STDDEV can differ from
+ * DuckDB's in the last bits (DuckDB's own result depends on its thread count), so gqe-cli admits
+ * such a value in a comparison or a sort key only behind these checks; each returns its input and
+ * fails the query (no result) where the value could decide differently from DuckDB.
+ *
+ * - `margin_check(x, n, mean, sd; c, m)` (a comparison `x <op> c`): fails if a non-NULL FLOAT64 x
+ *   is NaN or |x - c| <= m * |c|, for a finite literal c and a margin 2^-48 <= m < 1; and then if,
+ *   for a non-NULL x, its STDDEV's group has n >= 2^22 rows (INT64) or the analytic bound
+ *   B = (8 n kappa + 16) u + 2 n^2 kappa^2 u^2, kappa^2 = 1 + n mean^2 / ((n - 1) sd^2), u = 2^-53,
+ *   on the relative difference between GQE's and DuckDB's x exceeds m / 2 (n >= 2 and sd > 0;
+ *   FLOAT64 mean and sd of the STDDEV's argument, NULL: no bound check).
+ * - `tie_check(n)` (a sort key): fails if a non-NULL INT64 n, the number of rows that share the
+ *   exact sort keys before the STDDEV-derived one, exceeds 1.
+ */
+class stddev_check_expression : public scalar_function_expression {
+ public:
+  /** @brief The smallest margin of `margin_check`: 2^-48, twice the bound 16 u of an exact 0. */
+  static constexpr double min_margin = 0x1p-48;
+
+  /**
+   * @brief `margin_check(input, rows, mean, sd; literal, margin)`
+   *
+   * @throw std::invalid_argument for a null input, a non-finite literal or a margin outside
+   * [2^-48, 1)
+   */
+  stddev_check_expression(std::shared_ptr<expression> input,
+                          std::shared_ptr<expression> rows,
+                          std::shared_ptr<expression> mean,
+                          std::shared_ptr<expression> sd,
+                          double literal,
+                          double margin)
+    : scalar_function_expression(function_kind::margin_check,
+                                 {checked_input(std::move(input)),
+                                  checked_input(std::move(rows)),
+                                  checked_input(std::move(mean)),
+                                  checked_input(std::move(sd))}),
+      _literal(literal),
+      _margin(margin)
+  {
+    if (!std::isfinite(literal) || !(margin >= min_margin && margin < 1.0)) {
+      throw std::invalid_argument("stddev_check_expression: margin_check needs a finite literal "
+                                  "and a margin in [2^-48, 1)");
+    }
+  }
+
+  /**
+   * @brief `tie_check(count)`
+   *
+   * @throw std::invalid_argument for a null input
+   */
+  explicit stddev_check_expression(std::shared_ptr<expression> count)
+    : scalar_function_expression(function_kind::tie_check, {checked_input(std::move(count))})
+  {
+  }
+
+  /** @brief The literal c of `margin_check` (0 for `tie_check`). */
+  [[nodiscard]] double literal() const noexcept { return _literal; }
+
+  /** @brief The relative margin m of `margin_check` (0 for `tie_check`). */
+  [[nodiscard]] double margin() const noexcept { return _margin; }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   *
+   * @throw std::invalid_argument if the inputs are not FLOAT64, INT64, FLOAT64 and FLOAT64
+   * (`margin_check`) or INT64 (`tie_check`)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    auto const float64 = cudf::data_type(cudf::type_id::FLOAT64);
+    auto const int64   = cudf::data_type(cudf::type_id::INT64);
+    auto const inputs  = children();
+    if (fn_kind() == function_kind::tie_check) {
+      if (inputs[0]->data_type(column_types) != int64) {
+        throw std::invalid_argument("stddev_check_expression: tie_check needs an INT64 input");
+      }
+      return int64;
+    }
+    if (inputs[0]->data_type(column_types) != float64 ||
+        inputs[1]->data_type(column_types) != int64 ||
+        inputs[2]->data_type(column_types) != float64 ||
+        inputs[3]->data_type(column_types) != float64) {
+      throw std::invalid_argument(
+        "stddev_check_expression: margin_check needs FLOAT64, INT64, FLOAT64 and FLOAT64 inputs");
+    }
+    return float64;
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final;
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<stddev_check_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
+  {
+    if (input == nullptr) { throw std::invalid_argument("stddev_check_expression: null input"); }
+    return input;
+  }
+
+  double _literal = 0.0;
+  double _margin  = 0.0;
 };
 
 }  // namespace gqe

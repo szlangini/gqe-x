@@ -412,6 +412,170 @@ TEST_P(EvalExpressionsTest, DecimalCheckedSumFailsAboveItsCount)
                std::overflow_error);
 }
 
+// F43c `margin_check(x, n, mean, sd; c, m)`: x unchanged (NULL stays NULL) while every non-NULL x
+// satisfies |x - c| > m * |c|; it throws for an x at the bound (2 + 2^-29 against c = 2 and
+// m = 2^-30, all exact), inside it (both signs of c) or NaN.
+TEST_P(EvalExpressionsTest, MarginCheckFailsWithinTheMarginOfItsLiteral)
+{
+  // The evaluation owns its result columns: the caller keeps it while it reads them. Every group
+  // has 4 rows, mean 5 and sd 2 (bound about 1e-14).
+  auto const run = [this](cudf::column_view const& values, double literal, double margin) {
+    auto const check = gqe::stddev_check_expression(
+      std::make_shared<gqe::column_reference_expression>(0),
+      std::make_shared<gqe::column_reference_expression>(1),
+      std::make_shared<gqe::column_reference_expression>(2),
+      std::make_shared<gqe::column_reference_expression>(3),
+      literal,
+      margin);
+    std::vector<gqe::expression const*> const expressions{&check};
+    auto const size = static_cast<std::size_t>(values.size());
+    std::vector<std::int64_t> const counts(size, 4);
+    std::vector<double> const fives(size, 5.0);
+    std::vector<double> const twos(size, 2.0);
+    auto rows        = column_wrapper<std::int64_t>(counts.begin(), counts.end());
+    auto means       = column_wrapper<double>(fives.begin(), fives.end());
+    auto sds         = column_wrapper<double>(twos.begin(), twos.end());
+    auto const table = cudf::table_view{{values, rows, means, sds}};
+    return gqe::evaluate_expressions(
+      optimization_params, gqe::expression_input(table), expressions);
+  };
+  // 2 * 1e-9 = 2e-9: 2 +- 3e-9 is outside, 2 +- 1.9e-9 inside.
+  auto outside = column_wrapper<double>({1.999999997, 2.000000003, 0.0, 1e300, -2.0},
+                                        {true, true, true, true, false});
+  {
+    auto const evaluated = run(outside, 2.0, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(outside, evaluated.evaluated_result[0]);
+  }
+  auto negative = column_wrapper<double>({-1.999999997, -2.000000003, 2.0});
+  {
+    auto const evaluated = run(negative, -2.0, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(negative, evaluated.evaluated_result[0]);
+  }
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  for (double const inside : {2.0, 2.0000000019, 1.9999999981, nan}) {
+    auto values = column_wrapper<double>({1.0, inside});
+    EXPECT_THROW(std::ignore = run(values, 2.0, 1e-9), std::domain_error) << inside;
+  }
+  auto values = column_wrapper<double>({-2.0000000019});
+  EXPECT_THROW(std::ignore = run(values, -2.0, 1e-9), std::domain_error);
+  // Exactly at the margin: |x - c| = m * |c| = 2^-29 fails, twice that passes.
+  auto at = column_wrapper<double>({2.0 + 0x1p-29});
+  EXPECT_THROW(std::ignore = run(at, 2.0, 0x1p-30), std::domain_error);
+  auto beyond = column_wrapper<double>({2.0 + 0x1p-28, 2.0 - 0x1p-28});
+  {
+    auto const evaluated = run(beyond, 2.0, 0x1p-30);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(beyond, evaluated.evaluated_result[0]);
+  }
+  // Only DOUBLE inputs.
+  auto integers = column_wrapper<std::int64_t>({1, 2});
+  EXPECT_ANY_THROW(std::ignore = run(integers, 5.0, 1e-9));
+}
+
+// F43c `margin_check`'s error bound B = (8 n kappa + 16) u + 2 n^2 kappa^2 u^2, kappa^2 = 1 +
+// n mean^2 / ((n - 1) sd^2), u = 2^-53 (gqe-cli `stddev_checks::error_bound`, the same order of
+// operations): it throws where a non-NULL x has B > m / 2 or n >= 2^22; B exactly m / 2 passes,
+// the next smaller m fails; an sd of 0, a single row and NULL n, mean or sd skip the bound; a
+// NULL x skips every check.
+TEST_P(EvalExpressionsTest, MarginCheckFailsAboveItsErrorBound)
+{
+  auto const run = [this](cudf::column_view const& values,
+                          cudf::column_view const& rows,
+                          cudf::column_view const& means,
+                          cudf::column_view const& sds,
+                          double margin) {
+    auto const check =
+      gqe::stddev_check_expression(std::make_shared<gqe::column_reference_expression>(0),
+                                   std::make_shared<gqe::column_reference_expression>(1),
+                                   std::make_shared<gqe::column_reference_expression>(2),
+                                   std::make_shared<gqe::column_reference_expression>(3),
+                                   2.0,
+                                   margin);
+    std::vector<gqe::expression const*> const expressions{&check};
+    auto const table = cudf::table_view{{values, rows, means, sds}};
+    return gqe::evaluate_expressions(
+      optimization_params, gqe::expression_input(table), expressions);
+  };
+  auto const bound = [](double n, double mean, double sd) {
+    double const u      = 0x1p-53;
+    double const kappa2 = 1.0 + n * mean * mean / ((n - 1.0) * sd * sd);
+    return (8.0 * n * std::sqrt(kappa2) + 16.0) * u + 2.0 * n * n * kappa2 * u * u;
+  };
+  // query_5's groups: 5 rows, coefficient near 1 (kappa 1.5): B about 8.4e-15.
+  auto values = column_wrapper<double>({10.0, 3.0}, {true, false});
+  {
+    auto rows      = column_wrapper<std::int64_t>({5, 1 << 30});
+    auto means     = column_wrapper<double>({1.0, 1e9});
+    auto sds       = column_wrapper<double>({1.0, 1.0});
+    auto evaluated = run(values, rows, means, sds, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+  }
+  // The worst of query_5's 6.12 million groups (5 rows, mean 879.67, sd 0.577, kappa 1.7e3): B
+  // about 7.6e-12, 66 times below m / 2.
+  {
+    auto rows      = column_wrapper<std::int64_t>({5, 5});
+    auto means     = column_wrapper<double>({879.6666666666666, 879.6666666666666});
+    auto sds       = column_wrapper<double>({0.5773502691896257, 0.5773502691896257});
+    auto evaluated = run(values, rows, means, sds, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+    EXPECT_THROW(std::ignore = run(values, rows, means, sds, 1e-11), std::domain_error);
+  }
+  // Exactly at the bound: 5 rows of mean 1000 and sd 0.5 (B about 2.0e-11).
+  {
+    double const at = 2.0 * bound(5.0, 1000.0, 0.5);
+    auto rows       = column_wrapper<std::int64_t>({5, 5});
+    auto means      = column_wrapper<double>({1000.0, 1000.0});
+    auto sds        = column_wrapper<double>({0.5, 0.5});
+    auto evaluated  = run(values, rows, means, sds, at);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+    EXPECT_THROW(std::ignore = run(values, rows, means, sds, std::nextafter(at, 0.0)),
+                 std::domain_error);
+  }
+  // kappa about 1e6 over 4 rows: B about 3.5e-9 > 5e-10; an sd of 0 or NULL skips the bound.
+  {
+    auto rows  = column_wrapper<std::int64_t>({4, 4});
+    auto means = column_wrapper<double>({1e6, 1e6});
+    auto ill   = column_wrapper<double>({1.0, 1.0});
+    EXPECT_THROW(std::ignore = run(values, rows, means, ill, 1e-9), std::domain_error);
+    auto exact     = column_wrapper<double>({0.0, 1.0});
+    auto evaluated = run(values, rows, means, exact, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+    auto unknown = column_wrapper<double>({0.0, 0.0}, {false, true});
+    evaluated    = run(values, rows, means, unknown, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+  }
+  // 2^22 rows fail, 2^22 - 1 pass (at a margin that admits their bound), a NULL count skips.
+  {
+    auto means = column_wrapper<double>({0.0, 0.0});
+    auto sds   = column_wrapper<double>({1.0, 1.0});
+    auto many  = column_wrapper<std::int64_t>({1 << 22, 1});
+    EXPECT_THROW(std::ignore = run(values, many, means, sds, 0.5), std::domain_error);
+    auto fewer     = column_wrapper<std::int64_t>({(1 << 22) - 1, 1});
+    auto evaluated = run(values, fewer, means, sds, 0.5);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+    auto unknown = column_wrapper<std::int64_t>({0, 1}, {false, true});
+    evaluated    = run(values, unknown, means, sds, 1e-9);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(values, evaluated.evaluated_result[0]);
+  }
+}
+
+// F43c `tie_check(n)`: n unchanged (NULL stays NULL) while no n exceeds 1.
+TEST_P(EvalExpressionsTest, TieCheckFailsAboveOne)
+{
+  auto const check =
+    gqe::stddev_check_expression(std::make_shared<gqe::column_reference_expression>(0));
+  std::vector<gqe::expression const*> const expressions{&check};
+  auto counts = column_wrapper<std::int64_t>({1, 1, 0}, {true, true, false});
+  auto table  = cudf::table_view{{counts}};
+  auto evaluated =
+    gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(counts, evaluated.evaluated_result[0]);
+  auto ties       = column_wrapper<std::int64_t>({1, 2, 1});
+  auto ties_table = cudf::table_view{{ties}};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 optimization_params, gqe::expression_input(ties_table), expressions),
+               std::domain_error);
+}
+
 // F22a (experiment/design/F22-DECIMAL-RANK.md): DuckDB 1.5.6 averages a DECIMAL(p, s) as
 // `(double)((long double)S / (long double)(N * 10^s))` over the exact sum S of the scaled
 // integers: on x86-64 an x87 division rounded to 64 bits, then rounded to 53 bits. These pairs are

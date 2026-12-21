@@ -7522,6 +7522,333 @@ TEST_F(QepFlightSqlTpchTest, RejectsMarkJoinsOutsideExistsSemantics)
 }
 
 /**
+ * F43c (port of F10 B-19): simple CASE (`CASE x WHEN a THEN ...`, Prod-DS query_5) compares the operand with
+ * each WHEN value by SQL equality: a NULL operand and a NULL WHEN value match nothing, the operand
+ * and the WHEN values have DataFusion's coerced types. The expected tables come from the DuckDB
+ * oracle over the same SQL.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSimpleCase)
+{
+  constexpr std::array<exact_case, 6> cases{{
+    // case_operand_strings: INT64 operand, STRING results, ELSE
+    {"SELECT n_name, CASE n_regionkey WHEN 0 THEN 'africa' WHEN 1 THEN 'america' WHEN 2 THEN "
+     "'asia' ELSE 'other' END AS region FROM nation WHERE n_nationkey < 10 ORDER BY n_name",
+     "Results (10 rows):\n"
+     "+-----------+---------+\n"
+     "| n_name    | region  |\n"
+     "+-----------+---------+\n"
+     "| ALGERIA   | africa  |\n"
+     "| ARGENTINA | america |\n"
+     "| BRAZIL    | america |\n"
+     "| CANADA    | america |\n"
+     "| EGYPT     | other   |\n"
+     "| ETHIOPIA  | africa  |\n"
+     "| FRANCE    | other   |\n"
+     "| GERMANY   | other   |\n"
+     "| INDIA     | asia    |\n"
+     "| INDONESIA | asia    |\n"
+     "+-----------+---------+\n"},
+    // case_operand_null_operand: a NULL operand matches no WHEN (and no ELSE: NULL)
+    {"WITH t AS (SELECT n_name, CASE WHEN n_nationkey > 18 THEN NULL ELSE n_regionkey END AS "
+     "rk FROM nation) SELECT n_name, rk, CASE rk WHEN 0 THEN 'zero' WHEN 4 THEN 'four' END AS "
+     "v FROM t WHERE n_name > 'P' ORDER BY n_name",
+     "Results (7 rows):\n"
+     "+----------------+----+---+\n"
+     "| n_name         | rk | v |\n"
+     "+----------------+----+---+\n"
+     "| PERU           | 1  |   |\n"
+     "| ROMANIA        |    |   |\n"
+     "| RUSSIA         |    |   |\n"
+     "| SAUDI ARABIA   |    |   |\n"
+     "| UNITED KINGDOM |    |   |\n"
+     "| UNITED STATES  |    |   |\n"
+     "| VIETNAM        |    |   |\n"
+     "+----------------+----+---+\n"},
+    // case_operand_null_operand_else (F43c r1): a NULL operand matches no WHEN; the ELSE applies
+    {"WITH t AS (SELECT n_name, CASE WHEN n_nationkey > 18 THEN NULL ELSE n_regionkey END AS rk "
+     "FROM nation) SELECT n_name, rk, CASE rk WHEN 0 THEN 'zero' WHEN 4 THEN 'four' ELSE 'other' "
+     "END AS v FROM t WHERE n_name > 'J' ORDER BY n_name",
+     "Results (12 rows):\n"
+     "+----------------+----+-------+\n"
+     "| n_name         | rk | v     |\n"
+     "+----------------+----+-------+\n"
+     "| JAPAN          | 2  | other |\n"
+     "| JORDAN         | 4  | four  |\n"
+     "| KENYA          | 0  | zero  |\n"
+     "| MOROCCO        | 0  | zero  |\n"
+     "| MOZAMBIQUE     | 0  | zero  |\n"
+     "| PERU           | 1  | other |\n"
+     "| ROMANIA        |    | other |\n"
+     "| RUSSIA         |    | other |\n"
+     "| SAUDI ARABIA   |    | other |\n"
+     "| UNITED KINGDOM |    | other |\n"
+     "| UNITED STATES  |    | other |\n"
+     "| VIETNAM        |    | other |\n"
+     "+----------------+----+-------+\n"},
+    // case_operand_null_when: a column WHEN value, NULL in one row, matches nothing there
+    {"WITH t AS (SELECT r_name, r_regionkey, CASE WHEN r_regionkey = 2 THEN NULL WHEN "
+     "r_regionkey = 4 THEN 3 ELSE r_regionkey END AS w FROM region) SELECT r_name, "
+     "r_regionkey, w, CASE r_regionkey WHEN w THEN 'same' WHEN 4 THEN 'four' ELSE 'different' "
+     "END AS cmp FROM t ORDER BY r_name",
+     "Results (5 rows):\n"
+     "+-------------+-------------+---+-----------+\n"
+     "| r_name      | r_regionkey | w | cmp       |\n"
+     "+-------------+-------------+---+-----------+\n"
+     "| AFRICA      | 0           | 0 | same      |\n"
+     "| AMERICA     | 1           | 1 | same      |\n"
+     "| ASIA        | 2           |   | different |\n"
+     "| EUROPE      | 3           | 3 | same      |\n"
+     "| MIDDLE EAST | 4           | 3 | four      |\n"
+     "+-------------+-------------+---+-----------+\n"},
+    // case_operand_coercion: INTEGER operand cast to DOUBLE for a DOUBLE WHEN; STRING operand
+    // without ELSE
+    {"SELECT p_partkey, p_size, CASE p_size WHEN 1 THEN 'one' WHEN 2.0 THEN 'two' WHEN 50 THEN "
+     "'fifty' ELSE 'many' END AS sz, CASE p_mfgr WHEN 'Manufacturer#1' THEN 1 WHEN "
+     "'Manufacturer#2' THEN 2 END AS m FROM part WHERE p_size IN (1, 2, 50, 7) AND p_partkey < "
+     "400 ORDER BY p_partkey",
+     "Results (35 rows):\n"
+     "+-----------+--------+-------+---+\n"
+     "| p_partkey | p_size | sz    | m |\n"
+     "+-----------+--------+-------+---+\n"
+     "| 1         | 7      | many  | 1 |\n"
+     "| 2         | 1      | one   | 1 |\n"
+     "| 13        | 1      | one   |   |\n"
+     "| 16        | 2      | two   |   |\n"
+     "| 29        | 7      | many  |   |\n"
+     "| 41        | 7      | many  | 2 |\n"
+     "| 59        | 2      | two   |   |\n"
+     "| 64        | 1      | one   | 2 |\n"
+     "| 69        | 2      | two   |   |\n"
+     "| 89        | 7      | many  |   |\n"
+     "| 93        | 2      | two   | 2 |\n"
+     "| 124       | 1      | one   |   |\n"
+     "| 132       | 2      | two   |   |\n"
+     "| 136       | 2      | two   | 2 |\n"
+     "| 139       | 7      | many  |   |\n"
+     "| 154       | 1      | one   | 1 |\n"
+     "| 156       | 2      | two   |   |\n"
+     "| 180       | 7      | many  |   |\n"
+     "| 194       | 7      | many  |   |\n"
+     "| 205       | 2      | two   |   |\n"
+     "| 221       | 7      | many  |   |\n"
+     "| 226       | 7      | many  |   |\n"
+     "| 232       | 50     | fifty |   |\n"
+     "| 240       | 1      | one   |   |\n"
+     "| 256       | 2      | two   |   |\n"
+     "| 273       | 50     | fifty | 2 |\n"
+     "| 281       | 7      | many  | 1 |\n"
+     "| 286       | 1      | one   |   |\n"
+     "| 292       | 2      | two   | 1 |\n"
+     "| 300       | 1      | one   |   |\n"
+     "| 303       | 7      | many  |   |\n"
+     "| 333       | 1      | one   | 2 |\n"
+     "| 343       | 7      | many  |   |\n"
+     "| 367       | 2      | two   | 2 |\n"
+     "| 384       | 2      | two   |   |\n"
+     "+-----------+--------+-------+---+\n"},
+    // case_operand_query5_shape: query_5: simple CASE in a projection and in a filter over
+    // aggregates, two CTE references joined
+    {"WITH s AS (SELECT c_nationkey, count(*) AS cnt, sum(CASE WHEN c_mktsegment = 'BUILDING' "
+     "AND c_custkey < 300 THEN 1 ELSE 0 END) AS building FROM customer GROUP BY c_nationkey), "
+     "v AS (SELECT c_nationkey, building, CASE building WHEN 0 THEN NULL ELSE CAST(cnt AS "
+     "DOUBLE) / CAST(building AS DOUBLE) END AS ratio FROM s WHERE CASE building WHEN 0 THEN 0 "
+     "ELSE CAST(cnt AS DOUBLE) / CAST(building AS DOUBLE) END < 40) SELECT a.c_nationkey, "
+     "a.building, a.ratio, b.c_nationkey AS next_nation, b.ratio AS next_ratio FROM v AS a "
+     "JOIN v AS b ON a.c_nationkey + 1 = b.c_nationkey ORDER BY a.c_nationkey",
+     "Results (10 rows):\n"
+     "+-------------+----------+--------------------+-------------+--------------------+\n"
+     "| c_nationkey | building | ratio              | next_nation | next_ratio         |\n"
+     "+-------------+----------+--------------------+-------------+--------------------+\n"
+     "| 0           | 2        | 30.5               | 1           | 14.75              |\n"
+     "| 3           | 5        | 13.8               | 4           |                    |\n"
+     "| 4           | 0        |                    | 5           | 11.4               |\n"
+     "| 5           | 5        | 11.4               | 6           | 12.0               |\n"
+     "| 11          | 2        | 29.0               | 12          | 22.333333333333332 |\n"
+     "| 14          | 0        |                    | 15          | 12.0               |\n"
+     "| 15          | 6        | 12.0               | 16          | 8.857142857142858  |\n"
+     "| 16          | 7        | 8.857142857142858  | 17          | 18.666666666666668 |\n"
+     "| 20          | 3        | 22.333333333333332 | 21          | 29.0               |\n"
+     "| 23          | 2        | 28.0               | 24          |                    |\n"
+     "+-------------+----------+--------------------+-------------+--------------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F43c (gqe-cli `stddev_checks.rs`): STDDEV_SAMP of an INTEGER column, the coefficient of
+ * variation compared with literals (each comparison under gqe_margin_check), two groups joined and
+ * sorted by exact keys and then the coefficients (under gqe_tie_check), and STDDEV results as
+ * plain outputs of two aggregates joined: Prod-DS query_5's shape on the fixture's part table. The
+ * expected tables come from f43c_stddev_checks_duckdb.py (DuckDB 1.5.6, equal at 1, 4 and 16
+ * threads); GQE's two-pass STDDEV may differ in the last bits, so DOUBLE cells match within the
+ * strict-pass tolerance. r1: each gqe_margin_check also bounds the two engines' difference from
+ * its group's COUNT(*), mean and standard deviation (part's groups are far inside); a NULL exact
+ * sort key is one value of the run; a coefficient over a COUNT(*) or an INTEGER SUM of its own
+ * aggregate is compared under the checks.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesStddevComparisons)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 5> cases{{
+    // sd_query5_shape
+    {"WITH s AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, avg(p_size) AS mean FROM "
+     "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
+     "THEN NULL ELSE sd / mean END AS cov FROM s WHERE CASE mean WHEN 0 THEN 0 ELSE sd / mean END "
+     "> 0.4) SELECT a.p_mfgr, a.mean, a.cov, b.mean AS mean2, b.cov AS cov2 FROM c AS a JOIN c AS "
+     "b ON a.p_mfgr = b.p_mfgr WHERE a.p_container = 'SM BOX' AND b.p_container = 'LG BOX' ORDER "
+     "BY a.p_mfgr, a.p_container, a.mean, a.cov, b.mean, b.cov",
+     "Results (3 rows):\n"
+     "+----------------+--------------------+--------------------+--------------------+---------------------+\n"
+     "| p_mfgr         | mean               | cov                | mean2              | cov2                |\n"
+     "+----------------+--------------------+--------------------+--------------------+---------------------+\n"
+     "| Manufacturer#3 | 26.0               | 0.5771061980439949 | 27.571428571428573 | 0.6890737190719318  |\n"
+     "| Manufacturer#4 | 24.555555555555557 | 0.5694485192361792 | 19.666666666666668 | 0.48416463922324404 |\n"
+     "| Manufacturer#5 | 22.5               | 0.8278419893895413 | 33.5               | 0.4349262072802768  |\n"
+     "+----------------+--------------------+--------------------+--------------------+---------------------+\n"},
+    // sd_sorted
+    {"WITH s AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, avg(p_size) AS mean FROM "
+     "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
+     "THEN NULL ELSE sd / mean END AS cov FROM s WHERE CASE mean WHEN 0 THEN 0 ELSE sd / mean END "
+     "> 0.4) SELECT p_mfgr, p_container, cov FROM c WHERE cov < 0.45 ORDER BY p_mfgr, p_container, "
+     "cov DESC",
+     "Results (16 rows):\n"
+     "+----------------+-------------+---------------------+\n"
+     "| p_mfgr         | p_container | cov                 |\n"
+     "+----------------+-------------+---------------------+\n"
+     "| Manufacturer#1 | JUMBO BOX   | 0.42480560268856005 |\n"
+     "| Manufacturer#1 | WRAP CAN    | 0.4456583743515171  |\n"
+     "| Manufacturer#1 | WRAP JAR    | 0.4425263138243205  |\n"
+     "| Manufacturer#2 | JUMBO BAG   | 0.43541002390579403 |\n"
+     "| Manufacturer#2 | SM DRUM     | 0.43542666339207853 |\n"
+     "| Manufacturer#3 | MED CAN     | 0.4053381794975213  |\n"
+     "| Manufacturer#3 | SM CAN      | 0.4280243289806877  |\n"
+     "| Manufacturer#4 | LG CASE     | 0.4216136605574989  |\n"
+     "| Manufacturer#4 | SM CASE     | 0.4372792844762847  |\n"
+     "| Manufacturer#5 | JUMBO BOX   | 0.4160032558674678  |\n"
+     "| Manufacturer#5 | JUMBO CASE  | 0.4416021522756187  |\n"
+     "| Manufacturer#5 | JUMBO JAR   | 0.4235378628796637  |\n"
+     "| Manufacturer#5 | LG BOX      | 0.4349262072802768  |\n"
+     "| Manufacturer#5 | LG CAN      | 0.4322565020677227  |\n"
+     "| Manufacturer#5 | MED CASE    | 0.44470178583330694 |\n"
+     "| Manufacturer#5 | MED DRUM    | 0.4197681999127556  |\n"
+     "+----------------+-------------+---------------------+\n"},
+    // sd_output
+    {"SELECT a.p_mfgr, a.sd, b.sd AS sd2 FROM (SELECT p_mfgr, stddev_samp(p_size) AS sd FROM part "
+     "WHERE p_container = 'SM BOX' GROUP BY p_mfgr) AS a JOIN (SELECT p_mfgr, stddev_samp(p_size) "
+     "AS sd FROM part WHERE p_container = 'LG BOX' GROUP BY p_mfgr) AS b ON a.p_mfgr = b.p_mfgr "
+     "ORDER BY a.p_mfgr",
+     "Results (5 rows):\n"
+     "+----------------+--------------------+--------------------+\n"
+     "| p_mfgr         | sd                 | sd2                |\n"
+     "+----------------+--------------------+--------------------+\n"
+     "| Manufacturer#1 | 9.93310961716756   | 5.315072906367325  |\n"
+     "| Manufacturer#2 | 11.423659658795863 | 14.821360506806629 |\n"
+     "| Manufacturer#3 | 15.004761149143865 | 18.998746825840406 |\n"
+     "| Manufacturer#4 | 13.983124750132847 | 9.521904571390467  |\n"
+     "| Manufacturer#5 | 18.62644476126468  | 14.570027943889274 |\n"
+     "+----------------+--------------------+--------------------+\n"},
+    // sd_null_run (r1): a NULL exact sort key, unique, before the coefficient
+    {"WITH s AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, avg(p_size) AS mean FROM "
+     "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
+     "THEN NULL ELSE sd / mean END AS cov FROM s WHERE CASE mean WHEN 0 THEN 0 ELSE sd / mean END "
+     "> 0.4) SELECT k, cov FROM (SELECT CASE WHEN p_mfgr = 'Manufacturer#3' THEN NULL ELSE p_mfgr "
+     "END AS k, cov FROM c WHERE p_container = 'SM BOX') AS t ORDER BY k NULLS FIRST, cov",
+     "Results (4 rows):\n"
+     "+----------------+--------------------+\n"
+     "| k              | cov                |\n"
+     "+----------------+--------------------+\n"
+     "|                | 0.5771061980439949 |\n"
+     "| Manufacturer#1 | 0.7095078297976828 |\n"
+     "| Manufacturer#4 | 0.5694485192361792 |\n"
+     "| Manufacturer#5 | 0.8278419893895413 |\n"
+     "+----------------+--------------------+\n"},
+    // sd_divisors (r1): coefficients over a COUNT(*) and an INTEGER SUM of their aggregate
+    {"WITH d AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, count(*) AS n, sum(p_size) "
+     "AS t FROM part GROUP BY p_mfgr, p_container) SELECT p_mfgr, p_container, sd / CAST(n AS "
+     "DOUBLE) AS r FROM d WHERE sd / CAST(n AS DOUBLE) > 2.3 AND sd / CAST(t AS DOUBLE) > 0.08 "
+     "ORDER BY p_mfgr, p_container",
+     "Results (18 rows):\n"
+     "+----------------+-------------+--------------------+\n"
+     "| p_mfgr         | p_container | r                  |\n"
+     "+----------------+-------------+--------------------+\n"
+     "| Manufacturer#1 | MED DRUM    | 4.249387210724232  |\n"
+     "| Manufacturer#1 | SM BOX      | 2.48327740429189   |\n"
+     "| Manufacturer#1 | SM CASE     | 3.9934947101504967 |\n"
+     "| Manufacturer#2 | JUMBO DRUM  | 2.3199202956839864 |\n"
+     "| Manufacturer#2 | LG BAG      | 2.665364265286579  |\n"
+     "| Manufacturer#2 | MED BAG     | 2.7121127475743987 |\n"
+     "| Manufacturer#2 | MED BOX     | 6.363961030678928  |\n"
+     "| Manufacturer#3 | JUMBO PACK  | 7.5006172585500765 |\n"
+     "| Manufacturer#3 | LG BAG      | 3.76988063471511   |\n"
+     "| Manufacturer#3 | LG BOX      | 2.714106689405772  |\n"
+     "| Manufacturer#4 | LG BAG      | 2.5416894352349946 |\n"
+     "| Manufacturer#4 | SM PKG      | 2.597374767939967  |\n"
+     "| Manufacturer#4 | WRAP BOX    | 2.9033824463252564 |\n"
+     "| Manufacturer#5 | MED BOX     | 3.43394816501356   |\n"
+     "| Manufacturer#5 | MED CAN     | 2.3420472209554584 |\n"
+     "| Manufacturer#5 | MED PACK    | 2.617604219864388  |\n"
+     "| Manufacturer#5 | SM CASE     | 2.566161566461704  |\n"
+     "| Manufacturer#5 | WRAP PKG    | 2.8305476501906837 |\n"
+     "+----------------+-------------+--------------------+\n"},
+  }};
+  expect_close_results(cases);
+}
+
+/**
+ * F43c: the run-time checks fail the query instead of answering. A coefficient within 1e-9
+ * relative of its literal (the literal is Manufacturer#3 / SM BOX's coefficient to 15 digits;
+ * DuckDB answers 96 rows) fails in gqe_margin_check on the GPU; exact sort keys that several rows
+ * share before a coefficient fail in gqe_tie_check, also two NULL keys (r1). A coefficient sort key
+ * without exact keys before it, an equality, a join on a coefficient and (r1) a coefficient divided
+ * by the other join side's mean, a DECIMAL sum or a difference of averages are refused before
+ * execution.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsStddevComparisonsOutsideTheChecks)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::string_view coefficients =
+    "WITH s AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, avg(p_size) AS mean FROM "
+    "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
+    "THEN NULL ELSE sd / mean END AS cov FROM s WHERE CASE mean WHEN 0 THEN 0 ELSE sd / mean END "
+    "> ";
+  constexpr std::array<rejected_case, 9> cases{{
+    {"0.577106198043995) SELECT p_mfgr, p_container, cov FROM c",
+     "a STDDEV-derived value is NaN or within the comparison margin of 0.577106198043995"},
+    {"0.4) SELECT p_mfgr, cov FROM c ORDER BY p_mfgr, cov",
+     "rows share the sort keys before a STDDEV-derived sort key"},
+    {"0.4) SELECT p_mfgr, cov FROM c ORDER BY cov, p_mfgr", "GQE supports STDDEV only"},
+    {"0.4) SELECT p_mfgr, cov FROM c WHERE cov = 0.5", "GQE supports STDDEV only"},
+    {"0.4) SELECT a.p_mfgr FROM c AS a JOIN c AS b ON a.cov = b.cov", "GQE supports STDDEV only"},
+    // r1: two NULL exact sort keys tie (a NULL key is one value of the run)
+    {"0.4) SELECT k, cov FROM (SELECT CASE WHEN p_mfgr IN ('Manufacturer#3', 'Manufacturer#4') "
+     "THEN NULL ELSE p_mfgr END AS k, cov FROM c WHERE p_container = 'SM BOX') AS t ORDER BY k "
+     "NULLS FIRST, cov",
+     "rows share the sort keys before a STDDEV-derived sort key"},
+    // r1: divisors other than a COUNT, an INTEGER SUM or AVG or an INTEGER key of the same
+    // aggregate: the other join side's mean, a DECIMAL sum, a difference of averages
+    {"0.4) SELECT a.p_mfgr, a.cov / b.mean AS r FROM c AS a JOIN c AS b ON a.p_mfgr = b.p_mfgr "
+     "AND a.p_container = b.p_container",
+     "GQE supports STDDEV only"},
+    {"0.4), d AS (SELECT p_mfgr, stddev_samp(p_size) AS sd, sum(p_retailprice) AS t FROM part "
+     "GROUP BY p_mfgr) SELECT p_mfgr FROM d WHERE sd / CAST(t AS DOUBLE) > 0.001",
+     "GQE supports STDDEV only"},
+    {"0.4), d AS (SELECT p_mfgr, stddev_samp(p_size) AS sd, avg(p_size) AS a, avg(p_partkey) AS "
+     "b FROM part GROUP BY p_mfgr) SELECT p_mfgr FROM d WHERE sd / (a - b) < -0.001",
+     "GQE supports STDDEV only"},
+  }};
+  for (auto const& [tail, error] : cases) {
+    auto const sql           = std::string(coefficients) + std::string(tail);
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * @brief F29r (Prod-DS q51, q93, q12, q76): `WITH t AS MATERIALIZED (...)`, which gqe-cli admits
  * only for a deterministic body and then plans as any CTE (one inlined copy per reference; DuckDB
  * evaluates the body once, which gives the same rows for a deterministic body): q51's shape (an
