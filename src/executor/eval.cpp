@@ -3138,8 +3138,26 @@ void expression_evaluator::visit(binary_op_expression const* expression)
       auto const& cudf_ast_lhs = process_child(context, 0);
       auto const& cudf_ast_rhs = process_child(context, 1);
 
+      // b094 r2 audit: GQE types integer arithmetic INT64 (`arithmetic_output_type`), and the
+      // fallback path computes it so (`cudf::binary_operation` in the common type of the output
+      // and the inputs). cuDF's AST computes in the operands' C++ type (`decltype(a * b)`), so two
+      // operands of one narrower integer type wrapped (INT32 * INT32) and gave a column narrower
+      // than the declared type. Both operands are widened to INT64 first; every value of a
+      // narrower integer type converts exactly.
+      bool const widen_operands = is_arith && cudf::is_integral_not_bool(lhs_dt) &&
+                                  lhs_dt == rhs_dt && result_dt.id() == cudf::type_id::INT64 &&
+                                  cudf::size_of(lhs_dt) < cudf::size_of(result_dt);
+      auto const widened =
+        [&](cudf::ast::expression const& operand) -> cudf::ast::expression const& {
+        if (!widen_operands) { return operand; }
+        return *context.cudf_ast_dependencies.emplace_back(
+          std::make_unique<cudf::ast::operation>(cudf::ast::ast_operator::CAST_TO_INT64, operand));
+      };
+      auto const& lhs_operand = widened(cudf_ast_lhs);
+      auto const& rhs_operand = widened(cudf_ast_rhs);
+
       context.cudf_ast_expression =
-        std::make_unique<cudf::ast::operation>(op, cudf_ast_lhs, cudf_ast_rhs);
+        std::make_unique<cudf::ast::operation>(op, lhs_operand, rhs_operand);
     } else {
       auto process_child = [&](auto& context, int child_idx) {
         auto const& child_context = context.child_contexts[child_idx];
