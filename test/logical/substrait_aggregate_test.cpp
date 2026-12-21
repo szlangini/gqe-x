@@ -1082,6 +1082,155 @@ TEST_F(SubstraitAggregateTest, AvgWindowsOverInt64AreRejected)
 namespace {
 
 /**
+ * @brief `SELECT count(<arguments>) OVER (<partitions> <sorts> <frame>) FROM nation`: a window
+ * expression as gqe-cli emits it (no output type, no invocation unless `invocation` is given) in
+ * a project whose extension function 0 is `count`.
+ */
+std::string count_window_plan(std::string const& arguments,
+                              std::string const& partitions,
+                              std::string const& sorts,
+                              std::string const& lower_bound,
+                              std::string const& invocation = "")
+{
+  return project_plan(
+    "count",
+    R"({"windowFunction": {"arguments": [)" + arguments + R"(], "partitions": [)" + partitions +
+      R"(], "sorts": [)" + sorts + R"(], )" +
+      (invocation.empty() ? std::string() : R"("invocation": ")" + invocation + R"(", )") +
+      R"("boundsType": "BOUNDS_TYPE_ROWS", "lowerBound": )" + lower_bound +
+      R"(, "upperBound": {"unbounded": {}}}})");
+}
+
+std::string const count_one_argument = R"({"value": {"literal": {"i64": "1"}}})";
+std::string const regionkey_and_name_partition =
+  R"({"selection": {"directReference": {"structField": {"field": 2}}, "rootReference": {}}},
+     {"selection": {"directReference": {"structField": {"field": 1}}, "rootReference": {}}})";
+
+/** @brief The window relation below the root project of `relation`. */
+gqe::logical::window_relation const* root_window(gqe::logical::relation* relation)
+{
+  auto const* project = dynamic_cast<gqe::logical::project_relation const*>(relation);
+  if (project == nullptr) { return nullptr; }
+  return dynamic_cast<gqe::logical::window_relation const*>(project->children_unsafe()[0]);
+}
+
+}  // namespace
+
+/**
+ * b093: F43c's tie check (rust/gqe-cli/src/stddev_checks.rs, `tie_checked`) is
+ * `count(*) OVER (PARTITION BY <exact sort keys>)`, which gqe-cli emits exactly as below (one
+ * INT64 literal 1, the partition keys, ROWS UNBOUNDED PRECEDING to UNBOUNDED FOLLOWING; pinned by
+ * `the_tie_check_is_a_partitioned_count_window` in rust/gqe-cli/tests/stddev_checks.rs). The
+ * parser rejected every `count` window, so build-093 failed each tie-checked query with
+ * "SubstraitParser cannot parse aggr/window function \"count\"". A partition-only count is the
+ * row count (COUNT_ALL) of its partition, a BIGINT as in DuckDB 1.5.6 and DataFusion; plan_window
+ * lowers it to an aggregate and a join back on the partition keys (NULL keys form one partition),
+ * whose QEP tasks read bare columns.
+ */
+TEST_F(SubstraitAggregateTest, TieCheckCountWindowLowersToQep)
+{
+  gqe::substrait_parser parser(&catalog, &opms);
+  auto const parsed = parser.from_json(
+    count_window_plan(count_one_argument, regionkey_and_name_partition, "", unbounded_bound));
+  ASSERT_EQ(parsed.size(), 1u);
+  auto const* window = root_window(parsed[0].relation.get());
+  ASSERT_NE(window, nullptr);
+  EXPECT_EQ(window->aggr_func(), cudf::aggregation::Kind::COUNT_ALL);
+  EXPECT_EQ(window->partition_by_unsafe().size(), 2u);
+  EXPECT_TRUE(window->order_by_unsafe().empty());
+  EXPECT_EQ(window->data_types().back(), cudf::data_type(cudf::type_id::INT64));
+
+  gqe::physical_plan_builder builder(&catalog, &opms);
+  auto const physical = builder.build(parsed[0].relation.get());
+  EXPECT_EQ(physical->output_data_types().back(), cudf::data_type(cudf::type_id::INT64));
+  std::vector<gqe::physical::concatenate_aggregate_relation const*> aggregates;
+  std::unordered_set<gqe::physical::relation const*> visited;
+  collect_aggregates(physical.get(), aggregates, visited);
+  ASSERT_EQ(aggregates.size(), 1u);
+  ASSERT_EQ(aggregates[0]->values_unsafe().size(), 1u);
+  EXPECT_EQ(aggregates[0]->values_unsafe()[0].first, cudf::aggregation::Kind::COUNT_ALL);
+  for (auto const* key : aggregates[0]->keys_unsafe()) {
+    EXPECT_EQ(key->type(), gqe::expression::expression_type::column_reference) << key->to_string();
+  }
+  EXPECT_EQ(aggregates[0]->values_unsafe()[0].second->type(),
+            gqe::expression::expression_type::column_reference);
+
+  unread_table_provider const provider;
+  auto const identified = gqe::physical::make_identified_plan(physical);
+  EXPECT_NO_THROW(std::ignore = gqe::qep::physical_qep_transformation(identified, &provider, opms));
+}
+
+/**
+ * b093: the other partition-only counts, as the `count` aggregate reads them: no argument or a
+ * non-null literal counts every row (COUNT_ALL), a column or a NULL literal counts the non-null
+ * values (COUNT_VALID); each is a BIGINT.
+ */
+TEST_F(SubstraitAggregateTest, PartitionedCountWindowsAreParsedAsTheCountAggregate)
+{
+  for (auto const& [arguments, kind] : {
+         std::pair<std::string, cudf::aggregation::Kind>{"", cudf::aggregation::Kind::COUNT_ALL},
+         std::pair<std::string, cudf::aggregation::Kind>{literal(R"({"i32": 7})"),
+                                                         cudf::aggregation::Kind::COUNT_ALL},
+         std::pair<std::string, cudf::aggregation::Kind>{name_argument,
+                                                         cudf::aggregation::Kind::COUNT_VALID},
+         std::pair<std::string, cudf::aggregation::Kind>{literal(null_i64_literal),
+                                                         cudf::aggregation::Kind::COUNT_VALID},
+       }) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const parsed =
+      parser.from_json(count_window_plan(arguments, regionkey_partition, "", unbounded_bound));
+    ASSERT_EQ(parsed.size(), 1u) << arguments;
+    auto const* window = root_window(parsed[0].relation.get());
+    ASSERT_NE(window, nullptr) << arguments;
+    EXPECT_EQ(window->aggr_func(), kind) << arguments;
+    EXPECT_EQ(window->data_types().back(), cudf::data_type(cudf::type_id::INT64)) << arguments;
+
+    gqe::physical_plan_builder builder(&catalog, &opms);
+    auto const physical = builder.build(parsed[0].relation.get());
+    EXPECT_EQ(physical->output_data_types().back(), cudf::data_type(cudf::type_id::INT64))
+      << arguments;
+    std::vector<gqe::physical::concatenate_aggregate_relation const*> aggregates;
+    std::unordered_set<gqe::physical::relation const*> visited;
+    collect_aggregates(physical.get(), aggregates, visited);
+    ASSERT_EQ(aggregates.size(), 1u) << arguments;
+    EXPECT_EQ(aggregates[0]->values_unsafe()[0].first, kind) << arguments;
+  }
+}
+
+/**
+ * b093: a running or ordered count, a count over the whole input (`OVER ()`, no partition
+ * branch in plan_window), a bounded frame and `COUNT(DISTINCT x) OVER (...)` (the window relation
+ * has no distinct mode) stay rejected, with one message.
+ */
+TEST_F(SubstraitAggregateTest, OtherCountWindowsAreRejected)
+{
+  std::string const bounded = R"({"preceding": {"offset": "1"}})";
+  for (auto const& plan :
+       {count_window_plan(count_one_argument, regionkey_partition, descending_nationkey,
+                          unbounded_bound),
+        count_window_plan(count_one_argument, "", "", unbounded_bound),
+        count_window_plan(count_one_argument, regionkey_partition, "", bounded),
+        count_window_plan(name_argument, regionkey_partition, "", unbounded_bound,
+                          "AGGREGATION_INVOCATION_DISTINCT"),
+        count_window_plan(name_argument + ", " + name_argument, regionkey_partition, "",
+                          unbounded_bound)}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    try {
+      static_cast<void>(parser.from_json(plan));
+      ADD_FAILURE() << "a count window was parsed: " << plan;
+    } catch (std::invalid_argument const& error) {
+      EXPECT_EQ(std::string(error.what()),
+                "SubstraitParser supports window function \"count\" only with at most one "
+                "argument, a PARTITION BY, no ORDER BY, no DISTINCT and the whole partition as "
+                "its frame")
+        << plan;
+    }
+  }
+}
+
+namespace {
+
+/**
  * @brief `SELECT * FROM nation ORDER BY n_nationkey <direction>, ...` with one sort field per
  * direction, in the shape the datafusion-substrait 52.5.0 producer emits.
  */

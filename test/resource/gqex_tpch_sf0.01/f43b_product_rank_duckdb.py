@@ -8,7 +8,8 @@ Run: python -I f43b_product_rank_duckdb.py [FIXTURE_DIR] (default: this director
 
 First the rows of rust/gqe-cli/tests/grouping_rank.rs (the tables prod_sales, prod_big, prod_over,
 prod_edge, prod_types and big, built here as that test builds them), then the `exact_case` entries
-(gqe-cli's arrow pretty table) of ExecutesProductSumRanks in flight_sql_tpch_test.cpp over the
+(gqe-cli's arrow pretty table) of ExecutesProductSumRanks (FLIGHT_CASES) and of
+ExecutesComputedKeyLeftJoinsOnTheLegacyBackend (LEGACY_CASES) in flight_sql_tpch_test.cpp over the
 fixture, whose p_retailprice the F43b manifest (load_manifest_f43b.json) declares DECIMAL(7,2): its
 values fit (asserted), so DuckDB computes over exactly the declared type. Every ORDER BY is total.
 """
@@ -91,6 +92,18 @@ FLIGHT_CASES = [
 ]
 
 
+# b093: the computed-key LEFT join of RejectsComputedKeyLeftJoins, whose plain form
+# legacy_task_graph runs (build-093 observed these rows on legacy_task_graph: that test did not
+# select its backend). The `exact_case` of ExecutesComputedKeyLeftJoinsOnTheLegacyBackend; n_name
+# is unique, so the ORDER BY is total. On qep_task_graph the join is refused (a LEFT join with a
+# computed key has no join key, and the keyless broadcast join takes inner predicates only).
+LEGACY_CASES = [
+    ("b093_computed_key_left_join",
+     "SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER BY "
+     "n_name"),
+]
+
+
 def text(v):
     """arrow-rs's display of a value; NULL prints as an empty cell."""
     if v is None:
@@ -141,7 +154,7 @@ def flight(fixture):
                        "CAST(p_retailprice AS DECIMAL(7,2))").fetchone()[0] == 0
     con.execute("CREATE VIEW part AS SELECT * REPLACE (CAST(p_retailprice AS DECIMAL(7,2)) AS "
                 "p_retailprice) FROM raw_part")
-    for name, sql in FLIGHT_CASES:
+    for name, sql in FLIGHT_CASES + LEGACY_CASES:
         result = con.execute(sql)
         columns = [d[0] for d in result.description]
         table = pretty(columns, result.fetchall())

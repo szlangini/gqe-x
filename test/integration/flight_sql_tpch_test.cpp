@@ -1921,14 +1921,21 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
 
 /**
  * F43b r2 (fix43 review): a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
- * former f43b_null_products case) stays outside GQE: its join analysis leaves the key as a
- * residual, and the keyless broadcast join takes inner predicates (or a LEFT spatial predicate)
- * only. gqe-cli plans it; the server refuses it loudly, before any result (build-092 observed the
- * first case). DuckDB answers both; Prod-DS query_35 has no such join.
+ * former f43b_null_products case) stays outside qep_task_graph: its join analysis leaves the key
+ * as a residual, and the keyless broadcast join takes inner predicates (or a LEFT spatial
+ * predicate) only. gqe-cli plans it; the server refuses it loudly, before any result (build-092
+ * observed the first case on qep_task_graph, in ExecutesProductSumRanks). DuckDB answers both;
+ * Prod-DS query_35 has no such join.
+ *
+ * b093: the test selects qep_task_graph. Without it, it ran on the backend the previous test left
+ * (legacy_task_graph, the server default), where the first case fails in the window instead
+ * (legacy_task_graph computes no RANK) and the second runs
+ * (ExecutesComputedKeyLeftJoinsOnTheLegacyBackend).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsComputedKeyLeftJoins)
 {
   scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
   for (auto const* sql :
        {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
         "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON "
@@ -1944,6 +1951,54 @@ TEST_F(QepFlightSqlTpchTest, RejectsComputedKeyLeftJoins)
       << sql << "\nOutput:\n"
       << output;
   }
+}
+
+/**
+ * b093: build-093 ran the plain computed-key LEFT join of RejectsComputedKeyLeftJoins on
+ * legacy_task_graph (that test did not select its backend), which evaluates the computed key as
+ * a join key and returned DuckDB 1.5.6's rows (f43b_product_rank_duckdb.py, LEGACY_CASES). The
+ * rows are checked here on legacy_task_graph; qep_task_graph refuses the join
+ * (RejectsComputedKeyLeftJoins).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoinsOnTheLegacyBackend)
+{
+  scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  constexpr std::array<exact_case, 1> cases{{
+    // b093_computed_key_left_join
+    {"SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER BY "
+     "n_name",
+     "Results (25 rows):\n"
+     "+----------------+--------+\n"
+     "| n_name         | p_size |\n"
+     "+----------------+--------+\n"
+     "| ALGERIA        | 31     |\n"
+     "| ARGENTINA      | 47     |\n"
+     "| BRAZIL         | 14     |\n"
+     "| CANADA         | 4      |\n"
+     "| CHINA          |        |\n"
+     "| EGYPT          | 36     |\n"
+     "| ETHIOPIA       | 31     |\n"
+     "| FRANCE         | 22     |\n"
+     "| GERMANY        | 15     |\n"
+     "| INDIA          | 37     |\n"
+     "| INDONESIA      | 35     |\n"
+     "| IRAN           | 46     |\n"
+     "| IRAQ           |        |\n"
+     "| JAPAN          |        |\n"
+     "| JORDAN         |        |\n"
+     "| KENYA          |        |\n"
+     "| MOROCCO        |        |\n"
+     "| MOZAMBIQUE     |        |\n"
+     "| PERU           |        |\n"
+     "| ROMANIA        |        |\n"
+     "| RUSSIA         |        |\n"
+     "| SAUDI ARABIA   |        |\n"
+     "| UNITED KINGDOM |        |\n"
+     "| UNITED STATES  |        |\n"
+     "| VIETNAM        |        |\n"
+     "+----------------+--------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::legacy_task_graph);
 }
 
 /**
@@ -9474,8 +9529,10 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
   auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), mixed);
   EXPECT_NE(exit_code, 0) << mixed << "\nOutput:\n" << output;
   EXPECT_EQ(output.find("Results ("), std::string::npos) << mixed << "\nOutput:\n" << output;
-  EXPECT_NE(output.find("GQE supports date_part of a DATE in a query on timestamp columns only "
-                        "with the units [\"year\", \"month\"], not 'dow'"),
+  // gqe-cli prints the planning error with Rust's Debug formatting, which escapes the quotes of
+  // the unit list (build-093: `[\"year\", \"month\"]`, a backslash before each quote).
+  EXPECT_NE(output.find(R"(GQE supports date_part of a DATE in a query on timestamp columns only )"
+                        R"(with the units [\"year\", \"month\"], not 'dow')"),
             std::string::npos)
     << mixed << "\nOutput:\n"
     << output;
