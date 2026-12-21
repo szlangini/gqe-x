@@ -15,7 +15,8 @@ them (bi-14's shape), EXISTS and NOT EXISTS in a WHERE (semi and anti joins), EX
 mark from a filter), an IN whose output column has the name of a correlated column, an EXISTS over
 a derived table, and a scalar subquery with an aggregate. b094 r2: a depth-2 predicate that tells r
 from m, a nested subquery that binds r again, an aggregate over both renamed columns, and an EXISTS
-and a scalar subquery whose output column has a correlated column's name.
+and a scalar subquery whose output column has a correlated column's name. b094 r3: a derived table
+in a nested subquery that binds r again only within itself.
 
 For a pair (a, b) in one region, the subquery holds iff r = a, m = b and a.n_regionkey =
 b.n_nationkey. With the lost correlation it holds iff a = b and a.n_nationkey < 5.
@@ -85,6 +86,16 @@ CASES = [
     ("b094_scalar_output_name",
      "SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) AS n_nationkey FROM nation r WHERE "
      "r.n_nationkey = a.n_nationkey + 1) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k"),
+    # b094 r3: a derived table in a nested subquery binds r again only within itself; the nested
+    # subquery's own reference reads the outer r (as b094_nested_binding)
+    ("b094_derived_table_rebinding",
+     "SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (" + CORRELATED + " AND EXISTS (SELECT 1 "
+     "FROM (SELECT r.n_nationkey FROM nation r WHERE r.n_nationkey > 4) x WHERE x.n_nationkey = "
+     "r.n_nationkey)) THEN 1 ELSE 0 END) AS hits " + PAIRS + " GROUP BY a.n_regionkey ORDER BY g"),
+    ("b094_derived_table_rebinding_semi",
+     "SELECT a.n_regionkey AS g, count(*) AS hits " + PAIRS + " WHERE EXISTS (" + CORRELATED
+     + " AND EXISTS (SELECT 1 FROM (SELECT r.n_nationkey FROM nation r WHERE r.n_nationkey > 4) x "
+     "WHERE x.n_nationkey = r.n_nationkey)) GROUP BY a.n_regionkey ORDER BY g"),
 ]
 
 
@@ -113,7 +124,8 @@ def main(fixture):
     assert duckdb.__version__ == "1.5.6", duckdb.__version__
     con = duckdb.connect()
     for table in ["nation"]:
-        con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{fixture}/{table}/*.parquet')")
+        con.execute(
+            f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{fixture}/{table}/*.parquet')")
     for name, sql in CASES:
         result = con.execute(sql)
         columns = [d[0] for d in result.description]

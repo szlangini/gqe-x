@@ -11453,12 +11453,13 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
  * with a nested EXISTS (bi-14's shape), semi, anti, a mark from a filter, an IN, a derived table, a
  * scalar subquery; b094 r2: a depth-2 predicate that tells r from m, a nested subquery that binds r
  * again, an aggregate over both renamed columns, an EXISTS and a scalar subquery whose output
- * column has a correlated column's name (rows from
+ * column has a correlated column's name; b094 r3: a derived table in a nested subquery that binds r
+ * again only within itself, in a mark and a semi join (rows from
  * `test/resource/gqex_tpch_sf0.01/b094_correlated_name_collisions_duckdb.py`).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
 {
-  constexpr std::array<exact_case, 12> cases{{
+  constexpr std::array<exact_case, 14> cases{{
     // b094_mark_in_aggregate
     {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
      "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
@@ -11631,6 +11632,36 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
      "| 6 | 3 |\n"
      "| 7 | 2 |\n"
      "+---+---+\n"},
+    // b094_derived_table_rebinding
+    {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
+     "m.n_nationkey AND EXISTS (SELECT 1 FROM (SELECT r.n_nationkey FROM nation r WHERE "
+     "r.n_nationkey > 4) x WHERE x.n_nationkey = r.n_nationkey)) THEN 1 ELSE 0 END) AS hits FROM "
+     "nation a JOIN nation b ON a.n_regionkey = b.n_regionkey GROUP BY a.n_regionkey ORDER BY g",
+     "Results (5 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 4    |\n"
+     "| 1 | 2    |\n"
+     "| 2 | 0    |\n"
+     "| 3 | 0    |\n"
+     "| 4 | 4    |\n"
+     "+---+------+\n"},
+    // b094_derived_table_rebinding_semi
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE m.n_nationkey = "
+     "r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = m.n_nationkey AND EXISTS "
+     "(SELECT 1 FROM (SELECT r.n_nationkey FROM nation r WHERE r.n_nationkey > 4) x WHERE "
+     "x.n_nationkey = r.n_nationkey)) GROUP BY a.n_regionkey ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 4    |\n"
+     "| 1 | 2    |\n"
+     "| 4 | 4    |\n"
+     "+---+------+\n"},
   }};
   expect_exact_results(cases);
 }

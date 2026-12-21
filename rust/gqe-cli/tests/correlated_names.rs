@@ -29,9 +29,9 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::MemTable;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, col, in_subquery, out_ref_col};
 use datafusion::optimizer::{OptimizerContext, OptimizerRule};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::correlated_names::DisambiguateCorrelatedColumns;
 use gqe_cli::validate::{gqe_plan, plan_sql};
@@ -76,8 +76,14 @@ fn run(ctx: &SessionContext, sql: &str) -> Vec<String> {
 
 /// [`run`], or the planning or execution error.
 fn try_run(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
+    let plan = runtime().block_on(plan_sql(ctx, sql))?;
+    try_run_plan(ctx, plan)
+}
+
+/// GQE's plan of the unoptimized plan of `df`, executed as by [`try_run`].
+fn try_run_plan(ctx: &SessionContext, df: DataFrame) -> datafusion::common::Result<Vec<String>> {
     let rt = runtime();
-    let plan: LogicalPlan = gqe_plan(rt.block_on(plan_sql(ctx, sql))?)?;
+    let plan: LogicalPlan = gqe_plan(df)?;
     to_substrait_plan(&plan, &ctx.state())?;
     let batches = rt.block_on(async { ctx.execute_logical_plan(plan).await?.collect().await })?;
     let mut rows = vec![];
@@ -98,11 +104,14 @@ fn try_run(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<St
 /// EXISTS and NOT EXISTS in a WHERE (semi and anti joins), EXISTS under OR (a mark from a filter)
 /// an IN whose output column has a correlated column's name, an EXISTS over a derived table and a
 /// scalar subquery with an aggregate: DuckDB's rows. With a lost
-/// correlation the subquery holds for the pairs a = b with a.n_nationkey < 5 instead.
+/// correlation the subquery holds for the pairs a = b with a.n_nationkey < 5 instead. b094 r3: a
+/// derived table in a nested subquery binds r again only within itself, so the nested subquery's
+/// `x.n_nationkey = r.n_nationkey` reads the outer r and is renamed (it failed with "No field named
+/// r.n_nationkey").
 #[test]
 fn correlations_through_columns_of_one_name_keep_both_keys() {
     let ctx = context();
-    let cases: [(&str, &str, &[&str]); 12] = [
+    let cases: [(&str, &str, &[&str]); 14] = [
         (
             "b094_mark_in_aggregate",
             "SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r \
@@ -202,6 +211,26 @@ fn correlations_through_columns_of_one_name_keep_both_keys() {
              WHERE r.n_nationkey = a.n_nationkey + 1) AS v FROM nation a WHERE a.n_nationkey < 8 \
              ORDER BY k",
             &["0|1", "1|1", "2|1", "3|4", "4|0", "5|3", "6|3", "7|2"],
+        ),
+        (
+            "b094_derived_table_rebinding",
+            "SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r \
+             WHERE m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND \
+             b.n_nationkey = m.n_nationkey AND EXISTS (SELECT 1 FROM (SELECT r.n_nationkey FROM \
+             nation r WHERE r.n_nationkey > 4) x WHERE x.n_nationkey = r.n_nationkey)) THEN 1 \
+             ELSE 0 END) AS hits FROM nation a JOIN nation b ON a.n_regionkey = b.n_regionkey \
+             GROUP BY a.n_regionkey ORDER BY g",
+            &["0|4", "1|2", "2|0", "3|0", "4|4"],
+        ),
+        (
+            "b094_derived_table_rebinding_semi",
+            "SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON \
+             a.n_regionkey = b.n_regionkey WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE \
+             m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = \
+             m.n_nationkey AND EXISTS (SELECT 1 FROM (SELECT r.n_nationkey FROM nation r WHERE \
+             r.n_nationkey > 4) x WHERE x.n_nationkey = r.n_nationkey)) GROUP BY a.n_regionkey \
+             ORDER BY g",
+            &["0|4", "1|2", "4|4"],
         ),
     ];
     let mut failures = vec![];
@@ -350,4 +379,71 @@ fn plans_without_a_collision_are_unchanged() {
         text.contains("n_nationkey__gqe_m") && text.contains("n_nationkey__gqe_r"),
         "{text}"
     );
+}
+
+/// b094 r3: a collision whose correlated filter sits under a derived table or a union arm is
+/// refused, never answered: the renamed column does not reach the decorrelation (DataFusion fails
+/// with "No field named t.n_nationkey__gqe_m" or leaves an outer reference that Substrait cannot
+/// express). DuckDB 1.5.6 answers each SQL case with 0|5, 1|5, 4|5. A plan whose alias reads the
+/// renamed column directly (built here; SQL puts a projection between) is refused by the rule
+/// itself: it would otherwise decorrelate the original, colliding plan.
+#[test]
+fn collisions_under_aliases_and_unions_are_refused() {
+    let ctx = context();
+    let pairs = "FROM nation a JOIN nation b ON a.n_regionkey = b.n_regionkey";
+    let correlated = "nation m, nation r WHERE m.n_nationkey = r.n_regionkey AND a.n_nationkey = \
+                      r.n_nationkey AND b.n_nationkey = m.n_nationkey";
+    let refused = [
+        format!(
+            "SELECT a.n_regionkey AS g, count(*) AS hits {pairs} WHERE EXISTS (SELECT 1 FROM \
+             (SELECT m.n_nationkey FROM {correlated}) t) GROUP BY a.n_regionkey ORDER BY g"
+        ),
+        format!(
+            "SELECT a.n_regionkey AS g, count(*) AS hits {pairs} WHERE EXISTS (SELECT * FROM \
+             (SELECT * FROM {correlated}) t) GROUP BY a.n_regionkey ORDER BY g"
+        ),
+        format!(
+            "SELECT a.n_regionkey AS g, count(*) AS hits {pairs} WHERE EXISTS (SELECT 1 FROM \
+             {correlated} UNION ALL SELECT 1 FROM nation z WHERE z.n_nationkey < 0) GROUP BY \
+             a.n_regionkey ORDER BY g"
+        ),
+        format!(
+            "SELECT a.n_regionkey AS g, count(*) AS hits {pairs} WHERE a.n_nationkey IN (SELECT \
+             r.n_nationkey FROM nation m, nation r WHERE m.n_nationkey = r.n_regionkey AND \
+             b.n_nationkey = m.n_nationkey UNION ALL SELECT z.n_nationkey FROM nation z WHERE \
+             z.n_nationkey < 0) GROUP BY a.n_regionkey ORDER BY g"
+        ),
+    ];
+    for sql in &refused {
+        let result = try_run(&ctx, sql);
+        assert!(result.is_err(), "{sql}: {result:?}");
+    }
+
+    // a.n_regionkey IN (SELECT t.n_regionkey AS n_nationkey FROM <alias t directly over the
+    // filter r.n_nationkey = a.n_nationkey>): the correlated r.n_nationkey has the output's name.
+    let inner = LogicalPlanBuilder::from(analyzed(&ctx, "SELECT * FROM nation r"))
+        .filter(col("r.n_nationkey").eq(out_ref_col(DataType::Int64, "a.n_nationkey")))
+        .unwrap()
+        .alias("t")
+        .unwrap()
+        .project(vec![col("t.n_regionkey").alias("n_nationkey")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let plan = LogicalPlanBuilder::from(analyzed(&ctx, "SELECT * FROM nation a"))
+        .filter(in_subquery(col("a.n_regionkey"), Arc::new(inner)))
+        .unwrap()
+        .build()
+        .unwrap();
+    let rule = DisambiguateCorrelatedColumns::new();
+    let rewritten = rule.rewrite(plan.clone(), &OptimizerContext::new());
+    assert!(
+        rewritten.as_ref().is_err_and(|e| e
+            .to_string()
+            .contains("gqe_disambiguate_correlated_columns")),
+        "{:?}",
+        rewritten.map(|r| r.data.display_indent().to_string())
+    );
+    let result = try_run_plan(&ctx, DataFrame::new(ctx.state(), plan));
+    assert!(result.is_err(), "{result:?}");
 }

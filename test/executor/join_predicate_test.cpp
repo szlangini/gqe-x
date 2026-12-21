@@ -34,6 +34,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -217,4 +218,61 @@ TEST_F(JoinPredicateTest, MakeJoinPredicateRejectsAbs)
   gqe::less_expression const without_abs(std::make_shared<gqe::subtract_expression>(lhs, rhs),
                                          std::make_shared<gqe::literal_expression<int64_t>>(1));
   EXPECT_NO_THROW((void)gqe::detail::make_join_predicate(without_abs, 1, stream, mr));
+}
+
+// b094 r3: GQE types integer arithmetic INT64 (`arithmetic_output_type`), and cuDF's AST computes
+// in the operands' C++ type, so the join AST of `l.x * r.y > 0` over two INT32 columns (an INT32
+// literal, as DataFusion types it) wrapped: 2 * 2000000000 became -294967296 and lost the pair,
+// -2 * 2000000000 became 294967296 and gained one. With the inputs' column types known (every
+// executor caller binds its inputs) both operands are widened to INT64 first, as in the expression
+// evaluator, and so is the narrower integer side of a comparison with the widened value. The INT8
+// sum is exact either way (C++ promotes it to int); it checks the widened comparison.
+TEST_F(JoinPredicateTest, NarrowIntegerArithmeticIsComputedInInt64)
+{
+  int32_column_wrapper left_values{1, 2, -2, std::numeric_limits<int32_t>::min()};
+  int32_column_wrapper right_values{2000000000};
+  cudf::test::fixed_width_column_wrapper<int8_t> left_small{120, 120, 120, 120};
+  cudf::test::fixed_width_column_wrapper<int8_t> right_small{100};
+  cudf::table_view const left({left_values, left_small});
+  cudf::table_view const right({right_values, right_small});
+  int32_column_wrapper left_keys{1, 1, 1, 1};
+  int32_column_wrapper right_keys{1};
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const column = [](cudf::size_type index) {
+    return std::make_shared<gqe::column_reference_expression>(index);
+  };
+  auto const int32_literal = [](int32_t value) {
+    return std::make_shared<gqe::literal_expression<int32_t>>(value);
+  };
+  auto const semi = [&](gqe::expression const& residual) {
+    auto const predicate = gqe::detail::make_join_predicate(
+      residual, 2, gqe::expression_input(left), gqe::expression_input(right), stream, mr);
+    auto matches = cudf::mixed_left_semi_join(cudf::table_view({left_keys}),
+                                              cudf::table_view({right_keys}),
+                                              left,
+                                              right,
+                                              predicate.root(),
+                                              cudf::null_equality::UNEQUAL,
+                                              stream,
+                                              mr);
+    cudf::column positions(std::move(*matches), rmm::device_buffer(), 0);
+    return cudf::sort(cudf::table_view({positions.view()}));
+  };
+  // Exact products 2e9, 4e9, -4e9, -4294967296e9: the first two are positive (wrapped: 0 and 2).
+  gqe::greater_expression const product(
+    std::make_shared<gqe::multiply_expression>(column(0), column(2)), int32_literal(0));
+  int32_column_wrapper const positive{0, 1};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(semi(product)->view().column(0), positive);
+  // Exact differences -1999999999, -1999999998, -2000000002, -4147483648: the last two are below
+  // -2000000000 (wrapped: 2 only).
+  gqe::less_expression const difference(
+    std::make_shared<gqe::subtract_expression>(column(0), column(2)), int32_literal(-2000000000));
+  int32_column_wrapper const below{2, 3};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(semi(difference)->view().column(0), below);
+  // 120 + 100 = 220 exceeds INT8.
+  gqe::greater_expression const small_sum(
+    std::make_shared<gqe::add_expression>(column(1), column(3)), int32_literal(200));
+  int32_column_wrapper const all{0, 1, 2, 3};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(semi(small_sum)->view().column(0), all);
 }

@@ -262,7 +262,8 @@ TEST_P(EvalExpressionsTest, RoundFollowsDuckDB)
  * used cuDF's AST, which computes in the operands' C++ type (`decltype(a * b)`): an INT32 product
  * wrapped, and the column was INT32 where GQE declared INT64. The AST now widens both operands to
  * INT64 first, so every path gives the exact INT64 value (INT32 bounds and an INT16 product, which
- * cuDF promoted to INT32).
+ * cuDF promoted to INT32). b094 r3: INT32_MIN / -1, whose INT32 quotient does not exist, and an
+ * INT8 sum beyond INT8.
  */
 TEST_P(EvalExpressionsTest, NarrowIntegerArithmeticIsComputedInInt64)
 {
@@ -271,7 +272,8 @@ TEST_P(EvalExpressionsTest, NarrowIntegerArithmeticIsComputedInInt64)
                                    {true, true, true, true, true, false});
   auto b = column_wrapper<int32_t>({2000000000, 2000000000, 2000000000, 1, -1, 3});
   auto c = column_wrapper<int16_t>({30000, -30000, 2, 3, 4, 5});
-  auto table = cudf::table_view{{a, b, c}};
+  auto d = column_wrapper<int8_t>({120, -128, 127, -1, 0, 7});
+  auto table = cudf::table_view{{a, b, c, d}};
   auto const col = [](cudf::size_type i) {
     return std::make_shared<gqe::column_reference_expression>(i);
   };
@@ -281,8 +283,10 @@ TEST_P(EvalExpressionsTest, NarrowIntegerArithmeticIsComputedInInt64)
   auto by_literal   = gqe::multiply_expression(
     col(0), std::make_shared<gqe::literal_expression<int32_t>>(2000000000));
   auto int16_square = gqe::multiply_expression(col(2), col(2));
+  auto quotient     = gqe::divide_expression(col(0), col(1));
+  auto int8_sum     = gqe::add_expression(col(3), col(3));
   std::vector<gqe::expression const*> const expressions{
-    &product, &sum, &difference, &by_literal, &int16_square};
+    &product, &sum, &difference, &by_literal, &int16_square, &quotient, &int8_sum};
   auto evaluated =
     gqe::evaluate_expressions(optimization_params, gqe::expression_input(table), expressions);
   std::vector<bool> const valid{true, true, true, true, true, false};
@@ -308,6 +312,10 @@ TEST_P(EvalExpressionsTest, NarrowIntegerArithmeticIsComputedInInt64)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     column_wrapper<int64_t>({900000000LL, 900000000LL, 4LL, 9LL, 16LL, 25LL}),
     evaluated.evaluated_result[4]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(int64({0, 0, 0, 2147483647LL, 2147483648LL, 0}),
+                                 evaluated.evaluated_result[5]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({240LL, -256LL, 254LL, -2LL, 0LL, 14LL}),
+                                 evaluated.evaluated_result[6]);
 }
 
 // `round` over another type than DOUBLE fails loudly (DataFusion casts integers to DOUBLE).
