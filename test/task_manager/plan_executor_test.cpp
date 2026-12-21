@@ -36,7 +36,9 @@
 #include <gtest/gtest.h>
 
 #include <cudf/copying.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 
 #include <arrow/api.h>
@@ -49,6 +51,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 auto const temp_env = static_cast<cudf::test::TempDirTestEnvironment*>(
@@ -185,6 +188,62 @@ TEST_F(PlanExecutorTest, ExecutesQepTaskGraphBackendForWritePlans)
 
 namespace {
 
+/// Owns the columns of a test table of every result type; `views` are their views in order.
+struct template_columns {
+  std::vector<std::unique_ptr<cudf::column>> owned;
+  std::vector<cudf::column_view> views;
+
+  cudf::column_view own(std::unique_ptr<cudf::column> column)
+  {
+    owned.push_back(std::move(column));
+    return owned.back()->view();
+  }
+
+  template <typename T, typename Valid>
+  void push_fixed(std::vector<std::int64_t> const& values, Valid valid)
+  {
+    std::vector<T> typed;
+    for (auto const value : values) {
+      if constexpr (std::is_same_v<T, bool>) {
+        typed.push_back(value % 2 != 0);
+      } else {
+        typed.push_back(static_cast<T>(value));
+      }
+    }
+    views.push_back(own(
+      cudf::test::fixed_width_column_wrapper<T>(typed.begin(), typed.end(), valid).release()));
+  }
+
+  template <typename Decimal, typename Valid>
+  void push_decimal(std::vector<std::int64_t> const& values, Valid valid, int scale)
+  {
+    using rep = typename Decimal::rep;
+    std::vector<rep> typed;
+    for (auto const value : values) {
+      // DECIMAL128 values beyond 64 bits, so that both words of the rep travel.
+      typed.push_back(sizeof(rep) == 16 ? static_cast<rep>(value) * static_cast<rep>(1'000'000'007) *
+                                            static_cast<rep>(1'000'000'009) * 97
+                                        : static_cast<rep>(value));
+    }
+    views.push_back(own(cudf::test::fixed_point_column_wrapper<rep>(
+                          typed.begin(), typed.end(), valid, numeric::scale_type{scale})
+                          .release()));
+  }
+
+  template <typename Timestamp, typename Valid>
+  void push_timestamp(std::vector<std::int64_t> const& values, Valid valid)
+  {
+    using rep = typename Timestamp::rep;
+    std::vector<rep> typed;
+    for (auto const value : values) {
+      typed.push_back(static_cast<rep>(value) * 86'400);  // Days to whole units apart.
+    }
+    views.push_back(own(cudf::test::fixed_width_column_wrapper<Timestamp, rep>(
+                          typed.begin(), typed.end(), valid)
+                          .release()));
+  }
+};
+
 /// @p batch with every field nullable (slices may differ in the flags: a slice without NULLs says
 /// NOT NULL, which the node manager's merge allows).
 std::shared_ptr<arrow::RecordBatch> all_nullable(std::shared_ptr<arrow::RecordBatch> const& batch)
@@ -225,25 +284,55 @@ std::shared_ptr<arrow::RecordBatch> rows_at_once(cudf::table_view const& view)
 }  // namespace
 
 // UC08 E2: with a tiny slice bound the result views go out in many slices, whose rows in order
-// are exactly the views' rows: a sliced (offset) view, nullable INT64 and STRING columns, an empty
-// view between two others.
+// are exactly the views' rows. The columns are every type a result can have (the types
+// `substrait_to_cudf_column_type` produces; LIST and STRUCT are not among them), each nullable with
+// NULLs at rows that are not multiples of 8, so that slices start inside a null-mask word. The
+// views are sliced (offset 3), and an empty view lies between two others.
 TEST_F(PlanExecutorTest, SendsResultViewsInSlicesOfExactlyTheirRows)
 {
-  auto const valid = cudf::test::iterators::nulls_at({1, 5, 6, 40});
-  std::vector<std::int64_t> keys(50);
-  std::vector<std::string> texts(50);
-  for (int i = 0; i < 50; ++i) {
-    keys[i]  = 1000 + i;
+  constexpr int rows = 61;
+  std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59};
+  auto const valid = cudf::test::iterators::nulls_at(null_rows);
+  auto const ints  = [](int factor) {
+    std::vector<std::int64_t> values(rows);
+    for (int i = 0; i < rows; ++i) {
+      values[i] = (i * factor) % 1000 - 500;
+    }
+    return values;
+  };
+  auto const i64 = ints(7);
+
+  template_columns columns;
+  columns.push_fixed<std::int8_t>(ints(3), valid);
+  columns.push_fixed<std::int16_t>(ints(11), valid);
+  columns.push_fixed<std::int32_t>(ints(13), valid);
+  columns.push_fixed<std::int64_t>(i64, valid);
+  columns.push_fixed<float>(ints(17), valid);
+  columns.push_fixed<double>(ints(19), valid);
+  columns.push_fixed<bool>(ints(1), valid);  // value % 2 != 0
+  columns.push_decimal<numeric::decimal32>(ints(23), valid, -2);
+  columns.push_decimal<numeric::decimal64>(ints(29), valid, -4);
+  columns.push_decimal<numeric::decimal128>(ints(31), valid, -10);
+  columns.push_timestamp<cudf::timestamp_D>(ints(37), valid);
+  columns.push_timestamp<cudf::timestamp_s>(ints(41), valid);
+  columns.push_timestamp<cudf::timestamp_ms>(ints(43), valid);
+  columns.push_timestamp<cudf::timestamp_us>(ints(47), valid);
+  columns.push_timestamp<cudf::timestamp_ns>(ints(53), valid);
+  std::vector<std::string> texts(rows);
+  for (int i = 0; i < rows; ++i) {
     texts[i] = std::string(static_cast<std::size_t>(i % 9), static_cast<char>('a' + i % 26));
   }
-  cudf::test::fixed_width_column_wrapper<std::int64_t> key_column(keys.begin(), keys.end(), valid);
-  cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end(), valid);
-  cudf::table_view const whole({key_column, text_column});
-  // Three views as root tasks would deliver them: rows [3, 30), none, [30, 50).
-  auto const parts = cudf::slice(whole, {3, 30, 30, 30, 30, 50});
-  std::vector<cudf::table_view> const views{parts[0], parts[1], parts[2]};
+  columns.views.push_back(
+    columns.own(cudf::test::strings_column_wrapper(texts.begin(), texts.end(), valid).release()));
+  cudf::table_view const whole(columns.views);
+  ASSERT_EQ(whole.num_columns(), 16);
 
-  for (std::int64_t const slice_bytes : {1, 64, 300}) {
+  // Three views as root tasks would deliver them: rows [3, 30), none, [30, 61).
+  auto const parts = cudf::slice(whole, {3, 30, 30, 30, 30, rows});
+  std::vector<cudf::table_view> const views{parts[0], parts[1], parts[2]};
+  auto const expected = rows_at_once(whole)->Slice(3, rows - 3);
+
+  for (std::int64_t const slice_bytes : {1, 64, 300, 4096}) {
     std::vector<std::string> slices;
     auto const sent = gqe::task_manager::send_result_views(views,
                                                            slice_bytes,
@@ -254,15 +343,44 @@ TEST_F(PlanExecutorTest, SendsResultViewsInSlicesOfExactlyTheirRows)
                                                              slices.push_back(std::move(ipc));
                                                            });
     EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
-    EXPECT_GT(slices.size(), 2U) << "slice_bytes " << slice_bytes;
-    if (slice_bytes == 1) { EXPECT_EQ(slices.size(), 47U); }  // One row per slice.
-    auto const rows = rows_of(slices);
-    ASSERT_EQ(rows->num_rows(), 47);
-    auto const expected = rows_at_once(whole)->Slice(3, 47);
-    EXPECT_TRUE(rows->Equals(*expected)) << "slice_bytes " << slice_bytes << "\n"
-                                         << rows->ToString() << "\nvs\n"
-                                         << expected->ToString();
+    if (slice_bytes == 1) { EXPECT_EQ(slices.size(), static_cast<std::size_t>(rows - 3)); }
+    if (slice_bytes <= 300) { EXPECT_GT(slices.size(), 2U) << "slice_bytes " << slice_bytes; }
+    auto const received = rows_of(slices);
+    ASSERT_EQ(received->num_rows(), rows - 3);
+    EXPECT_TRUE(received->Equals(*expected)) << "slice_bytes " << slice_bytes << "\n"
+                                             << received->ToString() << "\nvs\n"
+                                             << expected->ToString();
   }
+}
+
+// The message bound halves a slice on the device side as well: every slice fits, the rows are
+// exact.
+TEST_F(PlanExecutorTest, HalvesResultSlicesOverTheMessageBound)
+{
+  std::vector<std::string> texts(40);
+  for (int i = 0; i < 40; ++i) {
+    texts[i] = std::string(static_cast<std::size_t>(50 + i), static_cast<char>('a' + i % 26));
+  }
+  auto const valid = cudf::test::iterators::nulls_at({3, 17, 33});
+  cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end(), valid);
+  cudf::table_view const whole({text_column});
+  std::vector<cudf::table_view> const views{whole};
+  std::int64_t const bound = 1024;
+  std::vector<std::string> slices;
+  std::ignore = gqe::task_manager::send_result_views(views,
+                                                      std::int64_t{1} << 40,
+                                                      bound,
+                                                      cudf::get_default_stream(),
+                                                      cudf::get_current_device_resource_ref(),
+                                                      [&](std::string ipc) {
+                                                        slices.push_back(std::move(ipc));
+                                                      });
+  EXPECT_GT(slices.size(), 2U);
+  for (auto const& slice : slices) {
+    EXPECT_LE(static_cast<std::int64_t>(slice.size()), bound);
+  }
+  auto const received = rows_of(slices);
+  EXPECT_TRUE(received->Equals(*rows_at_once(whole)));
 }
 
 // An empty result is one slice without rows, with the schema (the node manager answers it as

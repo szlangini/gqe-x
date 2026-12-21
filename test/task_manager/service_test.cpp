@@ -483,6 +483,7 @@ TEST_F(TaskManagerServicePoisoningTest, ExecutePlanReportsNodeFatalInsteadOfFata
   EXPECT_TRUE(response.node_fatal());
   EXPECT_FALSE(response.rank_fatal());
   EXPECT_TRUE(response.arrow_ipc_result().empty());
+  EXPECT_EQ(response.result_slices(), 0);
   EXPECT_NE(response.error_message().find("earlier operation"), std::string::npos);
 }
 
@@ -636,6 +637,7 @@ TEST_F(TaskManagerServiceDeepPlanTest, DeepPlanAsBytesIsExecuted)
   EXPECT_TRUE(response.success()) << response.error_message();
   EXPECT_TRUE(response.arrow_ipc_result().empty());
   EXPECT_EQ(received_slices, std::vector<std::string>{"result"});
+  EXPECT_EQ(response.result_slices(), 1);
   EXPECT_EQ(received_union_depth, 300);
 }
 
@@ -654,6 +656,8 @@ TEST_F(TaskManagerServiceDeepPlanTest, ExecutePlanStreamsSlicesBeforeTheStatus)
   EXPECT_TRUE(response.arrow_ipc_result().empty());
   EXPECT_EQ(response.rank(), 0);
   EXPECT_EQ(received_slices, (std::vector<std::string>{"first", "second", "third"}));
+  // UC08 E2 r2: the status counts the slices sent, for the node manager's cross-check.
+  EXPECT_EQ(response.result_slices(), 3);
 }
 
 // UC08 E2 (design review F4a): a failure after some slices went out is reported in the status
@@ -676,6 +680,7 @@ TEST_F(TaskManagerServiceDeepPlanTest, ExecutePlanFailureAfterSlicesDiscardsThem
   EXPECT_FALSE(response.success());
   EXPECT_EQ(response.error_message(), "failed after one slice");
   EXPECT_EQ(received_slices, std::vector<std::string>{slice});
+  EXPECT_EQ(response.result_slices(), 1);
 
   gqe::node_manager::task_manager_client client(server->InProcessChannel({}), 0);
   grpc::ClientContext ctx;
