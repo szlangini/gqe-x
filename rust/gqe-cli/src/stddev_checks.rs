@@ -1308,3 +1308,37 @@ mod tests {
         assert!(error.contains("2 rows share the sort keys"), "{error}");
     }
 }
+
+#[cfg(test)]
+mod decimal_value_tests {
+    use super::*;
+
+    fn literal(v: i128, p: u8, s: i8) -> Expr {
+        Expr::Literal(ScalarValue::Decimal128(Some(v), p, s), None)
+    }
+
+    /// F43c r2 review: `decimal_value` takes a literal and the casts that keep its value only.
+    #[test]
+    fn decimal_value_strips_only_value_keeping_casts() {
+        assert_eq!(decimal_value(&literal(245, 3, 2)), Some(2.45));
+        let widened = cast(literal(245, 3, 2), DataType::Decimal128(30, 15));
+        assert_eq!(decimal_value(&widened), Some(2.45));
+        // A cast to a smaller scale rounds (DuckDB: 2.5), one with fewer integer digits overflows.
+        assert_eq!(
+            decimal_value(&cast(literal(245, 3, 2), DataType::Decimal128(10, 1))),
+            None
+        );
+        assert_eq!(
+            decimal_value(&cast(literal(12345, 5, 2), DataType::Decimal128(4, 2))),
+            None
+        );
+        assert_eq!(
+            decimal_value(&cast(literal(245, 3, 2), DataType::Float64)),
+            None
+        );
+        assert_eq!(
+            decimal_value(&cast(widened, DataType::Decimal128(38, 15))),
+            None
+        );
+    }
+}
