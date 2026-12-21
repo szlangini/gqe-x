@@ -8910,6 +8910,116 @@ TEST_F(QepFlightSqlTpchTest, ExecutesDateDifferences)
   expect_exact_results(cases);
 }
 
+/**
+ * F43e e1 (MLFE uc06, `WHERE (serial_number, model) IN (SELECT ... GROUP BY ...)` in a CTE): a
+ * row-value IN that is a top-level, non-negated WHERE conjunct with an uncorrelated subquery, which
+ * DataFusion's SQL planner refuses ("Too many columns!"), is planned by gqe-cli as an EXISTS (a
+ * semi join; Jan 2026-12-21: allowed, planner-internal, SQL text unchanged). NULL keys on both
+ * sides match nothing, duplicates in the subquery do not duplicate rows. The expected tables come
+ * from f43e_row_in_duckdb.py (DuckDB 1.5.6, equal at 1, 4 and 16 threads).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRowValueIn)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 3> cases{{
+    // nulls
+    {"SELECT c_custkey, c_nationkey, n_name FROM customer LEFT JOIN nation ON c_nationkey = "
+     "n_nationkey AND n_regionkey IN (1, 2) WHERE (c_nationkey, n_name) IN (SELECT s_nationkey, "
+     "n_name FROM supplier LEFT JOIN nation ON s_nationkey = n_nationkey AND n_regionkey = 1) AND "
+     "c_custkey < 60 ORDER BY c_custkey",
+     "Results (16 rows):\n"
+     "+-----------+-------------+-----------+\n"
+     "| c_custkey | c_nationkey | n_name    |\n"
+     "+-----------+-------------+-----------+\n"
+     "| 3         | 1           | ARGENTINA |\n"
+     "| 5         | 3           | CANADA    |\n"
+     "| 8         | 17          | PERU      |\n"
+     "| 13        | 3           | CANADA    |\n"
+     "| 14        | 1           | ARGENTINA |\n"
+     "| 17        | 2           | BRAZIL    |\n"
+     "| 22        | 3           | CANADA    |\n"
+     "| 23        | 3           | CANADA    |\n"
+     "| 27        | 3           | CANADA    |\n"
+     "| 30        | 1           | ARGENTINA |\n"
+     "| 33        | 17          | PERU      |\n"
+     "| 35        | 17          | PERU      |\n"
+     "| 39        | 2           | BRAZIL    |\n"
+     "| 40        | 3           | CANADA    |\n"
+     "| 47        | 2           | BRAZIL    |\n"
+     "| 59        | 1           | ARGENTINA |\n"
+     "+-----------+-------------+-----------+\n"},
+    // duplicates
+    {"SELECT o_orderkey, o_custkey, o_orderpriority FROM orders WHERE (o_custkey, o_orderpriority) "
+     "IN (SELECT o_custkey, o_orderpriority FROM orders WHERE o_custkey < 6) AND o_orderstatus = "
+     "'F' ORDER BY o_orderkey",
+     "Results (23 rows):\n"
+     "+------------+-----------+-----------------+\n"
+     "| o_orderkey | o_custkey | o_orderpriority |\n"
+     "+------------+-----------+-----------------+\n"
+     "| 6980       | 2         | 4-NOT SPECIFIED |\n"
+     "| 8260       | 5         | 2-HIGH          |\n"
+     "| 10563      | 2         | 1-URGENT        |\n"
+     "| 10688      | 4         | 3-MEDIUM        |\n"
+     "| 11682      | 5         | 5-LOW           |\n"
+     "| 18725      | 5         | 2-HIGH          |\n"
+     "| 20386      | 4         | 1-URGENT        |\n"
+     "| 22466      | 4         | 5-LOW           |\n"
+     "| 26407      | 4         | 1-URGENT        |\n"
+     "| 26852      | 4         | 1-URGENT        |\n"
+     "| 29408      | 2         | 4-NOT SPECIFIED |\n"
+     "| 29956      | 2         | 1-URGENT        |\n"
+     "| 31653      | 1         | 2-HIGH          |\n"
+     "| 36386      | 4         | 3-MEDIUM        |\n"
+     "| 38117      | 4         | 5-LOW           |\n"
+     "| 43879      | 1         | 2-HIGH          |\n"
+     "| 44486      | 4         | 1-URGENT        |\n"
+     "| 44962      | 2         | 3-MEDIUM        |\n"
+     "| 52263      | 1         | 4-NOT SPECIFIED |\n"
+     "| 52673      | 5         | 3-MEDIUM        |\n"
+     "| 54722      | 4         | 5-LOW           |\n"
+     "| 54886      | 5         | 1-URGENT        |\n"
+     "| 56196      | 4         | 1-URGENT        |\n"
+     "+------------+-----------+-----------------+\n"},
+    // uc06_shape
+    {"WITH f AS (SELECT o_orderkey, o_custkey, o_orderstatus, o_orderdate FROM orders WHERE "
+     "(o_custkey, o_orderstatus) IN (SELECT o_custkey, o_orderstatus FROM orders WHERE "
+     "o_orderpriority = '1-URGENT' AND o_custkey < 40 GROUP BY o_custkey, o_orderstatus)) SELECT "
+     "o_orderstatus, count(*) AS n, min(o_orderdate) AS d, sum(o_orderkey) AS k FROM f GROUP BY "
+     "o_orderstatus ORDER BY o_orderstatus",
+     "Results (2 rows):\n"
+     "+---------------+-----+------------+---------+\n"
+     "| o_orderstatus | n   | d          | k       |\n"
+     "+---------------+-----+------------+---------+\n"
+     "| F             | 140 | 1992-01-03 | 4157764 |\n"
+     "| O             | 169 | 1995-05-03 | 5467752 |\n"
+     "+---------------+-----+------------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F43e e1: a row-value IN outside the admitted shape keeps DataFusion's refusal: under OR, NOT IN,
+ * a correlated subquery.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsRowValueInOutsideWhereConjuncts)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<std::string_view, 3> cases{{
+    "SELECT o_orderkey FROM orders WHERE (o_custkey, o_orderstatus) IN (SELECT c_custkey, "
+    "c_mktsegment FROM customer) OR o_orderkey = 1",
+    "SELECT o_orderkey FROM orders WHERE (o_custkey, o_orderstatus) NOT IN (SELECT c_custkey, "
+    "c_mktsegment FROM customer)",
+    "SELECT o_orderkey FROM orders WHERE (o_custkey, o_orderstatus) IN (SELECT c_custkey, "
+    "c_mktsegment FROM customer WHERE c_nationkey = o_shippriority)",
+  }};
+  for (auto const sql : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("Too many columns"), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
