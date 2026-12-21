@@ -194,6 +194,7 @@ class serialize_expression_visitor : public expression_visitor {
         auto const* dp = static_cast<datepart_expression const*>(expr);
         msg->set_datetime_component(static_cast<int32_t>(dp->component()));
         msg->set_sunday_zero(dp->sunday_zero());
+        msg->set_iso_week(dp->iso_week());
         break;
       }
       case scalar_function_expression::function_kind::like: {
@@ -238,6 +239,7 @@ class serialize_expression_visitor : public expression_visitor {
       case scalar_function_expression::function_kind::str_concat:
       case scalar_function_expression::function_kind::octet_length:
       case scalar_function_expression::function_kind::character_length:
+      case scalar_function_expression::function_kind::lower:
         // No parameters besides the arguments.
         break;
       case scalar_function_expression::function_kind::st_geomfromwkb:

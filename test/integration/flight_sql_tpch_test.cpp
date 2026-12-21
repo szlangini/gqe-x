@@ -7522,6 +7522,135 @@ TEST_F(QepFlightSqlTpchTest, RejectsMarkJoinsOutsideExistsSemantics)
 }
 
 /**
+ * F43d (MLFE uc03): `lower` of ASCII text, the ISO WEEK of a DATE (DuckDB's EXTRACT(WEEK), BIGINT:
+ * the day of the year of the week's Thursday, divided into weeks) around three ISO year boundaries,
+ * and uc03's shape: normalized text keys, the week-based year `CASE WHEN week > 51 AND month = 1
+ * THEN year - 1 ELSE year END` and the week as grouping keys, and a ROW_NUMBER over them. The
+ * expected tables come from f43d_lower_iso_week_duckdb.py (DuckDB 1.5.6, equal at 1, 4 and 16
+ * threads); the DOUBLE totals are cast DECIMAL sums.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLowerAndIsoWeek)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 3> cases{{
+    // iso_week_boundaries
+    {"SELECT DISTINCT o_orderdate, EXTRACT(WEEK FROM o_orderdate) AS w, EXTRACT(YEAR FROM "
+     "o_orderdate) AS y FROM orders WHERE o_orderdate BETWEEN DATE '1992-12-25' AND DATE "
+     "'1993-01-05' OR o_orderdate BETWEEN DATE '1996-12-27' AND DATE '1997-01-06' OR o_orderdate "
+     "BETWEEN DATE '1997-12-26' AND DATE '1998-01-05' ORDER BY o_orderdate",
+     "Results (34 rows):\n"
+     "+-------------+----+------+\n"
+     "| o_orderdate | w  | y    |\n"
+     "+-------------+----+------+\n"
+     "| 1992-12-25  | 52 | 1992 |\n"
+     "| 1992-12-26  | 52 | 1992 |\n"
+     "| 1992-12-27  | 52 | 1992 |\n"
+     "| 1992-12-28  | 53 | 1992 |\n"
+     "| 1992-12-29  | 53 | 1992 |\n"
+     "| 1992-12-30  | 53 | 1992 |\n"
+     "| 1992-12-31  | 53 | 1992 |\n"
+     "| 1993-01-01  | 53 | 1993 |\n"
+     "| 1993-01-02  | 53 | 1993 |\n"
+     "| 1993-01-03  | 53 | 1993 |\n"
+     "| 1993-01-04  | 1  | 1993 |\n"
+     "| 1993-01-05  | 1  | 1993 |\n"
+     "| 1996-12-27  | 52 | 1996 |\n"
+     "| 1996-12-28  | 52 | 1996 |\n"
+     "| 1996-12-29  | 52 | 1996 |\n"
+     "| 1996-12-30  | 1  | 1996 |\n"
+     "| 1996-12-31  | 1  | 1996 |\n"
+     "| 1997-01-01  | 1  | 1997 |\n"
+     "| 1997-01-02  | 1  | 1997 |\n"
+     "| 1997-01-03  | 1  | 1997 |\n"
+     "| 1997-01-04  | 1  | 1997 |\n"
+     "| 1997-01-05  | 1  | 1997 |\n"
+     "| 1997-01-06  | 2  | 1997 |\n"
+     "| 1997-12-26  | 52 | 1997 |\n"
+     "| 1997-12-27  | 52 | 1997 |\n"
+     "| 1997-12-28  | 52 | 1997 |\n"
+     "| 1997-12-29  | 1  | 1997 |\n"
+     "| 1997-12-30  | 1  | 1997 |\n"
+     "| 1997-12-31  | 1  | 1997 |\n"
+     "| 1998-01-01  | 1  | 1998 |\n"
+     "| 1998-01-02  | 1  | 1998 |\n"
+     "| 1998-01-03  | 1  | 1998 |\n"
+     "| 1998-01-04  | 1  | 1998 |\n"
+     "| 1998-01-05  | 2  | 1998 |\n"
+     "+-------------+----+------+\n"},
+    // lower_ascii
+    {"SELECT n_name, lower(n_name) AS l, lower(n_comment) = n_comment AS same FROM nation WHERE "
+     "n_nationkey < 6 ORDER BY n_name",
+     "Results (6 rows):\n"
+     "+-----------+-----------+------+\n"
+     "| n_name    | l         | same |\n"
+     "+-----------+-----------+------+\n"
+     "| ALGERIA   | algeria   | true |\n"
+     "| ARGENTINA | argentina | true |\n"
+     "| BRAZIL    | brazil    | true |\n"
+     "| CANADA    | canada    | true |\n"
+     "| EGYPT     | egypt     | true |\n"
+     "| ETHIOPIA  | ethiopia  | true |\n"
+     "+-----------+-----------+------+\n"},
+    // uc03_shape
+    {"WITH c AS (SELECT o_orderstatus AS store, regexp_replace(lower(o_orderpriority), "
+     "'[^a-z0-9_]+', '_', 'g') AS prio, o_orderdate AS d, o_totalprice AS price FROM orders WHERE "
+     "o_orderdate BETWEEN DATE '1992-12-21' AND DATE '1993-01-10'), g AS (SELECT store, prio, CASE "
+     "WHEN EXTRACT(WEEK FROM d) > 51 AND EXTRACT(MONTH FROM d) = 1 THEN EXTRACT(YEAR FROM d) - 1 "
+     "ELSE EXTRACT(YEAR FROM d) END AS year, EXTRACT(WEEK FROM d) AS week, SUM(price) AS total "
+     "FROM c GROUP BY store, prio, year, week) SELECT ROW_NUMBER() OVER (PARTITION BY store, prio "
+     "ORDER BY year, week) AS week_index, store, prio, year, week, CAST(total AS DOUBLE PRECISION) "
+     "AS total FROM g ORDER BY store, prio, week_index",
+     "Results (15 rows):\n"
+     "+------------+-------+-----------------+------+------+------------+\n"
+     "| week_index | store | prio            | year | week | total      |\n"
+     "+------------+-------+-----------------+------+------+------------+\n"
+     "| 1          | F     | 1_urgent        | 1992 | 52   | 1159482.27 |\n"
+     "| 2          | F     | 1_urgent        | 1992 | 53   | 1133689.63 |\n"
+     "| 3          | F     | 1_urgent        | 1993 | 1    | 488342.85  |\n"
+     "| 1          | F     | 2_high          | 1992 | 52   | 1658508.95 |\n"
+     "| 2          | F     | 2_high          | 1992 | 53   | 1108308.32 |\n"
+     "| 3          | F     | 2_high          | 1993 | 1    | 1839377.68 |\n"
+     "| 1          | F     | 3_medium        | 1992 | 52   | 1086046.54 |\n"
+     "| 2          | F     | 3_medium        | 1992 | 53   | 1915741.93 |\n"
+     "| 3          | F     | 3_medium        | 1993 | 1    | 1103240.84 |\n"
+     "| 1          | F     | 4_not_specified | 1992 | 52   | 1404923.48 |\n"
+     "| 2          | F     | 4_not_specified | 1992 | 53   | 1494043.6  |\n"
+     "| 3          | F     | 4_not_specified | 1993 | 1    | 861608.96  |\n"
+     "| 1          | F     | 5_low           | 1992 | 52   | 645539.64  |\n"
+     "| 2          | F     | 5_low           | 1992 | 53   | 1240892.65 |\n"
+     "| 3          | F     | 5_low           | 1993 | 1    | 1503542.51 |\n"
+     "+------------+-------+-----------------+------+------+------------+\n"},
+  }};
+  expect_close_results(cases);
+}
+
+/**
+ * F43d: GQE computes `lower` only over ASCII text (cuDF's and DuckDB's case mappings of other
+ * characters are not shown to agree) and fails on any other byte instead of answering; DuckDB
+ * answers 25 rows. The ISO WEEK is GQE's for a DATE only; the week of a TIMESTAMP is refused.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsLowerOfNonAsciiAndWeekOfTimestamps)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::array<rejected_case, 2> cases{{
+    {"SELECT n_name, lower(n_name || '\xc3\x89') AS l FROM nation ORDER BY n_name",
+     "lower() of non-ASCII text"},
+    {"SELECT EXTRACT(WEEK FROM CAST(o_orderdate AS TIMESTAMP)) AS w FROM orders LIMIT 1",
+     "WEEK"},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
  * F43c (port of F10 B-19): simple CASE (`CASE x WHEN a THEN ...`, Prod-DS query_5) compares the operand with
  * each WHEN value by SQL equality: a NULL operand and a NULL WHEN value match nothing, the operand
  * and the WHEN values have DataFusion's coerced types. The expected tables come from the DuckDB

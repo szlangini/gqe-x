@@ -15,14 +15,15 @@
 //! Prod-DS query_92: `upper(col)` and `lower(col)` of a column that the same WHERE fixes to an
 //! ASCII string literal.
 //!
-//! GQE has no `upper` or `lower`, and cuDF's case mapping is not proven equal to DuckDB's
-//! (utf8proc) beyond ASCII; no load statistic proves a column ASCII. In a Filter whose predicate
+//! GQE has no `upper`, its `lower` (F43d) fails on non-ASCII text at run time, and cuDF's case
+//! mapping is not proven equal to DuckDB's (utf8proc) beyond ASCII; no load statistic proves a
+//! column ASCII. In a Filter whose predicate
 //! is a conjunction with `col = '<s>'` (either orientation, `s` ASCII), every row that the Filter
 //! keeps has `col = s` (not NULL, bytewise equal in both systems), so `upper(col)` is
 //! `s.to_ascii_uppercase()` there, which is DuckDB's upper of an ASCII string, and likewise
 //! `lower`. Rows the Filter drops do not matter: neither function fails. [`StringCaseOfEquals`]
 //! replaces such calls in the other conjuncts by that literal. Every other `upper` and `lower`
-//! is left as written and fails in GQE.
+//! is left as written: `upper` fails in GQE, `lower` fails there on a non-ASCII string.
 
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;

@@ -123,7 +123,10 @@ class scalar_function_expression : public expression {
     // |x - c| <= m * |c|, or if the error bound of its group (n rows, mean, sd) exceeds m / 2
     margin_check,
     // tie_check(n): INT64 n; fails if a non-NULL n exceeds 1
-    tie_check
+    tie_check,
+    // F43d (MLFE uc03, `lower_expression`): lower(s) of STRING s, DuckDB's `lower` of ASCII text
+    // (A-Z to a-z); the evaluation fails on a string with any other byte
+    lower
   };
 
   /**
@@ -169,16 +172,23 @@ class datepart_expression : public scalar_function_expression {
    * @param component Type of date part to extract
    * @param sunday_zero F38b: DuckDB's DOW, the weekday from Sunday = 0 to Saturday = 6; only with
    * `WEEKDAY`, which cuDF numbers from Monday = 1 to Sunday = 7 (ISODOW)
+   * @param iso_week F43d: DuckDB's WEEK, the ISO 8601 week (1 to 53) of a DATE, which cuDF has no
+   * component for; only with `DAY` (the evaluation counts it from the days)
    */
   datepart_expression(std::shared_ptr<expression> input,
                       cudf::datetime::datetime_component component,
-                      bool sunday_zero = false)
+                      bool sunday_zero = false,
+                      bool iso_week    = false)
     : scalar_function_expression(function_kind::datepart, {std::move(input)}),
       _component(component),
-      _sunday_zero(sunday_zero)
+      _sunday_zero(sunday_zero),
+      _iso_week(iso_week)
   {
     if (sunday_zero && component != cudf::datetime::datetime_component::WEEKDAY) {
       throw std::invalid_argument("datepart: Sunday = 0 numbers only the WEEKDAY component");
+    }
+    if (iso_week && component != cudf::datetime::datetime_component::DAY) {
+      throw std::invalid_argument("datepart: the ISO week is counted only from the DAY component");
     }
   }
 
@@ -192,6 +202,11 @@ class datepart_expression : public scalar_function_expression {
    * (Sunday = 7)
    */
   [[nodiscard]] bool sunday_zero() const noexcept { return _sunday_zero; }
+
+  /**
+   * @brief Whether the part is DuckDB's WEEK, the ISO 8601 week of a DATE (component `DAY`)
+   */
+  [[nodiscard]] bool iso_week() const noexcept { return _iso_week; }
 
   /**
    * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
@@ -225,6 +240,7 @@ class datepart_expression : public scalar_function_expression {
  private:
   cudf::datetime::datetime_component _component;
   bool _sunday_zero;
+  bool _iso_week;
 };
 
 class like_expression : public scalar_function_expression {
@@ -535,6 +551,63 @@ class string_length_expression : public scalar_function_expression {
   static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
   {
     if (input == nullptr) { throw std::invalid_argument("string_length_expression: null input"); }
+    return input;
+  }
+};
+
+/**
+ * @brief F43d (MLFE uc03): `lower(s)` of a STRING s, DuckDB's `lower` of ASCII text: A-Z map to
+ * a-z, every other ASCII byte stays. cuDF's and DuckDB's (utf8proc) case mappings of other
+ * characters are not shown to agree, so the evaluation fails (no result) if a non-NULL string has
+ * a byte outside ASCII; NULL stays NULL.
+ */
+class lower_expression : public scalar_function_expression {
+ public:
+  /**
+   * @throw std::invalid_argument if `input` is null
+   */
+  explicit lower_expression(std::shared_ptr<expression> input)
+    : scalar_function_expression(function_kind::lower, {checked_input(std::move(input))})
+  {
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   *
+   * @throw std::invalid_argument if the input is not STRING
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    auto const string = cudf::data_type(cudf::type_id::STRING);
+    if (children()[0]->data_type(column_types) != string) {
+      throw std::invalid_argument("lower_expression: lower needs a STRING input");
+    }
+    return string;
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    return "lower(" + children()[0]->to_string() + ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<lower_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
+  {
+    if (input == nullptr) { throw std::invalid_argument("lower_expression: null input"); }
     return input;
   }
 };

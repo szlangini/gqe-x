@@ -3402,6 +3402,117 @@ TEST_P(EvalExpressionsTest, ScalarFunctionDatepartOfInfiniteAndFarDates)
   }
 }
 
+/**
+ * F43d (MLFE uc03): DuckDB 1.5.6's EXTRACT(WEEK) of a DATE, the ISO 8601 week, is the day of the
+ * year of the week's Thursday divided into weeks. The expected weeks are DuckDB's
+ * ($SP/f43/uc03/cxx_weeks.py): ISO year boundaries (1969/70, 1992/93 with a week 53 into 1993,
+ * 1996/97, 1997/98, 2008/09, 2009/10), the years 0 and -1 (proleptic Gregorian, 1 BC is 0), a
+ * negative year, and the first and last days GQE takes (-32767-01-04, 32767-12-28). The
+ * infinities and NULL are NULL. A finite DATE whose week's Thursday may be beyond cuDF's years
+ * fails loudly, and the WEEK of a TIMESTAMP is refused.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionDatepartIsoWeek)
+{
+  using days_t           = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  constexpr int infinity = std::numeric_limits<int32_t>::max();
+  auto const dates_of    = [](std::vector<int> const& days, std::vector<bool> const& valid) {
+    std::vector<cudf::timestamp_D> values;
+    for (auto const d : days) {
+      values.emplace_back(days_t{d});
+    }
+    return column_wrapper<cudf::timestamp_D>(values.begin(), values.end(), valid.begin());
+  };
+  using component   = cudf::datetime::datetime_component;
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  auto week         = gqe::datepart_expression(column, component::DAY, false, true);
+  auto day          = gqe::datepart_expression(column, component::DAY);
+  EXPECT_TRUE(week.iso_week());
+  EXPECT_FALSE(day.iso_week());
+  EXPECT_EQ(week.to_string(), "date_part(" + column->to_string() + ", WEEK)");
+  EXPECT_EQ(week.data_type({cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}}).id(),
+            cudf::type_id::INT64);
+  EXPECT_THROW(std::ignore = gqe::datepart_expression(column, component::YEAR, false, true),
+               std::invalid_argument);
+
+  std::vector<int> days{0,        -1,      -3,      -4,      14242,      14609,    14612,
+                        14613,    8401,    8400,    8399,    8398,       8364,     8365,
+                        9860,     9861,    10225,   10226,   -719528,    -719529,  -719162,
+                        -1000000, 11248734, -12687425, 11248733, -12687424};
+  std::vector<int64_t> weeks{1, 1, 1, 52, 1, 53, 53, 1, 53, 53, 53, 53, 48,
+                             48, 1, 1, 1, 1, 52, 52, 1, 6, 52, 1, 52, 1};
+  std::vector<bool> valid(days.size(), true);
+  // infinity, -infinity, NULL
+  days.insert(days.end(), {infinity, -infinity, 0});
+  weeks.insert(weeks.end(), {0, 0, 0});
+  valid.insert(valid.end(), {true, true, false});
+  std::vector<bool> finite(valid);
+  finite[finite.size() - 3] = false;
+  finite[finite.size() - 2] = false;
+  auto dates                = dates_of(days, valid);
+  auto table                = cudf::table_view{{dates}};
+  std::vector<gqe::expression const*> const expressions{&week, &day};
+  auto result =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>(weeks.begin(), weeks.end(), finite.begin()),
+    result.evaluated_result[0]);
+
+  // One day beyond -32767-01-04 or 32767-12-28 fails loudly, also next to a valid day.
+  for (auto const beyond : {11248735, -12687426, 11248737, -12687428, infinity - 1}) {
+    SCOPED_TRACE(beyond);
+    auto beyond_column = dates_of({0, beyond}, {true, true});
+    auto beyond_table  = cudf::table_view{{beyond_column}};
+    std::vector<gqe::expression const*> const one{&week};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   this->optimization_params, gqe::expression_input(beyond_table), one),
+                 std::domain_error);
+  }
+
+  // The WEEK of a TIMESTAMP is not GQE's.
+  auto stamps = column_wrapper<cudf::timestamp_us>({cudf::timestamp_us{cudf::duration_us{0}}});
+  auto stamps_table = cudf::table_view{{stamps}};
+  std::vector<gqe::expression const*> const one{&week};
+  EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                 this->optimization_params, gqe::expression_input(stamps_table), one),
+               std::invalid_argument);
+}
+
+/**
+ * F43d (MLFE uc03): `lower` of ASCII text is DuckDB 1.5.6's (`lower('AbC xyZ_09-')` is
+ * 'abc xyz_09-'); NULL stays NULL. A string with a non-ASCII byte (DuckDB maps 'É' to 'é' by
+ * utf8proc) fails instead of answering, also next to ASCII strings and after a NULL.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionLowerOfAscii)
+{
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  auto lower        = gqe::lower_expression(column);
+  EXPECT_EQ(lower.to_string(), "lower(" + column->to_string() + ")");
+  EXPECT_EQ(lower.data_type({cudf::data_type{cudf::type_id::STRING}}).id(), cudf::type_id::STRING);
+  EXPECT_THROW(std::ignore = lower.data_type({cudf::data_type{cudf::type_id::INT32}}),
+               std::invalid_argument);
+  EXPECT_THROW(std::ignore = gqe::lower_expression(nullptr), std::invalid_argument);
+
+  auto ascii = cudf::test::strings_column_wrapper(
+    {"AbC xyZ_09-", "", "HOME & GARDEN", "x", "@[`{"}, {1, 1, 1, 0, 1});
+  auto table = cudf::table_view{{ascii}};
+  std::vector<gqe::expression const*> const expressions{&lower};
+  auto result =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::strings_column_wrapper({"abc xyz_09-", "", "home & garden", "", "@[`{"},
+                                       {1, 1, 1, 0, 1}),
+    result.evaluated_result[0]);
+
+  for (auto const* other : {"\xc3\x89", "abc\xc3\xa9", "\xe2\x82\xac", "\xf0\x9d\x84\x9e"}) {
+    SCOPED_TRACE(other);
+    auto mixed = cudf::test::strings_column_wrapper({"A", "B", other}, {1, 0, 1});
+    auto mixed_table = cudf::table_view{{mixed}};
+    EXPECT_THROW(std::ignore = gqe::evaluate_expressions(
+                   this->optimization_params, gqe::expression_input(mixed_table), expressions),
+                 std::domain_error);
+  }
+}
+
 TEST_P(EvalExpressionsTest, LogicalOperators)
 {
   // [true, false, null]
@@ -4233,6 +4344,77 @@ TEST(EvalExpressionsEvidenceTest, DecimalAverageAndRangeDispatchTheirKernels)
   }
   ASSERT_GE(events.size(), expected.size());
   EXPECT_EQ(evidence_events(events.begin(), events.begin() + expected.size()), expected);
+}
+
+/**
+ * F43d: `lower` dispatches `count_bytes`, `count_characters`, `binary_operation`, `reduce` and
+ * `to_lower`; the WEEK of a DATE `compute_column` (finite), `compute_column` and `reduce` (range),
+ * `compute_column` (Thursday), `cast`, `day_of_year`, `compute_column` (week) and
+ * `copy_if_else`. The plan declares exactly the dispatched kinds in that order.
+ */
+TEST(EvalExpressionsEvidenceTest, LowerAndIsoWeekDispatchTheirKernels)
+{
+  using days_t = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  cudf::test::strings_column_wrapper const strings({"Ab", "", "x"}, {1, 1, 0});
+  std::vector<cudf::timestamp_D> const day_values{cudf::timestamp_D{days_t{8401}},
+                                                  cudf::timestamp_D{days_t{0}},
+                                                  cudf::timestamp_D{days_t{9860}}};
+  column_wrapper<cudf::timestamp_D> const dates(day_values.begin(), day_values.end());
+  cudf::table_view const table{{strings, dates}};
+  auto const params = gqe::make_optimization_parameters(true);
+  gqe::lower_expression const lower(std::make_shared<gqe::column_reference_expression>(0));
+  gqe::datepart_expression const week(std::make_shared<gqe::column_reference_expression>(1),
+                                      cudf::datetime::datetime_component::DAY,
+                                      false,
+                                      true);
+  std::vector<gqe::expression const*> const expressions{&lower, &week};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r3.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 2u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::strings_column_wrapper({"ab", "", ""}, {1, 1, 0}),
+                                 evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({53, 1, 1}),
+                                 evaluated.evaluated_result[1]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  for (auto const& [ordinal, kinds] : std::vector<std::pair<std::string, std::string>>{
+         {"0", ":count_bytes:count_characters:binary_operation:reduce:to_lower"},
+         {"1",
+          ":compute_column:compute_column:reduce:compute_column:cast:day_of_year:compute_column:"
+          "copy_if_else"}}) {
+    SCOPED_TRACE(ordinal);
+    std::string const site = "r3.project#0:" + ordinal;
+    auto const plan        = std::find_if(events.begin(), events.end(), [&](auto const& event) {
+      return event.second.starts_with("gqe_evidence:expr_plan:" + site + ":");
+    });
+    ASSERT_NE(plan, events.end());
+    std::string const plan_prefix = "gqe_evidence:expr_plan:" + site + ":";
+    std::string const planned     = plan->second.substr(plan_prefix.size());
+    std::vector<std::string> dispatched;
+    for (auto const& event : events) {
+      std::string const prefix = "gqe_evidence:expr_dispatch:" + site + ":";
+      if (event.first == evidence_event::mark && event.second.starts_with(prefix)) {
+        auto const rest = event.second.substr(prefix.size());
+        dispatched.push_back(rest.substr(rest.find(':') + 1));
+      }
+    }
+    std::string joined;
+    for (auto const& d : dispatched) {
+      joined += ":" + d;
+    }
+    EXPECT_EQ(joined, kinds);
+    EXPECT_EQ(planned, std::to_string(dispatched.size()) + kinds + ":cast?");
+  }
 }
 
 /**

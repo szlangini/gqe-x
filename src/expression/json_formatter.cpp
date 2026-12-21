@@ -213,6 +213,7 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
       add_key_value_pair("component",
                          std::to_string(static_cast<uint8_t>(datepart_expression->component())));
       add_key_value_pair("sunday_zero", std::to_string(datepart_expression->sunday_zero()));
+      add_key_value_pair("iso_week", std::to_string(datepart_expression->iso_week()));
     } break;
     case gqe::scalar_function_expression::function_kind::round: {
       const auto round_expression = dynamic_cast<const gqe::round_expression*>(expression);
@@ -233,6 +234,9 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
       break;
     case gqe::scalar_function_expression::function_kind::character_length:
       add_expression_type_key_value_pair("character_length_expression");
+      break;
+    case gqe::scalar_function_expression::function_kind::lower:
+      add_expression_type_key_value_pair("lower_expression");
       break;
     case gqe::scalar_function_expression::function_kind::regexp_replace: {
       const auto regexp_expression =

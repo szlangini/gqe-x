@@ -58,7 +58,9 @@ std::string datetime_component_str(cudf::datetime::datetime_component component)
   assert(child_exprs.size() == 1);
   // F38b: DuckDB's DOW, the weekday from Sunday = 0, and ISODOW, cuDF's weekday from Monday = 1
   // to Sunday = 7 (the substrait parser maps `isodow` to it, F38b r2).
-  auto const part = _component != cudf::datetime::datetime_component::WEEKDAY
+  // F43d: DuckDB's WEEK, the ISO week of a DATE (component DAY).
+  auto const part = _iso_week ? std::string{"WEEK"}
+                    : _component != cudf::datetime::datetime_component::WEEKDAY
                       ? datetime_component_str(_component)
                       : std::string{_sunday_zero ? "DOW" : "ISODOW"};
   return "date_part(" + child_exprs[0]->to_string() + ", " + part + ")";
@@ -81,11 +83,20 @@ bool gqe::datepart_expression::operator==(const expression& other) const
   // Compare attributes
   if (other_datepart_expr == nullptr || this->fn_kind() != other_datepart_expr->fn_kind() ||
       this->component() != other_datepart_expr->component() ||
-      this->sunday_zero() != other_datepart_expr->sunday_zero()) {
+      this->sunday_zero() != other_datepart_expr->sunday_zero() ||
+      this->iso_week() != other_datepart_expr->iso_week()) {
     return false;
   }
   // Recuresively compare children
   return utility::compare_pointer_vectors(this->children(), other_datepart_expr->children());
+}
+
+bool gqe::lower_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_lower = dynamic_cast<const lower_expression*>(&other);
+  return other_lower != nullptr &&
+         utility::compare_pointer_vectors(this->children(), other_lower->children());
 }
 
 bool gqe::like_expression::operator==(const expression& other) const

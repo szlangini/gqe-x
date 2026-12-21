@@ -471,3 +471,48 @@ TEST(RegexpReplaceExpressionTest, JsonEscapesPatternAndReplacement)
   EXPECT_EQ(json_string_value(json, "replacement"), R"(\1)") << json;
   EXPECT_EQ(json_string_value(json, "max_count"), "-1") << json;
 }
+
+/**
+ * F43d (MLFE uc03): `lower(s)` parses to the lower expression, typed STRING, without an output
+ * type (DataFusion's producer) or with string; another output type and another arity are refused.
+ */
+TEST_F(SubstraitStringFunctionTest, LowerIsString)
+{
+  gqe::lower_expression const expected(std::make_shared<gqe::column_reference_expression>(0));
+  for (std::string const output_type : {"", R"({"string":{}})"}) {
+    types.clear();
+    EXPECT_EQ(parse(plan_json("lower", "", output_type)), expected.to_string()) << output_type;
+    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::STRING)}))
+      << output_type;
+  }
+  for (std::string const output_type :
+       {R"({"i64":{}})", R"({"string":{"typeVariationReference":1}})"}) {
+    EXPECT_THROW(std::ignore = parse(plan_json("lower", "", output_type)), std::invalid_argument)
+      << output_type;
+  }
+  std::string const literal = R"({"value":{"literal":{"string":"x"}}})";
+  EXPECT_THROW(std::ignore = parse(plan_json_with_arguments("lower", "", "")),
+               std::invalid_argument);
+  EXPECT_THROW(
+    std::ignore = parse(plan_json_with_arguments("lower", column_argument + "," + literal, "")),
+    std::invalid_argument);
+  // `upper` stays unsupported.
+  EXPECT_THROW(std::ignore = parse(plan_json("upper", "", "")), std::invalid_argument);
+}
+
+/**
+ * F43d: `date_part('week', d)` (any case, as DuckDB's EXTRACT(WEEK)) parses to the ISO week, a DAY
+ * date part with `iso_week`; the evaluation takes a DATE only (ScalarFunctionDatepartIsoWeek).
+ */
+TEST_F(SubstraitStringFunctionTest, DatePartWeekIsTheIsoWeek)
+{
+  auto const input = std::make_shared<gqe::column_reference_expression>(0);
+  gqe::datepart_expression const week(input, cudf::datetime::datetime_component::DAY, false, true);
+  for (std::string const part : {"week", "WEEK"}) {
+    types.clear();
+    std::string const arguments =
+      R"({"value":{"literal":{"string":")" + part + R"("}}},)" + column_argument;
+    EXPECT_EQ(parse(plan_json_with_arguments("date_part", arguments, "")), week.to_string());
+    EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
+  }
+}

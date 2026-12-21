@@ -39,6 +39,7 @@
 #include <cudf/round.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/attributes.hpp>
+#include <cudf/strings/case.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
@@ -1277,16 +1278,27 @@ void check_abs_range(cudf::column_view const& input,
  * (YEAR, MONTH, DAY), one AST `compute_column` (weekday) or `extract_datetime_component` and
  * `cast` compute the part, and `copy_if_else` makes the infinite days NULL.
  *
+ * F43d (MLFE uc03): WEEK (`iso_week`, DuckDB's EXTRACT(WEEK)) is the ISO 8601 week of a DATE:
+ * the week's Thursday t = days + 4 - ISODOW (the ISO year is t's year), and the week is
+ * (day_of_year(t) - 1) / 7 + 1. One AST `compute_column` computes t in INT64, a `cast` narrows it
+ * to the INT32 days (exact: t is within 3 days of a checked day), cuDF's `day_of_year` reads t's
+ * proleptic Gregorian day of the year, and one AST `compute_column` divides it into weeks. t's
+ * year must be cuDF's: a finite DATE outside -32767-01-04 to 32767-12-28 fails loudly (DuckDB's
+ * EXTRACT(WEEK) of every DATE in the years -1000 to 3000 and of the year-boundary weeks of the
+ * years -32766 to 32766 equals this algorithm, $SP/f43/uc03/isoweek_model.py).
+ *
  * Another input (a TIMESTAMP that is not a loader rule L2 column; gqe-cli lowers the parts of
- * those to Int64 arithmetic): cuDF's component, DOW as its ISO weekday modulo 7, cast to INT64.
- * Each dispatch takes its expression dispatch mark.
+ * those to Int64 arithmetic): cuDF's component, DOW as its ISO weekday modulo 7, cast to INT64;
+ * WEEK of it is refused. Each dispatch takes its expression dispatch mark.
  *
  * @throws std::domain_error If YEAR, MONTH or DAY is asked of a finite DATE beyond the years
- * -32767 to 32767.
+ * -32767 to 32767, or WEEK beyond -32767-01-04 to 32767-12-28.
+ * @throws std::invalid_argument If WEEK is asked of another input than a DATE.
  */
 std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& input,
                                                    cudf::datetime::datetime_component component,
                                                    bool sunday_zero,
+                                                   bool iso_week,
                                                    cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr,
                                                    rmm::device_async_resource_ref temporary_mr)
@@ -1295,6 +1307,11 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
   using cudf::ast::ast_operator;
   auto const int64 = cudf::data_type{cudf::type_id::INT64};
   if (input.type().id() != cudf::type_id::TIMESTAMP_DAYS) {
+    if (iso_week) {
+      throw std::invalid_argument(
+        "GQE extracts the WEEK (ISO 8601 week) only of a DATE, not of " +
+        gqe::utility::data_type_to_string(input.type()));
+    }
     utility::evidence_expr_dispatch("extract_datetime_component");
     auto const part =
       cudf::datetime::extract_datetime_component(input, component, stream, temporary_mr);
@@ -1347,9 +1364,11 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
   } else {
     if (component == component_t::YEAR || component == component_t::MONTH ||
         component == component_t::DAY) {
-      // The days of -32767-01-01 and 32767-12-31 (DuckDB 1.5.6).
-      cudf::numeric_scalar<int32_t> first(-12'687'428, true, stream, temporary_mr);
-      cudf::numeric_scalar<int32_t> last(11'248'737, true, stream, temporary_mr);
+      // The days of -32767-01-01 and 32767-12-31 (DuckDB 1.5.6); for WEEK, of -32767-01-04 and
+      // 32767-12-28, whose weeks' Thursdays are in cuDF's years.
+      int32_t const margin = iso_week ? 3 : 0;
+      cudf::numeric_scalar<int32_t> first(-12'687'428 + margin, true, stream, temporary_mr);
+      cudf::numeric_scalar<int32_t> last(11'248'737 - margin, true, stream, temporary_mr);
       cudf::ast::tree tree;
       auto const& day   = tree.push(cudf::ast::column_reference(0));
       auto const& plus  = tree.push(cudf::ast::literal(plus_infinity));
@@ -1375,15 +1394,64 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
       if (any->is_valid(stream) &&
           static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream)) {
         throw std::domain_error(
-          "GQE extracts YEAR, MONTH and DAY of a DATE only for the years -32767 to 32767 (cuDF's "
-          "INT16 calendar); DuckDB's DATEs reach the years -5877641 to 5881580");
+          iso_week
+            ? "GQE extracts the WEEK of a DATE only from -32767-01-04 to 32767-12-28 (cuDF's INT16 "
+              "calendar); DuckDB's DATEs reach the years -5877641 to 5881580"
+            : "GQE extracts YEAR, MONTH and DAY of a DATE only for the years -32767 to 32767 "
+              "(cuDF's INT16 calendar); DuckDB's DATEs reach the years -5877641 to 5881580");
       }
     }
-    utility::evidence_expr_dispatch("extract_datetime_component");
-    auto const component_part =
-      cudf::datetime::extract_datetime_component(input, component, stream, temporary_mr);
-    utility::evidence_expr_dispatch("cast");
-    part = cudf::cast(component_part->view(), int64, stream, temporary_mr);
+    if (iso_week) {
+      // t = days + 4 - ISODOW, ISODOW = (days + 3) mod 7 + 1 (floored modulo; 1970-01-01 was a
+      // Thursday), in INT64: no overflow next to the infinities, whose parts become NULL below.
+      cudf::numeric_scalar<int64_t> three(3, true, stream, temporary_mr);
+      cudf::numeric_scalar<int64_t> days_per_week(7, true, stream, temporary_mr);
+      cudf::ast::tree thursday_tree;
+      {
+        auto const& day  = thursday_tree.push(cudf::ast::column_reference(0));
+        auto const& wide =
+          thursday_tree.push(cudf::ast::operation(ast_operator::CAST_TO_INT64, day));
+        auto const& shifted = thursday_tree.push(cudf::ast::operation(
+          ast_operator::ADD, wide, thursday_tree.push(cudf::ast::literal(three))));
+        // days + 4 - ((days + 3) mod 7 + 1) = (days + 3) - (days + 3) mod 7
+        auto const& weekday = thursday_tree.push(cudf::ast::operation(
+          ast_operator::PYMOD, shifted, thursday_tree.push(cudf::ast::literal(days_per_week))));
+        thursday_tree.push(cudf::ast::operation(ast_operator::SUB, shifted, weekday));
+      }
+      utility::evidence_expr_dispatch("compute_column");
+      auto const thursday_days =
+        cudf::compute_column(days_table, thursday_tree.back(), stream, temporary_mr);
+      // The finite days are checked above, so t is an INT32 day; the infinite ones wrap and are
+      // replaced by NULL.
+      utility::evidence_expr_dispatch("cast");
+      auto const thursday_int32 = cudf::cast(
+        thursday_days->view(), cudf::data_type{cudf::type_id::INT32}, stream, temporary_mr);
+      auto const thursday =
+        cudf::bit_cast(thursday_int32->view(), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS});
+      utility::evidence_expr_dispatch("day_of_year");
+      auto const day_of_year = cudf::datetime::day_of_year(thursday, stream, temporary_mr);
+      cudf::numeric_scalar<int64_t> one(1, true, stream, temporary_mr);
+      cudf::ast::tree week_tree;
+      {
+        auto const& doy  = week_tree.push(cudf::ast::column_reference(0));
+        auto const& wide = week_tree.push(cudf::ast::operation(ast_operator::CAST_TO_INT64, doy));
+        auto const& zero_based = week_tree.push(
+          cudf::ast::operation(ast_operator::SUB, wide, week_tree.push(cudf::ast::literal(one))));
+        auto const& weeks = week_tree.push(cudf::ast::operation(
+          ast_operator::DIV, zero_based, week_tree.push(cudf::ast::literal(days_per_week))));
+        week_tree.push(
+          cudf::ast::operation(ast_operator::ADD, weeks, week_tree.push(cudf::ast::literal(one))));
+      }
+      utility::evidence_expr_dispatch("compute_column");
+      part = cudf::compute_column(
+        cudf::table_view({day_of_year->view()}), week_tree.back(), stream, temporary_mr);
+    } else {
+      utility::evidence_expr_dispatch("extract_datetime_component");
+      auto const component_part =
+        cudf::datetime::extract_datetime_component(input, component, stream, temporary_mr);
+      utility::evidence_expr_dispatch("cast");
+      part = cudf::cast(component_part->view(), int64, stream, temporary_mr);
+    }
   }
   cudf::numeric_scalar<int64_t> const null_part(0, false, stream, temporary_mr);
   utility::evidence_expr_dispatch("copy_if_else");
@@ -1394,6 +1462,52 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
     result->set_null_mask(rmm::device_buffer{0, stream, mr}, 0);
   }
   return result;
+}
+
+/**
+ * @brief F43d (MLFE uc03): DuckDB 1.5.6's `lower` of ASCII text: A-Z map to a-z, every other byte
+ * stays, NULL stays NULL.
+ *
+ * cuDF's and DuckDB's (utf8proc) case mappings of other characters are not shown to agree, so a
+ * non-NULL string with a byte outside ASCII fails the query instead of answering. A valid UTF-8
+ * string is ASCII exactly if its bytes and its characters are as many (every other character has
+ * at least two bytes); GQE's strings are DuckDB's VARCHARs (valid UTF-8, checked by DuckDB) and
+ * their concatenations and code point slices. `count_bytes` and `count_characters` count, a
+ * `binary_operation` compares them, an `ANY` reduction finds a non-ASCII string, and
+ * `to_lower` maps the ASCII letters. Each dispatch takes its expression dispatch mark.
+ *
+ * @throws std::domain_error If a non-NULL string of `input` is not ASCII.
+ */
+std::unique_ptr<cudf::column> lower_ascii(cudf::column_view const& input,
+                                          cuda::stream_ref stream,
+                                          rmm::device_async_resource_ref mr,
+                                          rmm::device_async_resource_ref temporary_mr)
+{
+  auto const strings = cudf::strings_column_view{input};
+  utility::evidence_expr_dispatch("count_bytes");
+  auto const bytes = cudf::strings::count_bytes(strings, stream, temporary_mr);
+  utility::evidence_expr_dispatch("count_characters");
+  auto const characters = cudf::strings::count_characters(strings, stream, temporary_mr);
+  utility::evidence_expr_dispatch("binary_operation");
+  auto const non_ascii = cudf::binary_operation(bytes->view(),
+                                                characters->view(),
+                                                cudf::binary_operator::NOT_EQUAL,
+                                                cudf::data_type{cudf::type_id::BOOL8},
+                                                stream,
+                                                temporary_mr);
+  utility::evidence_expr_dispatch("reduce");
+  auto const any = cudf::reduce(non_ascii->view(),
+                                *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
+                                cudf::data_type{cudf::type_id::BOOL8},
+                                stream,
+                                temporary_mr);
+  if (any->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream)) {
+    throw std::domain_error(
+      "GQE computes lower() of ASCII text only; lower() of non-ASCII text (DuckDB's utf8proc case "
+      "mapping) is not supported");
+  }
+  utility::evidence_expr_dispatch("to_lower");
+  return cudf::strings::to_lower(strings, stream, mr);
 }
 
 /**
@@ -2091,6 +2205,7 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               append_result(datepart_like_duckdb(table.column(col_ref->column_idx()),
                                                  dp_expr->component(),
                                                  dp_expr->sunday_zero(),
+                                                 dp_expr->iso_week(),
                                                  _stream,
                                                  output_mr,
                                                  _temporary_mr));
@@ -2361,6 +2476,11 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                 count->view(), cudf::data_type(cudf::type_id::INT64), _stream, output_mr));
               break;
             }
+            case gqe::scalar_function_expression::function_kind::lower:
+              // F43d (MLFE uc03): DuckDB's lower of ASCII text; fails on any other.
+              append_result(lower_ascii(
+                table.column(col_ref->column_idx()), _stream, output_mr, _temporary_mr));
+              break;
             default:
               throw std::logic_error("Unable to evaluate `scalar_function_expression` " +
                                      expression->to_string());
@@ -2491,6 +2611,8 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
                                 context->child_contexts[0]->data_type().id() ==
                                   cudf::type_id::TIMESTAMP_DAYS;
               if (!date) {
+                // F43d: WEEK of another input fails before any dispatch.
+                if (datepart->iso_week()) { break; }
                 plan.push_back("extract_datetime_component");
                 plan.push_back(datepart->sunday_zero() ? "binary_operation" : "cast");
                 break;
@@ -2504,8 +2626,16 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
                   plan.push_back("compute_column");
                   plan.push_back("reduce");
                 }
-                plan.push_back("extract_datetime_component");
-                plan.push_back("cast");
+                if (datepart->iso_week()) {
+                  // F43d: the week's Thursday, its INT32 days, its day of the year, the week.
+                  plan.push_back("compute_column");
+                  plan.push_back("cast");
+                  plan.push_back("day_of_year");
+                  plan.push_back("compute_column");
+                } else {
+                  plan.push_back("extract_datetime_component");
+                  plan.push_back("cast");
+                }
               }
               plan.push_back("copy_if_else");
               break;
@@ -2567,6 +2697,12 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::character_length:
               plan.push_back("count_characters");
               plan.push_back("cast");
+              break;
+            // F43d: lower_ascii's dispatches.
+            case gqe::scalar_function_expression::function_kind::lower:
+              plan.insert(plan.end(),
+                          {"count_bytes", "count_characters", "binary_operation", "reduce",
+                           "to_lower"});
               break;
             case gqe::scalar_function_expression::function_kind::regexp_replace: {
               auto const* regexp_expr =
