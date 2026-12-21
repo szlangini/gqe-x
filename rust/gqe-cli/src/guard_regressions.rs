@@ -333,11 +333,18 @@ fn canonical(proto: &datafusion_substrait::substrait::proto::Plan) -> String {
 enum Expect {
     /// Plans, exactly as with no policy active.
     Plans,
+    /// Plans, differently from no policy active: the policy's lowering puts the text into the
+    /// canonical Substrait plan, and the plan without policies lacks it.
+    Lowers(&'static str),
     /// Fails with an error that contains the text.
     Fails(&'static str),
 }
 use Expect::*;
 
+/// The canonical Substrait of STDDEV over the DOUBLE cast of the input's first column.
+const STDDEV_OF_DOUBLE: &str = "AggregateFunction { function_reference: stddev, arguments: \
+                                [FunctionArgument { arg_type: Some(Value(Expression { rex_type: \
+                                Some(Cast(Cast { r#type: Some(Type { kind: Some(Fp64(";
 const SORT: &str = "GQE does not support a computed sort key over";
 const FULL: &str = "GQE does not support a FULL OUTER join condition over";
 const ROUND: &str = "GQE supports round only of DOUBLE values in the verified grammar";
@@ -1498,7 +1505,13 @@ const CASES: &[(&str, &str, Expect)] = &[
     ),
     // F43c: STDDEV_SAMP of an INTEGER column (Prod-DS query_5), not of a DECIMAL or a computed
     // integer.
-    ("F43c stddev", "SELECT stddev(p_size) AS s FROM part", Plans),
+    // F43c r2 (build-092): GQE computes STDDEV of FLOAT64 values only, so the lowering casts the
+    // INTEGER argument to DOUBLE (as DuckDB's STDDEV_SAMP does) under the measure.
+    (
+        "F43c stddev",
+        "SELECT stddev(p_size) AS s FROM part",
+        Lowers(STDDEV_OF_DOUBLE),
+    ),
     (
         "F43c stddev",
         "SELECT stddev(p_retailprice) AS s FROM part",
@@ -2030,7 +2043,11 @@ const F30_CASES: &[(&str, &str, Expect)] = &[
         "SELECT CAST(NULLIF(c_acctbal, 0) AS DOUBLE) AS b FROM customer",
         Plans,
     ),
-    ("F30 MIN", "SELECT CAST(NULLIF(min(c_acctbal), 0) AS DOUBLE) AS b FROM customer", Plans),
+    (
+        "F30 MIN",
+        "SELECT CAST(NULLIF(min(c_acctbal), 0) AS DOUBLE) AS b FROM customer",
+        Plans,
+    ),
     (
         "F30 decimal zero",
         "SELECT CAST(NULLIF(max(c_acctbal), 0.00) AS DOUBLE) AS b FROM customer",
@@ -2101,7 +2118,11 @@ const F30_CASES: &[(&str, &str, Expect)] = &[
         "SELECT CAST(NULLIF(avg(c_acctbal), 0) AS DOUBLE) AS b FROM customer",
         Fails(NULLIF),
     ),
-    ("F30 DOUBLE column", "SELECT CAST(NULLIF(max(x), 0) AS DOUBLE) AS b FROM t", Fails(NULLIF)),
+    (
+        "F30 DOUBLE column",
+        "SELECT CAST(NULLIF(max(x), 0) AS DOUBLE) AS b FROM t",
+        Fails(NULLIF),
+    ),
     (
         "F30 computed DECIMAL",
         "SELECT CAST(NULLIF(max(c_acctbal - c_acctbal), 0) AS DOUBLE) AS b FROM customer",
@@ -2150,9 +2171,12 @@ fn f30_nullif_of_exact_decimals() {
                 (Plans, Ok(guarded)) => match plan(&ctx, sql, &[]) {
                     Ok(base) if base == guarded => {}
                     Ok(_) => failures.push(format!("{types:?} {origin}: plans differently")),
-                    Err(e) => failures.push(format!("{types:?} {origin}: fails without policies: {e}")),
+                    Err(e) => {
+                        failures.push(format!("{types:?} {origin}: fails without policies: {e}"))
+                    }
                 },
                 (Plans, Err(e)) => failures.push(format!("{types:?} {origin}: fails: {e}")),
+                (Lowers(_), _) => failures.push(format!("{types:?} {origin}: no F30 Lowers case")),
                 (Fails(text), Ok(_)) => {
                     failures.push(format!("{types:?} {origin}: plans, expected: {text}"))
                 }
@@ -2181,6 +2205,14 @@ fn codex_counterexamples_and_p1_cases() {
                 Err(e) => failures.push(format!("{origin}: {sql}\nfails without policies: {e}")),
             },
             (Plans, Err(e)) => failures.push(format!("{origin}: {sql}\nfails: {e}")),
+            (Lowers(text), Ok(guarded)) => match plan(&ctx, sql, &[]) {
+                Ok(base) if guarded.contains(text) && !base.contains(text) => {}
+                Ok(base) => failures.push(format!(
+                    "{origin}: {sql}\nnot lowered to {text}:\n{guarded}\nbase:\n{base}"
+                )),
+                Err(e) => failures.push(format!("{origin}: {sql}\nfails without policies: {e}")),
+            },
+            (Lowers(_), Err(e)) => failures.push(format!("{origin}: {sql}\nfails: {e}")),
             (Fails(text), Ok(_)) => {
                 failures.push(format!("{origin}: {sql}\nplans, expected: {text}"))
             }
@@ -2225,7 +2257,7 @@ fn controls_plan_without_policies() {
     let mut failures = vec![];
     for (origin, sql, expect) in CASES {
         match (expect, plan(&ctx, sql, &[])) {
-            (Plans, Err(e)) => failures.push(format!("{origin}: {sql}\nfails: {e}")),
+            (Plans | Lowers(_), Err(e)) => failures.push(format!("{origin}: {sql}\nfails: {e}")),
             (_, Err(e)) if REASONS.iter().any(|r| e.to_string().contains(r)) => failures.push(
                 format!("{origin}: {sql}\nfails with a policy's reason: {e}"),
             ),
