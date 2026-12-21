@@ -1468,6 +1468,15 @@ impl Tracer {
                         self.min_max_expr(&column, input, depth + 1, seen)?
                     }
                 }
+                // F27b: both terms of a recursive query (`seen` ends the recursion).
+                Definition::Recursive(base, step, i) => {
+                    for input in [base, step] {
+                        let column = Expr::Column(datafusion::common::Column::from(
+                            input.schema().qualified_field(i),
+                        ));
+                        self.min_max_expr(&column, input, depth + 1, seen)?
+                    }
+                }
             }
         }
         Ok(())
