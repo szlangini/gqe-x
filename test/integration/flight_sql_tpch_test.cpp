@@ -7079,41 +7079,90 @@ TEST_F(QepFlightSqlTpchTest, ExecutesKeylessExistsJoins)
 }
 
 /**
- * @brief A keyless join with a count-only input (a scan without columns, as in `count(*) FROM a,
- * b`) fails instead of returning a result.
+ * @brief build-094: a project whose expressions reference no column over a count-only input (a
+ * scan or join without output columns) fills each value to the row count.
  *
- * The constant join key is a literal project over the input, and `project_task` accepts only
- * column-bearing inputs. KNOWN-GQE-LIMITS records the limit and the proposed general fix.
+ * The constant key of a keyless join (F6) over an input without columns (`count(*) FROM a, b`, an
+ * uncorrelated [NOT] EXISTS under `count(*)`) and the literal output of a semi join without output
+ * columns (`SELECT 1 WHERE EXISTS (...)`, SNB bi-15/19/20) are such projects. Before, they failed
+ * with "input is not a column-bearing logical relation" (RejectsKeylessJoinsOverCountOnlyInputs
+ * pinned the first four). Expected tables: DuckDB 1.5.6 at 1 and 4 threads over the fixture
+ * (test/resource/gqex_tpch_sf0.01/b094_count_only_project_duckdb.py).
  */
-TEST_F(QepFlightSqlTpchTest, RejectsKeylessJoinsOverCountOnlyInputs)
+TEST_F(QepFlightSqlTpchTest, ExecutesProjectsOverCountOnlyInputs)
 {
-  auto const qep_backend           = gqe::to_string(gqe::execution_backend_type::qep_task_graph);
-  auto [set_exit_code, set_output] = set_execution_backend(qep_backend);
-  ASSERT_EQ(set_exit_code, 0) << "SET execution_backend failed. Output:\n" << set_output;
-  constexpr std::array<std::string_view, 4> queries{{
-    // cross_empty_side (DuckDB 1.5.6: 0)
-    "SELECT count(*) AS c FROM nation, (SELECT r_regionkey FROM region WHERE r_regionkey < 0) "
-    "e",
-    // cross_count_star (DuckDB 1.5.6: 125)
-    "SELECT count(*) AS c FROM nation, region",
-    // exists_uncorrelated (DuckDB 1.5.6: 25)
-    "SELECT count(*) AS c FROM nation WHERE EXISTS (SELECT 1 FROM region WHERE r_regionkey = "
-    "2)",
-    // not_exists_uncorrelated (DuckDB 1.5.6: 0)
-    "SELECT count(*) AS c FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE "
-    "r_regionkey = 2)",
+  constexpr std::array<exact_case, 8> cases{{
+    // cross_empty_side
+    {"SELECT count(*) AS c FROM nation, (SELECT r_regionkey FROM region WHERE r_regionkey < 0) e",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // cross_count_star
+    {"SELECT count(*) AS c FROM nation, region",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| c   |\n"
+     "+-----+\n"
+     "| 125 |\n"
+     "+-----+\n"},
+    // exists_uncorrelated
+    {"SELECT count(*) AS c FROM nation WHERE EXISTS (SELECT 1 FROM region WHERE r_regionkey = 2)",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 25 |\n"
+     "+----+\n"},
+    // not_exists_uncorrelated
+    {"SELECT count(*) AS c FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE r_regionkey = "
+     "2)",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // not_exists_empty
+    {"SELECT count(*) AS c FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE r_regionkey < "
+     "0)",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 25 |\n"
+     "+----+\n"},
+    // literals_over_cross
+    {"SELECT count(*) AS c, sum(x) AS s, min(t) AS t FROM (SELECT 2 AS x, 'y' AS t FROM nation, "
+     "region) AS u",
+     "Results (1 rows):\n"
+     "+-----+-----+---+\n"
+     "| c   | s   | t |\n"
+     "+-----+-----+---+\n"
+     "| 125 | 250 | y |\n"
+     "+-----+-----+---+\n"},
+    // literal_over_semi
+    {"SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM nation AS a, region AS b WHERE a.n_regionkey = "
+     "b.r_regionkey AND b.r_regionkey = 3)",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| one |\n"
+     "+-----+\n"
+     "| 1   |\n"
+     "+-----+\n"},
+    // literal_over_empty_semi
+    {"SELECT count(*) AS c FROM (SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM nation AS a, region "
+     "AS b WHERE a.n_regionkey = b.r_regionkey AND b.r_regionkey < 0)) AS u",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
   }};
-  for (auto const sql : queries) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
-    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
-    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
-    // The key project's diagnostic, not the boolean-literal visitor failure before F6.
-    EXPECT_NE(output.find("input is not a column-bearing logical relation"), std::string::npos)
-      << sql << "\nOutput:\n"
-      << output;
-    EXPECT_EQ(output.find("literal_expression"), std::string::npos) << sql << "\nOutput:\n"
-                                                                    << output;
-  }
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
 }
 
 /**

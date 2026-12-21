@@ -43,6 +43,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -253,6 +254,45 @@ TEST_F(QepProjectTaskTest, ReferenceFreeExpressionPreservesLogicalRowGeometry)
   ASSERT_TRUE(masked.has_value());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(masked->columns.column(0),
                                  fixed_width_column_wrapper<int64_t>{7, 7, 7});
+}
+
+/**
+ * build-094: a project whose expressions reference no column runs over a count-only input (the
+ * F6 key project of an uncorrelated EXISTS, SNB bi-15/19/20) and fills each value to the row
+ * count. Before, it failed with "input is not a column-bearing logical relation".
+ */
+TEST_F(QepProjectTaskTest, ReferenceFreeExpressionsFillACountOnlyInput)
+{
+  std::vector<std::unique_ptr<gqe::expression>> expressions;
+  expressions.push_back(std::make_unique<gqe::literal_expression<int64_t>>(7));
+  expressions.push_back(
+    std::make_unique<gqe::add_expression>(std::make_shared<gqe::literal_expression<int64_t>>(1),
+                                          std::make_shared<gqe::literal_expression<int64_t>>(2)));
+  expressions.push_back(std::make_unique<gqe::literal_expression<std::string>>("x"));
+  expressions.push_back(std::make_unique<gqe::literal_expression<int64_t>>(0, true));
+  gqe::qep::project_task const task{std::move(expressions)};
+
+  auto const input  = gqe::qep::make_row_count_container(3);
+  auto const result = run(task, input);
+  auto const table  = gqe::qep::to_table_view(result);
+  ASSERT_TRUE(table.has_value());
+  ASSERT_EQ(table->num_columns(), 4);
+  EXPECT_EQ(table->num_rows(), 3);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(0), fixed_width_column_wrapper<int64_t>{7, 7, 7});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(1), fixed_width_column_wrapper<int64_t>{3, 3, 3});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(2),
+                                 cudf::test::strings_column_wrapper{"x", "x", "x"});
+  fixed_width_column_wrapper<int64_t> const nulls({0, 0, 0}, {false, false, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->column(3), nulls);
+
+  // An empty count-only chunk gives a schema-bearing empty relation.
+  auto const empty_input  = gqe::qep::make_row_count_container(0);
+  auto const empty_result = run(task, empty_input);
+  auto const empty_table  = gqe::qep::to_table_view(empty_result);
+  ASSERT_TRUE(empty_table.has_value());
+  ASSERT_EQ(empty_table->num_columns(), 4);
+  EXPECT_EQ(empty_table->num_rows(), 0);
+  EXPECT_EQ(empty_table->column(2).type().id(), cudf::type_id::STRING);
 }
 
 TEST_F(QepProjectTaskTest, SlicedReferenceKeepsIdentityAndComputedAlignment)
