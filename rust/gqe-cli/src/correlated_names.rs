@@ -22,19 +22,32 @@
 //! inner columns of one name from different relations, such as bi-14's `r.CreatorPersonId` and
 //! `m.CreatorPersonId` of `Message m, Message r`, then both become
 //! `__correlated_sq_1.creatorpersonid`: the subquery alias renames the second one, so both join
-//! keys read the first column and the other correlation is lost (bi-14's reply scores were 0). An
-//! IN loses a correlation the same way when a correlated inner column has the name of the
-//! subquery's output column.
+//! keys read the first column and the other correlation is lost (bi-14's reply scores were 0). A
+//! correlated inner column with the name of the subquery's output column collides the same way:
+//! the pulled-up column and the output column share the subquery alias. For an IN the IN's own key
+//! reads the output column; for an EXISTS the correlation key reads the output column instead of
+//! the correlated one (b094 r2: `EXISTS (SELECT r.k FROM t m, t r WHERE m.k = a.k AND ...)`, 5 rows
+//! instead of DuckDB's 25 on nation); a scalar subquery is refused ("scalar_subquery_to_join
+//! failed").
 //!
 //! [`DisambiguateCorrelatedColumns`] runs before those rules. In every subquery whose correlated
-//! filter conjuncts read an inner column whose name another of these columns (or an output column
-//! of the subquery) also has, it renames each such column below the filter: a projection over the
-//! filter's input passes every column through and gives each colliding one a new name under its
-//! own qualifier (`r.creatorpersonid__gqe_r`). The filter and every node above it in the subquery
-//! read the new name, as do the outer references of subqueries nested in them (bi-14's
-//! `EXISTS (SELECT 1 FROM PPC x WHERE x.Person1Id = r.CreatorPersonId)`). The rows are unchanged;
-//! only the decorrelated join condition now names the columns it means. A subquery without such a
-//! collision is not changed.
+//! filter conjuncts read inner columns of one name, or an inner column with the name of an output
+//! column (any kind of subquery, above), it renames each such correlated column below the filter: a projection over the filter's input passes every
+//! column through and gives each colliding one a new name under its own qualifier
+//! (`r.creatorpersonid__gqe_r`). The filter and every node above it read the new name, as do the
+//! outer references of subqueries nested in them (bi-14's
+//! `EXISTS (SELECT 1 FROM PPC x WHERE x.Person1Id = r.CreatorPersonId)`), except within a nested
+//! subquery that binds the same qualified column itself (it shadows the outer one).
+//!
+//! Names are kept (b094 r2): a projection, aggregate or window expression whose name the renaming
+//! changes is aliased to its original qualified name, and a subquery whose output names would still
+//! differ gets a projection to them, so a scalar subquery's or an IN's output column keeps its
+//! name. The renamed columns are visible between the filter and the first such node, which is where
+//! the decorrelation pulls the predicates up from. A subquery in which another kind of node (a
+//! subquery alias, a union, ...) would read a renamed column is left unchanged: DataFusion pulls
+//! correlated predicates up through filters, projections, aggregates and limits only. The rows are
+//! unchanged; only the decorrelated join condition now names the columns it means. A subquery
+//! without such a collision is not changed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -42,7 +55,7 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr::{Exists, InSubquery};
-use datafusion::logical_expr::expr_rewriter::replace_col;
+use datafusion::logical_expr::expr_rewriter::{NamePreserver, replace_col};
 use datafusion::logical_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion::logical_expr::{Expr, Filter, LogicalPlan, Projection, Subquery};
 use datafusion::optimizer::optimizer::ApplyOrder;
@@ -77,7 +90,29 @@ impl OptimizerRule for DisambiguateCorrelatedColumns {
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         // Nested subqueries first (transform_up_with_subqueries visits them before their node).
-        plan.transform_up_with_subqueries(|node| node.map_subqueries(disambiguate))
+        plan.transform_up_with_subqueries(|node| {
+            node.map_expressions(|e| {
+                e.transform_up(|x| match x {
+                    Expr::Exists(Exists { subquery, negated }) => Ok(disambiguate(subquery)?
+                        .update_data(|subquery| Expr::Exists(Exists { subquery, negated }))),
+                    Expr::InSubquery(InSubquery {
+                        expr,
+                        subquery,
+                        negated,
+                    }) => Ok(disambiguate(subquery)?.update_data(|subquery| {
+                        Expr::InSubquery(InSubquery {
+                            expr,
+                            subquery,
+                            negated,
+                        })
+                    })),
+                    Expr::ScalarSubquery(subquery) => {
+                        Ok(disambiguate(subquery)?.update_data(Expr::ScalarSubquery))
+                    }
+                    x => Ok(Transformed::no(x)),
+                })
+            })
+        })
     }
 }
 
@@ -113,15 +148,19 @@ fn used_names(plan: &LogicalPlan) -> Result<HashSet<String>> {
     Ok(names)
 }
 
+/// The qualified output columns of `plan`.
+fn output_columns(plan: &LogicalPlan) -> Vec<Column> {
+    plan.schema()
+        .iter()
+        .map(|(qualifier, field)| Column::new(qualifier.cloned(), field.name()))
+        .collect()
+}
+
 /// The renaming of the colliding correlated columns of the subquery `plan` (module
 /// documentation); empty if there is no collision.
 fn renaming(plan: &LogicalPlan) -> Result<HashMap<Column, Column>> {
     let correlated = correlated_columns(plan)?;
-    let outputs: Vec<Column> = plan
-        .schema()
-        .iter()
-        .map(|(qualifier, field)| Column::new(qualifier.cloned(), field.name()))
-        .collect();
+    let outputs = output_columns(plan);
     let colliding: Vec<&Column> = correlated
         .iter()
         .filter(|c| {
@@ -164,15 +203,21 @@ fn renaming(plan: &LogicalPlan) -> Result<HashMap<Column, Column>> {
     Ok(map)
 }
 
-/// Renames the colliding correlated columns of the subquery `plan` (module documentation).
-fn disambiguate(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let map = renaming(&plan)?;
+/// Renames the colliding correlated columns of `subquery` (module documentation).
+fn disambiguate(subquery: Subquery) -> Result<Transformed<Subquery>> {
+    let map = renaming(&subquery.subquery)?;
     if map.is_empty() {
-        return Ok(Transformed::no(plan));
+        return Ok(Transformed::no(subquery));
     }
+    let Subquery {
+        subquery: original,
+        outer_ref_columns,
+        spans,
+    } = subquery;
     let new_names: HashSet<&Column> = map.values().collect();
     let replace: HashMap<&Column, &Column> = map.iter().collect();
-    plan.transform_up(|node| {
+    let mut unsupported = false;
+    let plan = original.as_ref().clone().transform_up(|node| {
         // A filter over an input that has a colliding column renames it in a projection below.
         let node = match node {
             LogicalPlan::Filter(filter)
@@ -191,15 +236,65 @@ fn disambiguate(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         if !reads_renamed {
             return Ok(Transformed::no(node));
         }
+        // Names are kept where the expressions make the node's schema.
+        let keeps_names = matches!(
+            node,
+            LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) | LogicalPlan::Window(_)
+        );
+        if !keeps_names
+            && !matches!(
+                node,
+                LogicalPlan::Filter(_)
+                    | LogicalPlan::Sort(_)
+                    | LogicalPlan::Limit(_)
+                    | LogicalPlan::Join(_)
+            )
+        {
+            unsupported = true;
+            return Ok(Transformed::no(node));
+        }
+        let preserver = NamePreserver::new(&node);
         let node = node
             .map_expressions(|e| {
+                let saved = keeps_names.then(|| preserver.save(&e));
                 let e = replace_col(e, &replace)?;
-                rename_outer_references(e, &map)
+                let e = rename_outer_references(e, &map)?.data;
+                Ok(Transformed::yes(match saved {
+                    Some(saved) => saved.restore(e),
+                    None => e,
+                }))
             })?
             .data
             .recompute_schema()?;
         Ok(Transformed::yes(node))
-    })
+    })?;
+    if unsupported {
+        return Ok(Transformed::no(Subquery {
+            subquery: original,
+            outer_ref_columns,
+            spans,
+        }));
+    }
+    let mut plan = plan.data;
+    // The output names of the subquery are its own (an IN's or a scalar subquery's column).
+    let before = output_columns(&original);
+    if output_columns(&plan) != before {
+        let exprs = plan
+            .schema()
+            .iter()
+            .zip(before)
+            .map(|((qualifier, field), column)| {
+                Expr::Column(Column::new(qualifier.cloned(), field.name()))
+                    .alias_qualified(column.relation, column.name)
+            })
+            .collect::<Vec<_>>();
+        plan = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(plan))?);
+    }
+    Ok(Transformed::yes(Subquery {
+        subquery: Arc::new(plan),
+        outer_ref_columns,
+        spans,
+    }))
 }
 
 /// A projection over `input` that passes every column through, the columns of `map` under their
@@ -225,56 +320,75 @@ fn rename_below(input: LogicalPlan, map: &HashMap<Column, Column>) -> Result<Log
 }
 
 /// `e` with the outer references to the columns of `map` renamed in every subquery it holds, at
-/// any depth, and in the subqueries' lists of outer columns.
+/// any depth, and in the subqueries' lists of outer columns. A nested subquery that binds a column
+/// of `map` itself (`FROM nation r` again) shadows it: its references to that column, at any depth
+/// below it, are its own and stay.
 fn rename_outer_references(e: Expr, map: &HashMap<Column, Column>) -> Result<Transformed<Expr>> {
-    let rename_subquery = |subquery: Subquery| -> Result<Subquery> {
-        let plan = Arc::unwrap_or_clone(subquery.subquery)
-            .transform_up_with_subqueries(|node| {
-                node.map_expressions(|x| x.transform(|y| Ok(rename_outer(y, map))))
-            })?
-            .data;
-        let outer_ref_columns = subquery
-            .outer_ref_columns
-            .into_iter()
-            .map(|x| rename_outer(x, map).data)
-            .collect();
-        Ok(Subquery {
-            subquery: Arc::new(plan),
-            outer_ref_columns,
-            spans: subquery.spans,
-        })
-    };
-    e.transform(|x| match x {
-        Expr::Exists(Exists { subquery, negated }) => Ok(Transformed::yes(Expr::Exists(Exists {
-            subquery: rename_subquery(subquery)?,
-            negated,
-        }))),
+    e.transform_up(|x| match x {
+        Expr::OuterReferenceColumn(field, column) => Ok(rename_outer(field, column, map)),
+        Expr::Exists(Exists { subquery, negated }) => Ok(rename_in_subquery(subquery, map)?
+            .update_data(|subquery| Expr::Exists(Exists { subquery, negated }))),
         Expr::InSubquery(InSubquery {
             expr,
             subquery,
             negated,
-        }) => Ok(Transformed::yes(Expr::InSubquery(InSubquery {
-            expr,
-            subquery: rename_subquery(subquery)?,
-            negated,
-        }))),
-        Expr::ScalarSubquery(subquery) => Ok(Transformed::yes(Expr::ScalarSubquery(
-            rename_subquery(subquery)?,
-        ))),
+        }) => Ok(rename_in_subquery(subquery, map)?.update_data(|subquery| {
+            Expr::InSubquery(InSubquery {
+                expr,
+                subquery,
+                negated,
+            })
+        })),
+        Expr::ScalarSubquery(subquery) => {
+            Ok(rename_in_subquery(subquery, map)?.update_data(Expr::ScalarSubquery))
+        }
         x => Ok(Transformed::no(x)),
     })
 }
 
-/// `e` renamed if it is an outer reference to a column of `map`.
-fn rename_outer(e: Expr, map: &HashMap<Column, Column>) -> Transformed<Expr> {
-    match e {
-        Expr::OuterReferenceColumn(field, column) => match map.get(&column) {
-            Some(renamed) => Transformed::yes(Expr::OuterReferenceColumn(
-                Arc::new(field.as_ref().clone().with_name(renamed.name.clone())),
-                renamed.clone(),
-            )),
-            None => Transformed::no(Expr::OuterReferenceColumn(field, column)),
-        },
-        e => Transformed::no(e),
+/// The outer references to the columns of `map` renamed within `subquery` (and its list of outer
+/// columns), except the columns that `subquery` binds itself (shadowing).
+fn rename_in_subquery(
+    subquery: Subquery,
+    map: &HashMap<Column, Column>,
+) -> Result<Transformed<Subquery>> {
+    let mut local = map.clone();
+    subquery.subquery.apply(|node| {
+        local.retain(|column, _| !node.schema().has_column(column));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if local.is_empty() {
+        return Ok(Transformed::no(subquery));
+    }
+    let plan = Arc::unwrap_or_clone(subquery.subquery)
+        .transform_up(|node| node.map_expressions(|e| rename_outer_references(e, &local)))?
+        .data;
+    let outer_ref_columns = subquery
+        .outer_ref_columns
+        .into_iter()
+        .map(|x| match x {
+            Expr::OuterReferenceColumn(field, column) => rename_outer(field, column, &local).data,
+            x => x,
+        })
+        .collect();
+    Ok(Transformed::yes(Subquery {
+        subquery: Arc::new(plan),
+        outer_ref_columns,
+        spans: subquery.spans,
+    }))
+}
+
+/// The outer reference to `column`, renamed if `map` has it.
+fn rename_outer(
+    field: datafusion::arrow::datatypes::FieldRef,
+    column: Column,
+    map: &HashMap<Column, Column>,
+) -> Transformed<Expr> {
+    match map.get(&column) {
+        Some(renamed) => Transformed::yes(Expr::OuterReferenceColumn(
+            Arc::new(field.as_ref().clone().with_name(renamed.name.clone())),
+            renamed.clone(),
+        )),
+        None => Transformed::no(Expr::OuterReferenceColumn(field, column)),
     }
 }
