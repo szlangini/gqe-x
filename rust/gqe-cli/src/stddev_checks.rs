@@ -859,12 +859,24 @@ fn decimal_value(e: &Expr) -> Option<f64> {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
         1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
     ];
-    let e = match strip_alias(e) {
-        Expr::Cast(c) if matches!(c.data_type, DataType::Decimal128(..)) => strip_alias(&c.expr),
-        e => e,
+    // F43c r2 review: only a cast that keeps the value (at least the literal's scale and its
+    // integer digits; DuckDB would round a scale-reducing cast, and DataFusion folds it).
+    let (e, to) = match strip_alias(e) {
+        Expr::Cast(c) => match c.data_type {
+            DataType::Decimal128(p, s) => (strip_alias(&c.expr), Some((p, s))),
+            _ => return None,
+        },
+        e => (e, None),
     };
     let (mut v, mut s) = match e {
-        Expr::Literal(ScalarValue::Decimal128(Some(v), _, s), _) => (*v, i32::from(*s)),
+        Expr::Literal(ScalarValue::Decimal128(Some(v), p, s), _) => {
+            if let Some((to_p, to_s)) = to
+                && (to_s < *s || i32::from(to_p) - i32::from(to_s) < i32::from(*p) - i32::from(*s))
+            {
+                return None;
+            }
+            (*v, i32::from(*s))
+        }
         _ => return None,
     };
     while s > 0 && v % 10 == 0 {
