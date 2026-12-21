@@ -11637,12 +11637,15 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
  * subquery alias only, so both join keys named one column: bi-14's reply scores were 0 (11 for 16).
  * A self-join of nation correlated through two n_nationkey columns: a mark in an aggregate's CASE
  * with a nested EXISTS (bi-14's shape), semi, anti, a mark from a filter, an IN, a derived table, a
- * scalar subquery (rows from
+ * scalar subquery; b094 r2: a depth-2 predicate that tells r from m, a nested subquery that binds r
+ * again, an aggregate over both renamed columns, an EXISTS and a scalar subquery whose output
+ * column has a correlated column's name; b094 r3: a derived table in a nested subquery that binds r
+ * again only within itself, in a mark and a semi join (rows from
  * `test/resource/gqex_tpch_sf0.01/b094_correlated_name_collisions_duckdb.py`).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
 {
-  constexpr std::array<exact_case, 7> cases{{
+  constexpr std::array<exact_case, 14> cases{{
     // b094_mark_in_aggregate
     {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
      "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
@@ -11743,6 +11746,171 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
      "| 6 | 3 |\n"
      "| 7 | 3 |\n"
      "+---+---+\n"},
+    // b094_nested_binding
+    {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
+     "m.n_nationkey AND EXISTS (SELECT 1 FROM nation x WHERE x.n_nationkey = r.n_nationkey AND "
+     "x.n_nationkey > 4)) THEN 1 ELSE 0 END) AS hits FROM nation a JOIN nation b ON "
+     "a.n_regionkey = b.n_regionkey GROUP BY a.n_regionkey ORDER BY g",
+     "Results (5 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 4    |\n"
+     "| 1 | 2    |\n"
+     "| 2 | 0    |\n"
+     "| 3 | 0    |\n"
+     "| 4 | 4    |\n"
+     "+---+------+\n"},
+    // b094_shadowed_binding
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE m.n_nationkey = "
+     "r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = m.n_nationkey AND "
+     "EXISTS (SELECT 1 FROM nation r WHERE r.n_regionkey = m.n_regionkey AND EXISTS (SELECT 1 "
+     "FROM nation y WHERE y.n_regionkey = r.n_nationkey))) GROUP BY a.n_regionkey ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 5    |\n"
+     "| 1 | 5    |\n"
+     "| 4 | 5    |\n"
+     "+---+------+\n"},
+    // b094_scalar_aggregate
+    {"SELECT a.n_nationkey AS k, (SELECT sum(m.n_nationkey * 100 + r.n_nationkey) FROM nation m, "
+     "nation r WHERE m.n_nationkey = r.n_regionkey AND a.n_regionkey = m.n_nationkey AND "
+     "a.n_nationkey = r.n_nationkey) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k",
+     "Results (8 rows):\n"
+     "+---+-----+\n"
+     "| k | v   |\n"
+     "+---+-----+\n"
+     "| 0 | 0   |\n"
+     "| 1 | 101 |\n"
+     "| 2 | 102 |\n"
+     "| 3 | 103 |\n"
+     "| 4 | 404 |\n"
+     "| 5 | 5   |\n"
+     "| 6 | 306 |\n"
+     "| 7 | 307 |\n"
+     "+---+-----+\n"},
+    // b094_exists_output_name
+    {"SELECT count(*) AS c FROM nation a WHERE EXISTS (SELECT r.n_nationkey FROM nation m, "
+     "nation r WHERE m.n_nationkey = a.n_nationkey AND m.n_regionkey = r.n_nationkey)",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 25 |\n"
+     "+----+\n"},
+    // b094_scalar_output_name
+    {"SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) AS n_nationkey FROM nation r WHERE "
+     "r.n_nationkey = a.n_nationkey + 1) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k",
+     "Results (8 rows):\n"
+     "+---+---+\n"
+     "| k | v |\n"
+     "+---+---+\n"
+     "| 0 | 1 |\n"
+     "| 1 | 1 |\n"
+     "| 2 | 1 |\n"
+     "| 3 | 4 |\n"
+     "| 4 | 0 |\n"
+     "| 5 | 3 |\n"
+     "| 6 | 3 |\n"
+     "| 7 | 2 |\n"
+     "+---+---+\n"},
+    // b094_derived_table_rebinding
+    {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
+     "m.n_nationkey AND EXISTS (SELECT 1 FROM (SELECT r.n_nationkey FROM nation r WHERE "
+     "r.n_nationkey > 4) x WHERE x.n_nationkey = r.n_nationkey)) THEN 1 ELSE 0 END) AS hits FROM "
+     "nation a JOIN nation b ON a.n_regionkey = b.n_regionkey GROUP BY a.n_regionkey ORDER BY g",
+     "Results (5 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 4    |\n"
+     "| 1 | 2    |\n"
+     "| 2 | 0    |\n"
+     "| 3 | 0    |\n"
+     "| 4 | 4    |\n"
+     "+---+------+\n"},
+    // b094_derived_table_rebinding_semi
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE m.n_nationkey = "
+     "r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = m.n_nationkey AND EXISTS "
+     "(SELECT 1 FROM (SELECT r.n_nationkey FROM nation r WHERE r.n_nationkey > 4) x WHERE "
+     "x.n_nationkey = r.n_nationkey)) GROUP BY a.n_regionkey ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 4    |\n"
+     "| 1 | 2    |\n"
+     "| 4 | 4    |\n"
+     "+---+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+
+/**
+ * @brief b094 r2 audit: GQE types integer `+`, `-`, `*` and `/` INT64 (`arithmetic_output_type`),
+ * but for two operands of one narrower type (INT32 * INT32) the evaluator ran cuDF's AST, which
+ * computes in the operands' C++ type: INT32 wrapped. DuckDB 1.5.6 moves the constant of these
+ * filters into the comparison (`n_nationkey > 0`) and keeps 24, 0 and 19 rows; the wrapped products
+ * kept 12, 12 and 2. A SMALLINT product (cuDF promotes it to INT32) and a product at the INT32
+ * bound do not change (rows from
+ * `test/resource/gqex_tpch_sf0.01/b094_narrow_integer_arithmetic_duckdb.py`).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesNarrowIntegerArithmeticInInt64)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // product_above_zero
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS INTEGER) * CAST(2000000000 AS "
+     "INTEGER) > 0",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 24 |\n"
+     "+----+\n"},
+    // product_below_zero
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS INTEGER) * CAST(2000000000 AS "
+     "INTEGER) < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // sum_above_bound
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS INTEGER) + CAST(2147483640 AS "
+     "INTEGER) > 2147483645",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 19 |\n"
+     "+----+\n"},
+    // smallint_product
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS SMALLINT) * CAST(30000 AS "
+     "SMALLINT) > 0",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 24 |\n"
+     "+----+\n"},
+    // product_at_the_bound
+    {"SELECT n_nationkey, CAST(n_nationkey AS INTEGER) * CAST(2147483647 AS INTEGER) AS t FROM "
+     "nation WHERE n_nationkey < 2 ORDER BY n_nationkey",
+     "Results (2 rows):\n"
+     "+-------------+------------+\n"
+     "| n_nationkey | t          |\n"
+     "+-------------+------------+\n"
+     "| 0           | 0          |\n"
+     "| 1           | 2147483647 |\n"
+     "+-------------+------------+\n"},
   }};
   expect_exact_results(cases);
 }
