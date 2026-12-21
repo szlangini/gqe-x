@@ -183,7 +183,7 @@ grpc::Status service::run_on_owner(std::string_view rpc_name,
 
 grpc::Status service::ExecutePlan(grpc::ServerContext* context,
                                   proto::ExecutePlanRequest const* request,
-                                  proto::ExecutePlanResponse* response)
+                                  grpc::ServerWriter<proto::ExecutePlanResponse>* writer)
 {
   if (auto status = check_state("ExecutePlan", task_manager_state::ready, state()); !status.ok()) {
     return status;
@@ -194,7 +194,19 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
 #endif
 
   return run_on_owner("ExecutePlan", task_manager_state::ready, [&] {
-    node_manager::respond_to_operation(*response, _rank, "ExecutePlan", [&] {
+    // UC08 E2: the result slices go out while the plan's result is converted, one at a time; the
+    // last message carries the status (gqe/rpc/result_stream.hpp). The node manager uses the
+    // slices only if that status is success, so a failure after some slices discards them.
+    proto::ExecutePlanResponse response;
+    auto const send_slice = [&](std::string arrow_ipc) {
+      proto::ExecutePlanResponse slice;
+      slice.set_arrow_ipc_result(std::move(arrow_ipc));
+      if (!writer->Write(slice)) {
+        throw std::runtime_error(
+          "ExecutePlan: the node manager stopped reading the result (cancelled or disconnected)");
+      }
+    };
+    node_manager::respond_to_operation(response, _rank, "ExecutePlan", [&] {
       auto const query_id = rpc::deserialize_uuid(request->query_id());
       GQE_LOG_TRACE("Task manager rank {}: received request (query {})", _rank, query_id);
       // The node manager sends the plan as bytes, parsed here with a raised nesting bound
@@ -222,16 +234,23 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
       auto opt_params =
         rpc::deserialize_optimization_parameters(request->optimization_parameters()).ValueOrDie();
 
-      auto result = _on_execute(
-        std::move(identified_plan), query_id, std::move(descriptors), std::move(opt_params));
-      if (!result.arrow_ipc.empty()) {
-        response->set_arrow_ipc_result(std::move(result.arrow_ipc));
-      }
+      auto result = _on_execute(std::move(identified_plan),
+                                query_id,
+                                std::move(descriptors),
+                                std::move(opt_params),
+                                send_slice);
       if (result.has_write_stats) {
-        *response->mutable_write_statistics() = std::move(result.write_stats);
+        *response.mutable_write_statistics() = std::move(result.write_stats);
       }
       GQE_LOG_TRACE("Task manager rank {}: sending response (query {})", _rank, query_id);
     });
+    // The status message: no slice (respond_to_operation sets none; a node-fatal response is
+    // cleared anyway).
+    response.clear_arrow_ipc_result();
+    if (!writer->Write(response)) {
+      GQE_LOG_ERROR("Task manager rank {}: the node manager did not take the ExecutePlan status",
+                    _rank);
+    }
     return grpc::Status::OK;
   });
 }

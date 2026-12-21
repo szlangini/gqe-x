@@ -17,12 +17,14 @@
 
 #include <gqe/node_manager/fault_boundary.hpp>
 
+#include <gqe/rpc/result_stream.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cuda_runtime_api.h>
 
 #include <arrow/flight/types.h>
+#include <arrow/record_batch.h>
 
 #include <format>
 #include <tuple>
@@ -104,12 +106,67 @@ task_manager_client::task_manager_client(std::shared_ptr<grpc::Channel> channel,
 {
 }
 
-rank_result<proto::ExecutePlanResponse> task_manager_client::execute_plan(
-  grpc::ClientContext& context, proto::ExecutePlanRequest const& request)
+execute_plan_stream::execute_plan_stream(int rank) : _rank(rank) {}
+
+void execute_plan_stream::add(proto::ExecutePlanResponse message)
 {
-  proto::ExecutePlanResponse response;
-  auto const status = _stub->ExecutePlan(&context, request, &response);
-  return classify(status, std::move(response), std::format("Task manager rank {} failed", _rank));
+  if (!_protocol_error.empty()) { return; }  // Drain the stream; the outcome is decided.
+  if (_status.has_value()) {
+    _protocol_error = "a message after the status message";
+    _batches.clear();
+    return;
+  }
+  if (message.arrow_ipc_result().empty()) {
+    _status = std::move(message);
+    return;
+  }
+  ++_slices;
+  try {
+    for (auto& batch : rpc::read_result_slice(std::move(*message.mutable_arrow_ipc_result()))) {
+      _batches.push_back(std::move(batch));
+    }
+  } catch (std::exception const& error) {
+    _protocol_error = std::format("result slice {} is malformed: {}", _slices, error.what());
+    _batches.clear();
+  }
+}
+
+execute_plan_result execute_plan_stream::finish(grpc::Status const& status) &&
+{
+  auto const prefix = std::format("Task manager rank {} failed", _rank);
+  if (!status.ok()) {
+    // The stream broke: whatever arrived is not the rank's whole result.
+    return {classify(status, _status.value_or(proto::ExecutePlanResponse{}), prefix), {}};
+  }
+  if (_protocol_error.empty() && !_status.has_value()) {
+    _protocol_error = std::format("the stream ended after {} slices without a status", _slices);
+  }
+  if (!_protocol_error.empty()) {
+    if (_status.has_value() && !_status->success()) {
+      // A failure status is the more specific diagnosis (and may be fatal).
+      return {classify(status, std::move(*_status), prefix), {}};
+    }
+    return {{rank_outcome::error,
+             std::format("{}: malformed ExecutePlan stream: {}", prefix, _protocol_error),
+             _status.value_or(proto::ExecutePlanResponse{})},
+            {}};
+  }
+  auto result = classify(status, std::move(*_status), prefix);
+  if (result.outcome != rank_outcome::success) { return {std::move(result), {}}; }
+  return {std::move(result), std::move(_batches)};
+}
+
+execute_plan_result task_manager_client::execute_plan(grpc::ClientContext& context,
+                                                      proto::ExecutePlanRequest const& request)
+{
+  execute_plan_stream stream(_rank);
+  auto reader = _stub->ExecutePlan(&context, request);
+  proto::ExecutePlanResponse message;
+  while (reader->Read(&message)) {
+    stream.add(std::move(message));
+    message.Clear();
+  }
+  return std::move(stream).finish(reader->Finish());
 }
 
 rank_result<proto::RefreshStatsResponse> task_manager_client::refresh_stats(

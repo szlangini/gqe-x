@@ -80,10 +80,12 @@
 
 #include <arrow/flight/server_middleware.h>
 #include <arrow/status.h>
+#include <arrow/type_fwd.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -94,6 +96,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace gqe::node_manager {
 
@@ -246,6 +249,49 @@ struct rank_result {
 };
 
 /**
+ * @brief One task manager's answer to `ExecutePlan` (UC08 E2, gqe/rpc/result_stream.hpp).
+ *
+ * The answer is a stream: result slices, then one status message. @ref batches holds the record
+ * batches of every slice, in stream order, and only if the outcome is
+ * @ref rank_outcome::success. Any failure (a transport failure, a failure status, a node-fatal
+ * status, a malformed slice, a missing or repeated status message) discards them, so a partial
+ * result never counts.
+ */
+struct execute_plan_result : rank_result<proto::ExecutePlanResponse> {
+  /// The rank's result rows, in order; empty unless the outcome is success.
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+};
+
+/**
+ * @brief Assembles one task manager's `ExecutePlan` stream into an @ref execute_plan_result.
+ *
+ * The node-manager side of the result stream, apart from gRPC so that it can be tested alone.
+ * Feed every message in order to @ref add, then the call's status to @ref finish.
+ */
+class execute_plan_stream {
+ public:
+  /** @param rank The task manager's rank, used in messages. */
+  explicit execute_plan_stream(int rank);
+
+  /**
+   * @brief Takes the next message: a slice (a non-empty `arrow_ipc_result`, decoded at once) or
+   * the status message (the first without a slice). A message after the status message, or a
+   * slice that does not decode, makes the outcome an error.
+   */
+  void add(proto::ExecutePlanResponse message);
+
+  /** @brief The outcome, given the call's final @p status. */
+  [[nodiscard]] execute_plan_result finish(grpc::Status const& status) &&;
+
+ private:
+  int _rank;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> _batches;
+  std::optional<proto::ExecutePlanResponse> _status;
+  std::string _protocol_error;  ///< The first malformed message; empty if none.
+  std::int64_t _slices = 0;
+};
+
+/**
  * @brief Sends operations to one task manager and classifies its answers.
  *
  * The only node-manager code that reads the `rank_fatal` and `node_fatal` fields of a response.
@@ -263,9 +309,9 @@ class task_manager_client {
    */
   task_manager_client(std::shared_ptr<grpc::Channel> channel, int rank);
 
-  /** @brief Execute a plan. */
-  [[nodiscard]] rank_result<proto::ExecutePlanResponse> execute_plan(
-    grpc::ClientContext& context, proto::ExecutePlanRequest const& request);
+  /** @brief Execute a plan, reading its result stream (see @ref execute_plan_stream). */
+  [[nodiscard]] execute_plan_result execute_plan(grpc::ClientContext& context,
+                                                 proto::ExecutePlanRequest const& request);
 
   /** @brief Refresh the statistics tables. */
   [[nodiscard]] rank_result<proto::RefreshStatsResponse> refresh_stats(
