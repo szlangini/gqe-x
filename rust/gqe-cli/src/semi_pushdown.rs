@@ -19,7 +19,7 @@
 //! columns (the semi join's input columns pass through it unchanged). The rule repeats down the
 //! chosen input, so a semi join reaches the scan it filters. NULL semantics are the condition's
 //! own: it compares the same values per row. Anything else keeps its plan: a condition that reads
-//! no input column or columns of both inputs, an outer join (its NULL padding would meet the
+//! no input column, columns of both inputs or a column that both inputs resolve, an outer join (its NULL padding would meet the
 //! condition after the join), mark joins (crate::left_mark).
 
 use std::sync::Arc;
@@ -99,13 +99,13 @@ fn push(semi: &Join) -> Result<Option<LogicalPlan>> {
             )?)))
         }
         LogicalPlan::Join(inner) if inner.join_type == JoinType::Inner => {
+            // Every read column must resolve in exactly one of the two inputs (review of 34c3bba:
+            // a column that both inputs could resolve keeps the semi join above the join).
             let reads = |side: &LogicalPlan| read.iter().all(|c| side.schema().has_column(c));
-            let (left, right) = if reads(&inner.left) {
-                (filtered(semi, &inner.left)?, Arc::clone(&inner.right))
-            } else if reads(&inner.right) {
-                (Arc::clone(&inner.left), filtered(semi, &inner.right)?)
-            } else {
-                return Ok(None);
+            let (left, right) = match (reads(&inner.left), reads(&inner.right)) {
+                (true, false) => (filtered(semi, &inner.left)?, Arc::clone(&inner.right)),
+                (false, true) => (Arc::clone(&inner.left), filtered(semi, &inner.right)?),
+                _ => return Ok(None),
             };
             Ok(Some(LogicalPlan::Join(Join::try_new(
                 left,
