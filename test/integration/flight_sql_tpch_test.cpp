@@ -1846,7 +1846,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksOverRollups)
  * N * max |K| stays below 2^62 (`gqe_decimal_checked_sum` over N - (2^62 - 1) / (max |K| + 1), at
  * most 0); the RANK, its filter and the final ORDER BY use K, the output is K / 100 rounded once.
  * The cases hold the ROLLUP's padding NULLs, NULL products under COALESCE (a LEFT join on the
- * keys; r2: GQE refuses a LEFT join on a computed key, which query_35 does not have), ties at 0
+ * keys; a LEFT join on a computed key: ExecutesComputedKeyLeftJoins), ties at 0
  * and both factor orders. The expected tables come from
  * test/resource/gqex_tpch_sf0.01/f43b_product_rank_duckdb.py (DuckDB 1.5.6).
  */
@@ -1917,33 +1917,6 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
      "+----------------+----------+----+\n"},
   }};
   expect_exact_results(cases);
-}
-
-/**
- * F43b r2 (fix43 review): a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
- * former f43b_null_products case) stays outside GQE: its join analysis leaves the key as a
- * residual, and the keyless broadcast join takes inner predicates (or a LEFT spatial predicate)
- * only. gqe-cli plans it; the server refuses it loudly, before any result (build-092 observed the
- * first case). DuckDB answers both; Prod-DS query_35 has no such join.
- */
-TEST_F(QepFlightSqlTpchTest, RejectsComputedKeyLeftJoins)
-{
-  scoped_f22_manifest const manifest("load_manifest_f43b.json");
-  for (auto const* sql :
-       {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
-        "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON "
-        "p_partkey = n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
-        "SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER "
-        "BY n_name"}) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
-    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
-    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
-    EXPECT_NE(output.find("keyless broadcast joins require an inner predicate (or a LEFT spatial "
-                          "predicate)"),
-              std::string::npos)
-      << sql << "\nOutput:\n"
-      << output;
-  }
 }
 
 /**
@@ -10532,6 +10505,459 @@ TEST_F(QepFlightSqlTpchTest, RejectsLargeVirtualTables)
   EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
   EXPECT_NE(output.find("of at most 64 rows, not 65"), std::string::npos) << sql << "\nOutput:\n"
                                                                           << output;
+}
+
+/**
+ * @brief F27e (SNB bi-15a/b): `least` and `greatest` of integer and VARCHAR keys, which gqe-cli
+ * writes as nested CASEs (the smallest/largest non-NULL argument, as DuckDB), a LEFT join on
+ * `least(...) = lo AND greatest(...) = hi` over an aggregate grouped by them (bi-15's `path`
+ * over `mm`), whose computed keys gqe-cli projects below the join, and a semi and an anti join on
+ * computed keys. Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLeastGreatest)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // f27e_least_greatest
+    {"SELECT n_nationkey, least(n_nationkey, n_regionkey) AS l, greatest(n_nationkey, n_regionkey) "
+     "AS g, least(n_name, r_name) AS ln, greatest(n_name, r_name) AS gn FROM nation JOIN region ON "
+     "n_regionkey = r_regionkey ORDER BY n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+---+----+-------------+----------------+\n"
+     "| n_nationkey | l | g  | ln          | gn             |\n"
+     "+-------------+---+----+-------------+----------------+\n"
+     "| 0           | 0 | 0  | AFRICA      | ALGERIA        |\n"
+     "| 1           | 1 | 1  | AMERICA     | ARGENTINA      |\n"
+     "| 2           | 1 | 2  | AMERICA     | BRAZIL         |\n"
+     "| 3           | 1 | 3  | AMERICA     | CANADA         |\n"
+     "| 4           | 4 | 4  | EGYPT       | MIDDLE EAST    |\n"
+     "| 5           | 0 | 5  | AFRICA      | ETHIOPIA       |\n"
+     "| 6           | 3 | 6  | EUROPE      | FRANCE         |\n"
+     "| 7           | 3 | 7  | EUROPE      | GERMANY        |\n"
+     "| 8           | 2 | 8  | ASIA        | INDIA          |\n"
+     "| 9           | 2 | 9  | ASIA        | INDONESIA      |\n"
+     "| 10          | 4 | 10 | IRAN        | MIDDLE EAST    |\n"
+     "| 11          | 4 | 11 | IRAQ        | MIDDLE EAST    |\n"
+     "| 12          | 2 | 12 | ASIA        | JAPAN          |\n"
+     "| 13          | 4 | 13 | JORDAN      | MIDDLE EAST    |\n"
+     "| 14          | 0 | 14 | AFRICA      | KENYA          |\n"
+     "| 15          | 0 | 15 | AFRICA      | MOROCCO        |\n"
+     "| 16          | 0 | 16 | AFRICA      | MOZAMBIQUE     |\n"
+     "| 17          | 1 | 17 | AMERICA     | PERU           |\n"
+     "| 18          | 2 | 18 | ASIA        | CHINA          |\n"
+     "| 19          | 3 | 19 | EUROPE      | ROMANIA        |\n"
+     "| 20          | 4 | 20 | MIDDLE EAST | SAUDI ARABIA   |\n"
+     "| 21          | 2 | 21 | ASIA        | VIETNAM        |\n"
+     "| 22          | 3 | 22 | EUROPE      | RUSSIA         |\n"
+     "| 23          | 3 | 23 | EUROPE      | UNITED KINGDOM |\n"
+     "| 24          | 1 | 24 | AMERICA     | UNITED STATES  |\n"
+     "+-------------+---+----+-------------+----------------+\n"},
+    // f27e_least_join
+    {"SELECT n.n_nationkey, x.c FROM nation AS n LEFT JOIN (SELECT least(c_nationkey, s_nationkey) "
+     "AS lo, greatest(c_nationkey, s_nationkey) AS hi, count(*) AS c FROM customer JOIN supplier "
+     "ON c_custkey = s_suppkey GROUP BY lo, hi) AS x ON least(n.n_nationkey, n.n_regionkey) = x.lo "
+     "AND greatest(n.n_nationkey, n.n_regionkey) = x.hi ORDER BY n.n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+---+\n"
+     "| n_nationkey | c |\n"
+     "+-------------+---+\n"
+     "| 0           |   |\n"
+     "| 1           | 1 |\n"
+     "| 2           |   |\n"
+     "| 3           |   |\n"
+     "| 4           |   |\n"
+     "| 5           |   |\n"
+     "| 6           |   |\n"
+     "| 7           |   |\n"
+     "| 8           | 2 |\n"
+     "| 9           |   |\n"
+     "| 10          |   |\n"
+     "| 11          |   |\n"
+     "| 12          |   |\n"
+     "| 13          |   |\n"
+     "| 14          | 2 |\n"
+     "| 15          |   |\n"
+     "| 16          | 1 |\n"
+     "| 17          | 1 |\n"
+     "| 18          | 1 |\n"
+     "| 19          |   |\n"
+     "| 20          | 1 |\n"
+     "| 21          |   |\n"
+     "| 22          | 2 |\n"
+     "| 23          |   |\n"
+     "| 24          |   |\n"
+     "+-------------+---+\n"},
+    // f27e_semi_anti
+    {"SELECT n_nationkey, n_name FROM nation WHERE EXISTS (SELECT 1 FROM region WHERE r_regionkey "
+     "= least(n_nationkey, n_regionkey)) AND NOT EXISTS (SELECT 1 FROM supplier WHERE s_suppkey = "
+     "greatest(n_nationkey, n_regionkey)) ORDER BY n_nationkey",
+     "Results (1 rows):\n"
+     "+-------------+---------+\n"
+     "| n_nationkey | n_name  |\n"
+     "+-------------+---------+\n"
+     "| 0           | ALGERIA |\n"
+     "+-------------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27e: SNB bi-15's search, verbatim from `mm` on (its last SELECT aliased `w`), over a
+ * graph of the nations: Person_knows_Person, Message and Forum are CTEs over nation, orders and
+ * customer. The path weights 10.0 / (coalesce(w, 0) + 10) come from a LEFT join on least/greatest
+ * keys and an INT64 SUM plus a literal. toExplore's `ORDER BY w LIMIT n` cuts through equal weights
+ * in several iterations (counted per case): the script replays every case with three total orders
+ * of those rows and with DuckDB at 1 and 4 threads, and asserts one result (bi-15's result is the
+ * shortest path weight, which no tie order changes: design F27-RECURSIVE-CTE.md §12).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesWeightedSearches)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // 23 iterations, 1 with toExplore ties at its limit
+    // f27e_bi15_long
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 7::BIGINT), dsts (t) AS (SELECT 21::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1992-01-01'::DATE "
+     "AND '1998-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 1), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+--------------------+\n"
+     "| w                  |\n"
+     "+--------------------+\n"
+     "| 1.0118596203546142 |\n"
+     "+--------------------+\n"},
+    // 10 iterations, 1 with toExplore ties at its limit
+    // f27e_bi15_mid
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 1::BIGINT), dsts (t) AS (SELECT 12::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1994-01-01'::DATE "
+     "AND '1996-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 1), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+------------------+\n"
+     "| w                |\n"
+     "+------------------+\n"
+     "| 1.53015873015873 |\n"
+     "+------------------+\n"},
+    // 20 iterations, 7 with toExplore ties at its limit
+    // f27e_bi15_ties
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 5::BIGINT), dsts (t) AS (SELECT 22::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1994-01-01'::DATE "
+     "AND '1996-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 1), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| w   |\n"
+     "+-----+\n"
+     "| 2.0 |\n"
+     "+-----+\n"},
+    // 4 iterations, 0 with toExplore ties at its limit
+    // f27e_bi15_short
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 3::BIGINT), dsts (t) AS (SELECT 18::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1992-01-01'::DATE "
+     "AND '1998-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 2), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+--------------------+\n"
+     "| w                  |\n"
+     "+--------------------+\n"
+     "| 0.3055555555555555 |\n"
+     "+--------------------+\n"},
+    // 0 iterations, 0 with toExplore ties at its limit
+    // f27e_bi15_none
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 0::BIGINT), dsts (t) AS (SELECT 99::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1995-01-01'::DATE "
+     "AND '1996-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 2), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| w    |\n"
+     "+------+\n"
+     "| -1.0 |\n"
+     "+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F43b r2 / F27e: a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
+ * former f43b_null_products case), which GQE's join analysis leaves as a residual and its keyless
+ * broadcast join refused (RejectsComputedKeyLeftJoins, build-092). gqe-cli now projects the key
+ * below the join (`__gqe_join_key_0`), and GQE hashes it. The F43b manifest
+ * (load_manifest_f43b.json). Expected rows from DuckDB 1.5.6
+ * (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoins)
+{
+  scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  constexpr std::array<exact_case, 2> cases{{
+    // f27e_f43b_null_products
+    {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
+     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON p_partkey "
+     "= n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
+     "Results (25 rows):\n"
+     "+----------------+----------+----+\n"
+     "| n_name         | s        | r  |\n"
+     "+----------------+----------+----+\n"
+     "| ARGENTINA      | 88970.53 | 1  |\n"
+     "| INDIA          | 70299.63 | 2  |\n"
+     "| EGYPT          | 68255.64 | 3  |\n"
+     "| INDONESIA      | 66534.65 | 4  |\n"
+     "| ETHIOPIA       | 58806.69 | 5  |\n"
+     "| ALGERIA        | 58651.69 | 6  |\n"
+     "| FRANCE         | 41755.78 | 7  |\n"
+     "| IRAN           | 41492.0  | 8  |\n"
+     "| GERMANY        | 28484.85 | 9  |\n"
+     "| BRAZIL         | 26515.86 | 10 |\n"
+     "| CANADA         | 7579.96  | 11 |\n"
+     "| CHINA          | 0.0      | 12 |\n"
+     "| IRAQ           | 0.0      | 12 |\n"
+     "| JAPAN          | 0.0      | 12 |\n"
+     "| JORDAN         | 0.0      | 12 |\n"
+     "| KENYA          | 0.0      | 12 |\n"
+     "| MOROCCO        | 0.0      | 12 |\n"
+     "| MOZAMBIQUE     | 0.0      | 12 |\n"
+     "| PERU           | 0.0      | 12 |\n"
+     "| ROMANIA        | 0.0      | 12 |\n"
+     "| RUSSIA         | 0.0      | 12 |\n"
+     "| SAUDI ARABIA   | 0.0      | 12 |\n"
+     "| UNITED KINGDOM | 0.0      | 12 |\n"
+     "| UNITED STATES  | 0.0      | 12 |\n"
+     "| VIETNAM        | 0.0      | 12 |\n"
+     "+----------------+----------+----+\n"},
+    // f27e_f43b_left_rows
+    {"SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER BY "
+     "n_name",
+     "Results (25 rows):\n"
+     "+----------------+--------+\n"
+     "| n_name         | p_size |\n"
+     "+----------------+--------+\n"
+     "| ALGERIA        | 31     |\n"
+     "| ARGENTINA      | 47     |\n"
+     "| BRAZIL         | 14     |\n"
+     "| CANADA         | 4      |\n"
+     "| CHINA          |        |\n"
+     "| EGYPT          | 36     |\n"
+     "| ETHIOPIA       | 31     |\n"
+     "| FRANCE         | 22     |\n"
+     "| GERMANY        | 15     |\n"
+     "| INDIA          | 37     |\n"
+     "| INDONESIA      | 35     |\n"
+     "| IRAN           | 46     |\n"
+     "| IRAQ           |        |\n"
+     "| JAPAN          |        |\n"
+     "| JORDAN         |        |\n"
+     "| KENYA          |        |\n"
+     "| MOROCCO        |        |\n"
+     "| MOZAMBIQUE     |        |\n"
+     "| PERU           |        |\n"
+     "| ROMANIA        |        |\n"
+     "| RUSSIA         |        |\n"
+     "| SAUDI ARABIA   |        |\n"
+     "| UNITED KINGDOM |        |\n"
+     "| UNITED STATES  |        |\n"
+     "| VIETNAM        |        |\n"
+     "+----------------+--------+\n"},
+  }};
+  expect_exact_results(cases);
 }
 
 }  // namespace gqe_test
