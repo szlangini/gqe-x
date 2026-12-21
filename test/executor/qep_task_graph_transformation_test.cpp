@@ -28,7 +28,9 @@
 #include <gqe/physical/read.hpp>
 #include <gqe/qep/operator/filter.hpp>
 #include <gqe/qep/operator/hash_aggregate.hpp>
+#include <gqe/qep/operator/intermediate_state_read.hpp>
 #include <gqe/qep/operator/intermediate_state_write.hpp>
+#include <gqe/qep/operator/key_partitioned_read.hpp>
 #include <gqe/qep/operator/mark_join.hpp>
 #include <gqe/qep/operator/merge_sort.hpp>
 #include <gqe/qep/operator/perfect_hash_aggregate.hpp>
@@ -1556,6 +1558,9 @@ class key_value_iterate_task : public gqe::qep::iterate_task {
 /** @brief How the pivot's partial aggregate reads its grouping key. */
 enum class pivot_key { passthrough, computed };
 
+/** @brief Which aggregate pair implements the pivot (the fold is always a hash aggregate). */
+enum class pivot_aggregate { hash, perfect_hash };
+
 /**
  * @brief The uc08 pivot shape (experiment/design/UC08-OOM.md, E1 r4) over `[k, v]`: a fold
  * `SUM(v) GROUP BY k`, a project `[k', s * 1, ..., s * width]` (k' is k, or k + 0 for a computed
@@ -1566,7 +1571,11 @@ struct pivot_plan {
   gqe::qep::task_output_data_types output_data_types;
 };
 
-[[nodiscard]] pivot_plan make_pivot_plan(int64_t rows, int64_t keys, int width, pivot_key key)
+[[nodiscard]] pivot_plan make_pivot_plan(int64_t rows,
+                                         int64_t keys,
+                                         int width,
+                                         pivot_key key,
+                                         pivot_aggregate aggregate = pivot_aggregate::hash)
 {
   namespace qep      = gqe::qep;
   auto const int64   = cudf::data_type{cudf::type_id::INT64};
@@ -1596,12 +1605,26 @@ struct pivot_plan {
     final_values.emplace_back(cudf::aggregation::MAX, column);
   }
   auto project = std::make_unique<qep::project_task>(std::move(expressions));
-  auto partial =
-    std::make_unique<qep::hash_partial_aggregate_task>(std::vector<cudf::size_type>{0}, pivot_values);
-  auto final_aggregate = std::make_unique<qep::hash_aggregate_task>(
-    std::vector<cudf::size_type>{0},
-    final_values,
-    std::vector<cudf::data_type>(static_cast<std::size_t>(width) + 1, int64));
+  auto const wide_types = std::vector<cudf::data_type>(static_cast<std::size_t>(width) + 1, int64);
+  std::unique_ptr<qep::task> partial;
+  std::unique_ptr<qep::task> final_aggregate;
+  if (aggregate == pivot_aggregate::hash) {
+    partial = std::make_unique<qep::hash_partial_aggregate_task>(std::vector<cudf::size_type>{0},
+                                                                 pivot_values);
+    final_aggregate = std::make_unique<qep::hash_aggregate_task>(
+      std::vector<cudf::size_type>{0}, final_values, wide_types);
+  } else {
+    // The perfect hash has no MAX; the fold's keys are unique, so MIN gives the same rows.
+    for (auto* values : {&pivot_values, &final_values}) {
+      for (auto& [kind, index] : *values) {
+        kind = cudf::aggregation::MIN;
+      }
+    }
+    partial = std::make_unique<qep::perfect_hash_partial_aggregate_task>(
+      std::vector<cudf::size_type>{0}, pivot_values, wide_types);
+    final_aggregate = std::make_unique<qep::perfect_hash_aggregate_task>(
+      std::vector<cudf::size_type>{0}, final_values, wide_types);
+  }
 
   auto const* source_ptr       = source.get();
   auto const* fold_partial_ptr = fold_partial.get();
@@ -1749,4 +1772,40 @@ TEST_F(QepTaskGraphTransformTest, OtherPivotReadersKeepOneAdapter)
     EXPECT_EQ(widest_stage(*graph), 1u) << width;
     expect_pivot_result(*graph, expected_pivot_rows(rows, keys, width).view());
   }
+}
+
+/**
+ * UC08 E1 negative case: the same wide pivot with a perfect-hash partial and final aggregate is
+ * not a gate candidate (the gate needs a `hash_partial_aggregate_task` feeding a
+ * `hash_aggregate_task`). Even with a one-byte budget the normalized plan keeps the ordinary
+ * `intermediate_state_read_task`, no key-partitioned reader, one adapter, and the exact rows.
+ */
+TEST_F(QepTaskGraphTransformTest, PerfectHashPivotMissesTheKeyPartitionGate)
+{
+  constexpr int64_t rows = 3000;
+  constexpr int64_t keys = 1000;
+  constexpr int width    = 10;
+  scoped_environment const budget("GQE_TEST_KEY_PARTITION_BUDGET_BYTES", "1");
+  auto const pivot =
+    make_pivot_plan(rows, keys, width, pivot_key::passthrough, pivot_aggregate::perfect_hash);
+  auto const normalized = gqe::qep::pipeline_normalization(pivot.plan,
+                                                           pivot.output_data_types,
+                                                           gqe_test::make_test_task_stable_keys(
+                                                             pivot.plan),
+                                                           {});
+  std::size_t key_partitioned = 0;
+  std::size_t ordinary        = 0;
+  for (auto const* task : normalized.plan().tasks()) {
+    key_partitioned +=
+      dynamic_cast<gqe::qep::key_partitioned_read_task const*>(task) != nullptr ? 1 : 0;
+    ordinary +=
+      dynamic_cast<gqe::qep::intermediate_state_read_task const*>(task) != nullptr ? 1 : 0;
+  }
+  EXPECT_EQ(key_partitioned, 0u);
+  EXPECT_GE(ordinary, 1u);
+
+  auto graph = normalize_and_lower(ctx_ref, pivot.plan, pivot.output_data_types);
+  ASSERT_NE(graph, nullptr);
+  EXPECT_EQ(widest_stage(*graph), 1u);
+  expect_pivot_result(*graph, expected_pivot_rows(rows, keys, width).view());
 }

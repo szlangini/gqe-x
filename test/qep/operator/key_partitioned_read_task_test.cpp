@@ -37,7 +37,10 @@
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 
+#include <bit>
 #include <cstdint>
+#include <limits>
+#include <string>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -363,4 +366,112 @@ TEST_F(KeyPartitionedReadTaskTest, EmptySplitChunksFlowThroughProjectAndPartial)
     return cudf::table{std::move(columns)};
   }();
   CUDF_TEST_EXPECT_TABLES_EQUAL(sorted(*table)->view(), expected.view());
+}
+
+/**
+ * FLOAT64 and nullable STRING keys partition like the groupby groups them: -0.0 and +0.0, and
+ * NaNs of different payloads and signs, are one group each, so each must land in one split. The
+ * chunks are exhaustive and key-disjoint under the groupby's equality, and the flagged concat
+ * finalize of their partials equals the regroup of the unpartitioned input.
+ */
+TEST_F(KeyPartitionedReadTaskTest, FloatAndNullableStringKeysPartitionLikeTheGroupby)
+{
+  scoped_environment budget{"GQE_TEST_KEY_PARTITION_BUDGET_BYTES", "1"};
+  scoped_environment check{"GQE_TEST_CHECK_KEY_DISJOINT", "1"};
+  auto const quiet_nan    = std::numeric_limits<double>::quiet_NaN();
+  auto const payload_nan  = std::bit_cast<double>(std::uint64_t{0x7FF8000000000123ULL});
+  auto const negative_nan = std::bit_cast<double>(std::uint64_t{0xFFF8000000000000ULL});
+  std::vector<double> const floats{-0.0, 0.0, quiet_nan, payload_nan, negative_nan, 1.5, -2.25};
+
+  constexpr int rows = 4000;
+  std::vector<double> f(rows);
+  std::vector<std::string> s(rows);
+  std::vector<bool> s_valid(rows);
+  std::vector<int64_t> v(rows);
+  for (int r = 0; r < rows; ++r) {
+    auto const index = static_cast<std::size_t>(r);
+    // Mix the special values with 31 ordinary ones, cycling independently of the strings.
+    f[index]       = r % 3 == 0 ? floats[static_cast<std::size_t>(r / 3) % floats.size()]
+                                : static_cast<double>(r % 31) * 0.5;
+    s[index]       = "key" + std::to_string(r % 11);
+    s_valid[index] = r % 13 != 0;
+    v[index]       = r;
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(cudf::test::fixed_width_column_wrapper<double>(f.begin(), f.end()).release());
+  columns.push_back(
+    cudf::test::strings_column_wrapper(s.begin(), s.end(), s_valid.begin()).release());
+  columns.push_back(int64_column_wrapper(v.begin(), v.end()).release());
+  auto const input =
+    qep::state_container_builder()
+      .add_state(cudf::table{std::move(columns)}, gqe::query_stream::default_stream())
+      .build();
+  auto const input_table = *qep::to_table_view(input);
+
+  qep::key_partitioned_read_task reader{qep::key_partition_spec{{0, 1}, 32, 256, 256}};
+  auto const chunks = run_splits(reader, input);
+  ASSERT_EQ(chunks.size(), static_cast<std::size_t>(splits));
+
+  // Exhaustive: the union is the input (v is unique, so sorting identifies every row).
+  std::vector<cudf::table_view> views;
+  for (auto const& chunk : chunks) {
+    auto const table = qep::to_table_view(chunk);
+    ASSERT_TRUE(table.has_value());
+    views.push_back(*table);
+  }
+  auto const all = cudf::concatenate(views);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(sorted(all->view())->view(), sorted(input_table)->view());
+
+  // Disjoint under the groupby's equality (NULLs equal, NaNs equal, -0.0 == +0.0).
+  auto const distinct_keys = [](cudf::table_view table) {
+    return cudf::distinct(table.select({0, 1}),
+                          {0, 1},
+                          cudf::duplicate_keep_option::KEEP_ANY,
+                          cudf::null_equality::EQUAL,
+                          cudf::nan_equality::ALL_EQUAL);
+  };
+  std::vector<std::unique_ptr<cudf::table>> per_chunk;
+  std::vector<cudf::table_view> per_chunk_views;
+  std::size_t key_count = 0;
+  for (auto const& view : views) {
+    per_chunk.push_back(distinct_keys(view));
+    per_chunk_views.push_back(per_chunk.back()->view());
+    key_count += static_cast<std::size_t>(per_chunk.back()->num_rows());
+  }
+  auto const union_keys = cudf::concatenate(per_chunk_views);
+  EXPECT_EQ(static_cast<std::size_t>(distinct_keys(union_keys->view())->num_rows()), key_count);
+  EXPECT_EQ(static_cast<std::size_t>(distinct_keys(input_table)->num_rows()), key_count);
+
+  // The flagged concat finalize of the per-split partials equals the regroup of the input.
+  qep::hash_partial_aggregate_task partial{
+    {0, 1}, {{cudf::aggregation::SUM, 2}, {cudf::aggregation::COUNT_ALL, 2}}};
+  std::vector<cudf::data_type> const final_types{cudf::data_type{cudf::type_id::FLOAT64},
+                                                 cudf::data_type{cudf::type_id::STRING},
+                                                 cudf::data_type{cudf::type_id::INT64},
+                                                 cudf::data_type{cudf::type_id::INT64}};
+  std::vector<std::pair<cudf::aggregation::Kind, cudf::size_type>> const final_values{
+    {cudf::aggregation::SUM, 2}, {cudf::aggregation::SUM, 3}};
+  qep::hash_aggregate_task disjoint{{0, 1}, final_values, final_types};
+  disjoint.set_key_disjoint_partials(true);
+  qep::hash_aggregate_task regroup{{0, 1}, final_values, final_types};
+
+  auto disjoint_accumulator = disjoint.initialize(ctx_ref);
+  for (auto const& chunk : chunks) {
+    auto partial_chunk = partial.next(chunk, ctx_ref);
+    ASSERT_TRUE(partial_chunk.has_value());
+    disjoint.next(*partial_chunk, disjoint_accumulator, ctx_ref);
+  }
+  auto const concatenated = disjoint.finalize(std::move(disjoint_accumulator), ctx_ref);
+
+  auto regroup_accumulator = regroup.initialize(ctx_ref);
+  auto whole_partial       = partial.next(input, ctx_ref);
+  ASSERT_TRUE(whole_partial.has_value());
+  regroup.next(*whole_partial, regroup_accumulator, ctx_ref);
+  auto const regrouped = regroup.finalize(std::move(regroup_accumulator), ctx_ref);
+
+  auto const concatenated_table = *qep::to_table_view(concatenated);
+  auto const regrouped_table    = *qep::to_table_view(regrouped);
+  EXPECT_EQ(static_cast<std::size_t>(regrouped_table.num_rows()), key_count);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sorted(concatenated_table)->view(),
+                                     sorted(regrouped_table)->view());
 }
