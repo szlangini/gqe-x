@@ -8078,8 +8078,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsMaterializedCtesOutsideDeterminism)
  * DECIMAL or its MIN/MAX, here MAX/MIN of a CASE over c_acctbal), which DuckDB compares with zero
  * exactly and GQE as FLOAT64 (0 exactly when the DECIMAL is): query_76's HAVING comparison of two
  * ratios, also over its UNION ALL CTE with text constant columns and CASE predicates with AND and
- * an INTEGER key (no near-tie: smallest relative gap 0.0189), and NULL groups of a MIN. The
- * DECIMALs are rule-L1 sources (the fixture's F22 manifest). Expected rows from
+ * an INTEGER key (over part, split by p_partkey <= 1000; the engine has no `%`), with no near-tie
+ * (smallest relative gap 0.00694), and NULL groups of a MIN. The DECIMALs are rule-L1 sources (the
+ * fixture's F22 manifest). Expected rows from
  * DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f30_nullif_decimal_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesNullIfOfExactDecimals)
@@ -8087,22 +8088,22 @@ TEST_F(QepFlightSqlTpchTest, ExecutesNullIfOfExactDecimals)
   scoped_f22_manifest const manifest;
   constexpr std::array<exact_case, 3> cases{{
     // n_q76_cte
-    {"WITH yt AS (SELECT p_brand AS brand, p_size AS size, max(p_retailprice) AS m, 's' AS t FROM "
-     "part WHERE p_partkey % 2 = 0 GROUP BY p_brand, p_size UNION ALL SELECT p_brand AS brand, "
-     "p_size AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey % 2 = 1 GROUP BY "
-     "p_brand, p_size) SELECT brand FROM yt GROUP BY brand HAVING max(CASE WHEN t = 's' AND size = "
-     "1 THEN m END) > 0 AND CAST(max(CASE WHEN t = 'w' AND size = 2 THEN m END) AS DOUBLE) / "
+    {"WITH yt AS (SELECT p_mfgr AS mfgr, p_size AS size, max(p_retailprice) AS m, 's' AS t FROM "
+     "part WHERE p_partkey <= 1000 GROUP BY p_mfgr, p_size UNION ALL SELECT p_mfgr AS mfgr, p_size "
+     "AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey > 1000 GROUP BY p_mfgr, "
+     "p_size) SELECT mfgr FROM yt GROUP BY mfgr HAVING max(CASE WHEN t = 's' AND size = 1 THEN m "
+     "END) > 0 AND CAST(max(CASE WHEN t = 'w' AND size = 2 THEN m END) AS DOUBLE) / "
      "CAST(NULLIF(max(CASE WHEN t = 'w' AND size = 1 THEN m END), 0) AS DOUBLE) > CAST(max(CASE "
      "WHEN t = 's' AND size = 2 THEN m END) AS DOUBLE) / CAST(NULLIF(max(CASE WHEN t = 's' AND "
-     "size = 1 THEN m END), 0) AS DOUBLE) ORDER BY brand",
+     "size = 1 THEN m END), 0) AS DOUBLE) ORDER BY mfgr",
      "Results (3 rows):\n"
-     "+----------+\n"
-     "| brand    |\n"
-     "+----------+\n"
-     "| Brand#23 |\n"
-     "| Brand#42 |\n"
-     "| Brand#53 |\n"
-     "+----------+\n"},
+     "+----------------+\n"
+     "| mfgr           |\n"
+     "+----------------+\n"
+     "| Manufacturer#1 |\n"
+     "| Manufacturer#2 |\n"
+     "| Manufacturer#3 |\n"
+     "+----------------+\n"},
     // n_q76_shape
     {"SELECT c_nationkey FROM customer GROUP BY c_nationkey HAVING max(CASE WHEN c_mktsegment = "
      "'BUILDING' THEN c_acctbal END) > 0 AND CAST(max(CASE WHEN c_mktsegment = 'MACHINERY' THEN "
