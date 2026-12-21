@@ -36,7 +36,8 @@ use datafusion::arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::TableReference;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
@@ -596,6 +597,10 @@ fn ill_conditioned_groups_fail_the_query() {
     );
 }
 
+/// The refusal of a DOUBLE cast to DECIMAL(30, 15) that reads no STDDEV result, or that the SQL
+/// writes.
+const DECIMAL_CAST: &str = "a cast from Float64 to Decimal128(30, 15)";
+
 /// F43c r2 (build-092, Flight ExecutesStddevComparisons): gqe-cli's Flight client parses `0.4` as
 /// a DECIMAL literal, and DataFusion compares a DOUBLE with it by casting the DOUBLE to
 /// DECIMAL(30, 15). DuckDB 1.5.6 compares both as DOUBLE (`0.1::DOUBLE * 3 > 0.3` is true), as GQE
@@ -651,22 +656,106 @@ fn decimal_literals_as_the_flight_client_parses_them() {
     for (sql, why) in [
         (
             coefficients("1") + "SELECT wh FROM c WHERE cov = 2.5",
-            "STDDEV",
+            "GQE supports STDDEV only",
         ),
         (
             coefficients("1") + "SELECT wh FROM c WHERE cov > 0.0",
-            "STDDEV",
+            "GQE supports STDDEV only",
         ),
+        // A cast that the SQL writes rounds in DuckDB.
         (
-            "SELECT wh FROM inv WHERE p > 0.4".to_string(),
-            "a cast from Float64 to Decimal128(30, 15)",
+            coefficients("1") + "SELECT wh FROM c WHERE CAST(cov AS DECIMAL(30, 15)) > 2.5",
+            DECIMAL_CAST,
         ),
+        ("SELECT wh FROM inv WHERE p > 0.4".to_string(), DECIMAL_CAST),
         (
             "SELECT wh FROM inv GROUP BY wh HAVING sum(p) > 0.4".to_string(),
-            "a cast from Float64 to Decimal128(30, 15)",
+            DECIMAL_CAST,
         ),
     ] {
         let error = refusal(&sql);
         assert!(error.contains(why), "{sql}\n{error}");
     }
+}
+
+/// The STDDEV aggregates of `plan` (at any depth) with the types of their arguments.
+fn stddev_argument_types(plan: &LogicalPlan) -> Vec<DataType> {
+    let mut types = vec![];
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(a) = node {
+            for e in &a.aggr_expr {
+                let mut e = e;
+                while let Expr::Alias(alias) = e {
+                    e = &alias.expr;
+                }
+                if let Expr::AggregateFunction(f) = e
+                    && f.func.name() == "stddev"
+                {
+                    types.push(f.params.args[0].get_type(a.input.schema()).unwrap());
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    types
+}
+
+/// F43c r2 (build-092: "stddev_decomposition: STDDEV is supported only of a FLOAT64 value"): GQE
+/// computes STDDEV of FLOAT64 values only, and DataFusion's coercion of an INTEGER argument to
+/// DOUBLE stays implicit in the plan. The plan for GQE casts the argument as DuckDB's STDDEV_SAMP
+/// does (exact for INTEGER) and keeps the output columns: outputs only (the Flight test's join of
+/// two STDDEV outputs), checked comparisons, and a log return (already DOUBLE).
+#[test]
+fn integer_stddev_arguments_reach_gqe_as_double() {
+    for (sql, count) in [
+        (
+            "SELECT a.wh, a.sd, b.sd AS sd2 FROM (SELECT wh, stddev_samp(q) AS sd FROM inv WHERE \
+             moy = 1 GROUP BY wh) AS a JOIN (SELECT wh, stddev_samp(q) AS sd FROM inv WHERE moy = \
+             2 GROUP BY wh) AS b ON a.wh = b.wh ORDER BY a.wh"
+                .to_string(),
+            2,
+        ),
+        (query_5_shape("1"), 2),
+    ] {
+        for decimal in [false, true] {
+            DECIMAL_LITERALS.with(|d| d.set(decimal));
+            let written = runtime()
+                .block_on(plan_sql(&context(), &sql))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let names: Vec<String> = written
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let planned = plan(&context(), &sql).unwrap_or_else(|e| panic!("{e}"));
+            let types = stddev_argument_types(&planned);
+            assert_eq!(
+                types,
+                vec![DataType::Float64; count],
+                "{sql}\n{}",
+                planned.display_indent_schema()
+            );
+            let planned_names: Vec<String> = planned
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            assert_eq!(planned_names, names, "{sql}");
+        }
+    }
+    DECIMAL_LITERALS.with(|d| d.set(false));
+    // DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f43c_stddev_join_duckdb.py)
+    expect_rows(
+        "SELECT a.wh, a.sd, b.sd AS sd2 FROM (SELECT wh, stddev_samp(q) AS sd FROM inv WHERE moy \
+         = 1 GROUP BY wh) AS a JOIN (SELECT wh, stddev_samp(q) AS sd FROM inv WHERE moy = 2 GROUP \
+         BY wh) AS b ON a.wh = b.wh ORDER BY a.wh",
+        &[
+            "1|3.2041639575194445|3.3567628964311944",
+            "2|4.472135954999579|2.309401076758503",
+            "3|5.656854249492381|2.6457513110645907",
+        ],
+    );
 }
