@@ -47,6 +47,7 @@
 #include <gqe/utility/serialization.hpp>
 
 #include <cudf/fixed_point/conv.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <ddl_extension.pb.h>
 #include <google/protobuf/any.pb.h>
@@ -325,6 +326,45 @@ std::unique_ptr<gqe::expression> typed_null_literal(cudf::data_type type)
 }
 
 /**
+ * @brief The type that the branches of one CASE take when GQE types them differently (b094, SNB
+ * bi-13), or `std::nullopt` when they agree or no lossless common type exists.
+ *
+ * The producer (DataFusion) coerces a CASE's THEN and ELSE values to one type. GQE then widens
+ * FLOAT32 arithmetic to FLOAT64 and integer arithmetic to INT64 (`arithmetic_output_type`), so a
+ * branch with arithmetic may be wider than a literal or a column branch of the producer's type.
+ * The common type widens within one family only, where every value converts exactly: all
+ * floating-point branches to FLOAT64; all signed (or all unsigned) integer branches to the widest
+ * of them. Any other disagreement (mixed families, decimals, strings) is left to the evaluator,
+ * which refuses it as before.
+ */
+[[nodiscard]] std::optional<cudf::data_type> widened_branch_type(
+  std::vector<cudf::data_type> const& types)
+{
+  if (types.empty() ||
+      std::ranges::all_of(types, [&](cudf::data_type type) { return type == types.front(); })) {
+    return std::nullopt;
+  }
+  if (std::ranges::all_of(types, [](cudf::data_type type) {
+        return type.id() == cudf::type_id::FLOAT32 || type.id() == cudf::type_id::FLOAT64;
+      })) {
+    return cudf::data_type{cudf::type_id::FLOAT64};
+  }
+  auto const is_signed_integer = [](cudf::data_type type) {
+    return cudf::is_integral_not_bool(type) && cudf::is_signed(type);
+  };
+  auto const is_unsigned_integer = [](cudf::data_type type) {
+    return cudf::is_integral_not_bool(type) && !cudf::is_signed(type);
+  };
+  if (std::ranges::all_of(types, is_signed_integer) ||
+      std::ranges::all_of(types, is_unsigned_integer)) {
+    return *std::ranges::max_element(types, {}, [](cudf::data_type type) {
+      return cudf::size_of(type);
+    });
+  }
+  return std::nullopt;
+}
+
+/**
  * @brief The input columns that `expression` references, each an index into `num_columns` input
  * columns (so `data_type` over the input types is defined).
  *
@@ -492,6 +532,41 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_if_then_expression
     for (auto& condition : conditions) {
       condition = std::make_unique<gqe::equal_expression>(
         operand, std::shared_ptr<gqe::expression>(std::move(condition)));
+    }
+  }
+
+  // b094 (SNB bi-13): the producer coerced the THEN and ELSE values to one type, but GQE widens
+  // arithmetic (FLOAT32 to FLOAT64, integers to INT64), so the branches may differ in GQE. Cast
+  // the narrower branches to the lossless common type (`widened_branch_type`); the evaluator
+  // requires equal branch types. A branch whose type cannot be resolved here leaves the CASE as
+  // written.
+  if (_expression_input_types != nullptr) {
+    std::vector<cudf::data_type> types;
+    bool resolved = true;
+    auto const branch_type = [&](gqe::expression const& branch) {
+      try {
+        types.push_back(branch.data_type((*_expression_input_types)(branch)));
+      } catch (std::exception const&) {
+        resolved = false;
+      }
+    };
+    for (auto const& value : values) {
+      branch_type(*value);
+    }
+    if (else_expr != nullptr) { branch_type(*else_expr); }
+    if (auto const common = resolved ? widened_branch_type(types) : std::nullopt) {
+      auto const widen = [&](std::unique_ptr<gqe::expression>& branch, cudf::data_type type) {
+        if (type == *common) { return; }
+        GQE_LOG_DEBUG("SubstraitParser: CASE branch {} widened to {} (GQE's arithmetic widening)",
+                      branch->to_string(),
+                      gqe::utility::data_type_to_string(*common));
+        branch = std::make_unique<gqe::cast_expression>(
+          std::shared_ptr<gqe::expression>(std::move(branch)), *common);
+      };
+      for (std::size_t k = 0; k < values.size(); ++k) {
+        widen(values[k], types[k]);
+      }
+      if (else_expr != nullptr) { widen(else_expr, types.back()); }
     }
   }
 
