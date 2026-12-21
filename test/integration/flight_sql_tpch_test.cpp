@@ -8107,8 +8107,9 @@ TEST_F(QepFlightSqlTpchTest, RejectsMaterializedCtesOutsideDeterminism)
  * DECIMAL or its MIN/MAX, here MAX/MIN of a CASE over c_acctbal), which DuckDB compares with zero
  * exactly and GQE as FLOAT64 (0 exactly when the DECIMAL is): query_76's HAVING comparison of two
  * ratios, also over its UNION ALL CTE with text constant columns and CASE predicates with AND and
- * an INTEGER key (no near-tie: smallest relative gap 0.0189), and NULL groups of a MIN. The
- * DECIMALs are rule-L1 sources (the fixture's F22 manifest). Expected rows from
+ * an INTEGER key (over part, split by p_partkey <= 1000; the engine has no `%`), with no near-tie
+ * (smallest relative gap 0.00694), and NULL groups of a MIN. The DECIMALs are rule-L1 sources (the
+ * fixture's F22 manifest). Expected rows from
  * DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f30_nullif_decimal_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesNullIfOfExactDecimals)
@@ -8116,22 +8117,22 @@ TEST_F(QepFlightSqlTpchTest, ExecutesNullIfOfExactDecimals)
   scoped_f22_manifest const manifest;
   constexpr std::array<exact_case, 3> cases{{
     // n_q76_cte
-    {"WITH yt AS (SELECT p_brand AS brand, p_size AS size, max(p_retailprice) AS m, 's' AS t FROM "
-     "part WHERE p_partkey % 2 = 0 GROUP BY p_brand, p_size UNION ALL SELECT p_brand AS brand, "
-     "p_size AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey % 2 = 1 GROUP BY "
-     "p_brand, p_size) SELECT brand FROM yt GROUP BY brand HAVING max(CASE WHEN t = 's' AND size = "
-     "1 THEN m END) > 0 AND CAST(max(CASE WHEN t = 'w' AND size = 2 THEN m END) AS DOUBLE) / "
+    {"WITH yt AS (SELECT p_mfgr AS mfgr, p_size AS size, max(p_retailprice) AS m, 's' AS t FROM "
+     "part WHERE p_partkey <= 1000 GROUP BY p_mfgr, p_size UNION ALL SELECT p_mfgr AS mfgr, p_size "
+     "AS size, max(p_retailprice) AS m, 'w' AS t FROM part WHERE p_partkey > 1000 GROUP BY p_mfgr, "
+     "p_size) SELECT mfgr FROM yt GROUP BY mfgr HAVING max(CASE WHEN t = 's' AND size = 1 THEN m "
+     "END) > 0 AND CAST(max(CASE WHEN t = 'w' AND size = 2 THEN m END) AS DOUBLE) / "
      "CAST(NULLIF(max(CASE WHEN t = 'w' AND size = 1 THEN m END), 0) AS DOUBLE) > CAST(max(CASE "
      "WHEN t = 's' AND size = 2 THEN m END) AS DOUBLE) / CAST(NULLIF(max(CASE WHEN t = 's' AND "
-     "size = 1 THEN m END), 0) AS DOUBLE) ORDER BY brand",
+     "size = 1 THEN m END), 0) AS DOUBLE) ORDER BY mfgr",
      "Results (3 rows):\n"
-     "+----------+\n"
-     "| brand    |\n"
-     "+----------+\n"
-     "| Brand#23 |\n"
-     "| Brand#42 |\n"
-     "| Brand#53 |\n"
-     "+----------+\n"},
+     "+----------------+\n"
+     "| mfgr           |\n"
+     "+----------------+\n"
+     "| Manufacturer#1 |\n"
+     "| Manufacturer#2 |\n"
+     "| Manufacturer#3 |\n"
+     "+----------------+\n"},
     // n_q76_shape
     {"SELECT c_nationkey FROM customer GROUP BY c_nationkey HAVING max(CASE WHEN c_mktsegment = "
      "'BUILDING' THEN c_acctbal END) > 0 AND CAST(max(CASE WHEN c_mktsegment = 'MACHINERY' THEN "
@@ -8482,6 +8483,59 @@ TEST_F(QepFlightSqlTpchTest, RejectsDistinctOnWithoutAUniqueOrder)
     EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
   }
+}
+
+/**
+ * @brief build-092: `SELECT count(*) FROM (SELECT ... ORDER BY ... [LIMIT n]) AS x` reads no column
+ * of the subquery, which DataFusion plans as an ungrouped COUNT(*) over a project without output
+ * expressions above the subquery's SortRel. The aggregate reads the sort instead (a project task
+ * needs an output expression): a top-n subquery, F23b's DISTINCT ON, an empty subquery (COUNT over
+ * no rows is 0), and as a control two counts over a subquery whose ORDER BY DataFusion drops (an
+ * empty project above a filter, which stays count-only). Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/b092_count_over_ordered_subqueries_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCountOverOrderedSubqueries)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 4> cases{{
+    // top_n
+    {"SELECT count(*) AS n FROM (SELECT o_custkey FROM orders ORDER BY o_totalprice DESC LIMIT "
+     "100) AS x",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| n   |\n"
+     "+-----+\n"
+     "| 100 |\n"
+     "+-----+\n"},
+    // distinct_on
+    {"SELECT count(*) AS n FROM (SELECT DISTINCT ON (o_custkey) o_custkey, o_orderkey FROM orders "
+     "ORDER BY o_custkey, o_orderkey DESC) AS x",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| n    |\n"
+     "+------+\n"
+     "| 1000 |\n"
+     "+------+\n"},
+    // two_counts
+    {"SELECT count(*) + 1 AS n, count(*) AS m FROM (SELECT c_custkey FROM customer WHERE "
+     "c_nationkey = 7 ORDER BY c_acctbal) AS x",
+     "Results (1 rows):\n"
+     "+----+----+\n"
+     "| n  | m  |\n"
+     "+----+----+\n"
+     "| 58 | 57 |\n"
+     "+----+----+\n"},
+    // empty
+    {"SELECT count(*) AS n FROM (SELECT o_custkey FROM orders WHERE o_custkey < 0 ORDER BY "
+     "o_totalprice LIMIT 10) AS x",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| n |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+  }};
+  expect_exact_results(cases);
 }
 
 /**
