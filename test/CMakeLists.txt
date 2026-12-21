@@ -1594,6 +1594,14 @@ target_link_libraries(result_slices_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                  GTest::gtest_main)
 add_test(NAME result_slices_test COMMAND result_slices_test)
 
+# UC08 E2: a task manager's result as a stream of slices (result_stream.cpp is in libgqe). CPU only.
+add_executable(result_stream_test rpc/result_stream_test.cpp)
+target_include_directories(result_stream_test BEFORE
+                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
+target_link_libraries(result_stream_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
+                                                 GTest::gtest_main)
+add_test(NAME result_stream_test COMMAND result_stream_test)
+
 add_executable(
   process_group_test node_manager/process_group_test.cpp
                      ${CMAKE_SOURCE_DIR}/src/node_manager/spawn.cpp)

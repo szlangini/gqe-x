@@ -20,6 +20,7 @@
 
 #include <gqe/node_manager/fault_boundary.hpp>
 
+#include <gqe/rpc/result_stream.hpp>
 #include <gqe/storage/shared_memory_poison.hpp>
 
 #include <gtest/gtest.h>
@@ -28,10 +29,14 @@
 #include <grpcpp/grpcpp.h>
 #include <proto/node_task_manager.grpc.pb.h>
 
+#include <arrow/api.h>
 #include <arrow/flight/server.h>
 #include <arrow/flight/server_middleware.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/writer.h>
 
 #include <chrono>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -39,6 +44,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 namespace {
 
@@ -139,18 +145,28 @@ TEST_F(FaultBoundaryPoisoningTest, RespondToOperationRecordsLockException)
 
 // ----- task_manager_client -----
 
-/** @brief A task manager that answers every operation with a scripted status and response. */
+/**
+ * @brief A task manager that answers every operation with a scripted status and response. Its
+ * ExecutePlan stream sends @ref slices, then @ref execute_response unless @ref omit_status.
+ */
 class scripted_task_manager final : public gqe::proto::TaskManagerService::Service {
  public:
   grpc::Status status = grpc::Status::OK;
+  std::vector<std::string> slices;
+  bool omit_status = false;
   gqe::proto::ExecutePlanResponse execute_response;
   gqe::proto::RefreshStatsResponse refresh_response;
 
   grpc::Status ExecutePlan(grpc::ServerContext*,
                            gqe::proto::ExecutePlanRequest const*,
-                           gqe::proto::ExecutePlanResponse* response) override
+                           grpc::ServerWriter<gqe::proto::ExecutePlanResponse>* writer) override
   {
-    *response = execute_response;
+    for (auto const& slice : slices) {
+      gqe::proto::ExecutePlanResponse message;
+      message.set_arrow_ipc_result(slice);
+      if (!writer->Write(message)) { return grpc::Status(grpc::StatusCode::CANCELLED, "write"); }
+    }
+    if (!omit_status) { writer->Write(execute_response); }
     return status;
   }
 
@@ -162,6 +178,30 @@ class scripted_task_manager final : public gqe::proto::TaskManagerService::Servi
     return status;
   }
 };
+
+/** @brief One result slice: an Arrow IPC stream of one int64 batch with @p values. */
+std::string int64_slice(std::vector<std::int64_t> const& values)
+{
+  arrow::Int64Builder builder;
+  EXPECT_TRUE(builder.AppendValues(values).ok());
+  auto const array  = builder.Finish().ValueOrDie();
+  auto const schema = arrow::schema({arrow::field("column_0", arrow::int64())});
+  return gqe::rpc::to_arrow_ipc(
+    *arrow::RecordBatch::Make(schema, static_cast<std::int64_t>(values.size()), {array}));
+}
+
+/** @brief The int64 values of @p batches, concatenated in order. */
+std::vector<std::int64_t> values_of(std::vector<std::shared_ptr<arrow::RecordBatch>> const& batches)
+{
+  std::vector<std::int64_t> values;
+  for (auto const& batch : batches) {
+    auto const& column = static_cast<arrow::Int64Array const&>(*batch->column(0));
+    for (std::int64_t i = 0; i < column.length(); ++i) {
+      values.push_back(column.Value(i));
+    }
+  }
+  return values;
+}
 
 class TaskManagerClientTest : public FaultBoundaryTest {
  protected:
@@ -181,7 +221,7 @@ class TaskManagerClientTest : public FaultBoundaryTest {
     FaultBoundaryTest::TearDown();
   }
 
-  gqe::node_manager::rank_result<gqe::proto::ExecutePlanResponse> execute()
+  gqe::node_manager::execute_plan_result execute()
   {
     grpc::ClientContext context;
     return client->execute_plan(context, gqe::proto::ExecutePlanRequest{});
@@ -195,12 +235,11 @@ class TaskManagerClientTest : public FaultBoundaryTest {
 TEST_F(TaskManagerClientTest, ClassifiesSuccess)
 {
   task_manager.execute_response.set_success(true);
-  task_manager.execute_response.set_arrow_ipc_result("result");
   auto const result = execute();
   EXPECT_EQ(result.outcome, rank_outcome::success);
   EXPECT_TRUE(result.is_confirmed());
   EXPECT_TRUE(result.message.empty());
-  EXPECT_EQ(result.response.arrow_ipc_result(), "result");
+  EXPECT_TRUE(result.batches.empty());
 }
 
 TEST_F(TaskManagerClientTest, ClassifiesError)
@@ -232,6 +271,122 @@ TEST_F(TaskManagerClientTest, ClassifiesTransportFailureAsUnconfirmed)
   EXPECT_EQ(result.outcome, rank_outcome::transport_failure);
   EXPECT_FALSE(result.is_confirmed());
   EXPECT_EQ(result.message, "Task manager rank 2 failed: busy");
+}
+
+// ----- the ExecutePlan result stream (UC08 E2, design review F4) -----
+
+TEST_F(TaskManagerClientTest, CollectsEverySliceInStreamOrder)
+{
+  task_manager.slices = {int64_slice({1, 2}), int64_slice({3}), int64_slice({4, 5, 6})};
+  task_manager.execute_response.set_success(true);
+  auto const result = execute();
+  ASSERT_EQ(result.outcome, rank_outcome::success);
+  EXPECT_EQ(result.batches.size(), 3U);
+  EXPECT_EQ(values_of(result.batches), (std::vector<std::int64_t>{1, 2, 3, 4, 5, 6}));
+}
+
+TEST_F(TaskManagerClientTest, KeepsAnEmptyResultsSchema)
+{
+  task_manager.slices = {int64_slice({})};
+  task_manager.execute_response.set_success(true);
+  auto const result = execute();
+  ASSERT_EQ(result.outcome, rank_outcome::success);
+  ASSERT_EQ(result.batches.size(), 1U);
+  EXPECT_EQ(result.batches[0]->num_rows(), 0);
+}
+
+TEST_F(TaskManagerClientTest, DiscardsSlicesOfAFailedRank)
+{
+  task_manager.slices = {int64_slice({1, 2}), int64_slice({3})};
+  task_manager.execute_response.set_error_message("failed after two slices");
+  auto const result = execute();
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_EQ(result.message, "Task manager rank 2 failed: failed after two slices");
+}
+
+TEST_F(TaskManagerClientTest, DiscardsSlicesOfANodeFatalRank)
+{
+  task_manager.slices = {int64_slice({1})};
+  task_manager.execute_response.set_node_fatal(true);
+  auto const result = execute();
+  EXPECT_EQ(result.outcome, rank_outcome::node_fatal);
+  EXPECT_TRUE(result.batches.empty());
+}
+
+TEST_F(TaskManagerClientTest, DiscardsSlicesOfABrokenStream)
+{
+  task_manager.slices = {int64_slice({1}), int64_slice({2})};
+  task_manager.execute_response.set_success(true);
+  task_manager.status = grpc::Status(grpc::StatusCode::CANCELLED, "cancelled");
+  auto const result   = execute();
+  EXPECT_EQ(result.outcome, rank_outcome::transport_failure);
+  EXPECT_FALSE(result.is_confirmed());
+  EXPECT_TRUE(result.batches.empty());
+}
+
+TEST_F(TaskManagerClientTest, RejectsAStreamWithoutStatus)
+{
+  task_manager.slices      = {int64_slice({1})};
+  task_manager.omit_status = true;
+  auto const result        = execute();
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_NE(result.message.find("without a status"), std::string::npos) << result.message;
+}
+
+TEST_F(TaskManagerClientTest, RejectsAMalformedSlice)
+{
+  task_manager.slices = {int64_slice({1}), std::string("not arrow ipc")};
+  task_manager.execute_response.set_success(true);
+  auto const result = execute();
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_NE(result.message.find("result slice 2 is malformed"), std::string::npos)
+    << result.message;
+}
+
+TEST_F(FaultBoundaryTest, ExecutePlanStreamRejectsAMessageAfterTheStatus)
+{
+  gqe::node_manager::execute_plan_stream stream(1);
+  gqe::proto::ExecutePlanResponse slice;
+  slice.set_arrow_ipc_result(int64_slice({1}));
+  gqe::proto::ExecutePlanResponse status;
+  status.set_success(true);
+  stream.add(slice);
+  stream.add(status);
+  stream.add(slice);
+  auto const result = std::move(stream).finish(grpc::Status::OK);
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_NE(result.message.find("after the status message"), std::string::npos) << result.message;
+}
+
+TEST_F(FaultBoundaryTest, ExecutePlanStreamReadsEveryBatchOfASlice)
+{
+  // A slice with two record batches (a task manager writes one; the node manager reads all).
+  auto const schema = arrow::schema({arrow::field("column_0", arrow::int64())});
+  auto sink         = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto writer       = arrow::ipc::MakeStreamWriter(sink, schema).ValueOrDie();
+  for (std::int64_t value : {7, 8}) {
+    arrow::Int64Builder builder;
+    ASSERT_TRUE(builder.Append(value).ok());
+    auto const batch = arrow::RecordBatch::Make(schema, 1, {builder.Finish().ValueOrDie()});
+    ASSERT_TRUE(writer->WriteRecordBatch(*batch).ok());
+  }
+  ASSERT_TRUE(writer->Close().ok());
+  auto const buffer = sink->Finish().ValueOrDie();
+
+  gqe::node_manager::execute_plan_stream stream(0);
+  gqe::proto::ExecutePlanResponse slice;
+  slice.set_arrow_ipc_result(buffer->ToString());
+  gqe::proto::ExecutePlanResponse status;
+  status.set_success(true);
+  stream.add(slice);
+  stream.add(status);
+  auto const result = std::move(stream).finish(grpc::Status::OK);
+  ASSERT_EQ(result.outcome, rank_outcome::success);
+  EXPECT_EQ(values_of(result.batches), (std::vector<std::int64_t>{7, 8}));
 }
 
 TEST_F(TaskManagerClientTest, ClassifiesStatsRefreshNodeFatal)
