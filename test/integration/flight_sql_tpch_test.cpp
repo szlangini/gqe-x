@@ -7086,12 +7086,14 @@ TEST_F(QepFlightSqlTpchTest, ExecutesKeylessExistsJoins)
  * uncorrelated [NOT] EXISTS under `count(*)`) and the literal output of a semi join without output
  * columns (`SELECT 1 WHERE EXISTS (...)`, SNB bi-15/19/20) are such projects. Before, they failed
  * with "input is not a column-bearing logical relation" (RejectsKeylessJoinsOverCountOnlyInputs
- * pinned the first four). Expected tables: DuckDB 1.5.6 at 1 and 4 threads over the fixture
- * (test/resource/gqex_tpch_sf0.01/b094_count_only_project_duckdb.py).
+ * pinned the first four). Review follow-up: the B-38 shape (an aggregate-argument subquery hoisted
+ * into a keyless LEFT join over a scan without columns), and NULL and VARCHAR literals over an
+ * empty and a nonempty count-only semi join. Expected tables: DuckDB 1.5.6 at 1 and 4 threads over
+ * the fixture (test/resource/gqex_tpch_sf0.01/b094_count_only_project_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesProjectsOverCountOnlyInputs)
 {
-  constexpr std::array<exact_case, 8> cases{{
+  constexpr std::array<exact_case, 12> cases{{
     // cross_empty_side
     {"SELECT count(*) AS c FROM nation, (SELECT r_regionkey FROM region WHERE r_regionkey < 0) e",
      "Results (1 rows):\n"
@@ -7161,7 +7163,86 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProjectsOverCountOnlyInputs)
      "+---+\n"
      "| 0 |\n"
      "+---+\n"},
+    // b38_hoisted_subquery
+    {"SELECT max((SELECT max(r_regionkey) FROM region)) AS m FROM nation",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| m |\n"
+     "+---+\n"
+     "| 4 |\n"
+     "+---+\n"},
+    // null_varchar_over_empty
+    {"SELECT CAST(NULL AS BIGINT) AS v, 'z' AS s FROM nation WHERE EXISTS (SELECT 1 FROM region "
+     "WHERE r_regionkey < 0)",
+
+     "Results (0 rows):\n"},
+    // null_varchar_over_empty_agg
+    {"SELECT count(*) AS c, count(v) AS cv, min(s) AS ms FROM (SELECT CAST(NULL AS BIGINT) AS v, "
+     "'z' AS s FROM orders WHERE EXISTS (SELECT 1 FROM region WHERE r_regionkey < 0)) AS u",
+     "Results (1 rows):\n"
+     "+---+----+----+\n"
+     "| c | cv | ms |\n"
+     "+---+----+----+\n"
+     "| 0 | 0  |    |\n"
+     "+---+----+----+\n"},
+    // null_varchar_over_rows
+    {"SELECT CAST(NULL AS BIGINT) AS v, 'z' AS s FROM region WHERE EXISTS (SELECT 1 FROM nation "
+     "WHERE n_nationkey = 3)",
+     "Results (5 rows):\n"
+     "+---+---+\n"
+     "| v | s |\n"
+     "+---+---+\n"
+     "|   | z |\n"
+     "|   | z |\n"
+     "|   | z |\n"
+     "|   | z |\n"
+     "|   | z |\n"
+     "+---+---+\n"},
   }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
+ * @brief build-094 review follow-up: the project runs once per count-only chunk.
+ *
+ * A UNION ALL emits one count-only chunk per input, and a count-only semi join one per probe chunk
+ * of `orders`; the cases run at the server's num_partitions and again at 4, which splits the
+ * reads. Expected tables: as ExecutesProjectsOverCountOnlyInputs.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesProjectsOverCountOnlyChunks)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // literal_over_chunked_read
+    {"SELECT count(*) AS c, sum(x) AS s FROM (SELECT 2 AS x FROM orders) AS u",
+     "Results (1 rows):\n"
+     "+-------+-------+\n"
+     "| c     | s     |\n"
+     "+-------+-------+\n"
+     "| 15000 | 30000 |\n"
+     "+-------+-------+\n"},
+    // literal_over_chunked_semi
+    {"SELECT count(*) AS c, sum(x) AS s FROM (SELECT 2 AS x FROM orders WHERE EXISTS (SELECT 1 "
+     "FROM nation WHERE n_nationkey = 3)) AS u",
+     "Results (1 rows):\n"
+     "+-------+-------+\n"
+     "| c     | s     |\n"
+     "+-------+-------+\n"
+     "| 15000 | 30000 |\n"
+     "+-------+-------+\n"},
+    // literal_over_union
+    {"SELECT count(*) AS c, sum(x) AS s FROM (SELECT 2 AS x FROM (SELECT o_orderkey AS k FROM "
+     "orders UNION ALL SELECT n_nationkey FROM nation UNION ALL SELECT r_regionkey FROM region) AS "
+     "t) AS u",
+     "Results (1 rows):\n"
+     "+-------+-------+\n"
+     "| c     | s     |\n"
+     "+-------+-------+\n"
+     "| 15030 | 30060 |\n"
+     "+-------+-------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+  scoped_parameter const partitions{"num_partitions", 4};
+  ASSERT_EQ(partitions.exit_code, 0) << "SET num_partitions failed. Output:\n" << partitions.output;
   expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
 }
 
