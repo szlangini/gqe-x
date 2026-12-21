@@ -386,3 +386,135 @@ TEST_F(SubstraitIfThenTest, OperandFormWithoutElseIsNullOfTheThenType)
   EXPECT_EQ(case_expression->children()[0]->type(), gqe::expression::expression_type::binary_op)
     << case_expression->to_string();
 }
+
+namespace {
+
+/** @brief A FLOAT32 Substrait literal. */
+substrait::Expression create_fp32_literal_expression(float value)
+{
+  substrait::Expression expr;
+  expr.mutable_literal()->set_fp32(value);
+  return expr;
+}
+
+/**
+ * @brief A ProjectRel with `expression` over a ReadRel of table
+ * `w(d FLOAT64, f FLOAT32, i INT32, l INT64)`.
+ */
+substrait::Rel create_project_over_w(substrait::Expression expression)
+{
+  substrait::Rel rel;
+  auto* project = rel.mutable_project();
+  auto* read    = project->mutable_input()->mutable_read();
+  read->mutable_named_table()->add_names("w");
+  for (auto const* name : {"d", "f", "i", "l"}) {
+    read->mutable_base_schema()->add_names(name);
+  }
+  *project->add_expressions() = std::move(expression);
+  return rel;
+}
+
+}  // namespace
+
+/**
+ * b094 triage (SNB bi-13): a CASE whose branches GQE types differently. The producer coerces a
+ * CASE's values to one type, but GQE widens FLOAT32 arithmetic to FLOAT64 and integer arithmetic
+ * to INT64, so bi-13's `CASE WHEN t > 0 THEN z::float / t ELSE 0 END` has a FLOAT64 THEN and a
+ * FLOAT32 ELSE. Here the columns stand in for the widened branches: the parser casts the narrower
+ * branch to the lossless common type (FLOAT64; the widest signed integer), so the evaluator sees
+ * equal branch types. Mixed families and agreeing branches stay as written.
+ */
+class SubstraitIfThenWideningTest : public SubstraitIfThenTest {
+ protected:
+  SubstraitIfThenWideningTest()
+  {
+    catalog->register_table("w",
+                            {{"d", cudf::data_type(cudf::type_id::FLOAT64)},
+                             {"f", cudf::data_type(cudf::type_id::FLOAT32)},
+                             {"i", cudf::data_type(cudf::type_id::INT32)},
+                             {"l", cudf::data_type(cudf::type_id::INT64)}},
+                            gqe::storage_kind::system_memory{},
+                            gqe::partitioning_schema_kind::none{});
+  }
+
+  /** @brief The projected CASE of `create_project_over_w(expression)` and the project's types. */
+  std::pair<std::string, std::vector<cudf::data_type>> parse_case(substrait::Expression expression)
+  {
+    _relation           = parser->parse_relation(create_project_over_w(std::move(expression)));
+    auto const* project = dynamic_cast<gqe::logical::project_relation const*>(_relation.get());
+    EXPECT_NE(project, nullptr);
+    if (project == nullptr) { return {}; }
+    return {project->output_expressions_unsafe().front()->to_string(), _relation->data_types()};
+  }
+
+  std::unique_ptr<gqe::logical::relation> _relation;
+};
+
+TEST_F(SubstraitIfThenWideningTest, FloatBranchesWidenToDouble)
+{
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> when_clauses;
+  when_clauses.emplace_back(create_boolean_literal_expression(true),
+                            create_field_reference_expression(0));
+  auto const [text, types] = parse_case(
+    create_if_then_expression(std::move(when_clauses), create_fp32_literal_expression(0.0f)));
+  EXPECT_NE(text.find("ELSE (cast(literal("), std::string::npos) << text;
+  EXPECT_NE(text.find(" as double))"), std::string::npos) << text;
+  EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64)}));
+
+  // The narrower THEN widens as well (the FLOAT32 column against a FLOAT64 ELSE).
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> float_then;
+  float_then.emplace_back(create_boolean_literal_expression(true),
+                          create_field_reference_expression(1));
+  auto const [then_text, then_types] = parse_case(
+    create_if_then_expression(std::move(float_then), create_field_reference_expression(0)));
+  EXPECT_NE(then_text.find("THEN (cast(column_reference(1) as double))"), std::string::npos)
+    << then_text;
+  EXPECT_EQ(then_types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64)}));
+}
+
+TEST_F(SubstraitIfThenWideningTest, IntegerBranchesWidenToTheWidest)
+{
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> when_clauses;
+  when_clauses.emplace_back(create_boolean_literal_expression(true),
+                            create_field_reference_expression(3));
+  auto const [text, types] = parse_case(
+    create_if_then_expression(std::move(when_clauses), create_literal_expression(0)));
+  EXPECT_NE(text.find("ELSE (cast(literal("), std::string::npos) << text;
+  EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
+}
+
+TEST_F(SubstraitIfThenWideningTest, CaseWithoutElseWidensItsThenValues)
+{
+  substrait::Expression expr;
+  auto* if_then = expr.mutable_if_then();
+  for (int column : {0, 1}) {
+    auto* clause            = if_then->add_ifs();
+    *clause->mutable_if_()  = create_boolean_literal_expression(column == 0);
+    *clause->mutable_then() = create_field_reference_expression(column);
+  }
+  auto const [text, types] = parse_case(std::move(expr));
+  EXPECT_NE(text.find("THEN (cast(column_reference(1) as double))"), std::string::npos) << text;
+  EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64)}));
+}
+
+TEST_F(SubstraitIfThenWideningTest, MixedOrAgreeingBranchesStayAsWritten)
+{
+  // FLOAT64 against INT32 has no lossless widening within one family: a CASE without ELSE whose
+  // THEN values differ is still refused.
+  substrait::Expression mixed;
+  for (int column : {0, 2}) {
+    auto* clause            = mixed.mutable_if_then()->add_ifs();
+    *clause->mutable_if_()  = create_boolean_literal_expression(column == 0);
+    *clause->mutable_then() = create_field_reference_expression(column);
+  }
+  EXPECT_THROW(std::ignore = parser->parse_relation(create_project_over_w(std::move(mixed))),
+               std::invalid_argument);
+
+  // INT32 against INT32: nothing to widen.
+  std::vector<std::pair<substrait::Expression, substrait::Expression>> same;
+  same.emplace_back(create_boolean_literal_expression(true), create_field_reference_expression(2));
+  auto const [same_text, same_types] =
+    parse_case(create_if_then_expression(std::move(same), create_literal_expression(0)));
+  EXPECT_EQ(same_text.find("cast("), std::string::npos) << same_text;
+  EXPECT_EQ(same_types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT32)}));
+}
