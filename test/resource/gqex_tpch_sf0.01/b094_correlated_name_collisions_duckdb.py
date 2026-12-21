@@ -12,7 +12,8 @@ alias only (`__correlated_sq_1.creatorpersonid`), so both join keys name one col
 correlation is lost: bi-14's reply scores were 0. Each case correlates a self-join of nation
 through two columns named n_nationkey: a mark in an aggregate's CASE with a nested EXISTS on one of
 them (bi-14's shape), EXISTS and NOT EXISTS in a WHERE (semi and anti joins), EXISTS under OR (a
-mark from a filter), and an IN whose output column has the name of a correlated column.
+mark from a filter), an IN whose output column has the name of a correlated column, an EXISTS over
+a derived table, and a scalar subquery with an aggregate.
 
 For a pair (a, b) in one region, the subquery holds iff r = a, m = b and a.n_regionkey =
 b.n_nationkey. With the lost correlation it holds iff a = b and a.n_nationkey < 5.
@@ -49,6 +50,15 @@ CASES = [
      "SELECT a.n_regionkey AS g, count(*) AS hits " + PAIRS + " WHERE a.n_nationkey IN (SELECT "
      "r.n_nationkey FROM nation m, nation r WHERE m.n_nationkey = r.n_regionkey AND "
      "b.n_nationkey = m.n_nationkey) GROUP BY a.n_regionkey ORDER BY g"),
+    ("b094_derived_table",
+     "SELECT a.n_regionkey AS g, count(*) AS hits " + PAIRS + " WHERE EXISTS (SELECT 1 FROM "
+     "(SELECT n_nationkey FROM nation) m, nation r WHERE m.n_nationkey = r.n_regionkey AND "
+     "a.n_nationkey = r.n_nationkey AND b.n_nationkey = m.n_nationkey) GROUP BY a.n_regionkey "
+     "ORDER BY g"),
+    ("b094_scalar",
+     "SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_regionkey = m.n_nationkey AND a.n_nationkey = "
+     "r.n_nationkey) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k"),
 ]
 
 

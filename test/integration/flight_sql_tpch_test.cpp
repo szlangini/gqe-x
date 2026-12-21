@@ -11450,12 +11450,13 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
  * column. DataFusion's decorrelation and GQE's F25b marks re-qualified the pulled-up columns by the
  * subquery alias only, so both join keys named one column: bi-14's reply scores were 0 (11 for 16).
  * A self-join of nation correlated through two n_nationkey columns: a mark in an aggregate's CASE
- * with a nested EXISTS (bi-14's shape), semi, anti, a mark from a filter, an IN (rows from
+ * with a nested EXISTS (bi-14's shape), semi, anti, a mark from a filter, an IN, a derived table, a
+ * scalar subquery (rows from
  * `test/resource/gqex_tpch_sf0.01/b094_correlated_name_collisions_duckdb.py`).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
 {
-  constexpr std::array<exact_case, 5> cases{{
+  constexpr std::array<exact_case, 7> cases{{
     // b094_mark_in_aggregate
     {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
      "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
@@ -11526,6 +11527,36 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
      "| 1 | 5    |\n"
      "| 4 | 5    |\n"
      "+---+------+\n"},
+    // b094_derived_table
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE EXISTS (SELECT 1 FROM (SELECT n_nationkey FROM nation) m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
+     "m.n_nationkey) GROUP BY a.n_regionkey ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 5    |\n"
+     "| 1 | 5    |\n"
+     "| 4 | 5    |\n"
+     "+---+------+\n"},
+    // b094_scalar
+    {"SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_regionkey = m.n_nationkey AND a.n_nationkey = "
+     "r.n_nationkey) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k",
+     "Results (8 rows):\n"
+     "+---+---+\n"
+     "| k | v |\n"
+     "+---+---+\n"
+     "| 0 | 0 |\n"
+     "| 1 | 1 |\n"
+     "| 2 | 1 |\n"
+     "| 3 | 1 |\n"
+     "| 4 | 4 |\n"
+     "| 5 | 0 |\n"
+     "| 6 | 3 |\n"
+     "| 7 | 3 |\n"
+     "+---+---+\n"},
   }};
   expect_exact_results(cases);
 }

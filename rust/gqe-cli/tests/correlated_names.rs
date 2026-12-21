@@ -19,9 +19,9 @@
 //! way, re-qualify the pulled-up columns by the subquery alias only, so both join keys named one
 //! column and a correlation was lost (bi-14's reply scores were 0).
 //!
-//! Every case runs GQE's plan in DataFusion over nation (the 25 TPC-H nations) and compares the
-//! rows with DuckDB 1.5.6's
-//! (`test/resource/gqex_tpch_sf0.01/b094_correlated_name_collisions_duckdb.py`).
+//! The scalar case reaches GQE's scalar-subquery decorrelation (crate::subqueries). Every case
+//! runs GQE's plan in DataFusion over nation (the 25 TPC-H nations) and compares the rows with
+//! DuckDB 1.5.6's (`test/resource/gqex_tpch_sf0.01/b094_correlated_name_collisions_duckdb.py`).
 
 use std::sync::Arc;
 
@@ -91,12 +91,13 @@ fn run(ctx: &SessionContext, sql: &str) -> Vec<String> {
 
 /// A mark in an aggregate's CASE with a nested EXISTS on a correlated column (bi-14's shape),
 /// EXISTS and NOT EXISTS in a WHERE (semi and anti joins), EXISTS under OR (a mark from a filter)
-/// and an IN whose output column has a correlated column's name: DuckDB's rows. With a lost
+/// an IN whose output column has a correlated column's name, an EXISTS over a derived table and a
+/// scalar subquery with an aggregate: DuckDB's rows. With a lost
 /// correlation the subquery holds for the pairs a = b with a.n_nationkey < 5 instead.
 #[test]
 fn correlations_through_columns_of_one_name_keep_both_keys() {
     let ctx = context();
-    let cases: [(&str, &str, &[&str]); 5] = [
+    let cases: [(&str, &str, &[&str]); 7] = [
         (
             "b094_mark_in_aggregate",
             "SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r \
@@ -138,6 +139,21 @@ fn correlations_through_columns_of_one_name_keep_both_keys() {
              nation m, nation r WHERE m.n_nationkey = r.n_regionkey AND b.n_nationkey = \
              m.n_nationkey) GROUP BY a.n_regionkey ORDER BY g",
             &["0|5", "1|5", "4|5"],
+        ),
+        (
+            "b094_derived_table",
+            "SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON \
+             a.n_regionkey = b.n_regionkey WHERE EXISTS (SELECT 1 FROM (SELECT n_nationkey FROM \
+             nation) m, nation r WHERE m.n_nationkey = r.n_regionkey AND a.n_nationkey = \
+             r.n_nationkey AND b.n_nationkey = m.n_nationkey) GROUP BY a.n_regionkey ORDER BY g",
+            &["0|5", "1|5", "4|5"],
+        ),
+        (
+            "b094_scalar",
+            "SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) FROM nation m, nation r WHERE \
+             m.n_nationkey = r.n_regionkey AND a.n_regionkey = m.n_nationkey AND a.n_nationkey = \
+             r.n_nationkey) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k",
+            &["0|0", "1|1", "2|1", "3|1", "4|4", "5|0", "6|3", "7|3"],
         ),
     ];
     let mut failures = vec![];
