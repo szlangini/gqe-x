@@ -1945,6 +1945,161 @@ const CASES: &[(&str, &str, Expect)] = &[
     ),
 ];
 
+/// F30 (Prod-DS query_76, design F29-MATERIALIZED.md §6): `CAST(NULLIF(x, 0) AS DOUBLE)` of an
+/// exact DECIMAL x (a stored DECIMAL, or its MIN/MAX, through CASE and UNION ALL, under the
+/// analyzer's lossless DECIMAL casts): GQE's FLOAT64 is 0 exactly when the DECIMAL is. The zero may be the analyzer's DOUBLE
+/// 0.0 or a written 0.0. Refused: SUM and AVG (FLOAT64 results that may miss an exact zero), a
+/// DOUBLE column, computed DECIMALs, integers, a cast that rounds, a non-zero literal, no DOUBLE
+/// cast, a window.
+const F30_CASES: &[(&str, &str, Expect)] = &[
+    (
+        "F30 query_76 shape",
+        "SELECT c_nationkey FROM customer GROUP BY c_nationkey HAVING max(CASE WHEN c_name = 'a' \
+         THEN c_acctbal END) > 0 AND CAST(max(CASE WHEN c_name = 'b' THEN c_acctbal END) AS \
+         DOUBLE) / CAST(NULLIF(max(CASE WHEN c_name = 'a' THEN c_acctbal END), 0) AS DOUBLE) > 1",
+        Plans,
+    ),
+    (
+        "F30 stored DECIMAL",
+        "SELECT CAST(NULLIF(c_acctbal, 0) AS DOUBLE) AS b FROM customer",
+        Plans,
+    ),
+    ("F30 MIN", "SELECT CAST(NULLIF(min(c_acctbal), 0) AS DOUBLE) AS b FROM customer", Plans),
+    (
+        "F30 decimal zero",
+        "SELECT CAST(NULLIF(max(c_acctbal), 0.00) AS DOUBLE) AS b FROM customer",
+        Plans,
+    ),
+    (
+        "F30 UNION ALL",
+        "SELECT CAST(NULLIF(max(m), 0) AS DOUBLE) AS b FROM (SELECT max(c_acctbal) AS m FROM \
+         customer UNION ALL SELECT max(p_retailprice) AS m FROM part) AS u",
+        Plans,
+    ),
+    // query_76's CTE: text constants through UNION ALL, CASE predicates with AND and an integer
+    // key equal to an integer literal (an INTEGER widened by the analyzer).
+    (
+        "F30 query_76 through UNION ALL",
+        "SELECT k FROM (SELECT c_nationkey AS k, p_size AS y, max(c_acctbal) AS m, 's' AS t FROM \
+         customer, part WHERE c_custkey = p_partkey GROUP BY c_nationkey, p_size UNION ALL SELECT \
+         c_nationkey AS k, p_size AS y, max(p_retailprice) AS m, 'w' AS t FROM customer, part \
+         WHERE c_custkey = p_partkey GROUP BY c_nationkey, p_size) AS u GROUP BY k HAVING \
+         max(CASE WHEN t = 's' AND y = 1 THEN m END) > 0 AND CAST(max(CASE WHEN t = 'w' AND y = \
+         2 THEN m END) AS DOUBLE) / CAST(NULLIF(max(CASE WHEN t = 's' AND y = 1 THEN m END), 0) \
+         AS DOUBLE) > 1 ORDER BY 1",
+        Plans,
+    ),
+    (
+        "F30 integer predicate widened",
+        "SELECT CAST(NULLIF(max(CASE WHEN p_size = 5 THEN p_retailprice END), 0) AS DOUBLE) AS r \
+         FROM part",
+        Plans,
+    ),
+    (
+        "F30 OR predicate",
+        "SELECT CAST(NULLIF(max(CASE WHEN p_size = 5 OR p_name = 'a' THEN p_retailprice END), 0) \
+         AS DOUBLE) AS r FROM part",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 integer range predicate",
+        "SELECT CAST(NULLIF(max(CASE WHEN p_size < 5 THEN p_retailprice END), 0) AS DOUBLE) AS r \
+         FROM part",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 computed integer predicate",
+        "SELECT CAST(NULLIF(max(CASE WHEN p_size + 1 = 5 THEN p_retailprice END), 0) AS DOUBLE) \
+         AS r FROM part",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 DECIMAL against an integer literal",
+        "SELECT CAST(NULLIF(max(CASE WHEN c_acctbal = 5 THEN c_acctbal END), 0) AS DOUBLE) AS r \
+         FROM customer",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 SUM",
+        "SELECT CAST(NULLIF(sum(c_acctbal), 0) AS DOUBLE) AS b FROM customer",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 SUM through MAX",
+        "SELECT CAST(NULLIF(max(s), 0) AS DOUBLE) AS b FROM (SELECT sum(c_acctbal) AS s FROM \
+         customer GROUP BY c_nationkey) AS g",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 AVG",
+        "SELECT CAST(NULLIF(avg(c_acctbal), 0) AS DOUBLE) AS b FROM customer",
+        Fails(NULLIF),
+    ),
+    ("F30 DOUBLE column", "SELECT CAST(NULLIF(max(x), 0) AS DOUBLE) AS b FROM t", Fails(NULLIF)),
+    (
+        "F30 computed DECIMAL",
+        "SELECT CAST(NULLIF(max(c_acctbal - c_acctbal), 0) AS DOUBLE) AS b FROM customer",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 integer MAX",
+        "SELECT CAST(NULLIF(max(n_nationkey), 0) AS DOUBLE) AS b FROM nation",
+        Fails(NULLIF),
+    ),
+    // A written cast to DECIMAL is refused before (gqe_reject_unsupported_modifiers in the
+    // physical schema); a rounding one in any case.
+    (
+        "F30 rounding cast",
+        "SELECT CAST(NULLIF(CAST(max(c_acctbal) AS DECIMAL(15, 1)), 0) AS DOUBLE) AS b FROM \
+         customer",
+        Fails(""),
+    ),
+    (
+        "F30 non-zero literal",
+        "SELECT CAST(NULLIF(max(c_acctbal), 1) AS DOUBLE) AS b FROM customer",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 no DOUBLE cast",
+        "SELECT NULLIF(max(c_acctbal), 0) AS b FROM customer",
+        Fails(NULLIF),
+    ),
+    (
+        "F30 window",
+        "SELECT CAST(NULLIF(m, 0) AS DOUBLE) AS b FROM (SELECT max(c_acctbal) OVER (PARTITION BY \
+         c_nationkey) AS m FROM customer) AS w",
+        Fails(NULLIF),
+    ),
+];
+
+/// F30 in both planning schemas (physical FLOAT64 and the server's DECIMAL(15, 2)).
+#[test]
+fn f30_nullif_of_exact_decimals() {
+    let mut failures = vec![];
+    for types in [Types::Server, Types::Physical] {
+        let ctx = context_with(types, true);
+        for (origin, sql, expect) in F30_CASES {
+            let guarded = plan(&ctx, sql, &Policy::ALL);
+            match (expect, guarded) {
+                (Plans, Ok(guarded)) => match plan(&ctx, sql, &[]) {
+                    Ok(base) if base == guarded => {}
+                    Ok(_) => failures.push(format!("{types:?} {origin}: plans differently")),
+                    Err(e) => failures.push(format!("{types:?} {origin}: fails without policies: {e}")),
+                },
+                (Plans, Err(e)) => failures.push(format!("{types:?} {origin}: fails: {e}")),
+                (Fails(text), Ok(_)) => {
+                    failures.push(format!("{types:?} {origin}: plans, expected: {text}"))
+                }
+                (Fails(text), Err(e)) if !e.to_string().contains(text) => {
+                    failures.push(format!("{types:?} {origin}: fails with: {e}"))
+                }
+                (Fails(_), Err(_)) => {}
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 #[test]
 fn codex_counterexamples_and_p1_cases() {
     let ctx = context();

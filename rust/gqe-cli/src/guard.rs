@@ -88,7 +88,8 @@ pub enum Policy {
     /// query_30), decided with WindowArgument: it only widens what WindowArgument admits.
     StringWindow,
     /// F17: `nullif` in Prod-DS query_40's shape only: `CAST(NULLIF(CAST(<COUNT> AS DECIMAL(p, s)),
-    /// 0) AS DOUBLE)`.
+    /// 0) AS DOUBLE)`; F30 (Prod-DS query_76): also `CAST(NULLIF(x, 0) AS DOUBLE)` of an exact
+    /// DECIMAL x (a stored DECIMAL or its MIN/MAX).
     NullIf,
     /// F19a: RANK over keys, ROW_NUMBER over keys (unique on the GPU), and LAG with the implicit
     /// offset 1 of one of the two DOUBLE forms of the trading queries, each with ORDER BY.
@@ -913,6 +914,12 @@ struct Tracer {
     nodes: HashMap<(*const LogicalPlan, Phase), Result<(), String>>,
     /// The field indexes of each schema by field name, built once per schema.
     names: HashMap<*const DFSchema, HashMap<String, Vec<usize>>>,
+    /// F30: this tracer only traces the operand of a NULLIF of an exact DECIMAL, whose CASE
+    /// predicates may also be an AND of predicates or an integer key column `=` (or `<>`) an
+    /// integer literal ([`Self::predicate`]). Never set on the query's main tracer, so its memoized
+    /// columns and every other policy keep the base predicates (F28a r3: an integer CASE
+    /// predicate in a sort or FULL JOIN key stays refused).
+    nullif_operand: bool,
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -1247,6 +1254,66 @@ impl Tracer {
     /// integers fails loudly outside BIGINT; corpus P1 stacks a running MAX on it); an aggregate
     /// function (a measure, a COUNT) or any other window (r3: a partition-only SUM, a RANK) ends
     /// the walk with true. Each plan column is decided once.
+    /// F30: `e` over `plan` is computed without an aggregate or window other than MIN and MAX
+    /// (each plan column decided once): a SUM or AVG of a DECIMAL is a FLOAT64 result in GQE
+    /// that may miss DuckDB's exact zero.
+    fn min_max_lineage(&mut self, e: &Expr, plan: &LogicalPlan, depth: usize) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        self.min_max_expr(e, plan, depth, &mut seen)
+    }
+
+    /// [`Self::min_max_lineage`] of `e` over `plan`, skipping the columns in `seen`.
+    fn min_max_expr(
+        &mut self,
+        e: &Expr,
+        plan: &LogicalPlan,
+        depth: usize,
+        seen: &mut HashSet<(*const LogicalPlan, usize)>,
+    ) -> Result<(), String> {
+        self.visit(depth)?;
+        let other = e
+            .exists(|e| {
+                Ok(match e {
+                    Expr::AggregateFunction(f) => !matches!(f.func.name(), "min" | "max"),
+                    Expr::WindowFunction(_) => true,
+                    _ => false,
+                })
+            })
+            .unwrap_or(true);
+        if other {
+            return Err(why!("{}, computed by an aggregate other than MIN or MAX", render(e)));
+        }
+        for c in e.column_refs() {
+            let index = self
+                .index_of_column(plan.schema(), c)?
+                .ok_or_else(|| why!("the column {c}, not in its input"))?;
+            if !seen.insert((plan as *const LogicalPlan, index)) {
+                continue;
+            }
+            match Self::definition(plan, index)? {
+                Definition::Source(_) => {}
+                Definition::Expr(e, input) | Definition::Aggregate(e, input, _, _) => {
+                    self.min_max_expr(e, input, depth + 1, seen)?
+                }
+                Definition::Column(input, i) | Definition::Distinct(_, input, i) => {
+                    let column = Expr::Column(datafusion::common::Column::from(
+                        input.schema().qualified_field(i),
+                    ));
+                    self.min_max_expr(&column, input, depth + 1, seen)?
+                }
+                Definition::Union(inputs, i) => {
+                    for input in inputs {
+                        let column = Expr::Column(datafusion::common::Column::from(
+                            input.schema().qualified_field(i),
+                        ));
+                        self.min_max_expr(&column, input, depth + 1, seen)?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn aggregated(&mut self, e: &Expr, plan: &LogicalPlan, depth: usize) -> Result<bool, String> {
         let mut seen = HashSet::new();
         self.aggregated_expr(e, plan, depth, &mut seen)
@@ -1473,6 +1540,9 @@ impl Tracer {
                 }
             }
             Expr::Case(case) => self.case(case, e, plan, phase, depth),
+            // F30 (Prod-DS query_76): a text constant column (`'s' AS sale_type`) that a CASE
+            // predicate of the operand compares with a text literal, exact in both engines.
+            e if self.nullif_operand && string_literal(e) => Ok(Value::of(Varchar)),
             Expr::ScalarFunction(function) => match (function.name(), function.args.as_slice()) {
                 ("abs", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
                     v if v.class == Integer => Ok(v),
@@ -1805,9 +1875,53 @@ impl Tracer {
             Expr::Column(_) | Expr::Exists(_) | Expr::Not(_) | Expr::Literal(..) => {
                 self.truth(p, plan, phase, depth + 1)
             }
+            // F30: an AND of two predicates; a CASE takes its THEN branch exactly where both
+            // hold in both engines (Kleene logic: TRUE only if both are TRUE).
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: And,
+                right,
+            }) if self.nullif_operand => {
+                let l = self.predicate(left, plan, phase, depth + 1)?;
+                let r = self.predicate(right, plan, phase, depth + 1)?;
+                Ok(l.with(r))
+            }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 for (value, literal) in [(left, right), (right, left)] {
                     self.visit(depth + 1)?;
+                    // F30: an integer key compared with an integer literal, exact in both engines;
+                    // the analyzer may widen a narrower signed integer to the literal's type.
+                    if self.nullif_operand
+                        && matches!(op, Eq | NotEq)
+                        && integer_literal(literal).is_some()
+                    {
+                        let value = match value.as_ref() {
+                            Expr::Cast(cast) => {
+                                let from = cast
+                                    .expr
+                                    .get_type(plan.schema())
+                                    .map_err(|e| e.to_string())?;
+                                let (from, to) =
+                                    (integer_type(&from), integer_type(&cast.data_type));
+                                if from == 0 || to == 0 || (from | to) & 0x80 != 0 || from > to {
+                                    return Err(why!("the predicate {}", render(p)));
+                                }
+                                cast.expr.as_ref()
+                            }
+                            value => value,
+                        };
+                        if !matches!(strip_alias(value), Expr::Column(_)) {
+                            return Err(why!("the predicate {}, not of a column", render(p)));
+                        }
+                        return match self.value(value, plan, phase, depth + 1)? {
+                            v if v.class == Class::Integer && v.is_key() => Ok(v),
+                            _ => Err(why!(
+                                "{}, an integer literal compared with a value that is not an \
+                                 integer key",
+                                render(p)
+                            )),
+                        };
+                    }
                     if matches!(op, Eq | NotEq)
                         && integer_literal(literal).is_some()
                         && self.grouping_value(value, plan, depth + 1)?
@@ -2695,8 +2809,9 @@ fn verified_stddev(
 }
 
 /// The reason of the NullIf policy.
-const NULLIF_SHAPE: &str = "GQE supports nullif only of an integer COUNT cast to DECIMAL, compared \
-                            with zero and cast to DOUBLE at once (Prod-DS query_40)";
+const NULLIF_SHAPE: &str = "GQE supports nullif only of an integer COUNT cast to DECIMAL (Prod-DS \
+                            query_40) or of a stored DECIMAL or its MIN/MAX (Prod-DS query_76), \
+                            compared with zero and cast to DOUBLE at once";
 
 /// The first operand of an admitted `nullif` without the cast to DECIMAL: `CAST(x AS DECIMAL(p,
 /// s))`, which the analyzer may widen to `DECIMAL(p', s)` (p' >= p) for the comparison. GQE stores
@@ -2734,6 +2849,53 @@ fn zero_literal(value: &Expr) -> bool {
     }
 }
 
+/// F30: the other operand of the NULLIF of an exact DECIMAL: a zero ([`zero_literal`]), or the
+/// DOUBLE 0.0 (written, or the analyzer's common type where the DECIMAL is planned as DOUBLE).
+fn zero_operand(value: &Expr) -> bool {
+    match value {
+        Expr::Literal(ScalarValue::Float64(Some(z)), _) => *z == 0.0,
+        Expr::Cast(cast)
+            if matches!(cast.data_type, DataType::Float64 | DataType::Decimal128(..)) =>
+        {
+            zero_operand(&cast.expr)
+        }
+        e => zero_literal(e),
+    }
+}
+
+/// F30: the first operand of the NULLIF of an exact DECIMAL without its lossless DECIMAL casts
+/// (the analyzer's common type of the comparison): a cast from `DECIMAL(q, t)` to `DECIMAL(p, s)`
+/// with `s >= t` and `p - s >= q - t` keeps every value. A cast that drops a digit rounds in
+/// DuckDB and not in FLOAT64, and any other cast is refused (`None`).
+fn decimal_operand<'a>(value: &'a Expr, plan: &LogicalPlan) -> Option<&'a Expr> {
+    match value {
+        Expr::Cast(cast) => {
+            let DataType::Decimal128(p, s) = cast.data_type else {
+                return None;
+            };
+            let DataType::Decimal128(q, t) = cast.expr.get_type(plan.schema()).ok()? else {
+                return None;
+            };
+            let lossless = s >= t && i16::from(p) - i16::from(s) >= i16::from(q) - i16::from(t);
+            lossless.then(|| decimal_operand(&cast.expr, plan)).flatten()
+        }
+        Expr::TryCast(_) => None,
+        e => Some(e),
+    }
+}
+
+/// F30: the final-plan form of [`decimal_operand`] (no types at hand): no cast, or casts to
+/// DECIMAL only; the lossless widths were verified in phase 1 on the written and coerced plans.
+fn decimal_operand_shape(value: &Expr) -> bool {
+    match value {
+        Expr::Cast(cast) => {
+            matches!(cast.data_type, DataType::Decimal128(..)) && decimal_operand_shape(&cast.expr)
+        }
+        Expr::TryCast(_) => false,
+        _ => true,
+    }
+}
+
 /// Whether `nullif(args)` has Prod-DS query_40's shape: the operand is an integer COUNT cast to
 /// DECIMAL (traced to the `count` aggregate output; a SUM, MIN/MAX, UNION, DISTINCT or table
 /// column is not one, Codex F17 design review #8), the other operand is zero, and the result is
@@ -2754,16 +2916,46 @@ fn verified_nullif(
     let [value, other] = args else {
         return Err("not two operands".into());
     };
-    if !zero_literal(other) {
+    // query_40: an integer COUNT cast to DECIMAL (a value outside the base grammar may still be
+    // an exact DECIMAL below).
+    if zero_literal(other)
+        && let Some(count) = decimal_cast_operand(value)
+        && matches!(tracer.value(count, plan, phase, depth + 1), Ok(v) if v.class == Class::Integer)
+    {
+        return tracer.count(count, plan, depth + 1);
+    }
+    if tracer.exhausted {
+        return Err("a query too large to verify".into());
+    }
+    // F30 (query_76): an exact DECIMAL, under lossless DECIMAL casts only.
+    if !zero_operand(other) {
         return Err(why!("the operand {}, not a literal zero", render(other)));
     }
-    let count = decimal_cast_operand(value)
-        .ok_or_else(|| why!("the operand {}, not a cast to DECIMAL", render(value)))?;
-    match tracer.value(count, plan, phase, depth + 1)? {
-        v if v.class == Class::Integer => {}
-        _ => return Err(why!("the value {}, not an integer", render(count))),
-    }
-    tracer.count(count, plan, depth + 1)
+    let operand = decimal_operand(value, plan).ok_or_else(|| {
+        why!("the operand {}, not a COUNT or a DECIMAL under a lossless cast", render(value))
+    })?;
+    // Traced by a tracer of its own with the operand's CASE predicates (`nullif_operand`), its
+    // visits charged to the query's budget.
+    let mut own = Tracer {
+        intervals: tracer.intervals,
+        visits: tracer.visits,
+        nullif_operand: true,
+        ..Tracer::default()
+    };
+    let verified = own
+        .value(operand, plan, phase, depth + 1)
+        .and_then(|v| match v {
+            v if v.class == Class::Decimal && !v.float_aggregate && !v.distinct_count => Ok(()),
+            _ => Err(why!(
+                "the value {}, not an integer COUNT or a stored DECIMAL",
+                render(operand)
+            )),
+        })
+        .and_then(|()| own.min_max_lineage(operand, plan, depth + 1));
+    tracer.visits = own.visits;
+    tracer.inspected += own.inspected;
+    tracer.exhausted |= own.exhausted;
+    verified
 }
 
 /// F28: the distinct keys of an aggregate over an expanded grouping set (F12: several sets), in
@@ -3350,7 +3542,8 @@ fn check_nullif_shapes(plan: &LogicalPlan) -> Result<()> {
         {
             let admitted = as_double
                 && matches!(function.args.as_slice(), [value, other]
-                    if zero_literal(other) && decimal_cast_operand(value).is_some());
+                    if (zero_literal(other) && decimal_cast_operand(value).is_some())
+                        || (zero_operand(other) && decimal_operand_shape(value)));
             if !admitted {
                 *failure = Some(why!("{NULLIF_SHAPE}: {}", render(e)));
                 return;
