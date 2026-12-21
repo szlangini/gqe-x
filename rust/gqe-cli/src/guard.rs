@@ -531,6 +531,10 @@ struct Value {
     /// DOUBLE values pick one of the values: they differ from DuckDB's at most in the sign of a
     /// zero (which compares equal) or on a NaN (class B, as in every comparison).
     inexact: bool,
+    /// F27e: whether a SUM of integers is in the lineage of this integer, which DuckDB types as
+    /// HUGEINT (also coalesce, CASE and + or - over one): DuckDB cannot overflow adding a literal
+    /// to it, and GQE's INT64 overflows only near the INT64 bounds, the base SUM's domain (class B).
+    hugeint: bool,
 }
 
 /// INT64, the engine's type of integer `+`, `-`, SUM and COUNT (binary_op.cpp).
@@ -576,6 +580,7 @@ impl Value {
             integer: if class == Class::Integer { INT64 } else { 0 },
             distinct_count: false,
             inexact: false,
+            hugeint: false,
         }
     }
 
@@ -594,6 +599,8 @@ impl Value {
             float_aggregate: self.float_aggregate || other.float_aggregate,
             distinct_count: self.distinct_count || other.distinct_count,
             inexact: self.inexact || other.inexact,
+            // Only an integer is a HUGEINT (a DOUBLE of a SUM is a DOUBLE).
+            hugeint: (self.hugeint || other.hugeint) && self.class == Class::Integer,
             ..self
         }
     }
@@ -1697,6 +1704,23 @@ impl Tracer {
                         is_date_part(a)
                             && integer_literal(b).is_some_and(|v| v.unsigned_abs() <= 1 << 31)
                     });
+                // F27e (SNB bi-15 `coalesce(w, 0) + 10`, w a SUM of integers): DuckDB's HUGEINT
+                // sum plus or minus an integer literal of at most 2^31 cannot overflow in DuckDB;
+                // GQE's INT64 sum is the base SUM's domain (class B). Other integers plus a
+                // literal stay outside: DuckDB raises on an overflow where GQE wraps (F43,
+                // framework r4 `id + 1`, adversarial r4).
+                if !date_part_and_literal && matches!(op, Operator::Plus | Operator::Minus) {
+                    for (value, literal) in [(left, right), (right, left)] {
+                        if integer_literal(literal).is_some_and(|v| v.unsigned_abs() <= 1 << 31)
+                            && integer_literal(value).is_none()
+                        {
+                            let v = self.value(value, plan, phase, depth + 1)?;
+                            if v.class == Integer && v.integer == INT64 && v.hugeint {
+                                return Ok(Value::integer(INT64).with(v));
+                            }
+                        }
+                    }
+                }
                 let mut operand = |e: &Expr| match e {
                     Expr::Literal(literal, _) if date_part_and_literal => {
                         Ok(Value::integer(integer_type(&literal.data_type())))
@@ -1785,6 +1809,33 @@ impl Tracer {
                 },
                 ("coalesce", arguments) => {
                     self.alternatives(arguments.iter(), None, e, plan, phase, depth)
+                }
+                // F27 (SNB bi-15 `least(a, b)`, `greatest(a, b)`): of keys of one class, one of
+                // them (NULLs ignored, as in DuckDB); crate::least_greatest lowers it to a CASE
+                // after type coercion, which casts signed integers of different widths to the
+                // widest (exact).
+                ("least" | "greatest", arguments) if arguments.len() >= 2 => {
+                    let signed = |v: Value| v.class == Integer && v.integer & 0x80 == 0;
+                    let mut value: Option<Value> = None;
+                    for argument in arguments {
+                        let v = self.value(argument, plan, phase, depth + 1)?;
+                        value = match value {
+                            _ if !v.is_key() => None,
+                            None => Some(v),
+                            Some(w) if w.same_kind(v) => Some(w.with(v)),
+                            Some(w) if signed(w) && signed(v) => {
+                                Some(Value::integer(w.integer.max(v.integer)).with(w).with(v))
+                            }
+                            Some(_) => None,
+                        };
+                        if value.is_none() {
+                            return Err(why!(
+                                "{}, not of keys of one class",
+                                render(e)
+                            ));
+                        }
+                    }
+                    Ok(value.expect("two arguments"))
                 }
                 // F43d (MLFE uc03): `lower` of a text value, which GQE computes only over ASCII
                 // text (it fails loudly on any other byte, where cuDF's and DuckDB's (utf8proc)
@@ -1984,7 +2035,10 @@ impl Tracer {
                 // column of an integer `+` is INT64 in the engine although planned INTEGER).
                 match self.value(&cast.expr, plan, phase, depth + 1)? {
                     v if v.class == Integer && !v.float_aggregate && is_narrow(v.integer) => {
-                        Value::integer(INT64).with(v)
+                        Value {
+                            hugeint: true,
+                            ..Value::integer(INT64).with(v)
+                        }
                     }
                     _ => {
                         return Err(why!(
@@ -1996,7 +2050,10 @@ impl Tracer {
             }
             // A sum of DOUBLE values depends on the order of the rows.
             ("sum", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
-                v if v.class == Integer && !v.float_aggregate => Value::integer(INT64).with(v),
+                v if v.class == Integer && !v.float_aggregate => Value {
+                    hugeint: true,
+                    ..Value::integer(INT64).with(v)
+                },
                 v if v.class == Decimal && !v.float_aggregate => v,
                 _ => {
                     return Err(why!(

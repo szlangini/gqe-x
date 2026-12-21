@@ -455,6 +455,10 @@ fn plan_for_gqe(
         let plan = crate::regexp::lower_regexp_replace(plan)?;
         // Spatial S1: the point functions over L3 strings for GQE (crate::spatial).
         let plan = crate::spatial::lower_spatial(plan)?;
+        // F27 (SNB bi-15): least and greatest as CASEs (crate::least_greatest).
+        let plan = crate::least_greatest::lower_least_greatest(plan)?;
+        // F27 (SNB bi-15): computed keys of outer, semi and anti joins as columns (crate::join_keys).
+        let plan = crate::join_keys::lower_join_keys(plan)?;
         // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
         let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
         let plan = match attempt {
@@ -511,6 +515,10 @@ fn plan_for_gqe(
     let plan = crate::regexp::lower_regexp_replace(plan)?;
     // Spatial S1: the point functions over L3 strings for GQE (crate::spatial).
     let plan = crate::spatial::lower_spatial(plan)?;
+    // F27 (SNB bi-15): least and greatest as CASEs (crate::least_greatest).
+    let plan = crate::least_greatest::lower_least_greatest(plan)?;
+    // F27 (SNB bi-15): computed keys of outer, semi and anti joins as columns (crate::join_keys).
+    let plan = crate::join_keys::lower_join_keys(plan)?;
     // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
     let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
     crate::guard::check_shapes(&plan, &decisions)?;
