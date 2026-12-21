@@ -48,6 +48,7 @@ mod subquery_join;
 pub mod substrait_ext;
 pub mod timestamps;
 pub mod validate;
+pub mod window_filter;
 
 #[cfg(test)]
 mod guard_regressions;

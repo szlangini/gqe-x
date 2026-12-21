@@ -934,6 +934,13 @@ type ColumnKey = (*const LogicalPlan, usize);
 #[derive(Default)]
 struct Tracer {
     visits: usize,
+    /// F43e (MLFE uc06): this tracer only traces the argument of a MIN or MAX window, whose CASE
+    /// predicates may also be an integer key column `=` (or `<>`) an integer literal
+    /// ([`Self::predicate`]; F30's grammar for a NULLIF operand; an AND of predicates is admitted
+    /// by every tracer since F43d). Never set on the query's main tracer, so its memoized columns
+    /// and every other policy keep the base predicates (F28a r3: an integer CASE predicate in a
+    /// sort or FULL JOIN key stays refused).
+    min_max_argument: bool,
     /// The schema fields that column lookups actually inspected, each once (a measurement; the
     /// budget is charged conservatively in `visits`, Codex framework r5 and r6).
     inspected: usize,
@@ -1961,8 +1968,9 @@ impl Tracer {
             Expr::Column(_) | Expr::Exists(_) | Expr::Not(_) | Expr::Literal(..) => {
                 self.truth(p, plan, phase, depth + 1)
             }
-            // F30, F43d (MLFE uc03): an AND of two predicates; a CASE takes its THEN branch exactly where both
-            // hold in both engines (Kleene logic: TRUE only if both are TRUE).
+            // F30, F43d (MLFE uc03), F43e (MLFE uc06): an AND of two predicates; a CASE takes its
+            // THEN branch exactly where both hold in both engines (Kleene logic: TRUE only if
+            // both are TRUE).
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: And,
@@ -2023,6 +2031,40 @@ impl Tracer {
                         && integer_literal(literal).is_some()
                         && self.grouping_value(value, plan, depth + 1)?
                     {
+                        return match self.value(value, plan, phase, depth + 1)? {
+                            v if v.class == Class::Integer && v.is_key() => Ok(v),
+                            _ => Err(why!(
+                                "{}, an integer literal compared with a value that is not an \
+                                 integer key",
+                                render(p)
+                            )),
+                        };
+                    }
+                    // F43e: an integer key column compared with an integer literal, exact in both
+                    // engines; the analyzer may widen a narrower signed integer to the literal's
+                    // type.
+                    if self.min_max_argument
+                        && matches!(op, Eq | NotEq)
+                        && integer_literal(literal).is_some()
+                    {
+                        let value = match value.as_ref() {
+                            Expr::Cast(cast) => {
+                                let from = cast
+                                    .expr
+                                    .get_type(plan.schema())
+                                    .map_err(|e| e.to_string())?;
+                                let (from, to) =
+                                    (integer_type(&from), integer_type(&cast.data_type));
+                                if from == 0 || to == 0 || (from | to) & 0x80 != 0 || from > to {
+                                    return Err(why!("the predicate {}", render(p)));
+                                }
+                                cast.expr.as_ref()
+                            }
+                            value => value,
+                        };
+                        if !matches!(strip_alias(value), Expr::Column(_)) {
+                            return Err(why!("the predicate {}, not of a column", render(p)));
+                        }
                         return match self.value(value, plan, phase, depth + 1)? {
                             v if v.class == Class::Integer && v.is_key() => Ok(v),
                             _ => Err(why!(
@@ -3368,7 +3410,7 @@ fn decide_partition_windows(
                     render(expr)
                 ))
             }
-            [argument] => match tracer.value(argument, &window.input, phase, depth) {
+            [argument] => match window_value(name, argument, &window.input, phase, tracer, depth) {
                 Ok(v) if v.float_aggregate => Some(why!(
                     "{}, a DOUBLE result of an aggregate",
                     render(argument)
@@ -3383,6 +3425,9 @@ fn decide_partition_windows(
                 {
                     None
                 }
+                // F43e (MLFE uc06): MIN or MAX of a DATE: DuckDB orders DATEs by their days
+                // (the infinities included), as cuDF orders TIMESTAMP_DAYS, and both skip NULLs.
+                Ok(v) if matches!(name, "min" | "max") && v.class == Class::Date => None,
                 // F17: a bare VARCHAR column over the whole input; DuckDB compares
                 // VARCHAR bytewise without a collation, as cuDF does.
                 Ok(v)
@@ -3410,6 +3455,33 @@ fn decide_partition_windows(
             ));
         }
     }
+}
+
+/// F43e (MLFE uc06): the value of a window argument. The argument of a MIN or MAX window is traced
+/// by a tracer of its own whose CASE predicates are wider ([`Tracer::min_max_argument`]), with its
+/// visits charged to the query's budget; every other argument by the query's tracer.
+fn window_value(
+    name: &str,
+    argument: &Expr,
+    plan: &LogicalPlan,
+    phase: Phase,
+    tracer: &mut Tracer,
+    depth: usize,
+) -> Result<Value, String> {
+    if !matches!(name, "min" | "max") {
+        return tracer.value(argument, plan, phase, depth);
+    }
+    let mut own = Tracer {
+        intervals: tracer.intervals,
+        visits: tracer.visits,
+        min_max_argument: true,
+        ..Tracer::default()
+    };
+    let value = own.value(argument, plan, phase, depth);
+    tracer.visits = own.visits;
+    tracer.inspected += own.inspected;
+    tracer.exhausted |= own.exhausted;
+    value
 }
 
 /// Why `round(args)` in `plan` is outside the grammar, or `None`.

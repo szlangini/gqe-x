@@ -288,6 +288,7 @@ pub fn gqe_plan(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
 /// [`gqe_plan`] before the recursive CTEs are lowered.
 fn gqe_plan_checked(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
     crate::semi_anti::take_refused();
+    let df = lower_written(df)?;
     // F16 (crate::decimal): plan with the deferral of computed DECIMAL keys. If a key was deferred
     // and the statement fails the gate, or the lowering or any later check fails, the statement
     // is planned again exactly as the base plans it, so a refused query keeps the base's reason.
@@ -313,6 +314,15 @@ fn gqe_plan_checked(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
         _ => {}
     }
     plan_for_gqe(df, Attempt::Base).map(|plan| plan.expect("planned without F16 and F22a"))
+}
+
+/// The written plan as every later step sees it: F43e's exact rewrites of DuckDB operators that
+/// DataFusion plans differently or that the Substrait producer would drop (MIN/MAX window FILTER,
+/// [`crate::window_filter`]).
+fn lower_written(df: datafusion::prelude::DataFrame) -> Result<datafusion::prelude::DataFrame> {
+    let (state, plan) = df.into_parts();
+    let plan = crate::window_filter::lower_window_filters(plan)?;
+    Ok(datafusion::prelude::DataFrame::new(state, plan))
 }
 
 thread_local! {
