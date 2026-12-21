@@ -23,6 +23,7 @@
 #include <gqe/qep/column_materialization.hpp>
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/shapes/masked_table.hpp>
+#include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -94,6 +96,40 @@ std::unique_ptr<task> project_task::clone() const
   return std::make_unique<project_task>(clone_expressions(_output_expressions));
 }
 
+std::optional<state_container> project_task::next_over_row_count(
+  cudf::size_type row_count,
+  context_reference ctx_ref,
+  query_stream const& stream_handle,
+  rmm::device_async_resource_ref mr) const
+{
+  // Opt-in evidence: as the other count-only paths, no materialization site and one count-only
+  // input; each output is a `gqe_expr` range of its own (a `fill`, or `empty` for zero rows).
+  utility::evidence_op_inventory(0, "count_only_input");
+  utility::evidence_op_input("count_only", static_cast<std::uint64_t>(row_count));
+  gqe::utility::evidence_expression_inventory(_output_expressions.size());
+
+  // No expression references a column, so the binding has no physical column and the input
+  // carries only the logical row geometry.
+  expression_input const expression_columns(cudf::table_view{}, _expression_binding, row_count);
+  state_container_builder builder;
+  for (std::size_t i = 0; i < _output_expressions.size(); ++i) {
+    expression_evaluator evaluator(expression_columns,
+                                   _output_expressions[i].get(),
+                                   ctx_ref._query_context->parameters.use_ast_jit,
+                                   stream_handle.ref(),
+                                   mr);
+    if (gqe::utility::evidence_enabled()) { evaluator.set_evidence_ordinal(i); }
+    auto [view, owner] =
+      evaluator.evaluate(ctx_ref._query_context->parameters.filter_use_like_shift_and);
+    GQE_EXPECTS(owner != nullptr,
+                "qep::project_task::next: computed expression must own evaluation result");
+    GQE_EXPECTS(owner->size() == row_count,
+                "qep::project_task::next: a reference-free expression must fill the row count");
+    builder.add_state(state_kind::cudf_column{std::move(owner)}, stream_handle);
+  }
+  return builder.build();
+}
+
 std::optional<state_container> project_task::next(state_container_view inputs,
                                                   context_reference ctx_ref,
                                                   query_stream const& stream_handle,
@@ -103,6 +139,15 @@ std::optional<state_container> project_task::next(state_container_view inputs,
   utility::nvtx_scoped_range range{"qep::project_task::next"};
   GQE_EXPECTS(ctx_ref._query_context != nullptr,
               "qep::project_task::next: query context must not be null");
+  // build-094: a count-only input (a scan or join without output columns) has only a row count.
+  // Expressions that reference no column (the F6 key project of a keyless join, the literal output
+  // of `SELECT 1 WHERE EXISTS (...)`) fill each value to that count. A column reference over it
+  // stays an error.
+  if (auto const count_only = try_row_count(inputs); count_only.has_value()) {
+    GQE_EXPECTS(_all_column_indices.empty(),
+                "qep::project_task::next: input is not a column-bearing logical relation");
+    return next_over_row_count(*count_only, ctx_ref, stream_handle, mr);
+  }
   auto const logical = logical_table_view::try_from(inputs);
   GQE_EXPECTS(logical.has_value(),
               "qep::project_task::next: input is not a column-bearing logical relation");

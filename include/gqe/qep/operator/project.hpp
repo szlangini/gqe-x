@@ -34,6 +34,9 @@ namespace qep {
 /**
  * @brief Evaluate projection expressions on a column-bearing logical relation.
  *
+ * A count-only input (a row count without columns) is accepted when no expression references a
+ * column; each output then fills its value to the row count.
+ *
  * Bare column-reference expressions pass the exact input shared state through, including indirect
  * columns and repetitions. Computed expressions materialize only their unique operands and produce
  * owned direct columns in the original expression order.
@@ -84,6 +87,18 @@ class project_task : public stateless_transform_task {
     std::size_t output_index) const noexcept;
 
  private:
+  /**
+   * @brief Fill the reference-free output expressions to the row count of a count-only input.
+   *
+   * build-094: the F6 key project of a keyless join and the literal output of a semi join without
+   * output columns read a count-only input.
+   */
+  [[nodiscard]] std::optional<state_container> next_over_row_count(
+    cudf::size_type row_count,
+    context_reference ctx_ref,
+    query_stream const& stream_handle,
+    rmm::device_async_resource_ref mr) const;
+
   std::vector<std::unique_ptr<gqe::expression>> _output_expressions;
   std::vector<cudf::size_type> _all_column_indices;
   std::vector<cudf::size_type> _computed_column_indices;
