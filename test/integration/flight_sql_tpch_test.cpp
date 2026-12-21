@@ -11635,4 +11635,67 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
   expect_exact_results(cases);
 }
 
+
+/**
+ * @brief b094 r2 audit: GQE types integer `+`, `-`, `*` and `/` INT64 (`arithmetic_output_type`),
+ * but for two operands of one narrower type (INT32 * INT32) the evaluator ran cuDF's AST, which
+ * computes in the operands' C++ type: INT32 wrapped. DuckDB 1.5.6 moves the constant of these
+ * filters into the comparison (`n_nationkey > 0`) and keeps 24, 0 and 19 rows; the wrapped products
+ * kept 12, 12 and 2. A SMALLINT product (cuDF promotes it to INT32) and a product at the INT32
+ * bound do not change (rows from
+ * `test/resource/gqex_tpch_sf0.01/b094_narrow_integer_arithmetic_duckdb.py`).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesNarrowIntegerArithmeticInInt64)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // product_above_zero
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS INTEGER) * CAST(2000000000 AS "
+     "INTEGER) > 0",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 24 |\n"
+     "+----+\n"},
+    // product_below_zero
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS INTEGER) * CAST(2000000000 AS "
+     "INTEGER) < 0",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| c |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+    // sum_above_bound
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS INTEGER) + CAST(2147483640 AS "
+     "INTEGER) > 2147483645",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 19 |\n"
+     "+----+\n"},
+    // smallint_product
+    {"SELECT count(*) AS c FROM nation WHERE CAST(n_nationkey AS SMALLINT) * CAST(30000 AS "
+     "SMALLINT) > 0",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| c  |\n"
+     "+----+\n"
+     "| 24 |\n"
+     "+----+\n"},
+    // product_at_the_bound
+    {"SELECT n_nationkey, CAST(n_nationkey AS INTEGER) * CAST(2147483647 AS INTEGER) AS t FROM "
+     "nation WHERE n_nationkey < 2 ORDER BY n_nationkey",
+     "Results (2 rows):\n"
+     "+-------------+------------+\n"
+     "| n_nationkey | t          |\n"
+     "+-------------+------------+\n"
+     "| 0           | 0          |\n"
+     "| 1           | 2147483647 |\n"
+     "+-------------+------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 }  // namespace gqe_test
