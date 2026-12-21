@@ -1160,7 +1160,7 @@ const BASE_REFUSALS: [(&str, &str); 30] = [
     ),
     (
         "an AVG of a difference",
-        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the operation (store_sales.ss_net_paid - store_sales.ss_net_profit), not + or - of integers or / of DOUBLE values in rank() OVER (PARTITION BY )",
+        "Error during planning: GQE supports ordered windows only as RANK or ROW_NUMBER over integer, DATE, TIMESTAMP or VARCHAR keys, or LAG(x) of a DOUBLE column or the midpoint c1 / 2 + c2 / 2 of two, ordered by keys and DOUBLE columns, without PARTITION BY: the operation (store_sales.ss_net_paid - store_sales.ss_net_profit), not + or - of integers or of DOUBLE values or / of DOUBLE values in rank() OVER (PARTITION BY )",
     ),
     (
         "AVG DISTINCT",

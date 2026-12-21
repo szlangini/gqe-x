@@ -197,6 +197,8 @@ pub async fn plan_statement(
     };
     // F29r: a MATERIALIZED CTE only with a deterministic body, then planned as any CTE.
     crate::materialized::check_statement(&ctx.state(), statement).await?;
+    // F27c: DuckDB's `/` of two integers, a DOUBLE division (crate::division).
+    let plan = crate::division::duckdb_divisions(plan)?;
     if let Some(collated) = &collated {
         // Resolve each marked key after the analyzer (type coercion), in a copy of the session
         // that knows the marker function.
@@ -453,6 +455,10 @@ fn plan_for_gqe(
         let plan = crate::regexp::lower_regexp_replace(plan)?;
         // Spatial S1: the point functions over L3 strings for GQE (crate::spatial).
         let plan = crate::spatial::lower_spatial(plan)?;
+        // F27 (SNB bi-15): least and greatest as CASEs (crate::least_greatest).
+        let plan = crate::least_greatest::lower_least_greatest(plan)?;
+        // F27 (SNB bi-15): computed keys of outer, semi and anti joins as columns (crate::join_keys).
+        let plan = crate::join_keys::lower_join_keys(plan)?;
         // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
         let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
         let plan = match attempt {
@@ -472,6 +478,8 @@ fn plan_for_gqe(
         };
         check_lowered(&plan, &written, attempt)?;
         // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).
+        // F27e review: computed DOUBLE keys of outer, semi and anti joins, after every other check.
+        crate::join_keys::refuse_inexact_keys(&plan)?;
         return finish(plan, &written, attempt).and_then(crate::intervals::finish).map(Some);
     }
     let (state, written) = df.into_parts();
@@ -509,6 +517,10 @@ fn plan_for_gqe(
     let plan = crate::regexp::lower_regexp_replace(plan)?;
     // Spatial S1: the point functions over L3 strings for GQE (crate::spatial).
     let plan = crate::spatial::lower_spatial(plan)?;
+    // F27 (SNB bi-15): least and greatest as CASEs (crate::least_greatest).
+    let plan = crate::least_greatest::lower_least_greatest(plan)?;
+    // F27 (SNB bi-15): computed keys of outer, semi and anti joins as columns (crate::join_keys).
+    let plan = crate::join_keys::lower_join_keys(plan)?;
     // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
     let plan = crate::left_mark::lower_left_marks(plan, || Ok(coerced.clone()))?;
     crate::guard::check_shapes(&plan, &decisions)?;
@@ -532,6 +544,8 @@ fn plan_for_gqe(
     };
     check_lowered(&plan, &query, attempt)?;
     // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).
+    // F27e review: computed DOUBLE keys of outer, semi and anti joins, after every other check.
+    crate::join_keys::refuse_inexact_keys(&plan)?;
     finish(plan, &query, attempt).and_then(crate::intervals::finish).map(Some)
 }
 

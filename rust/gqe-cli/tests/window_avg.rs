@@ -505,11 +505,12 @@ fn computed_rank_key_next_to_window_avg() {
     }
 }
 
-/// Codex F31 r1 M3: the optimizer folds a computed threshold or guard (`1/10`, DuckDB 0.1,
-/// DataFusion's integer 0) before the lowering sees it; a written division of two integers is
-/// refused ([`integer_divisions_are_refused`]).
+/// Codex F31 r1 M3: the optimizer folds a computed threshold or guard before the lowering sees
+/// it. Since F27c (crate::division) `1/10` is DuckDB's DOUBLE division, 0.1 (DataFusion's integer
+/// division gave 0): each query plans exactly as with `CAST(0.1 AS DOUBLE)` written, DuckDB's
+/// value of `1/10` ([`same_plan_as_double_literal`]).
 #[test]
-fn folded_constants_are_refused() {
+fn folded_constants_are_duckdb_doubles() {
     let ctx = context(Types::Server);
     for (name, sql) in [
         ("threshold 1/10", QUERY_56.replace(" > 0.1 ", " > 1/10 ")),
@@ -522,16 +523,31 @@ fn folded_constants_are_refused() {
             QUERY_42.replace("avg_monthly_sales > 0", "avg_monthly_sales > 1/10"),
         ),
     ] {
-        assert!(plan(&ctx, &sql).is_err(), "{name}: planned\n{sql}");
+        same_plan_as_double_literal(&ctx, name, &sql);
     }
 }
 
-/// Codex F31 r2 majors 1-2: DataFusion's integer division (`1/10` = 0, DuckDB's `/` gives the
-/// DOUBLE 0.1) folds into a constant that no later check can tell from a written one: through an
-/// alias of the inner query, COALESCE, BETWEEN and IN. A written plan with a division of two
-/// integers declines the F22a/F31 attempt (the base refusal follows).
+/// `sql` (with `1/10`) plans, or fails, exactly as with `CAST(0.1 AS DOUBLE)` in its place.
+fn same_plan_as_double_literal(ctx: &SessionContext, name: &str, sql: &str) {
+    assert!(sql.contains("1/10"), "{name}");
+    let double = sql.replace("1/10", "CAST(0.1 AS DOUBLE)");
+    let text = |sql: &str| {
+        plan(ctx, sql)
+            .map(|plan| plan.display_indent().to_string())
+            .map_err(|e| e.to_string())
+    };
+    // Both plan, or both fail alike (a DECIMAL AVG compared with a DOUBLE: DataFusion casts the
+    // DOUBLE to a DECIMAL, which GQE refuses).
+    assert_eq!(text(sql), text(&double), "{name}");
+}
+
+/// Codex F31 r2 majors 1-2: a constant division (`1/10`) folds into a constant that no later check
+/// can tell from a written one: through an alias of the inner query, COALESCE, BETWEEN and IN.
+/// Before F27c DataFusion's integer division gave 0 and such a written plan declined the F22a/F31
+/// attempt; since F27c it is DuckDB's DOUBLE 0.1, and each query plans exactly as with
+/// `CAST(0.1 AS DOUBLE)` written.
 #[test]
-fn integer_divisions_are_refused() {
+fn integer_divisions_are_duckdb_doubles() {
     let ctx = context(Types::Server);
     let ratio = "CASE WHEN (avg_monthly_sales <> 0) THEN (CAST(ABS(sum_sales - avg_monthly_sales) \
          AS DOUBLE) / CAST(avg_monthly_sales AS DOUBLE)) ELSE NULL END";
@@ -558,8 +574,7 @@ fn integer_divisions_are_refused() {
             QUERY_56.replace(&filter, &format!("1/10 IN ({ratio})")),
         ),
     ] {
-        assert!(sql.contains("1/10"), "{name}");
-        assert!(plan(&ctx, &sql).is_err(), "{name}: planned\n{sql}");
+        same_plan_as_double_literal(&ctx, name, &sql);
     }
 }
 

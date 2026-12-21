@@ -473,8 +473,12 @@ fn whole_day_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -> b
 // ------------------------------------------------------------------------------------------------
 // The grammar.
 
-/// The deepest plan and expression nesting (together) that the guard follows.
-const MAX_DEPTH: usize = 256;
+/// The deepest plan and expression nesting (together) that the guard follows. F27-U: 512 (was
+/// 256). A key of SNB bi-20's DISTINCT ON reaches depth 256 through the recursive CTE (the static
+/// and recursive terms, the toExplore and found subqueries, the distinct keys), its shape over the
+/// TPC-H nations 257. The tracer's stack grows by about 370 bytes per level (95 KB at depth 257,
+/// release build), about 190 KB at 512, far below a 2 MiB thread stack.
+const MAX_DEPTH: usize = 512;
 
 /// The visits of one query: plan nodes, expression nodes, alternatives, join conjuncts and plan
 /// columns of both phases.
@@ -523,6 +527,14 @@ struct Value {
     /// F26: whether a COUNT(DISTINCT) is in the lineage; it is admitted only as an exact INT64,
     /// never cast.
     distinct_count: bool,
+    /// F27b: whether a DOUBLE aggregate other than MIN or MAX is in the lineage. MIN and MAX of
+    /// DOUBLE values pick one of the values: they differ from DuckDB's at most in the sign of a
+    /// zero (which compares equal) or on a NaN (class B, as in every comparison).
+    inexact: bool,
+    /// F27e: whether a SUM of integers is in the lineage of this integer, which DuckDB types as
+    /// HUGEINT (also coalesce, CASE and + or - over one): DuckDB cannot overflow adding a literal
+    /// to it, and GQE's INT64 overflows only near the INT64 bounds, the base SUM's domain (class B).
+    hugeint: bool,
 }
 
 /// INT64, the engine's type of integer `+`, `-`, SUM and COUNT (binary_op.cpp).
@@ -567,6 +579,8 @@ impl Value {
             float_aggregate: false,
             integer: if class == Class::Integer { INT64 } else { 0 },
             distinct_count: false,
+            inexact: false,
+            hugeint: false,
         }
     }
 
@@ -584,6 +598,9 @@ impl Value {
             stored: self.stored || other.stored,
             float_aggregate: self.float_aggregate || other.float_aggregate,
             distinct_count: self.distinct_count || other.distinct_count,
+            inexact: self.inexact || other.inexact,
+            // Only an integer is a HUGEINT (a DOUBLE of a SUM is a DOUBLE).
+            hugeint: (self.hugeint || other.hugeint) && self.class == Class::Integer,
             ..self
         }
     }
@@ -695,6 +712,38 @@ fn source_value(field: &Field) -> Result<Value, String> {
         }
     };
     Ok(Value::of(class))
+}
+
+/// F27b: the value of a literal source column: a non-NULL BOOLEAN literal (a truth value), an
+/// integer literal of its type, or an integer literal cast to an integer type that holds it or to
+/// DOUBLE (exactly, below 2^53).
+fn literal_source(e: &Expr) -> Option<Value> {
+    match e {
+        Expr::Literal(ScalarValue::Boolean(Some(_)), _) => Some(Value::integer(INT64)),
+        Expr::Literal(v, _) if integer_type(&v.data_type()) != 0 && !v.is_null() => {
+            Some(Value::integer(integer_type(&v.data_type())))
+        }
+        Expr::Cast(cast) => {
+            let Expr::Literal(literal, _) = cast.expr.as_ref() else {
+                return None;
+            };
+            if integer_type(&literal.data_type()) == 0 || literal.is_null() {
+                return None;
+            }
+            let ScalarValue::Int64(Some(v)) = literal.cast_to(&DataType::Int64).ok()? else {
+                return None;
+            };
+            match &cast.data_type {
+                DataType::Float64 if v.unsigned_abs() < (1u64 << 53) => Some(Value::of(Class::Double)),
+                t if integer_type(t) != 0 => {
+                    let back = ScalarValue::Int64(Some(v)).cast_to(t).ok()?;
+                    (back.to_string() == v.to_string()).then(|| Value::integer(integer_type(t)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// An integer literal without a cast.
@@ -957,6 +1006,11 @@ struct Tracer {
     /// columns and every other policy keep the base predicates (F28a r3: an integer CASE
     /// predicate in a sort or FULL JOIN key stays refused).
     nullif_operand: bool,
+    /// F27b: the recursive query columns whose truth ([`Tracer::truth_column`]) is being traced.
+    truths: HashSet<ColumnKey>,
+    /// F27-U: the DISTINCT nodes below a filtered ROW_NUMBER that orders by each of their DOUBLE
+    /// columns ([`deduplications`]).
+    dedups: HashSet<*const LogicalPlan>,
 }
 
 /// How a plan column is defined ([`Tracer::definition`]).
@@ -974,6 +1028,9 @@ enum Definition<'a> {
     /// An input column of a DISTINCT node, all of whose input columns (checked once per node and
     /// phase) must be keys.
     Distinct(&'a LogicalPlan, &'a LogicalPlan, usize),
+    /// F27b: the column of a recursive query: of its static and of its recursive term, whose work
+    /// table scans read this column again ([`Tracer::column`] traces it coinductively).
+    Recursive(&'a LogicalPlan, &'a LogicalPlan, usize),
 }
 
 impl Tracer {
@@ -1000,6 +1057,25 @@ impl Tracer {
             ));
         }
         Ok(match plan {
+            // F27b: a work table scan reads the columns of the recursive query that defines it.
+            LogicalPlan::TableScan(scan) if crate::recursive::work_table_name(scan).is_some() => {
+                let Some(node) = crate::recursive::defining_node(plan) else {
+                    return Err(why!("the untraceable work table {}", show(&scan.table_name)));
+                };
+                // SAFETY: `defining_node` returns the address of a node of a plan that entered a
+                // live scope, which borrows that plan ([`crate::recursive::Scope`]); the scan is
+                // a node of the same plan (scans are found by address), whose borrow `plan`
+                // holds, so the node lives at least as long as `plan`.
+                let node: &LogicalPlan = unsafe { &*(node as *const LogicalPlan) };
+                let source = match &scan.projection {
+                    Some(projection) => projection[index],
+                    None => index,
+                };
+                Definition::Column(node, source)
+            }
+            LogicalPlan::RecursiveQuery(r) => {
+                Definition::Recursive(&r.static_term, &r.recursive_term, index)
+            }
             LogicalPlan::TableScan(scan) => Definition::Source(scan.projected_schema.field(index)),
             LogicalPlan::Projection(p) => match p.expr.get(index) {
                 Some(e) => Definition::Expr(e, &p.input),
@@ -1083,7 +1159,15 @@ impl Tracer {
         let result = match Self::definition(plan, index) {
             Err(why) => Err(why),
             Ok(Definition::Source(field)) => source_value(field),
-            Ok(Definition::Expr(e, input)) => self.value(e, input, phase, depth + 1),
+            // F27b: a literal output column (a FROM-less SELECT, a recursive CTE's static term)
+            // has the literal's value.
+            Ok(Definition::Expr(e, input)) => match literal_source(strip_alias(e)) {
+                Some(v) => Ok(v),
+                None => self.value(e, input, phase, depth + 1),
+            },
+            Ok(Definition::Recursive(base, step, index)) => {
+                self.recursive(key, base, step, index, phase, depth)
+            }
             // The GROUP BY keys decide the value (Codex framework r3), checked once per node.
             Ok(Definition::Aggregate(e, input, node, groups)) => self
                 .group_keys(node, input, groups, phase, depth)
@@ -1093,21 +1177,63 @@ impl Tracer {
                 }),
             Ok(Definition::Column(input, index)) => self.column(input, index, phase, depth + 1),
             Ok(Definition::Union(inputs, index)) => self.union(inputs, index, phase, depth),
-            Ok(Definition::Distinct(node, input, index)) => self
-                .node_keys(node, phase, depth, |tracer| {
+            Ok(Definition::Distinct(node, input, index)) => {
+                // F27-U: below its ROW_NUMBER, a DOUBLE column computed row by row.
+                let dedup = self.dedups.contains(&(node as *const LogicalPlan));
+                self.node_keys(node, phase, depth, |tracer| {
                     let width = input.schema().fields().len();
                     (0..width).try_for_each(|i| {
                         match tracer.column(input, i, phase, depth + 1)? {
                             v if v.is_key() => Ok(()),
+                            v if dedup
+                                && v.class == Class::Double
+                                && !v.stored
+                                && !v.float_aggregate =>
+                            {
+                                Ok(())
+                            }
                             _ => Err("a DISTINCT over a column that is not a key".to_string()),
                         }
                     })
                 })
-                .and_then(|()| self.column(input, index, phase, depth + 1)),
+                .and_then(|()| self.column(input, index, phase, depth + 1))
+            }
         };
         // An exhausted budget fails the whole query; nothing more is traced.
         if !self.exhausted {
             self.columns.insert(key, result.clone());
+        }
+        result
+    }
+
+    /// F27b: the value of column `index` of a recursive query (memo `key`) with the static term
+    /// `base` and the recursive term `step`. The static term's value is assumed for the column
+    /// while the recursive term is traced (its work table scans read the column again); the
+    /// column is in the grammar if the recursive term's value is of the same kind and adds no
+    /// provenance, so that the assumption holds. Otherwise the values traced under the assumption
+    /// are forgotten.
+    fn recursive(
+        &mut self,
+        key: (ColumnKey, Phase),
+        base: &LogicalPlan,
+        step: &LogicalPlan,
+        index: usize,
+        phase: Phase,
+        depth: usize,
+    ) -> Result<Value, String> {
+        let assumed = self.column(base, index, phase, depth + 1)?;
+        let saved = (self.columns.clone(), self.nodes.clone());
+        self.columns.insert(key, Ok(assumed));
+        let result = match self.column(step, index, phase, depth + 1) {
+            Ok(v) if v.same_kind(assumed) && assumed.with(v) == assumed => Ok(assumed),
+            Ok(_) => Err(why!(
+                "the recursive CTE column {}, whose recursive term changes its kind",
+                show(&step.schema().field(index).name())
+            )),
+            Err(why) => Err(why),
+        };
+        if result.is_err() {
+            (self.columns, self.nodes) = saved;
         }
         result
     }
@@ -1282,6 +1408,9 @@ impl Tracer {
             Definition::Union(inputs, i) => inputs
                 .iter()
                 .try_for_each(|input| self.lineage_column(input, i, depth + 1, seen, check)),
+            Definition::Recursive(base, step, i) => [base, step]
+                .into_iter()
+                .try_for_each(|input| self.lineage_column(input, i, depth + 1, seen, check)),
         }
     }
 
@@ -1340,6 +1469,15 @@ impl Tracer {
                 }
                 Definition::Union(inputs, i) => {
                     for input in inputs {
+                        let column = Expr::Column(datafusion::common::Column::from(
+                            input.schema().qualified_field(i),
+                        ));
+                        self.min_max_expr(&column, input, depth + 1, seen)?
+                    }
+                }
+                // F27b: both terms of a recursive query (`seen` ends the recursion).
+                Definition::Recursive(base, step, i) => {
+                    for input in [base, step] {
                         let column = Expr::Column(datafusion::common::Column::from(
                             input.schema().qualified_field(i),
                         ));
@@ -1413,6 +1551,14 @@ impl Tracer {
             }
             Definition::Union(inputs, i) => {
                 for input in inputs {
+                    if self.aggregated_column(input, i, depth + 1, seen)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Definition::Recursive(base, step, i) => {
+                for input in [base, step] {
                     if self.aggregated_column(input, i, depth + 1, seen)? {
                         return Ok(true);
                     }
@@ -1542,6 +1688,13 @@ impl Tracer {
                     .ok_or_else(|| why!("the untraceable column {}", show(column)))?;
                 self.column(plan, index, phase, depth + 1)
             }
+            // F27b (SNB bi-15/19/20 `dead OR EXISTS (...)`): a truth value is a key.
+            Expr::BinaryExpr(BinaryExpr {
+                op: Operator::And | Operator::Or,
+                ..
+            })
+            | Expr::Not(_)
+            | Expr::Exists(_) => self.truth(e, plan, phase, depth + 1),
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 // F43d (MLFE uc03, `EXTRACT(YEAR FROM d) - 1`): a date part plus or minus an
                 // integer literal of at most 2^31 is exact in BIGINT (the part is at most 32767 in
@@ -1551,6 +1704,23 @@ impl Tracer {
                         is_date_part(a)
                             && integer_literal(b).is_some_and(|v| v.unsigned_abs() <= 1 << 31)
                     });
+                // F27e (SNB bi-15 `coalesce(w, 0) + 10`, w a SUM of integers): DuckDB's HUGEINT
+                // sum plus or minus an integer literal of at most 2^31 cannot overflow in DuckDB;
+                // GQE's INT64 sum is the base SUM's domain (class B). Other integers plus a
+                // literal stay outside: DuckDB raises on an overflow where GQE wraps (F43,
+                // framework r4 `id + 1`, adversarial r4).
+                if !date_part_and_literal && matches!(op, Operator::Plus | Operator::Minus) {
+                    for (value, literal) in [(left, right), (right, left)] {
+                        if integer_literal(literal).is_some_and(|v| v.unsigned_abs() <= 1 << 31)
+                            && integer_literal(value).is_none()
+                        {
+                            let v = self.value(value, plan, phase, depth + 1)?;
+                            if v.class == Integer && v.integer == INT64 && v.hugeint {
+                                return Ok(Value::integer(INT64).with(v));
+                            }
+                        }
+                    }
+                }
                 let mut operand = |e: &Expr| match e {
                     Expr::Literal(literal, _) if date_part_and_literal => {
                         Ok(Value::integer(integer_type(&literal.data_type())))
@@ -1570,11 +1740,25 @@ impl Tracer {
                     Operator::Divide if l.class == Double && r.class == Double => {
                         Ok(Value::of(Double).with(l).with(r))
                     }
+                    // F27b (SNB bi-15/19 path weights `e.w + p.w`): one IEEE addition or
+                    // subtraction per row, as in DuckDB.
+                    Operator::Plus | Operator::Minus if l.class == Double && r.class == Double => {
+                        Ok(Value::of(Double).with(l).with(r))
+                    }
                     _ => Err(why!(
-                        "the operation {}, not + or - of integers or / of DOUBLE values",
+                        "the operation {}, not + or - of integers or of DOUBLE values or / of \
+                         DOUBLE values",
                         render(e)
                     )),
                 }
+            }
+            // F27b (SNB bi-19/20 `f.w / 2`): an integer literal cast to DOUBLE, exactly (below
+            // 2^53). Integer literals in integer arithmetic stay outside.
+            Expr::Cast(cast)
+                if cast.data_type == DataType::Float64
+                    && literal_source(e) == Some(Value::of(Double)) =>
+            {
+                Ok(Value::of(Double))
             }
             Expr::Cast(cast) if cast.data_type == DataType::Float64 => {
                 let inner = self.value(&cast.expr, plan, phase, depth + 1)?;
@@ -1590,6 +1774,30 @@ impl Tracer {
                     _ => Err(why!("the cast {} of a non-numeric value", render(e))),
                 }
             }
+            // F27b (SNB bi-20 `e.w + p.w`, PathQ20.w INTEGER): in the coerced plan, the analyzer's
+            // widening of a bare column to BIGINT whose engine type is a narrower integer, as F24
+            // admits it under SUM: the cast is lossless and the value is the column's. A widening
+            // of a computed integer, and a cast written in the SQL (also in the written plan),
+            // stay outside.
+            Expr::Cast(cast)
+                if phase == Phase::Coerced
+                    && cast.data_type == DataType::Int64
+                    && widened_column(&cast.expr, plan) =>
+            {
+                match self.value(&cast.expr, plan, phase, depth + 1)? {
+                    v if v.class == Integer && !v.float_aggregate && is_narrow(v.integer) => {
+                        Ok(Value::integer(INT64).with(v))
+                    }
+                    _ => Err(why!(
+                        "the cast {}, not a widening of a narrower integer column",
+                        render(e)
+                    )),
+                }
+            }
+            // F27b: an uncorrelated scalar subquery is the value of its one output column (or NULL).
+            Expr::ScalarSubquery(subquery) if subquery.outer_ref_columns.is_empty() => {
+                self.column(&subquery.subquery, 0, phase, depth + 1)
+            }
             Expr::Case(case) => self.case(case, e, plan, phase, depth),
             // F30 (Prod-DS query_76): a text constant column (`'s' AS sale_type`) that a CASE
             // predicate of the operand compares with a text literal, exact in both engines.
@@ -1601,6 +1809,33 @@ impl Tracer {
                 },
                 ("coalesce", arguments) => {
                     self.alternatives(arguments.iter(), None, e, plan, phase, depth)
+                }
+                // F27 (SNB bi-15 `least(a, b)`, `greatest(a, b)`): of keys of one class, one of
+                // them (NULLs ignored, as in DuckDB); crate::least_greatest lowers it to a CASE
+                // after type coercion, which casts signed integers of different widths to the
+                // widest (exact).
+                ("least" | "greatest", arguments) if arguments.len() >= 2 => {
+                    let signed = |v: Value| v.class == Integer && v.integer & 0x80 == 0;
+                    let mut value: Option<Value> = None;
+                    for argument in arguments {
+                        let v = self.value(argument, plan, phase, depth + 1)?;
+                        value = match value {
+                            _ if !v.is_key() => None,
+                            None => Some(v),
+                            Some(w) if w.same_kind(v) => Some(w.with(v)),
+                            Some(w) if signed(w) && signed(v) => {
+                                Some(Value::integer(w.integer.max(v.integer)).with(w).with(v))
+                            }
+                            Some(_) => None,
+                        };
+                        if value.is_none() {
+                            return Err(why!(
+                                "{}, not of keys of one class",
+                                render(e)
+                            ));
+                        }
+                    }
+                    Ok(value.expect("two arguments"))
                 }
                 // F43d (MLFE uc03): `lower` of a text value, which GQE computes only over ASCII
                 // text (it fails loudly on any other byte, where cuDF's and DuckDB's (utf8proc)
@@ -1800,7 +2035,10 @@ impl Tracer {
                 // column of an integer `+` is INT64 in the engine although planned INTEGER).
                 match self.value(&cast.expr, plan, phase, depth + 1)? {
                     v if v.class == Integer && !v.float_aggregate && is_narrow(v.integer) => {
-                        Value::integer(INT64).with(v)
+                        Value {
+                            hugeint: true,
+                            ..Value::integer(INT64).with(v)
+                        }
                     }
                     _ => {
                         return Err(why!(
@@ -1812,7 +2050,10 @@ impl Tracer {
             }
             // A sum of DOUBLE values depends on the order of the rows.
             ("sum", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
-                v if v.class == Integer && !v.float_aggregate => Value::integer(INT64).with(v),
+                v if v.class == Integer && !v.float_aggregate => Value {
+                    hugeint: true,
+                    ..Value::integer(INT64).with(v)
+                },
                 v if v.class == Decimal && !v.float_aggregate => v,
                 _ => {
                     return Err(why!(
@@ -1838,6 +2079,7 @@ impl Tracer {
         };
         Ok(Value {
             float_aggregate: result.float_aggregate || result.class == Double,
+            inexact: result.inexact || (result.class == Double && !matches!(name, "min" | "max")),
             ..result
         })
     }
@@ -2117,6 +2359,43 @@ impl Tracer {
             Expr::Literal(ScalarValue::Boolean(Some(_)), _) | Expr::Exists(_) => {
                 Ok(Value::integer(INT64))
             }
+            // F27b (SNB bi-19/20 `coalesce(t.w > (SELECT ...), false)`): a comparison with a
+            // non-NULL BOOLEAN literal for its NULL.
+            Expr::ScalarFunction(function)
+                if function.name() == "coalesce"
+                    && matches!(
+                        function.args.as_slice(),
+                        [_, Expr::Literal(ScalarValue::Boolean(Some(_)), _)]
+                    ) =>
+            {
+                match strip_alias(&function.args[0]) {
+                    Expr::BinaryExpr(BinaryExpr { left, op, right })
+                        if matches!(
+                            op,
+                            Operator::Eq
+                                | Operator::NotEq
+                                | Operator::Lt
+                                | Operator::LtEq
+                                | Operator::Gt
+                                | Operator::GtEq
+                        ) =>
+                    {
+                        self.comparison(left, right, plan, phase, depth + 1)
+                            .map_err(|why| why!("the predicate {}: {why}", render(e)))?;
+                        Ok(Value::integer(INT64))
+                    }
+                    inner => self.truth(inner, plan, phase, depth + 1),
+                }
+            }
+            // F27b: AND and OR of truth values (never NULL) are truth values in both engines.
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And | Operator::Or,
+                right,
+            }) => {
+                self.truth(left, plan, phase, depth + 1)?;
+                self.truth(right, plan, phase, depth + 1)
+            }
             Expr::Column(column) => {
                 let index = self
                     .index_of_column(plan.schema(), column)?
@@ -2125,6 +2404,34 @@ impl Tracer {
                     .map_err(|why| why!("the predicate {}: {why}", render(e)))
             }
             _ => Err(why!("the predicate {}", render(e))),
+        }
+    }
+
+    /// F27b: `left` and `right` are compared alike in both engines: two keys of one kind, or two
+    /// DOUBLE values without a stored DECIMAL or an inexact aggregate ([`Value::inexact`]) in
+    /// their lineage (IEEE comparisons; a NaN, which DuckDB orders above every number, is class B
+    /// as in every filter).
+    fn comparison(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        plan: &LogicalPlan,
+        phase: Phase,
+        depth: usize,
+    ) -> Result<(), String> {
+        let l = self.value(left, plan, phase, depth + 1)?;
+        let r = self.value(right, plan, phase, depth + 1)?;
+        let exact = |v: Value| !v.stored && !v.inexact && !v.distinct_count;
+        match (l.same_kind(r) && l.is_key() && r.is_key())
+            || (l.class == Class::Double && r.class == Class::Double && exact(l) && exact(r))
+        {
+            true => Ok(()),
+            false => Err(why!(
+                "the comparison of {} and {}, not of two keys of one kind or of two exact DOUBLE \
+                 values",
+                render(left),
+                render(right)
+            )),
         }
     }
 
@@ -2144,12 +2451,28 @@ impl Tracer {
         }
         match Self::definition(plan, index)? {
             Definition::Expr(e, input) => self.truth(e, input, phase, depth + 1),
-            Definition::Column(input, index) => self.truth_column(input, index, phase, depth + 1),
+            // F27-U: a DISTINCT keeps its input's values.
+            Definition::Column(input, index) | Definition::Distinct(_, input, index) => {
+                self.truth_column(input, index, phase, depth + 1)
+            }
             Definition::Union(inputs, index) => {
                 for input in inputs {
                     self.truth_column(input, index, phase, depth + 1)?;
                 }
                 Ok(Value::integer(INT64))
+            }
+            // F27b: a recursive query column is a truth value if it is one in the static term and,
+            // assuming it is one (the work table scans read it again), in the recursive term.
+            Definition::Recursive(base, step, index) => {
+                let key = (plan as *const LogicalPlan, index);
+                if !self.truths.insert(key) {
+                    return Ok(Value::integer(INT64));
+                }
+                let result = self
+                    .truth_column(base, index, phase, depth + 1)
+                    .and_then(|_| self.truth_column(step, index, phase, depth + 1));
+                self.truths.remove(&key);
+                result
             }
             _ => Err(why!("a boolean output of a {} node", node_name(plan))),
         }
@@ -2242,8 +2565,12 @@ pub fn decide(
     if !any_active() {
         return decisions;
     }
+    // F27b: the work tables of both plans, for the tracer ([`Tracer::definition`]).
+    let _written_scope = crate::recursive::Scope::enter(written);
+    let _coerced_scope = crate::recursive::Scope::enter(coerced);
     let mut tracer = Tracer {
         intervals,
+        dedups: deduplications(written).chain(deduplications(coerced)).collect(),
         ..Tracer::default()
     };
     // The manifest first, whatever the tracer reaches (Codex framework r3).
@@ -2293,6 +2620,72 @@ thread_local! {
     };
 }
 
+/// F27-U (crate::distinct_on): the DISTINCT nodes of `plan` (subqueries included) that are the
+/// input of a ROW_NUMBER window whose row number a filter above it compares with 1, and whose
+/// ORDER BY has each DOUBLE column of the DISTINCT as a bare column. The engine checks a FLOAT64
+/// order key of the window on the GPU for NaN, infinities and -0.0 over all of its input, so a
+/// DOUBLE value that GQE's DISTINCT groups unlike DuckDB's fails the query; the filter keeps the
+/// window in the plan.
+fn deduplications(plan: &LogicalPlan) -> impl Iterator<Item = *const LogicalPlan> {
+    let mut found = vec![];
+    let _ = plan.apply_with_subqueries(|node| {
+        let LogicalPlan::Filter(filter) = node else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let LogicalPlan::Window(window) = filter.input.as_ref() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let distinct = window.input.as_ref();
+        if !matches!(distinct, LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(_))) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        // `CAST(rn AS Int64) = 1` or `rn = 1`.
+        let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = &filter.predicate
+        else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let rn = match left.as_ref() {
+            Expr::Cast(cast) if cast.data_type == DataType::Int64 => cast.expr.as_ref(),
+            e => e,
+        };
+        let (Expr::Column(rn), Some(1)) = (rn, integer_literal(right)) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let width = distinct.schema().fields().len();
+        let Ok(rn_index) = window.schema.index_of_column(rn) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Some(Expr::WindowFunction(function)) =
+            rn_index.checked_sub(width).and_then(|i| window.window_expr.get(i)).map(strip_alias)
+        else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        if function.fun.name() != "row_number" || !is_ordered_window(function) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let ordered: Vec<usize> = function
+            .params
+            .order_by
+            .iter()
+            .filter_map(|s| match &s.expr {
+                Expr::Column(c) => distinct.schema().index_of_column(c).ok(),
+                _ => None,
+            })
+            .collect();
+        let covered = distinct
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .all(|(i, f)| !f.data_type().is_floating() || ordered.contains(&i));
+        if covered {
+            found.push(distinct as *const LogicalPlan);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found.into_iter()
+}
+
 /// Every leaf relation of `plan` (subqueries included) is a scan of a table whose every column
 /// carries its manifest source; the plan has at least one.
 fn manifest_relations(plan: &LogicalPlan, tracer: &mut Tracer) -> Result<(), String> {
@@ -2304,6 +2697,7 @@ fn manifest_relations(plan: &LogicalPlan, tracer: &mut Tracer) -> Result<(), Str
     ) -> Result<(), String> {
         tracer.visit(depth)?;
         match plan {
+            LogicalPlan::TableScan(scan) if crate::recursive::work_table_name(scan).is_some() => {}
             LogicalPlan::TableScan(scan) => {
                 *scans += 1;
                 for field in scan.source.schema().fields() {
@@ -2323,7 +2717,13 @@ fn manifest_relations(plan: &LogicalPlan, tracer: &mut Tracer) -> Result<(), Str
             }
             // An empty input that the planner put for a false condition.
             LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row => {}
-            LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => {
+            // F27b: a work table holds the rows of its recursive query's static and recursive
+            // terms, which the walk visits; a FROM-less SELECT reads one row without columns, a
+            // VALUES list only literals.
+            LogicalPlan::EmptyRelation(_) => {}
+            LogicalPlan::Values(values)
+                if values.values.iter().flatten().all(|v| literal_source(v).is_some()) => {}
+            LogicalPlan::Values(_) => {
                 return Err(why!("a {} without a load-manifest table", node_name(plan)));
             }
             _ => {}
@@ -2772,6 +3172,18 @@ fn verified_ordered_window(
                 tracer.key(key, input, phase, depth + 1)?;
             }
             for sort in &params.order_by {
+                // F27b (SNB bi-15/19 `DISTINCT ON (...) ... ORDER BY ..., w`): a ROW_NUMBER order
+                // key may be a DOUBLE value computed row by row (no stored DECIMAL, no DOUBLE
+                // aggregate): the engine refuses a NaN, an infinity or -0.0 in a FLOAT64 order key
+                // on the GPU (ordered_window.cpp), so both engines order the same values alike.
+                if function.fun.name() == "row_number"
+                    && matches!(
+                        tracer.value(&sort.expr, input, phase, depth + 1),
+                        Ok(v) if v.class == Class::Double && !v.stored && !v.float_aggregate
+                    )
+                {
+                    continue;
+                }
                 if let Err(why) = tracer.key(&sort.expr, input, phase, depth + 1) {
                     // F22a (crate::rank): in its attempt, a RANK order key that is an exact
                     // DOUBLE value of stored DECIMALs, which the lowering computes as DuckDB.

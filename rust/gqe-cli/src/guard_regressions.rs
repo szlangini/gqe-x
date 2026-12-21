@@ -359,10 +359,11 @@ const ORDERED: &str = "GQE supports ordered windows only";
 const LN: &str = "GQE supports ln only";
 const STDDEV: &str = "GQE supports STDDEV only";
 const RUNNING: &str = "GQE supports running windows only";
-// G-CF (crate::folding): an integer division, a rounding cast to an integer, DATE ± a sub-day
-// interval and constant arithmetic with a fractional DOUBLE literal are refused in every query,
-// before any policy decides (the cases that used them to reach a policy now stop there).
-const GCF_DIVISION: &str = "GQE does not support the integer division";
+// G-CF (crate::folding): a rounding cast to an integer, DATE ± a sub-day interval and constant
+// arithmetic with a fractional DOUBLE literal are refused in every query, before any policy
+// decides (the cases that used them to reach a policy now stop there). F27c: an integer division
+// is DuckDB's DOUBLE division (crate::division); the cases that used it now reach the policies
+// with `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)`, or plan where that is DuckDB's result.
 const GCF_CAST: &str = "DuckDB rounds to an integer, DataFusion and GQE truncate";
 const GCF_DATE: &str = "DataFusion a DATE without it";
 const GCF_FRACTION: &str = "with a fractional DOUBLE literal";
@@ -498,7 +499,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r2 #2",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2, n_nationkey DESC LIMIT 1",
-        Fails(GCF_DIVISION),
+        Fails(SORT),
     ),
     (
         "F9 r2 #3",
@@ -509,13 +510,13 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r2 #3",
         "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id / 2 > b.rk",
-        Fails(GCF_DIVISION),
+        Fails(FULL),
     ),
     (
         "F9 r3 #1",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2 + n_nationkey / 2, n_nationkey \
          DESC LIMIT 1",
-        Fails(GCF_DIVISION),
+        Fails(SORT),
     ),
     (
         "F9 r3 #1",
@@ -526,25 +527,25 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "F9 r3 #2",
         "SELECT a.id, b.rk FROM t AS a FULL JOIN t AS b ON a.rk = b.rk AND a.id * (1 / 2) > b.rk",
-        Fails(GCF_DIVISION),
+        Fails(FULL),
     ),
     (
         "F9 r3 #2",
         "SELECT a.id, b.rk FROM (SELECT id, rk, id / 2 AS h FROM t) AS a FULL JOIN t AS b ON a.rk \
          = b.rk AND a.h = b.rk",
-        Fails(GCF_DIVISION),
+        Fails(FULL),
     ),
     // P1 (Codex F9 r4 #1): simplified to the base's bare-column sort.
     (
         "F9 r4 #1 P1",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey / 1 LIMIT 3",
-        Fails(GCF_DIVISION),
+        Fails(SORT),
     ),
     (
         "F9 r4 #1 P1",
         "SELECT n_nationkey FROM nation ORDER BY CASE WHEN false THEN n_nationkey / 2 ELSE \
          n_nationkey END LIMIT 3",
-        Fails(GCF_DIVISION),
+        Fails(SORT),
     ),
     // P1 (Codex F9 r4 #2): the FULL join becomes the base's INNER equijoin.
     (
@@ -552,25 +553,25 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 1 = \
          b.n_nationkey WHERE a.n_nationkey IS NOT NULL AND b.n_nationkey IS NOT NULL ORDER BY \
          a.n_nationkey LIMIT 3",
-        Fails(GCF_DIVISION),
+        Plans,
     ),
     // Codex framework r1 #1: an optimized bare column proves nothing.
     (
         "framework r1 #1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 1 = b.n_nationkey",
-        Fails(GCF_DIVISION),
+        Fails(FULL),
     ),
     (
         "guard",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey / 2 = b.n_nationkey",
-        Fails(GCF_DIVISION),
+        Fails(FULL),
     ),
     // Computed keys and FULL conditions in the grammar plan.
     ("F9 r3", "SELECT id FROM t ORDER BY id + rk DESC, id", Plans),
     (
         "F9 r3",
         "SELECT id / 2 AS h FROM t ORDER BY h",
-        Fails(GCF_DIVISION),
+        Plans,
     ),
     (
         "F9 r3",
@@ -598,38 +599,38 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r1 #1",
         "SELECT a.n_nationkey,b.n_nationkey FROM nation a FULL JOIN nation b ON CASE WHEN 1/2>0 \
          THEN a.n_nationkey ELSE a.n_regionkey END=b.n_nationkey",
-        Fails(GCF_DIVISION),
+        Fails(GCF_GRAMMAR),
     ),
     (
         "framework r1 #1",
         "SELECT a.h, b.n_nationkey FROM (SELECT n_nationkey + (1/2) AS h FROM nation) a FULL JOIN \
          nation b ON a.h = b.n_nationkey",
-        Fails(GCF_DIVISION),
+        Fails(FULL),
     ),
     // Codex framework r1 #2: the key folds to a literal key.
     (
         "framework r1 #2",
         "SELECT n_nationkey FROM nation ORDER BY CASE WHEN 1/2>0 THEN n_nationkey ELSE 0 END, \
          n_nationkey DESC LIMIT 1",
-        Fails(GCF_DIVISION),
+        Fails(GCF_GRAMMAR),
     ),
     // Codex framework r1 #3: a folded inner round inside another candidate.
     (
         "framework r1 #3",
         "SELECT n_nationkey FROM nation ORDER BY n_nationkey/2+round(1,0), n_nationkey DESC LIMIT 1",
-        Fails(GCF_DIVISION),
+        Fails(GCF_GRAMMAR),
     ),
     (
         "framework r1 #3",
         "SELECT round(CAST(n_nationkey/2 AS DOUBLE)+round(1,0),0) FROM nation",
-        Fails(GCF_DIVISION),
+        Fails(GCF_GRAMMAR),
     ),
     // Codex framework r1 #5 (P1): the FULL join becomes INNER.
     (
         "framework r1 #5 P1",
         "SELECT a.n_nationkey FROM nation a FULL JOIN nation b ON a.n_nationkey/1=b.n_nationkey \
          WHERE a.n_nationkey=7 AND b.n_nationkey IS NOT NULL",
-        Fails(GCF_DIVISION),
+        Plans,
     ),
     (
         "framework q56",
@@ -641,7 +642,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     (
         "framework r2 #1 P1",
         "SELECT userid FROM hits ORDER BY userid/1, CAST(eventtime AS TIMESTAMP) LIMIT 3",
-        Fails(GCF_DIVISION),
+        Fails(SORT),
     ),
     // #2: a sub-day interval on a DATE.
     (
@@ -713,11 +714,12 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT id FROM t ORDER BY round(0.285,2)*id-0.285*id, id LIMIT 1",
         Fails(GCF_GRAMMAR),
     ),
+    // F27b admits FROM-less SELECTs as literal sources; the DECIMAL literals stay outside.
     (
         "framework r2 #6",
         "SELECT id FROM t, (SELECT MIN(a) AS m FROM (SELECT 0.285 AS a UNION ALL SELECT 0.29)) q \
          ORDER BY m * id - 0.285 * id, id LIMIT 1",
-        Fails(MANIFEST),
+        Fails(SORT),
     ),
     // #10: places through casts.
     (
@@ -750,13 +752,13 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r3 #2",
         "SELECT id FROM (SELECT id, SUM(rk) OVER (PARTITION BY grp) s FROM (SELECT id,rk,id/2 grp \
          FROM t)) ORDER BY s+id,id LIMIT 1",
-        Fails(GCF_DIVISION),
+        Fails(SORT),
     ),
     (
         "framework r3 #2",
         "SELECT ROUND(CAST(c AS DOUBLE),0) FROM (SELECT id/2 AS g, COUNT(*) AS c FROM t GROUP BY \
          id/2) q",
-        Fails(GCF_DIVISION),
+        Fails(ROUND),
     ),
     (
         "framework r3 #2",
@@ -796,11 +798,13 @@ const CASES: &[(&str, &str, Expect)] = &[
         "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),2) FROM (VALUES (1), (2)) v(x)",
         Fails(MANIFEST),
     ),
+    // F27b: a FROM-less SELECT is one row of literals (F27d computes it on the GPU); the COUNT is
+    // over the manifest table t.
     (
         "framework r3 #5",
         "SELECT ROUND(CAST(c AS DOUBLE),2) FROM (SELECT COUNT(*) AS c FROM t) q, (SELECT 1 AS one) \
          o",
-        Fails(MANIFEST),
+        Plans,
     ),
     // #6 (an exhausted budget without a surviving new shape), #7 (charged walks) and #8 (the
     // renderer): tracing_is_memoized_and_bounded.
@@ -857,10 +861,12 @@ const CASES: &[(&str, &str, Expect)] = &[
         Plans,
     ),
     // Adversarial r4: the analyzer's widening of an INTEGER to BIGINT is an implicit coercion.
+    // F27b (SNB bi-20 `e.w + p.w`) admits the widening of a bare narrower integer column, as F24
+    // does under SUM; a widening of a computed integer stays outside (F24 nested, below).
     (
         "framework r4",
         "SELECT g FROM (SELECT g, COUNT(*) AS c FROM l1 GROUP BY g) q ORDER BY c + g, g",
-        Fails(SORT),
+        Plans,
     ),
     // Adversarial r4: a DOUBLE MIN, a key over an AVG, a literal in integer arithmetic.
     (
@@ -904,14 +910,14 @@ const CASES: &[(&str, &str, Expect)] = &[
         "framework r4 #1 class B",
         "SELECT ROUND(CAST(COUNT(*) AS DOUBLE),0) FROM (SELECT DISTINCT d_year/2 AS g FROM \
          date_dim) q",
-        Fails(GCF_DIVISION),
+        Plans,
     ),
     // #2: an aggregate output, key or value, is decided by every GROUP BY key of its node.
     (
         "framework r4 #2",
         "SELECT ROUND(CAST(COUNT(d_year) AS DOUBLE),0) FROM (SELECT d_year FROM date_dim GROUP BY \
          d_year,d_week_seq/2) q",
-        Fails(GCF_DIVISION),
+        Fails(ROUND),
     ),
     // #3: typed_nulls_decide_the_class (with the physical FLOAT64 types; with the server's
     // types the base rejects the DOUBLE-to-DECIMAL cast first).
@@ -1032,7 +1038,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F13 r3 #3",
         "SELECT ROUND(CAST(CASE WHEN c_custkey / 2 > 0 THEN c_acctbal ELSE NULL END AS DOUBLE),0) \
          FROM customer",
-        Fails(GCF_DIVISION),
+        Fails(ROUND),
     ),
     // F13 r2 #1, #2: query_84's form over the synthetic manifest.
     (
@@ -1174,7 +1180,7 @@ const CASES: &[(&str, &str, Expect)] = &[
         "F4'a r6 #3 P1",
         "SELECT n_regionkey FROM (SELECT n_regionkey, MAX(CASE WHEN n_nationkey > 3 THEN \
          n_nationkey / 2 ELSE 0 END) OVER (PARTITION BY n_regionkey) AS unused FROM nation) s",
-        Fails(GCF_DIVISION),
+        Plans,
     ),
     // P1: ordered windows (Prod-DS query_46) are not new.
     (
@@ -2446,12 +2452,12 @@ fn tracing_is_memoized_and_bounded() {
                 &error[..error.len().min(400)]
             );
             bounded(&error);
-            // 275 nested subquery aliases, as a chain of CTEs (the SQL parser limits nesting).
-            let ctes = (1..275)
+            // 550 nested subquery aliases, as a chain of CTEs (the SQL parser limits nesting).
+            let ctes = (1..550)
                 .map(|i| format!("a{i} AS (SELECT x FROM a{} q{i})", i - 1))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let nested = format!("WITH a0 AS (SELECT x FROM t), {ctes} SELECT x FROM a274");
+            let nested = format!("WITH a0 AS (SELECT x FROM t), {ctes} SELECT x FROM a549");
             let error = plan(
                 &ctx,
                 &format!("SELECT ROUND(x, 2) FROM ({nested}) q"),

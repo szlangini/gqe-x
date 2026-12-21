@@ -1846,7 +1846,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRanksOverRollups)
  * N * max |K| stays below 2^62 (`gqe_decimal_checked_sum` over N - (2^62 - 1) / (max |K| + 1), at
  * most 0); the RANK, its filter and the final ORDER BY use K, the output is K / 100 rounded once.
  * The cases hold the ROLLUP's padding NULLs, NULL products under COALESCE (a LEFT join on the
- * keys; r2: GQE refuses a LEFT join on a computed key, which query_35 does not have), ties at 0
+ * keys; a LEFT join on a computed key: ExecutesComputedKeyLeftJoins), ties at 0
  * and both factor orders. The expected tables come from
  * test/resource/gqex_tpch_sf0.01/f43b_product_rank_duckdb.py (DuckDB 1.5.6).
  */
@@ -1920,45 +1920,12 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
 }
 
 /**
- * F43b r2 (fix43 review): a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
- * former f43b_null_products case) stays outside qep_task_graph: its join analysis leaves the key
- * as a residual, and the keyless broadcast join takes inner predicates (or a LEFT spatial
- * predicate) only. gqe-cli plans it; the server refuses it loudly, before any result (build-092
- * observed the first case on qep_task_graph, in ExecutesProductSumRanks). DuckDB answers both;
- * Prod-DS query_35 has no such join.
- *
- * b093: the test selects qep_task_graph. Without it, it ran on the backend the previous test left
- * (legacy_task_graph, the server default), where the first case fails in the window instead
- * (legacy_task_graph computes no RANK) and the second runs
- * (ExecutesComputedKeyLeftJoinsOnTheLegacyBackend).
- */
-TEST_F(QepFlightSqlTpchTest, RejectsComputedKeyLeftJoins)
-{
-  scoped_f22_manifest const manifest("load_manifest_f43b.json");
-  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  for (auto const* sql :
-       {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
-        "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON "
-        "p_partkey = n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
-        "SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER "
-        "BY n_name"}) {
-    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
-    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
-    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
-    EXPECT_NE(output.find("keyless broadcast joins require an inner predicate (or a LEFT spatial "
-                          "predicate)"),
-              std::string::npos)
-      << sql << "\nOutput:\n"
-      << output;
-  }
-}
-
-/**
  * b093: build-093 ran the plain computed-key LEFT join of RejectsComputedKeyLeftJoins on
  * legacy_task_graph (that test did not select its backend), which evaluates the computed key as
  * a join key and returned DuckDB 1.5.6's rows (f43b_product_rank_duckdb.py, LEGACY_CASES). The
- * rows are checked here on legacy_task_graph; qep_task_graph refuses the join
- * (RejectsComputedKeyLeftJoins).
+ * rows are checked here on legacy_task_graph. Since F27e gqe-cli projects the computed key below
+ * the join (crate::join_keys), and qep_task_graph executes both former RejectsComputedKeyLeftJoins
+ * queries (ExecutesComputedKeyLeftJoins).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoinsOnTheLegacyBackend)
 {
@@ -10185,7 +10152,6 @@ TEST_F(QepFlightSqlTpchTest, RejectsSpatialTemporalOutsideTheScope)
     EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
   }
 }
-
 /**
  * UC08 E1 (experiment/design/UC08-OOM.md, E1 r4): uc08_train's pivot shape within the harness's
  * pinned 1 GiB query pool (GQE_MAX_QUERY_MEMORY). The fold `c` has 1,875,000 groups (every
@@ -10285,6 +10251,1066 @@ TEST_F(QepFlightSqlTpchTest, ExecutesWidePivotsWithinTheQueryPool)
      "----+-------+-------+-------+-------+-------+-------+\n"},
   }};
   expect_exact_results(cases);
+}
+
+
+/**
+ * @brief F27b: the bidirectional shortest-path searches of SNB bi-19 and bi-20, verbatim over a
+ * graph of the nations, pass gqe-cli's guard: its DISTINCT ON keys come through the work table of
+ * the recursive CTE (truth values `dir` and `dead`, the BIGINT ends, the path weight `w`, a DOUBLE
+ * in bi-19), and bi-20's FROM-less source and `SELECT 1 WHERE EXISTS (...)` are literal sources.
+ * No iteration has a tie in the DISTINCT ON (checked by the script). Expected rows from DuckDB
+ * 1.5.6 over gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/f27b_recursive_guard_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesRecursiveSearches)
+{
+  constexpr std::array<exact_case, 6> cases{{
+    // f27b_bi19_one_pair
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, CAST(a.n_nationkey "
+     "+ b.n_nationkey AS DOUBLE) / 7 FROM nation AS a JOIN nation AS b ON a.n_regionkey = "
+     "b.n_regionkey AND a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, "
+     "b.n_nationkey, CAST(b.n_nationkey AS DOUBLE) / 3 FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_nationkey = 0), dsts (t) AS (SELECT n_nationkey FROM nation "
+     "WHERE n_nationkey = 24), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, "
+     "0::DOUBLE PRECISION, false, 0 FROM srcs UNION ALL SELECT true, t, t, 0::DOUBLE PRECISION, "
+     "false, 0 FROM dsts) UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * "
+     "FROM ss WHERE dead = false ORDER BY w LIMIT 3), newPoints (dir, gsrc, dst, w, dead) AS "
+     "(SELECT e.dir, e.gsrc AS gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN "
+     "toExplore AS e ON (e.dst = p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT "
+     "* FROM toExplore AS e WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS "
+     "o), fullTable AS (SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints "
+     "ORDER BY dir, gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable "
+     "AS l, fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, "
+     "gsrc, dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 "
+     "AS iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, "
+     "dst, w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) "
+     "FROM shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss "
+     "AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT "
+     "* FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY f, t",
+     "Results (1 rows):\n"
+     "+---+----+-------------------+\n"
+     "| f | t  | w                 |\n"
+     "+---+----+-------------------+\n"
+     "| 0 | 24 | 3.904761904761905 |\n"
+     "+---+----+-------------------+\n"},
+    // f27b_bi19_region
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, CAST(a.n_nationkey "
+     "+ b.n_nationkey AS DOUBLE) / 7 FROM nation AS a JOIN nation AS b ON a.n_regionkey = "
+     "b.n_regionkey AND a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, "
+     "b.n_nationkey, CAST(b.n_nationkey AS DOUBLE) / 3 FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_regionkey = 1), dsts (t) AS (SELECT n_nationkey FROM nation "
+     "WHERE n_nationkey IN (12, 20)), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, "
+     "f, 0::DOUBLE PRECISION, false, 0 FROM srcs UNION ALL SELECT true, t, t, 0::DOUBLE PRECISION, "
+     "false, 0 FROM dsts) UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * "
+     "FROM ss WHERE dead = false ORDER BY w LIMIT 4), newPoints (dir, gsrc, dst, w, dead) AS "
+     "(SELECT e.dir, e.gsrc AS gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN "
+     "toExplore AS e ON (e.dst = p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT "
+     "* FROM toExplore AS e WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS "
+     "o), fullTable AS (SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints "
+     "ORDER BY dir, gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable "
+     "AS l, fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, "
+     "gsrc, dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 "
+     "AS iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, "
+     "dst, w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) "
+     "FROM shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss "
+     "AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT "
+     "* FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY f, t",
+     "Results (1 rows):\n"
+     "+---+----+-------------------+\n"
+     "| f | t  | w                 |\n"
+     "+---+----+-------------------+\n"
+     "| 3 | 20 | 4.761904761904762 |\n"
+     "+---+----+-------------------+\n"},
+    // f27b_bi20_region
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_nationkey + "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_nationkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 0::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_regionkey = 3), anyPath (pos) AS (SELECT f FROM srcs UNION "
+     "(WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT EXISTS "
+     "(SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE EXISTS "
+     "(SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, w, dead, "
+     "iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathExists) "
+     "UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathExists)) "
+     "UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = "
+     "false ORDER BY w LIMIT 3), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS "
+     "gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN toExplore AS e ON (e.dst "
+     "= p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e "
+     "WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS "
+     "(SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, "
+     "gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, "
+     "fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, "
+     "dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS "
+     "iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, "
+     "w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM "
+     "shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r "
+     "WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT t, w "
+     "FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| t | w  |\n"
+     "+---+----+\n"
+     "| 6 | 11 |\n"
+     "+---+----+\n"},
+    // f27b_bi20_two
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_nationkey + "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_nationkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 7::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_nationkey IN (2, 21)), anyPath (pos) AS (SELECT f FROM srcs "
+     "UNION (WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT "
+     "EXISTS (SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE "
+     "EXISTS (SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, "
+     "w, dead, iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM "
+     "pathExists) UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM "
+     "pathExists)) UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss "
+     "WHERE dead = false ORDER BY w LIMIT 1000), newPoints (dir, gsrc, dst, w, dead) AS (SELECT "
+     "e.dir, e.gsrc AS gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN "
+     "toExplore AS e ON (e.dst = p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT "
+     "* FROM toExplore AS e WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS "
+     "o), fullTable AS (SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints "
+     "ORDER BY dir, gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable "
+     "AS l, fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, "
+     "gsrc, dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 "
+     "AS iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, "
+     "dst, w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) "
+     "FROM shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss "
+     "AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT "
+     "t, w FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| t | w  |\n"
+     "+---+----+\n"
+     "| 2 | 38 |\n"
+     "+---+----+\n"},
+    // f27b_bi20_same
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_nationkey + "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_nationkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 5::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_nationkey = 5), anyPath (pos) AS (SELECT f FROM srcs UNION "
+     "(WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT EXISTS "
+     "(SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE EXISTS "
+     "(SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, w, dead, "
+     "iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathExists) "
+     "UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathExists)) "
+     "UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = "
+     "false ORDER BY w LIMIT 2), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS "
+     "gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN toExplore AS e ON (e.dst "
+     "= p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e "
+     "WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS "
+     "(SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, "
+     "gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, "
+     "fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, "
+     "dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS "
+     "iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, "
+     "w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM "
+     "shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r "
+     "WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT t, w "
+     "FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| t | w |\n"
+     "+---+---+\n"
+     "| 5 | 0 |\n"
+     "+---+---+\n"},
+    // f27b_bi20_no_path
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_nationkey + "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_nationkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 3::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_nationkey > 30), anyPath (pos) AS (SELECT f FROM srcs UNION "
+     "(WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT EXISTS "
+     "(SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE EXISTS "
+     "(SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, w, dead, "
+     "iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathExists) "
+     "UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathExists)) "
+     "UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = "
+     "false ORDER BY w LIMIT 1000), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc "
+     "AS gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN toExplore AS e ON "
+     "(e.dst = p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore "
+     "AS e WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS "
+     "(SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, "
+     "gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, "
+     "fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, "
+     "dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS "
+     "iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, "
+     "w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM "
+     "shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r "
+     "WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT t, w "
+     "FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (0 rows):\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27-U: a DISTINCT ON whose select items are all ON or ORDER BY expressions, over rows
+ * that tie on all of them (identical output rows, whichever DuckDB keeps; F23b's ROW_NUMBER raised
+ * on them). gqe-cli plans the window over the distinct rows of the keys. VARCHAR ties, a DOUBLE
+ * order key, and SNB bi-20's search over a nation graph with identical newPoints rows in several
+ * iterations (bi-20b's case). Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f27u_distinct_keys_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDistinctOnOverIdenticalRows)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // f27u_varchar_ties
+    {"SELECT count(*) AS n, sum(x.o_custkey) AS c, sum(CASE WHEN x.o_orderstatus = 'F' THEN 1 ELSE "
+     "0 END) AS f FROM (SELECT DISTINCT ON (o_custkey) o_custkey, o_orderstatus FROM orders ORDER "
+     "BY o_custkey, o_orderstatus DESC) AS x",
+     "Results (1 rows):\n"
+     "+------+--------+---+\n"
+     "| n    | c      | f |\n"
+     "+------+--------+---+\n"
+     "| 1000 | 750000 | 2 |\n"
+     "+------+--------+---+\n"},
+    // f27u_double_ties
+    {"SELECT count(*) AS n, sum(c_nationkey) AS k, sum(x) AS sx FROM (SELECT DISTINCT ON "
+     "(c_nationkey) c_nationkey, x FROM (SELECT c_nationkey, CAST(c_nationkey AS DOUBLE) / 4 AS x "
+     "FROM customer) AS s ORDER BY c_nationkey, x DESC) AS d",
+     "Results (1 rows):\n"
+     "+----+-----+------+\n"
+     "| n  | k   | sx   |\n"
+     "+----+-----+------+\n"
+     "| 25 | 300 | 75.0 |\n"
+     "+----+-----+------+\n"},
+    // f27u_bi20_region (groups of identical newPoints rows per iteration: [0, 5, 0, 3, 0])
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_regionkey + "
+     "b.n_regionkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_regionkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 0::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_regionkey = 3), anyPath (pos) AS (SELECT f FROM srcs UNION "
+     "(WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT EXISTS "
+     "(SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE EXISTS "
+     "(SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, w, dead, "
+     "iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathExists) "
+     "UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathExists)) "
+     "UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = "
+     "false ORDER BY w LIMIT 3), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS "
+     "gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN toExplore AS e ON (e.dst "
+     "= p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e "
+     "WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS "
+     "(SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, "
+     "gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, "
+     "fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, "
+     "dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS "
+     "iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, "
+     "w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM "
+     "shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r "
+     "WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT t, w "
+     "FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (1 rows):\n"
+     "+---+---+\n"
+     "| t | w |\n"
+     "+---+---+\n"
+     "| 6 | 3 |\n"
+     "+---+---+\n"},
+    // f27u_bi20_two (groups of identical newPoints rows per iteration: [0, 5, 5, 0])
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_regionkey + "
+     "b.n_regionkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_regionkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 7::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_nationkey IN (2, 21)), anyPath (pos) AS (SELECT f FROM srcs "
+     "UNION (WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT "
+     "EXISTS (SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE "
+     "EXISTS (SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, "
+     "w, dead, iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM "
+     "pathExists) UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM "
+     "pathExists)) UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss "
+     "WHERE dead = false ORDER BY w LIMIT 4), newPoints (dir, gsrc, dst, w, dead) AS (SELECT "
+     "e.dir, e.gsrc AS gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN "
+     "toExplore AS e ON (e.dst = p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT "
+     "* FROM toExplore AS e WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS "
+     "o), fullTable AS (SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints "
+     "ORDER BY dir, gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable "
+     "AS l, fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, "
+     "gsrc, dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 "
+     "AS iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, "
+     "dst, w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) "
+     "FROM shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss "
+     "AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT "
+     "t, w FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (1 rows):\n"
+     "+----+---+\n"
+     "| t  | w |\n"
+     "+----+---+\n"
+     "| 21 | 9 |\n"
+     "+----+---+\n"},
+    // f27u_bi20_one (groups of identical newPoints rows per iteration: [0, 3, 3, 0])
+    {"WITH RECURSIVE pq (src, dst, w) AS (SELECT a.n_nationkey, b.n_nationkey, a.n_regionkey + "
+     "b.n_regionkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey, b.n_regionkey "
+     "+ a.n_regionkey FROM nation AS a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND "
+     "a.n_regionkey <> b.n_regionkey), srcs (f) AS (SELECT 1::BIGINT), dsts (t) AS (SELECT "
+     "n_nationkey FROM nation WHERE n_nationkey = 23), anyPath (pos) AS (SELECT f FROM srcs UNION "
+     "(WITH ss AS (SELECT pos FROM anyPath) SELECT dst FROM ss, pq WHERE pos = src AND NOT EXISTS "
+     "(SELECT 1 FROM ss, dsts WHERE ss.pos = dsts.t))), pathExists AS (SELECT 1 WHERE EXISTS "
+     "(SELECT 1 FROM anyPath AS ss, dsts WHERE ss.pos = dsts.t)), shorts (dir, gsrc, dst, w, dead, "
+     "iter) AS ((SELECT false, f, f, 0, false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathExists) "
+     "UNION ALL SELECT true, t, t, 0, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathExists)) "
+     "UNION ALL (WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = "
+     "false ORDER BY w LIMIT 2), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS "
+     "gsrc, p.dst AS dst, e.w + p.w AS w, false AS dead FROM pq AS p JOIN toExplore AS e ON (e.dst "
+     "= p.src) UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e "
+     "WHERE e.dir = o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS "
+     "(SELECT DISTINCT ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, "
+     "gsrc, dst, w, dead DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, "
+     "fullTable AS r WHERE l.dir = false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, "
+     "dst, w, dead OR (coalesce(t.w > (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS "
+     "iter FROM fullTable AS t, (SELECT iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, "
+     "w, iter) AS (SELECT dir, gsrc, dst, w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM "
+     "shorts)), results (f, t, w) AS (SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r "
+     "WHERE l.dir = false AND r.dir = true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT t, w "
+     "FROM results WHERE w = (SELECT min(w) FROM results) ORDER BY t LIMIT 20",
+     "Results (1 rows):\n"
+     "+----+---+\n"
+     "| t  | w |\n"
+     "+----+---+\n"
+     "| 23 | 6 |\n"
+     "+----+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27-U: GQE's DISTINCT compares DOUBLE keys by their bits, DuckDB's takes -0.0 as 0.0 and
+ * NaN as NaN. The ordered window over the distinct rows orders by every DOUBLE key, and the engine
+ * refuses a NaN, an infinity or -0.0 in a FLOAT64 order key on the GPU, so such keys fail instead
+ * of being kept twice (DuckDB 1.5.6 returns 25 rows for each case;
+ * test/resource/gqex_tpch_sf0.01/f27u_distinct_keys_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsDistinctOnOverNonFiniteDoubles)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<std::string_view, 2> cases{{
+    // f27u_negative_zero (DuckDB 1.5.6: [(25,)])
+    "SELECT count(*) AS n FROM (SELECT DISTINCT ON (c_nationkey) c_nationkey, z FROM (SELECT "
+    "c_nationkey, CAST(c_nationkey - c_nationkey AS DOUBLE) / CAST(c_nationkey - c_custkey AS "
+    "DOUBLE) AS z FROM customer WHERE c_custkey > 30) AS s ORDER BY c_nationkey, z) AS d",
+    // f27u_nan (DuckDB 1.5.6: [(25,)])
+    "SELECT count(*) AS n FROM (SELECT DISTINCT ON (c_nationkey) c_nationkey, z FROM (SELECT "
+    "c_nationkey, CAST(c_nationkey - c_nationkey AS DOUBLE) / CAST(c_custkey - c_custkey AS "
+    "DOUBLE) AS z FROM customer) AS s ORDER BY c_nationkey, z) AS d",
+  }};
+  for (auto const& sql : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("holds a NaN, an infinity or -0.0"), std::string::npos)
+      << sql << "\nOutput:\n" << output;
+  }
+}
+
+/**
+ * @brief F27d: literal rows, which gqe-cli sends as a Substrait VirtualTable (VALUES, a FROM-less
+ * SELECT; SNB bi-15/bi-20's `srcs (f) AS (SELECT 15393162811012::BIGINT)` and
+ * `SELECT 1 WHERE EXISTS (...)`). GQE computes each row on the task managers as a projection of
+ * the literals over a keyless COUNT(*) of an empty temporary table; no row is made on the host.
+ * Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f27d_virtual_tables_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesVirtualTables)
+{
+  constexpr std::array<exact_case, 8> cases{{
+    // f27d_select_literals
+    {"SELECT 1 AS a, CAST(15393162811012 AS BIGINT) AS b, 'x' AS c",
+     "Results (1 rows):\n"
+     "+---+----------------+---+\n"
+     "| a | b              | c |\n"
+     "+---+----------------+---+\n"
+     "| 1 | 15393162811012 | x |\n"
+     "+---+----------------+---+\n"},
+    // f27d_values
+    {"SELECT k, s FROM (VALUES (1, 'a'), (2, 'b'), (3, NULL)) AS t(k, s) ORDER BY k",
+     "Results (3 rows):\n"
+     "+---+---+\n"
+     "| k | s |\n"
+     "+---+---+\n"
+     "| 1 | a |\n"
+     "| 2 | b |\n"
+     "| 3 |   |\n"
+     "+---+---+\n"},
+    // f27d_values_date
+    {"SELECT k + 1 AS k1, d FROM (VALUES (1, DATE '2020-01-02'), (5, NULL)) AS t(k, d) ORDER BY k1",
+     "Results (2 rows):\n"
+     "+----+------------+\n"
+     "| k1 | d          |\n"
+     "+----+------------+\n"
+     "| 2  | 2020-01-02 |\n"
+     "| 6  |            |\n"
+     "+----+------------+\n"},
+    // f27d_cte_join
+    {"WITH s(f) AS (SELECT CAST(7 AS BIGINT)) SELECT n_name FROM nation, s WHERE n_nationkey = s.f",
+     "Results (1 rows):\n"
+     "+---------+\n"
+     "| n_name  |\n"
+     "+---------+\n"
+     "| GERMANY |\n"
+     "+---------+\n"},
+    // f27d_exists_right
+    {"SELECT count(*) AS n FROM nation WHERE EXISTS (SELECT 1 WHERE 1 = 1)",
+     "Results (1 rows):\n"
+     "+----+\n"
+     "| n  |\n"
+     "+----+\n"
+     "| 25 |\n"
+     "+----+\n"},
+    // f27d_exists_left
+    {"SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM nation WHERE n_nationkey = 3)",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| one |\n"
+     "+-----+\n"
+     "| 1   |\n"
+     "+-----+\n"},
+    // f27d_union
+    {"SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) AS u ORDER BY x",
+     "Results (2 rows):\n"
+     "+---+\n"
+     "| x |\n"
+     "+---+\n"
+     "| 1 |\n"
+     "| 2 |\n"
+     "+---+\n"},
+    // f27d_recursive
+    {"WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT count(*) "
+     "AS c, sum(n) AS s FROM t",
+     "Results (1 rows):\n"
+     "+---+----+\n"
+     "| c | s  |\n"
+     "+---+----+\n"
+     "| 5 | 15 |\n"
+     "+---+----+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27d: a VirtualTable of more than 64 rows is refused (each row is one projection under a
+ * UNION ALL).
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsLargeVirtualTables)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  std::string sql = "SELECT count(*) AS n, sum(k) AS s FROM (VALUES ";
+  for (int i = 0; i < 65; ++i) {
+    sql += std::format("{}({})", i == 0 ? "" : ", ", i);
+  }
+  sql += ") AS t(k)";
+  auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+  EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+  EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+  EXPECT_NE(output.find("of at most 64 rows, not 65"), std::string::npos) << sql << "\nOutput:\n"
+                                                                          << output;
+}
+
+/**
+ * @brief F27e (SNB bi-15a/b): `least` and `greatest` of integer and VARCHAR keys, which gqe-cli
+ * writes as nested CASEs (the smallest/largest non-NULL argument, as DuckDB), a LEFT join on
+ * `least(...) = lo AND greatest(...) = hi` over an aggregate grouped by them (bi-15's `path`
+ * over `mm`), whose computed keys gqe-cli projects below the join, and a semi and an anti join on
+ * computed keys. Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLeastGreatest)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // f27e_least_greatest
+    {"SELECT n_nationkey, least(n_nationkey, n_regionkey) AS l, greatest(n_nationkey, n_regionkey) "
+     "AS g, least(n_name, r_name) AS ln, greatest(n_name, r_name) AS gn FROM nation JOIN region ON "
+     "n_regionkey = r_regionkey ORDER BY n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+---+----+-------------+----------------+\n"
+     "| n_nationkey | l | g  | ln          | gn             |\n"
+     "+-------------+---+----+-------------+----------------+\n"
+     "| 0           | 0 | 0  | AFRICA      | ALGERIA        |\n"
+     "| 1           | 1 | 1  | AMERICA     | ARGENTINA      |\n"
+     "| 2           | 1 | 2  | AMERICA     | BRAZIL         |\n"
+     "| 3           | 1 | 3  | AMERICA     | CANADA         |\n"
+     "| 4           | 4 | 4  | EGYPT       | MIDDLE EAST    |\n"
+     "| 5           | 0 | 5  | AFRICA      | ETHIOPIA       |\n"
+     "| 6           | 3 | 6  | EUROPE      | FRANCE         |\n"
+     "| 7           | 3 | 7  | EUROPE      | GERMANY        |\n"
+     "| 8           | 2 | 8  | ASIA        | INDIA          |\n"
+     "| 9           | 2 | 9  | ASIA        | INDONESIA      |\n"
+     "| 10          | 4 | 10 | IRAN        | MIDDLE EAST    |\n"
+     "| 11          | 4 | 11 | IRAQ        | MIDDLE EAST    |\n"
+     "| 12          | 2 | 12 | ASIA        | JAPAN          |\n"
+     "| 13          | 4 | 13 | JORDAN      | MIDDLE EAST    |\n"
+     "| 14          | 0 | 14 | AFRICA      | KENYA          |\n"
+     "| 15          | 0 | 15 | AFRICA      | MOROCCO        |\n"
+     "| 16          | 0 | 16 | AFRICA      | MOZAMBIQUE     |\n"
+     "| 17          | 1 | 17 | AMERICA     | PERU           |\n"
+     "| 18          | 2 | 18 | ASIA        | CHINA          |\n"
+     "| 19          | 3 | 19 | EUROPE      | ROMANIA        |\n"
+     "| 20          | 4 | 20 | MIDDLE EAST | SAUDI ARABIA   |\n"
+     "| 21          | 2 | 21 | ASIA        | VIETNAM        |\n"
+     "| 22          | 3 | 22 | EUROPE      | RUSSIA         |\n"
+     "| 23          | 3 | 23 | EUROPE      | UNITED KINGDOM |\n"
+     "| 24          | 1 | 24 | AMERICA     | UNITED STATES  |\n"
+     "+-------------+---+----+-------------+----------------+\n"},
+    // f27e_least_join
+    {"SELECT n.n_nationkey, x.c FROM nation AS n LEFT JOIN (SELECT least(c_nationkey, s_nationkey) "
+     "AS lo, greatest(c_nationkey, s_nationkey) AS hi, count(*) AS c FROM customer JOIN supplier "
+     "ON c_custkey = s_suppkey GROUP BY lo, hi) AS x ON least(n.n_nationkey, n.n_regionkey) = x.lo "
+     "AND greatest(n.n_nationkey, n.n_regionkey) = x.hi ORDER BY n.n_nationkey",
+     "Results (25 rows):\n"
+     "+-------------+---+\n"
+     "| n_nationkey | c |\n"
+     "+-------------+---+\n"
+     "| 0           |   |\n"
+     "| 1           | 1 |\n"
+     "| 2           |   |\n"
+     "| 3           |   |\n"
+     "| 4           |   |\n"
+     "| 5           |   |\n"
+     "| 6           |   |\n"
+     "| 7           |   |\n"
+     "| 8           | 2 |\n"
+     "| 9           |   |\n"
+     "| 10          |   |\n"
+     "| 11          |   |\n"
+     "| 12          |   |\n"
+     "| 13          |   |\n"
+     "| 14          | 2 |\n"
+     "| 15          |   |\n"
+     "| 16          | 1 |\n"
+     "| 17          | 1 |\n"
+     "| 18          | 1 |\n"
+     "| 19          |   |\n"
+     "| 20          | 1 |\n"
+     "| 21          |   |\n"
+     "| 22          | 2 |\n"
+     "| 23          |   |\n"
+     "| 24          |   |\n"
+     "+-------------+---+\n"},
+    // f27e_semi_anti
+    {"SELECT n_nationkey, n_name FROM nation WHERE EXISTS (SELECT 1 FROM region WHERE r_regionkey "
+     "= least(n_nationkey, n_regionkey)) AND NOT EXISTS (SELECT 1 FROM supplier WHERE s_suppkey = "
+     "greatest(n_nationkey, n_regionkey)) ORDER BY n_nationkey",
+     "Results (1 rows):\n"
+     "+-------------+---------+\n"
+     "| n_nationkey | n_name  |\n"
+     "+-------------+---------+\n"
+     "| 0           | ALGERIA |\n"
+     "+-------------+---------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F27e: SNB bi-15's search, verbatim from `mm` on (its last SELECT aliased `w`), over a
+ * graph of the nations: Person_knows_Person, Message and Forum are CTEs over nation, orders and
+ * customer. The path weights 10.0 / (coalesce(w, 0) + 10) come from a LEFT join on least/greatest
+ * keys and an INT64 SUM plus a literal. toExplore's `ORDER BY w LIMIT n` cuts through equal weights
+ * in several iterations (counted per case): the script replays every case with three total orders
+ * of those rows and with DuckDB at 1 and 4 threads, and asserts one result (bi-15's result is the
+ * shortest path weight, which no tie order changes: design F27-RECURSIVE-CTE.md §12).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesWeightedSearches)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // 23 iterations, 1 with toExplore ties at its limit
+    // f27e_bi15_long
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 7::BIGINT), dsts (t) AS (SELECT 21::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1992-01-01'::DATE "
+     "AND '1998-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 1), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+--------------------+\n"
+     "| w                  |\n"
+     "+--------------------+\n"
+     "| 1.0118596203546142 |\n"
+     "+--------------------+\n"},
+    // 10 iterations, 1 with toExplore ties at its limit
+    // f27e_bi15_mid
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 1::BIGINT), dsts (t) AS (SELECT 12::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1994-01-01'::DATE "
+     "AND '1996-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 1), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+------------------+\n"
+     "| w                |\n"
+     "+------------------+\n"
+     "| 1.53015873015873 |\n"
+     "+------------------+\n"},
+    // 20 iterations, 7 with toExplore ties at its limit
+    // f27e_bi15_ties
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 5::BIGINT), dsts (t) AS (SELECT 22::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1994-01-01'::DATE "
+     "AND '1996-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 1), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| w   |\n"
+     "+-----+\n"
+     "| 2.0 |\n"
+     "+-----+\n"},
+    // 4 iterations, 0 with toExplore ties at its limit
+    // f27e_bi15_short
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 3::BIGINT), dsts (t) AS (SELECT 18::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1992-01-01'::DATE "
+     "AND '1998-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 2), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+--------------------+\n"
+     "| w                  |\n"
+     "+--------------------+\n"
+     "| 0.3055555555555555 |\n"
+     "+--------------------+\n"},
+    // 0 iterations, 0 with toExplore ties at its limit
+    // f27e_bi15_none
+    {"WITH RECURSIVE Person_knows_Person (person1id, person2id) AS (SELECT a.n_nationkey, "
+     "b.n_nationkey FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey AND "
+     "a.n_nationkey <> b.n_nationkey UNION ALL SELECT a.n_nationkey, b.n_nationkey FROM nation AS "
+     "a JOIN nation AS b ON b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey "
+     "UNION ALL SELECT b.n_nationkey, a.n_nationkey FROM nation AS a JOIN nation AS b ON "
+     "b.n_nationkey = a.n_nationkey + 1 AND a.n_regionkey <> b.n_regionkey), Forum (id, "
+     "creationDate) AS (SELECT o_orderkey, o_orderdate FROM orders), Message (MessageId, "
+     "CreatorPersonId, ParentMessageId, containerforumid) AS (SELECT o_orderkey, c_nationkey, CASE "
+     "WHEN o_orderstatus = 'F' THEN NULL ELSE o_custkey END, o_orderkey FROM orders JOIN customer "
+     "ON o_custkey = c_custkey), srcs (f) AS (SELECT 0::BIGINT), dsts (t) AS (SELECT 99::BIGINT), "
+     "myForums (id) AS (SELECT id FROM Forum AS f WHERE f.creationDate BETWEEN '1995-01-01'::DATE "
+     "AND '1996-12-31'::DATE), mm AS (SELECT least(msg.CreatorPersonId, reply.CreatorPersonId) AS "
+     "src, greatest(msg.CreatorPersonId, reply.CreatorPersonId) AS dst, sum(CASE WHEN "
+     "msg.ParentMessageId IS NULL THEN 10 ELSE 5 END) AS w FROM Person_knows_Person AS pp, Message "
+     "AS msg, Message AS reply WHERE true AND pp.person1id = msg.CreatorPersonId AND pp.person2id "
+     "= reply.CreatorPersonId AND reply.ParentMessageId = msg.MessageId AND EXISTS (SELECT * FROM "
+     "myForums AS f WHERE f.id = msg.containerforumid) AND EXISTS (SELECT * FROM myForums AS f "
+     "WHERE f.id = reply.containerforumid) GROUP BY src, dst), path (src, dst, w) AS (SELECT "
+     "pp.person1id, pp.person2id, 10::DOUBLE PRECISION / (coalesce(w, 0) + 10) FROM "
+     "Person_knows_Person AS pp LEFT JOIN mm ON least(pp.person1id, pp.person2id) = mm.src AND "
+     "greatest(pp.person1id, pp.person2id) = mm.dst), pexists (src, dir) AS ((SELECT f, true FROM "
+     "srcs UNION ALL SELECT t, false FROM dsts) UNION (WITH ss (src, dir) AS (SELECT src, dir FROM "
+     "pexists), ns (src, dir) AS (SELECT p.dst, ss.dir FROM ss, path AS p WHERE ss.src = p.src), "
+     "bb (src, dir) AS (SELECT src, dir FROM ns UNION ALL SELECT src, dir FROM ss), found AS "
+     "(SELECT 1 FROM bb AS b1, bb AS b2 WHERE b1.dir AND (NOT b2.dir) AND b1.src = b2.src) SELECT "
+     "src, dir FROM ns WHERE NOT EXISTS (SELECT 1 FROM found) UNION ALL SELECT -1, true WHERE "
+     "EXISTS (SELECT 1 FROM found))), pathfound (c) AS (SELECT 1 FROM pexists WHERE src = -1 AND "
+     "dir), shorts (dir, gsrc, dst, w, dead, iter) AS ((SELECT false, f, f, 0::DOUBLE PRECISION, "
+     "false, 0 FROM srcs WHERE EXISTS (SELECT 1 FROM pathfound) UNION ALL SELECT true, t, t, "
+     "0::DOUBLE PRECISION, false, 0 FROM dsts WHERE EXISTS (SELECT 1 FROM pathfound)) UNION ALL "
+     "(WITH ss AS (SELECT * FROM shorts), toExplore AS (SELECT * FROM ss WHERE dead = false ORDER "
+     "BY w LIMIT 2), newPoints (dir, gsrc, dst, w, dead) AS (SELECT e.dir, e.gsrc AS gsrc, p.dst "
+     "AS dst, e.w + p.w AS w, false AS dead FROM path AS p JOIN toExplore AS e ON (e.dst = p.src) "
+     "UNION ALL SELECT dir, gsrc, dst, w, dead OR EXISTS (SELECT * FROM toExplore AS e WHERE e.dir "
+     "= o.dir AND e.gsrc = o.gsrc AND e.dst = o.dst) FROM ss AS o), fullTable AS (SELECT DISTINCT "
+     "ON (dir, gsrc, dst) dir, gsrc, dst, w, dead FROM newPoints ORDER BY dir, gsrc, dst, w, dead "
+     "DESC), found AS (SELECT min(l.w + r.w) AS w FROM fullTable AS l, fullTable AS r WHERE l.dir "
+     "= false AND r.dir = true AND l.dst = r.dst) SELECT dir, gsrc, dst, w, dead OR (coalesce(t.w "
+     "> (SELECT f.w / 2 FROM found AS f), false)), e.iter + 1 AS iter FROM fullTable AS t, (SELECT "
+     "iter FROM toExplore LIMIT 1) AS e)), ss (dir, gsrc, dst, w, iter) AS (SELECT dir, gsrc, dst, "
+     "w, iter FROM shorts WHERE iter = (SELECT max(iter) FROM shorts)), results (f, t, w) AS "
+     "(SELECT l.gsrc, r.gsrc, min(l.w + r.w) FROM ss AS l, ss AS r WHERE l.dir = false AND r.dir = "
+     "true AND l.dst = r.dst GROUP BY l.gsrc, r.gsrc) SELECT coalesce(min(w), -1) AS w FROM "
+     "results",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| w    |\n"
+     "+------+\n"
+     "| -1.0 |\n"
+     "+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * @brief F43b r2 / F27e: a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
+ * former f43b_null_products case), which GQE's join analysis leaves as a residual and its keyless
+ * broadcast join refused (RejectsComputedKeyLeftJoins, build-092). gqe-cli now projects the key
+ * below the join (`__gqe_join_key_0`), and GQE hashes it; the test selects qep_task_graph
+ * (ExecutesComputedKeyLeftJoinsOnTheLegacyBackend covers legacy_task_graph). The F43b manifest
+ * (load_manifest_f43b.json). Expected rows from DuckDB 1.5.6
+ * (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoins)
+{
+  scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  constexpr std::array<exact_case, 2> cases{{
+    // f27e_f43b_null_products
+    {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
+     "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON p_partkey "
+     "= n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
+     "Results (25 rows):\n"
+     "+----------------+----------+----+\n"
+     "| n_name         | s        | r  |\n"
+     "+----------------+----------+----+\n"
+     "| ARGENTINA      | 88970.53 | 1  |\n"
+     "| INDIA          | 70299.63 | 2  |\n"
+     "| EGYPT          | 68255.64 | 3  |\n"
+     "| INDONESIA      | 66534.65 | 4  |\n"
+     "| ETHIOPIA       | 58806.69 | 5  |\n"
+     "| ALGERIA        | 58651.69 | 6  |\n"
+     "| FRANCE         | 41755.78 | 7  |\n"
+     "| IRAN           | 41492.0  | 8  |\n"
+     "| GERMANY        | 28484.85 | 9  |\n"
+     "| BRAZIL         | 26515.86 | 10 |\n"
+     "| CANADA         | 7579.96  | 11 |\n"
+     "| CHINA          | 0.0      | 12 |\n"
+     "| IRAQ           | 0.0      | 12 |\n"
+     "| JAPAN          | 0.0      | 12 |\n"
+     "| JORDAN         | 0.0      | 12 |\n"
+     "| KENYA          | 0.0      | 12 |\n"
+     "| MOROCCO        | 0.0      | 12 |\n"
+     "| MOZAMBIQUE     | 0.0      | 12 |\n"
+     "| PERU           | 0.0      | 12 |\n"
+     "| ROMANIA        | 0.0      | 12 |\n"
+     "| RUSSIA         | 0.0      | 12 |\n"
+     "| SAUDI ARABIA   | 0.0      | 12 |\n"
+     "| UNITED KINGDOM | 0.0      | 12 |\n"
+     "| UNITED STATES  | 0.0      | 12 |\n"
+     "| VIETNAM        | 0.0      | 12 |\n"
+     "+----------------+----------+----+\n"},
+    // f27e_f43b_left_rows
+    {"SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER BY "
+     "n_name",
+     "Results (25 rows):\n"
+     "+----------------+--------+\n"
+     "| n_name         | p_size |\n"
+     "+----------------+--------+\n"
+     "| ALGERIA        | 31     |\n"
+     "| ARGENTINA      | 47     |\n"
+     "| BRAZIL         | 14     |\n"
+     "| CANADA         | 4      |\n"
+     "| CHINA          |        |\n"
+     "| EGYPT          | 36     |\n"
+     "| ETHIOPIA       | 31     |\n"
+     "| FRANCE         | 22     |\n"
+     "| GERMANY        | 15     |\n"
+     "| INDIA          | 37     |\n"
+     "| INDONESIA      | 35     |\n"
+     "| IRAN           | 46     |\n"
+     "| IRAQ           |        |\n"
+     "| JAPAN          |        |\n"
+     "| JORDAN         |        |\n"
+     "| KENYA          |        |\n"
+     "| MOROCCO        |        |\n"
+     "| MOZAMBIQUE     |        |\n"
+     "| PERU           |        |\n"
+     "| ROMANIA        |        |\n"
+     "| RUSSIA         |        |\n"
+     "| SAUDI ARABIA   |        |\n"
+     "| UNITED KINGDOM |        |\n"
+     "| UNITED STATES  |        |\n"
+     "| VIETNAM        |        |\n"
+     "+----------------+--------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
+ * @brief F27e review: computed join keys on both sides (`x.k + 1 = z.s_nationkey + 1`), a join
+ * filter, and a USING join whose keys differ in type (INTEGER `CAST(r_regionkey AS INTEGER)` with
+ * the BIGINT `n_nationkey`: the analyzer casts one, a computed key). gqe-cli projects the keys
+ * below the joins; `SELECT *` prints the written columns only (no `__gqe_join_key_<n>`). Expected
+ * rows from DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyJoinShapes)
+{
+  constexpr std::array<exact_case, 1> cases{{
+    // f27e_computed_key_shapes
+    {"SELECT * FROM (SELECT n_nationkey AS k, n_name FROM nation) AS x LEFT JOIN (SELECT "
+     "CAST(r_regionkey AS INTEGER) AS k, r_name FROM region) AS y USING (k) LEFT JOIN (SELECT "
+     "s_suppkey, s_nationkey FROM supplier) AS z ON x.k + 1 = z.s_nationkey + 1 AND z.s_suppkey < "
+     "30 ORDER BY k, s_suppkey",
+     "Results (34 rows):\n"
+     "+----+----------------+-------------+-----------+-------------+\n"
+     "| k  | n_name         | r_name      | s_suppkey | s_nationkey |\n"
+     "+----+----------------+-------------+-----------+-------------+\n"
+     "| 0  | ALGERIA        | AFRICA      | 24        | 0           |\n"
+     "| 0  | ALGERIA        | AFRICA      | 28        | 0           |\n"
+     "| 1  | ARGENTINA      | AMERICA     | 3         | 1           |\n"
+     "| 1  | ARGENTINA      | AMERICA     | 29        | 1           |\n"
+     "| 2  | BRAZIL         | ASIA        | 21        | 2           |\n"
+     "| 3  | CANADA         | EUROPE      | 13        | 3           |\n"
+     "| 3  | CANADA         | EUROPE      | 20        | 3           |\n"
+     "| 4  | EGYPT          | MIDDLE EAST | 22        | 4           |\n"
+     "| 5  | ETHIOPIA       |             | 2         | 5           |\n"
+     "| 6  | FRANCE         |             |           |             |\n"
+     "| 7  | GERMANY        |             |           |             |\n"
+     "| 8  | INDIA          |             | 12        | 8           |\n"
+     "| 8  | INDIA          |             | 15        | 8           |\n"
+     "| 9  | INDONESIA      |             | 23        | 9           |\n"
+     "| 10 | IRAN           |             | 9         | 10          |\n"
+     "| 11 | IRAQ           |             | 5         | 11          |\n"
+     "| 12 | JAPAN          |             |           |             |\n"
+     "| 13 | JORDAN         |             |           |             |\n"
+     "| 14 | KENYA          |             | 6         | 14          |\n"
+     "| 15 | MOROCCO        |             | 4         | 15          |\n"
+     "| 15 | MOROCCO        |             | 14        | 15          |\n"
+     "| 16 | MOZAMBIQUE     |             | 18        | 16          |\n"
+     "| 17 | PERU           |             | 1         | 17          |\n"
+     "| 17 | PERU           |             | 8         | 17          |\n"
+     "| 18 | CHINA          |             | 11        | 18          |\n"
+     "| 18 | CHINA          |             | 27        | 18          |\n"
+     "| 19 | ROMANIA        |             | 17        | 19          |\n"
+     "| 20 | SAUDI ARABIA   |             |           |             |\n"
+     "| 21 | VIETNAM        |             | 26        | 21          |\n"
+     "| 22 | RUSSIA         |             | 16        | 22          |\n"
+     "| 22 | RUSSIA         |             | 25        | 22          |\n"
+     "| 23 | UNITED KINGDOM |             | 7         | 23          |\n"
+     "| 24 | UNITED STATES  |             | 10        | 24          |\n"
+     "| 24 | UNITED STATES  |             | 19        | 24          |\n"
+     "+----+----------------+-------------+-----------+-------------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
+ * @brief F27e review: a computed DOUBLE key of a LEFT and of an anti join (here -0.0 for region 0)
+ * is refused by gqe-cli: GQE's hash join compares bits, where DuckDB takes -0.0 as 0.0 and NaN as
+ * equal to NaN.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsComputedDoubleKeyJoins)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  for (auto const* sql : {
+         "SELECT n_nationkey, x.d FROM nation LEFT JOIN (SELECT CAST(r_regionkey AS DOUBLE) * -1.0 "
+         "AS d FROM region) AS x ON CAST(n_regionkey AS DOUBLE) * -1.0 = x.d ORDER BY n_nationkey",
+         "SELECT n_nationkey FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE "
+         "CAST(r_regionkey AS DOUBLE) * -1.0 = CAST(n_regionkey AS DOUBLE) * -1.0) ORDER BY "
+         "n_nationkey"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("its hash join compares bits"), std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
+ * @brief F27e review (F44 replacement): top-1 LATERAL subqueries ordered by a row-wise DOUBLE
+ * (F27b admits it as a ROW_NUMBER order key), INNER and LEFT, unique per customer. Expected rows
+ * from DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLateralTopOneOverDoubles)
+{
+  constexpr std::array<exact_case, 2> cases{{
+    // f27e_lateral_double
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey, CAST(o_orderkey AS DOUBLE) / 7 AS x FROM orders AS o WHERE o.o_custkey = "
+     "c.c_custkey ORDER BY x DESC LIMIT 1) AS b ON true",
+     "Results (1 rows):\n"
+     "+------+----------+\n"
+     "| n    | s        |\n"
+     "+------+----------+\n"
+     "| 1000 | 55614903 |\n"
+     "+------+----------+\n"},
+    // f27e_lateral_double_left
+    {"SELECT count(*) AS n, count(b.o_orderkey) AS m, sum(b.o_orderkey) AS s FROM customer AS c "
+     "LEFT JOIN LATERAL (SELECT o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey AND "
+     "o.o_orderpriority = '1-URGENT' ORDER BY CAST(o_orderkey AS DOUBLE) / 3 LIMIT 1) AS b ON true",
+     "Results (1 rows):\n"
+     "+------+-----+----------+\n"
+     "| n    | m   | s        |\n"
+     "+------+-----+----------+\n"
+     "| 1500 | 923 | 15990155 |\n"
+     "+------+-----+----------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
+ * @brief F27e review (F44 replacement): a DOUBLE top-1 order that DuckDB does not define fails in
+ * the engine's ordered window: ties (one value per customer) and -0.0 in every row (0.0 divided by
+ * a negative value), which DuckDB orders as 0.0.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsLateralTopOneOverTiedOrNonFiniteDoubles)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 2> cases{{
+    // f27e_lateral_double_ties
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY CAST(o_custkey AS "
+     "DOUBLE) / 7 LIMIT 1) AS b ON true",
+     "need unique (PARTITION BY, ORDER BY) values"},
+    // f27e_lateral_negative_zero
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey AND o.o_orderkey > o.o_custkey "
+     "ORDER BY CAST(o_orderkey - o_orderkey AS DOUBLE) / CAST(o_custkey - o_orderkey AS DOUBLE), "
+     "o_orderkey LIMIT 1) AS b ON true",
+     "holds a NaN, an infinity or -0.0"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
 }
 
 }  // namespace gqe_test

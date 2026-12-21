@@ -2187,6 +2187,9 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_join_relati
 std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_read_relation(
   substrait::ReadRel const& read_relation) const
 {
+  if (read_relation.read_type_case() == substrait::ReadRel::ReadTypeCase::kVirtualTable) {
+    return parse_virtual_table(read_relation);
+  }
   if (read_relation.read_type_case() != substrait::ReadRel::ReadTypeCase::kNamedTable)
     throw std::invalid_argument("Only named table is supported for read relation");
 
@@ -2250,6 +2253,87 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_read_relati
                                                        std::move(column_types),
                                                        std::move(table_name),
                                                        std::move(partial_filter));
+}
+
+std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_virtual_table(
+  substrait::ReadRel const& read_relation) const
+{
+  if (read_relation.has_filter() || read_relation.has_best_effort_filter() ||
+      read_relation.has_projection()) {
+    throw std::invalid_argument(
+      "SubstraitParser supports a VirtualTable read only without a filter or projection");
+  }
+  auto const& table = read_relation.virtual_table();
+  auto const& types = read_relation.base_schema().struct_().types();
+  // The rows: literal structs (`values`, deprecated) or structs of literal expressions.
+  std::vector<std::vector<substrait::Expression_Literal const*>> rows;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  for (auto const& row : table.values()) {
+    auto& fields = rows.emplace_back();
+    for (auto const& field : row.fields()) {
+      fields.push_back(&field);
+    }
+  }
+#pragma GCC diagnostic pop
+  for (auto const& row : table.expressions()) {
+    auto& fields = rows.emplace_back();
+    for (auto const& field : row.fields()) {
+      if (!field.has_literal()) {
+        throw std::invalid_argument(
+          "SubstraitParser supports a VirtualTable only with literal values");
+      }
+      fields.push_back(&field.literal());
+    }
+  }
+  if (rows.empty()) {
+    throw std::invalid_argument("SubstraitParser does not support a VirtualTable without rows");
+  }
+  if (rows.size() > static_cast<std::size_t>(max_virtual_table_rows)) {
+    throw std::invalid_argument(
+      std::format("GQE plans a VirtualTable (VALUES or a FROM-less SELECT) of at most {} rows, "
+                  "not {}",
+                  max_virtual_table_rows,
+                  rows.size()));
+  }
+  if (!_one_row_handler) {
+    throw std::invalid_argument("A VirtualTable read needs the node manager's one-row handler");
+  }
+  std::vector<cudf::data_type> column_types;
+  for (auto const& type : types) {
+    column_types.push_back(substrait_to_cudf_type_for_expression(type, *_optimization_parameters));
+  }
+  // One row each: a projection of the literals over a relation of one row. A row without fields
+  // (DataFusion's one-row EmptyRelation) is a projection without columns that keeps the row.
+  std::unique_ptr<gqe::logical::relation> result;
+  for (auto const& row : rows) {
+    if (row.size() != column_types.size()) {
+      throw std::invalid_argument(std::format(
+        "A VirtualTable row has {} values for {} columns", row.size(), column_types.size()));
+    }
+    std::vector<std::unique_ptr<gqe::expression>> values;
+    for (std::size_t i = 0; i < row.size(); ++i) {
+      auto value       = parse_literal_expression(*row[i]);
+      auto const typed = value->data_type(std::vector<cudf::data_type>{});
+      if (typed != column_types[i]) {
+        throw std::invalid_argument(
+          std::format("A VirtualTable literal of column {} has type {} where the schema has {}",
+                      i,
+                      static_cast<int>(typed.id()),
+                      static_cast<int>(column_types[i].id())));
+      }
+      values.push_back(std::move(value));
+    }
+    std::unique_ptr<gqe::logical::relation> one = std::make_unique<gqe::logical::project_relation>(
+      _one_row_handler(),
+      std::vector<std::shared_ptr<gqe::logical::relation>>{},
+      std::move(values));
+    result = result == nullptr
+               ? std::move(one)
+               : std::make_unique<gqe::logical::set_relation>(
+                   std::move(result), std::move(one), gqe::logical::set_relation::set_union_all);
+  }
+  return result;
 }
 
 std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_set_relation(

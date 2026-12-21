@@ -239,29 +239,31 @@ pub fn work_table_name(scan: &datafusion::logical_expr::TableScan) -> Option<Str
 thread_local! {
     /// The work tables of the plans being checked ([`Scope`]): each work-table scan, by its
     /// address in the plan, with the recursive query that defines it. Innermost scope last.
-    static SCOPES: std::cell::RefCell<Vec<Vec<(usize, std::sync::Arc<LogicalPlan>)>>> =
+    static SCOPES: std::cell::RefCell<Vec<Vec<(usize, std::sync::Arc<LogicalPlan>, usize)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The work tables of a plan while it is checked: a lineage tracer that reaches a work table
 /// continues at the recursive query that defines it ([`definition`]). Scans are matched by their
 /// address, so a tracer must trace the plan that entered the scope, not a copy. (Two references
-/// to one CTE are planned and optimized separately and need not be equal.)
-pub struct Scope(());
+/// to one CTE are planned and optimized separately and need not be equal.) The scope borrows the
+/// plan, so that every address in a live scope is a node of a live plan ([`defining_node`]).
+pub struct Scope<'a>(std::marker::PhantomData<&'a LogicalPlan>);
 
-impl Scope {
+impl<'a> Scope<'a> {
     /// Enters the scope of `plan` (subqueries included).
-    pub fn enter(plan: &LogicalPlan) -> Self {
+    pub fn enter(plan: &'a LogicalPlan) -> Self {
         let mut found = Vec::new();
         let _ = plan.apply_with_subqueries(|node| {
             if let LogicalPlan::RecursiveQuery(r) = node {
                 let definition = std::sync::Arc::new(node.clone());
-                bind_scans(&r.recursive_term, &r.name, &definition, &mut found);
+                let address = node as *const LogicalPlan as usize;
+                bind_scans(&r.recursive_term, &r.name, &definition, address, &mut found);
             }
             Ok(TreeNodeRecursion::Continue)
         });
         SCOPES.with(|s| s.borrow_mut().push(found));
-        Scope(())
+        Scope(std::marker::PhantomData)
     }
 }
 
@@ -271,19 +273,24 @@ fn bind_scans(
     plan: &LogicalPlan,
     name: &str,
     definition: &std::sync::Arc<LogicalPlan>,
-    found: &mut Vec<(usize, std::sync::Arc<LogicalPlan>)>,
+    address: usize,
+    found: &mut Vec<(usize, std::sync::Arc<LogicalPlan>, usize)>,
 ) {
     let _ = plan.apply_with_subqueries(|node| match node {
         LogicalPlan::RecursiveQuery(r) if r.name == name => Ok(TreeNodeRecursion::Jump),
         LogicalPlan::TableScan(scan) if work_table_name(scan).as_deref() == Some(name) => {
-            found.push((node as *const LogicalPlan as usize, std::sync::Arc::clone(definition)));
+            found.push((
+                node as *const LogicalPlan as usize,
+                std::sync::Arc::clone(definition),
+                address,
+            ));
             Ok(TreeNodeRecursion::Continue)
         }
         _ => Ok(TreeNodeRecursion::Continue),
     });
 }
 
-impl Drop for Scope {
+impl Drop for Scope<'_> {
     fn drop(&mut self) {
         SCOPES.with(|s| s.borrow_mut().pop());
     }
@@ -292,10 +299,24 @@ impl Drop for Scope {
 /// The recursive query that defines the work table that `scan` (a node of a plan in a [`Scope`])
 /// reads, if the scope has it.
 pub fn definition(scan: &LogicalPlan) -> Option<std::sync::Arc<LogicalPlan>> {
+    definition_entry(scan).map(|(definition, _)| definition)
+}
+
+/// F27b: the address of the recursive query node, in the plan that entered the [`Scope`], that
+/// defines the work table `scan` reads ([`definition`] returns a copy of it). The plan lives at
+/// least as long as the scope ([`Scope`] borrows it).
+pub fn defining_node(scan: &LogicalPlan) -> Option<usize> {
+    definition_entry(scan).map(|(_, node)| node)
+}
+
+fn definition_entry(scan: &LogicalPlan) -> Option<(std::sync::Arc<LogicalPlan>, usize)> {
     let address = scan as *const LogicalPlan as usize;
     SCOPES.with(|s| {
         s.borrow().iter().rev().find_map(|scope| {
-            scope.iter().find(|(a, _)| *a == address).map(|(_, p)| std::sync::Arc::clone(p))
+            scope
+                .iter()
+                .find(|(a, _, _)| *a == address)
+                .map(|(_, p, node)| (std::sync::Arc::clone(p), *node))
         })
     })
 }
