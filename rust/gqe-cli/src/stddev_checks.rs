@@ -4,50 +4,74 @@
 //! F43c (experiment/design/F43-HARD-SINGLES.md, Prod-DS query_5): where a STDDEV result may go.
 //!
 //! GQE's two-pass STDDEV differs from DuckDB's Welford update in the last bits, and DuckDB's own
-//! STDDEV_SAMP depends on its thread count (query_5's data: up to 2.85e-14 relative between 1, 8
-//! and 32 threads, and between DuckDB and a two-pass evaluation). A result compared at rel 1e-6
-//! is unaffected, but a comparison, a sort, a grouping or a join over the value can decide
-//! differently. The final plan is checked against an allowlist ([`check`]) and the admitted
-//! decisions get run-time checks ([`lower`]):
+//! STDDEV_SAMP depends on its thread count. A result compared at rel 1e-6 is unaffected, but a
+//! comparison, a sort, a grouping or a join over the value can decide differently. The final plan
+//! is checked against an allowlist ([`check`]) and the admitted decisions get run-time checks
+//! ([`lower`]):
 //!
-//! - A *derived value* is a STDDEV result, `CAST(d AS DOUBLE)`, `d / x` of a derived value d and a
-//!   value x that reads none, or a CASE whose operand and conditions read none and whose results
-//!   are derived values or read none (query_5's `CASE mean WHEN 0 THEN NULL ELSE
-//!   CAST(stdev AS DOUBLE) / CAST(mean AS DOUBLE) END`). Projections may compute them; every other
-//!   computation that reads one is refused (a sum or difference could cancel the last bits).
-//! - A filter may compare a derived value with a finite non-zero literal c (`<`, `<=`, `>`, `>=`, in
-//!   a conjunction): the value is wrapped in `gqe_margin_check(d, c, MARGIN)`, which fails the
-//!   query (no result) where |d - c| <= MARGIN * |c| or d is NaN. Equality, a zero literal and a
-//!   disjunction are refused.
+//! - A *derived value* of a STDDEV source s is s, `CAST(d AS DOUBLE)`, `d / x` of a derived value
+//!   d and a *divisor* x of s's aggregate, or a CASE whose operand and conditions read no derived
+//!   value and whose results are derived values of s or read none (query_5's `CASE mean WHEN 0
+//!   THEN NULL ELSE CAST(stdev AS DOUBLE) / CAST(mean AS DOUBLE) END`). Projections may compute
+//!   them; every other computation that reads one is refused (a sum or difference could cancel the
+//!   last bits). A divisor (r1) is an exact or correctly rounded value of the same aggregate, so
+//!   that the quotient adds one rounding: a COUNT, a SUM or AVG of an INTEGER (Int8/16/32) column,
+//!   or an INTEGER group key, through DOUBLE casts. A DOUBLE or DECIMAL SUM, a computed divisor
+//!   and a value of another aggregate (the other side of a join) are refused.
+//! - A filter may compare a derived value with a finite non-zero literal c (`<`, `<=`, `>`, `>=`,
+//!   in a conjunction): the value is wrapped in `gqe_margin_check(d, n, mean, sd, c, MARGIN)`
+//!   with the companions of its source's group, which [`lower`] adds to the aggregate (or reuses)
+//!   and carries through projections, joins, aliases, sorts and limits: n = COUNT(*), mean = AVG
+//!   of the argument, sd = the STDDEV. The check fails the query (no result) where |d - c| <=
+//!   MARGIN * |c| or d is NaN, and then where the group has 2^22 rows or more or the bound
+//!   [`error_bound`]`(n, mean, sd)` on the two engines' relative difference exceeds MARGIN / 2.
+//!   Equality, a zero literal and a disjunction are refused.
 //! - A sort may order by a derived value after a non-empty leading run of exact keys (integer,
 //!   DATE, TIMESTAMP, VARCHAR or BOOLEAN columns that read none): a window counts the rows that
-//!   share the run, and `gqe_tie_check` fails the query if any count exceeds 1. Then the run alone
-//!   orders the rows, and the derived key never decides.
-//! - Only a STDDEV of an INTEGER column (Int8/16/32), the argument of the measurement below, makes
-//!   derived values. Any other STDDEV (F19a's log returns) stays an output: bare columns of it may
-//!   pass projections, joins, aliases, limits and sorts on other keys, nothing may read it.
+//!   share the run (NULL keys share it as one value), and `gqe_tie_check` fails the query if any
+//!   count exceeds 1. Then the run alone orders the rows, and the derived key never decides.
+//! - Only a STDDEV of an INTEGER column (Int8/16/32) makes derived values. Any other STDDEV (F19a's
+//!   log returns) stays an output: bare columns of it may pass projections, joins, aliases, limits
+//!   and sorts on other keys, nothing may read it.
 //! - Joins may pass derived values through (inner joins; semi and anti joins on their left side)
-//!   but not compare them; aliases and limits pass them through. Aggregates, windows, DISTINCT,
-//!   unions and every other node over a derived value are refused, as STDDEV in a subquery is
+//!   but not compare them; aliases and limits pass them through. This widens F19a r2, which let a
+//!   STDDEV output pass no join: a join copies values, and a compared copy is checked as above.
+//!   Aggregates, windows, DISTINCT, unions and every other node over a derived value are refused,
+//!   as are subqueries whose outer references read one (r1) and STDDEV in a subquery
 //!   (`guard::stddev_in_subquery`).
 //!
-//! MARGIN = 1e-9: 3.5e4 times the largest relative difference measured on query_5's 6.12 million
-//! groups (2.85e-14, DuckDB at 1, 8 and 32 threads and a two-pass DOUBLE evaluation; the derived
-//! value's few extra roundings add a few 1e-16). query_5's closest group to its literal 1 has
-//! |cov - 1| = 4.4e-6, far outside the margin.
+//! The bound (r1; derivation in the design note): DuckDB's Welford update and GQE's two-pass
+//! evaluation each compute the sample variance of n values with condition number kappa (kappa^2 =
+//! sum x^2 / sum (x - mean)^2 = 1 + n mean^2 / ((n - 1) sd^2)) to a relative error of at most
+//! about 2 n kappa u + n^2 kappa^2 u^2 (Chan, Golub and LeVeque 1983; Higham, Accuracy and
+//! Stability, section 1.9); the square root halves it, the cast, division and CASE add at most 2 u.
+//! B = (8 n kappa + 16) u + 2 n^2 kappa^2 u^2 covers the sum of both engines' errors with a factor
+//! of at least 2 (K = 8 in the review's form K n (1 + 1/|c|) eps: kappa <= 1 + sqrt(n / (n - 1)) /
+//! |cov| <= 1 + 1.5 / |cov| for a coefficient cov = sd / mean, which is near c where it matters).
+//! Below 2^22 rows every INTEGER sum is exact in DOUBLE, so the mean is
+//! correctly rounded in both engines and the divisors are exact or correctly rounded. With a
+//! margin of 1e-9 the check admits B up to 5e-10. Every group that reaches the comparison is
+//! checked: query_5's 6.12 million groups (4 or 5 rows) have B of at most 7.6e-12 (mean 880, sd
+//! 0.58, kappa 1.7e3), 66 times below; its coefficients near the literal 1 (kappa about 1.5) about
+//! 8e-15. The margin itself stays 1e-9: 3.5e4 times the
+//! largest relative difference measured on query_5's 6.12 million groups (2.85e-14, DuckDB at 1, 8
+//! and 32 threads and a two-pass DOUBLE evaluation); query_5's closest group to its literal 1 has
+//! |cov - 1| = 4.4e-6, far outside it.
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Float64Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, Result, ScalarValue, exec_err, plan_err};
+use datafusion::functions_aggregate::expr_fn::{avg, count};
 use datafusion::logical_expr::expr::{ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, ExprFunctionExt, ExprSchemable, Filter, JoinType, LogicalPlan,
     Operator, Projection, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-    Window, WindowFunctionDefinition, lit,
+    Window, WindowFunctionDefinition, cast, lit,
 };
 
 /// The comparison margin's run-time check (GQE: `margin_check`).
@@ -60,9 +84,51 @@ pub const MARGIN: f64 = 1e-9;
 /// The name of the tie count column below a checked sort.
 const TIES: &str = "__gqe_f43_ties";
 
+/// DOUBLE's unit roundoff u = 2^-53.
+pub const UNIT_ROUNDOFF: f64 = f64::EPSILON / 2.0;
+
+/// The rows of a group below which every sum of its INTEGER values (|x| < 2^31) in DOUBLE is
+/// exact (2^22 rows: every partial sum stays below 2^53); [`MARGIN_CHECK`] fails at or above it.
+pub const MAX_ROWS: i64 = 1 << 22;
+
+/// The smallest margin [`MARGIN_CHECK`] takes: 2^-48 = 32 u, twice the bound of an exact zero.
+pub const MIN_MARGIN: f64 = 32.0 * UNIT_ROUNDOFF;
+
+/// The bound B(n, mean, sd) on the relative difference between GQE's and DuckDB's value of a
+/// derived value of a STDDEV_SAMP over a group of n rows of mean `mean` and standard deviation
+/// `sd` (module documentation): `(8 n kappa + 16) u + 2 n^2 kappa^2 u^2` with the condition number
+/// `kappa^2 = 1 + n mean^2 / ((n - 1) sd^2)`; 16 u when sd is 0 (both engines then compute 0
+/// exactly) or n < 2 (NULL), which every admitted margin (at least [`MIN_MARGIN`]) admits. GQE's
+/// `margin_check` evaluates the same expression in the same order.
+pub fn error_bound(n: f64, mean: f64, sd: f64) -> f64 {
+    let u = UNIT_ROUNDOFF;
+    if n < 2.0 || sd.is_nan() || sd <= 0.0 {
+        return 16.0 * u;
+    }
+    let kappa2 = 1.0 + n * mean * mean / ((n - 1.0) * sd * sd);
+    (8.0 * n * kappa2.sqrt() + 16.0) * u + 2.0 * n * n * kappa2 * u * u
+}
+
 fn strip_alias(e: &Expr) -> &Expr {
     match e {
         Expr::Alias(alias) => strip_alias(&alias.expr),
+        e => e,
+    }
+}
+
+fn strip_double_casts(e: &Expr) -> &Expr {
+    match strip_alias(e) {
+        Expr::Cast(cast) if cast.data_type == DataType::Float64 => strip_double_casts(&cast.expr),
+        e => e,
+    }
+}
+
+/// `e` without casts to DOUBLE or BIGINT (exact for the INTEGER columns below them).
+fn strip_widening_casts(e: &Expr) -> &Expr {
+    match strip_alias(e) {
+        Expr::Cast(cast) if matches!(cast.data_type, DataType::Float64 | DataType::Int64) => {
+            strip_widening_casts(&cast.expr)
+        }
         e => e,
     }
 }
@@ -72,44 +138,618 @@ fn is_stddev_aggregate(e: &Expr) -> bool {
         if matches!(f.func.name(), "stddev" | "stddev_samp" | "stddev_pop"))
 }
 
-/// The derived columns of a node's inputs, by qualified column.
-type Derived = HashSet<Column>;
-
-fn reads(e: &Expr, derived: &Derived) -> bool {
-    e.column_refs().iter().any(|c| derived.contains(c))
+/// Whether `e` over `plan` is a column of a signed integer type of at most 32 bits.
+fn narrow_integer_column(e: &Expr, plan: &LogicalPlan) -> bool {
+    matches!(e, Expr::Column(_))
+        && matches!(
+            e.get_type(plan.schema()),
+            Ok(DataType::Int8 | DataType::Int16 | DataType::Int32)
+        )
 }
 
-/// Whether `e` is a derived value (module documentation) over inputs whose derived columns are
-/// `derived`.
-fn derived_form(e: &Expr, derived: &Derived) -> bool {
-    match strip_alias(e) {
-        Expr::Column(c) => derived.contains(c),
-        Expr::Cast(cast) => {
-            cast.data_type == DataType::Float64 && derived_form(&cast.expr, derived)
-        }
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Divide,
-            right,
-        }) => derived_form(left, derived) && !reads(right, derived),
-        Expr::Case(case) => {
-            let tested = case.expr.iter().map(AsRef::as_ref);
-            let whens = case.when_then_expr.iter().map(|(w, _)| w.as_ref());
-            if tested.chain(whens).any(|e| reads(e, derived)) {
-                return false;
-            }
-            let results: Vec<&Expr> = case
-                .when_then_expr
-                .iter()
-                .map(|(_, t)| t.as_ref())
-                .chain(case.else_expr.as_deref())
-                .collect();
-            results.iter().any(|r| reads(r, derived))
-                && results
-                    .iter()
-                    .all(|r| !reads(r, derived) || derived_form(r, derived))
-        }
+/// Whether the STDDEV aggregate `e` over `input` has an INTEGER column argument (Int8/16/32,
+/// through DataFusion's DOUBLE coercion): its argument, if so.
+fn integer_argument<'e>(e: &'e Expr, input: &LogicalPlan) -> Option<&'e Expr> {
+    let Expr::AggregateFunction(f) = strip_alias(e) else {
+        return None;
+    };
+    let [argument] = f.params.args.as_slice() else {
+        return None;
+    };
+    let column = strip_double_casts(argument);
+    narrow_integer_column(column, input).then_some(column)
+}
+
+/// Whether the aggregate `e` over `input` is an exact or correctly rounded divisor: COUNT, or SUM
+/// or AVG of an INTEGER column (Int8/16/32, through DOUBLE and BIGINT casts), without DISTINCT,
+/// FILTER or ORDER BY. In both engines COUNT and SUM are exact integers (cast to DOUBLE: correctly
+/// rounded below 2^53), and AVG is the exact sum (the group has fewer than [`MAX_ROWS`] rows, or
+/// [`MARGIN_CHECK`] fails) divided once.
+fn divisor_aggregate(e: &Expr, input: &LogicalPlan) -> bool {
+    let Expr::AggregateFunction(f) = strip_alias(e) else {
+        return false;
+    };
+    let params = &f.params;
+    if params.distinct
+        || params.filter.is_some()
+        || !params.order_by.is_empty()
+        || params.null_treatment.is_some()
+    {
+        return false;
+    }
+    match (f.func.name(), params.args.as_slice()) {
+        ("count", _) => true,
+        ("sum" | "avg", [argument]) => narrow_integer_column(strip_widening_casts(argument), input),
         _ => false,
+    }
+}
+
+/// What an output column holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// No STDDEV-derived value.
+    Exact,
+    /// An exact or correctly rounded value of aggregate `agg` (a group key or a
+    /// [`divisor_aggregate`] of it, through DOUBLE casts): a divisor of a derived value of the
+    /// same aggregate.
+    Divisor(usize),
+    /// A derived value of STDDEV source `src` (an INTEGER column's STDDEV): comparisons and sort
+    /// keys get checks.
+    Checked(usize),
+    /// A STDDEV of another argument (F19a's log returns), or a bare column of one: only an
+    /// output, which a join may pass on (the bound covers INTEGER arguments only).
+    Plain,
+}
+
+impl Kind {
+    fn derived(self) -> bool {
+        matches!(self, Kind::Checked(_) | Kind::Plain)
+    }
+}
+
+/// The output of one lowered node: what each column holds, and for each STDDEV source whose
+/// comparisons are checked, the columns (indices) of its group's row count, mean and standard
+/// deviation.
+#[derive(Clone, Debug, Default)]
+struct Out {
+    kinds: Vec<Kind>,
+    companions: HashMap<usize, [usize; 3]>,
+}
+
+/// The columns of a node's inputs, by qualified column, with what they hold.
+type Columns = HashMap<Column, Kind>;
+
+fn reads(e: &Expr, columns: &Columns) -> bool {
+    e.column_refs()
+        .iter()
+        .any(|c| columns.get(c).is_some_and(|k| k.derived()))
+}
+
+fn reads_plain(e: &Expr, columns: &Columns) -> bool {
+    e.column_refs()
+        .iter()
+        .any(|c| columns.get(c) == Some(&Kind::Plain))
+}
+
+/// Whether a subquery expression in `e` refers to a derived column of the outer query.
+fn subquery_reads(e: &Expr, columns: &Columns) -> bool {
+    use datafusion::logical_expr::expr::{Exists, InSubquery};
+    e.exists(|x| {
+        let subquery = match x {
+            Expr::ScalarSubquery(subquery)
+            | Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. }) => subquery,
+            _ => return Ok(false),
+        };
+        Ok(subquery.outer_ref_columns.iter().any(|outer| {
+            outer
+                .column_refs()
+                .iter()
+                .any(|c| columns.get(c).is_some_and(|k| k.derived()))
+                || matches!(outer, Expr::OuterReferenceColumn(_, c)
+                    if columns.get(c).is_some_and(|k| k.derived()))
+        }))
+    })
+    .unwrap_or(true)
+}
+
+/// The lowering pass: in the first pass ([`Lowering::build`] false) it decides and records the
+/// sources whose comparisons are checked; in the second it adds the checks and the companions of
+/// those sources.
+#[derive(Default)]
+struct Lowering {
+    build: bool,
+    /// The aggregate of each STDDEV source, by source.
+    sources: Vec<usize>,
+    aggregates: usize,
+    /// The sources compared in filters (first pass), whose companions the second pass adds.
+    compared: HashSet<usize>,
+}
+
+impl Lowering {
+    /// The STDDEV source of the derived value `e` (module documentation), if it is one.
+    fn derived_source(&self, e: &Expr, columns: &Columns) -> Option<usize> {
+        match strip_alias(e) {
+            Expr::Column(c) => match columns.get(c) {
+                Some(Kind::Checked(src)) => Some(*src),
+                _ => None,
+            },
+            Expr::Cast(cast) if cast.data_type == DataType::Float64 => {
+                self.derived_source(&cast.expr, columns)
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Divide,
+                right,
+            }) => {
+                let src = self.derived_source(left, columns)?;
+                let divisor = match strip_double_casts(right) {
+                    Expr::Column(c) => columns.get(c),
+                    _ => None,
+                };
+                (divisor == Some(&Kind::Divisor(self.sources[src]))).then_some(src)
+            }
+            Expr::Case(case) => {
+                let tested = case.expr.iter().map(AsRef::as_ref);
+                let whens = case.when_then_expr.iter().map(|(w, _)| w.as_ref());
+                if tested.chain(whens).any(|e| reads(e, columns)) {
+                    return None;
+                }
+                let mut source = None;
+                let results = case
+                    .when_then_expr
+                    .iter()
+                    .map(|(_, t)| t.as_ref())
+                    .chain(case.else_expr.as_deref());
+                for result in results {
+                    if !reads(result, columns) {
+                        continue;
+                    }
+                    let src = self.derived_source(result, columns)?;
+                    if source.is_some_and(|s| s != src) {
+                        return None;
+                    }
+                    source = Some(src);
+                }
+                source
+            }
+            _ => None,
+        }
+    }
+
+    /// The filter predicate `e` with each comparison of a derived value checked, or why not.
+    fn checked_predicate(
+        &mut self,
+        e: &Expr,
+        columns: &Columns,
+        companions: &HashMap<usize, [Column; 3]>,
+    ) -> std::result::Result<Expr, String> {
+        if !reads(e, columns) {
+            return Ok(e.clone());
+        }
+        match e {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And,
+                right,
+            }) => Ok(self
+                .checked_predicate(left, columns, companions)?
+                .and(self.checked_predicate(right, columns, companions)?)),
+            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                if matches!(
+                    op,
+                    Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                ) =>
+            {
+                for (value, literal, value_left) in [(left, right, true), (right, left, false)] {
+                    let (Some(src), Some(c)) = (
+                        self.derived_source(value, columns),
+                        comparison_literal(literal),
+                    ) else {
+                        continue;
+                    };
+                    self.compared.insert(src);
+                    if !self.build {
+                        return Ok(e.clone());
+                    }
+                    let [n, mean, sd] = companions
+                        .get(&src)
+                        .ok_or_else(|| format!("the comparison {e} without its group's counts"))?
+                        .clone();
+                    let checked = margin_check(value.as_ref().clone(), n, mean, sd, c);
+                    let (l, r) = match value_left {
+                        true => (checked, literal.as_ref().clone()),
+                        false => (literal.as_ref().clone(), checked),
+                    };
+                    return Ok(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(l),
+                        *op,
+                        Box::new(r),
+                    )));
+                }
+                Err(format!(
+                    "the comparison {e}, not of a STDDEV-derived value with a non-zero literal"
+                ))
+            }
+            e => Err(format!("the predicate {e}, which reads a STDDEV result")),
+        }
+    }
+
+    /// `plan` with its admitted uses of STDDEV results checked at run time (second pass), and its
+    /// output; `Err(String)`: why a use is refused.
+    fn lower_node(
+        &mut self,
+        plan: &LogicalPlan,
+    ) -> Result<std::result::Result<(Option<LogicalPlan>, Out), String>> {
+        let mut changed = false;
+        let mut inputs = vec![];
+        let mut outs = vec![];
+        for input in plan.inputs() {
+            match self.lower_node(input)? {
+                Ok((new, out)) => {
+                    changed |= new.is_some();
+                    outs.push(out);
+                    inputs.push(new.unwrap_or_else(|| input.clone()));
+                }
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        let mut columns = Columns::new();
+        for (input, out) in inputs.iter().zip(&outs) {
+            for (i, kind) in out.kinds.iter().enumerate() {
+                columns.insert(Column::from(input.schema().qualified_field(i)), *kind);
+            }
+        }
+        let carried = columns.values().any(|k| k.derived());
+        let rebuilt = |inputs: Vec<LogicalPlan>| -> Result<Option<LogicalPlan>> {
+            Ok(match changed {
+                true => Some(plan.with_new_exprs(plan.expressions(), inputs)?),
+                false => None,
+            })
+        };
+        let refuse = |why: String| Ok(Err(why));
+        if carried
+            && let Some(e) = plan
+                .expressions()
+                .iter()
+                .find(|e| subquery_reads(e, &columns))
+        {
+            return refuse(format!(
+                "the subquery in {e}, which reads a STDDEV result of the outer query"
+            ));
+        }
+        if !carried {
+            return match plan {
+                LogicalPlan::Aggregate(a) => self.aggregate(a, inputs, changed),
+                _ => {
+                    let width = plan.schema().fields().len();
+                    let kinds = vec![Kind::Exact; width];
+                    Ok(Ok((
+                        rebuilt(inputs)?,
+                        Out {
+                            kinds,
+                            ..Out::default()
+                        },
+                    )))
+                }
+            };
+        }
+        let companion_columns = |input: &LogicalPlan, out: &Out| -> HashMap<usize, [Column; 3]> {
+            out.companions
+                .iter()
+                .map(|(src, indices)| {
+                    let column = |i: usize| Column::from(input.schema().qualified_field(i));
+                    (*src, indices.map(column))
+                })
+                .collect()
+        };
+        match plan {
+            LogicalPlan::Projection(p) => {
+                let input = inputs.pop().expect("a projection has an input");
+                let out = outs.pop().expect("a projection has an input");
+                let mut kinds = vec![];
+                for e in &p.expr {
+                    if reads_plain(e, &columns) {
+                        match strip_alias(e) {
+                            Expr::Column(_) => kinds.push(Kind::Plain),
+                            _ => {
+                                return refuse(format!(
+                                    "{e}, which reads a STDDEV result of a non-INTEGER argument \
+                                     (only an output)"
+                                ));
+                            }
+                        }
+                    } else if reads(e, &columns) {
+                        match self.derived_source(e, &columns) {
+                            Some(src) => kinds.push(Kind::Checked(src)),
+                            None => {
+                                return refuse(format!("{e}, which computes with a STDDEV result"));
+                            }
+                        }
+                    } else {
+                        kinds.push(match strip_double_casts(e) {
+                            Expr::Column(c) => match columns.get(c) {
+                                Some(Kind::Divisor(agg)) => Kind::Divisor(*agg),
+                                _ => Kind::Exact,
+                            },
+                            _ => Kind::Exact,
+                        });
+                    }
+                }
+                if !self.build {
+                    return Ok(Ok((
+                        None,
+                        Out {
+                            kinds,
+                            ..Out::default()
+                        },
+                    )));
+                }
+                // The companions of the checked sources that the projection keeps, appended under
+                // hidden names.
+                let sources: HashSet<usize> = kinds
+                    .iter()
+                    .filter_map(|k| match k {
+                        Kind::Checked(src) if self.compared.contains(src) => Some(*src),
+                        _ => None,
+                    })
+                    .collect();
+                let input_companions = companion_columns(&input, &out);
+                let mut exprs = p.expr.clone();
+                let mut companions = HashMap::new();
+                let mut sorted: Vec<usize> = sources.into_iter().collect();
+                sorted.sort_unstable();
+                for src in sorted {
+                    let Some(columns) = input_companions.get(&src) else {
+                        return refuse(format!("a projection without the counts of source {src}"));
+                    };
+                    let mut indices = [0; 3];
+                    for (k, (column, name)) in columns.iter().zip(["n", "mean", "sd"]).enumerate() {
+                        indices[k] = exprs.len();
+                        kinds.push(Kind::Exact);
+                        exprs.push(
+                            Expr::Column(column.clone()).alias(format!("__gqe_f43_{name}{src}")),
+                        );
+                    }
+                    companions.insert(src, indices);
+                }
+                let new = Projection::try_new(exprs, Arc::new(input))?;
+                Ok(Ok((
+                    Some(LogicalPlan::Projection(new)),
+                    Out { kinds, companions },
+                )))
+            }
+            LogicalPlan::Filter(f) => {
+                let input = inputs.pop().expect("a filter has an input");
+                let out = outs.pop().expect("a filter has an input");
+                if reads_plain(&f.predicate, &columns) {
+                    return refuse(format!(
+                        "{}, which reads a STDDEV result of a non-INTEGER argument (only an \
+                         output)",
+                        f.predicate
+                    ));
+                }
+                let companions = companion_columns(&input, &out);
+                let predicate = match self.checked_predicate(&f.predicate, &columns, &companions) {
+                    Ok(p) => p,
+                    Err(why) => return refuse(why),
+                };
+                if !self.build {
+                    return Ok(Ok((None, out)));
+                }
+                let new = Filter::try_new(predicate, Arc::new(input))?;
+                Ok(Ok((Some(LogicalPlan::Filter(new)), out)))
+            }
+            LogicalPlan::Sort(sort) => {
+                let input = inputs.pop().expect("a sort has an input");
+                let out = outs.pop().expect("a sort has an input");
+                if let Some(key) = sort.expr.iter().find(|k| reads_plain(&k.expr, &columns)) {
+                    return refuse(format!(
+                        "the sort key {}, a STDDEV result of a non-INTEGER argument (only an \
+                         output)",
+                        key.expr
+                    ));
+                }
+                let Some(first) = sort.expr.iter().position(|k| reads(&k.expr, &columns)) else {
+                    return Ok(Ok((rebuilt(vec![input])?, out)));
+                };
+                for key in &sort.expr[first..] {
+                    if reads(&key.expr, &columns)
+                        && self.derived_source(&key.expr, &columns).is_none()
+                    {
+                        return refuse(format!(
+                            "the sort key {}, a computed STDDEV result",
+                            key.expr
+                        ));
+                    }
+                }
+                let run: Vec<Expr> = sort.expr[..first]
+                    .iter()
+                    .take_while(|k| {
+                        matches!(&k.expr, Expr::Column(_))
+                            && k.expr
+                                .get_type(input.schema())
+                                .is_ok_and(|t| exact_key_type(&t))
+                    })
+                    .map(|k| k.expr.clone())
+                    .collect();
+                if run.is_empty() {
+                    return refuse(format!(
+                        "the sort key {}, a STDDEV result without exact sort keys before it",
+                        sort.expr[first].expr
+                    ));
+                }
+                if !self.build {
+                    return Ok(Ok((None, out)));
+                }
+                let tie_checked = tie_checked(input, run)?;
+                let new = datafusion::logical_expr::logical_plan::Sort {
+                    expr: sort.expr.clone(),
+                    input: Arc::new(tie_checked),
+                    fetch: sort.fetch,
+                };
+                Ok(Ok((Some(LogicalPlan::Sort(new)), out)))
+            }
+            LogicalPlan::Join(j) => {
+                if plan.expressions().iter().any(|e| reads(e, &columns)) {
+                    return refuse(format!(
+                        "the condition of the {} join, which reads a STDDEV result",
+                        j.join_type
+                    ));
+                }
+                let out = match j.join_type {
+                    JoinType::Inner
+                        if j.schema.fields().len()
+                            == j.left.schema().fields().len() + j.right.schema().fields().len() =>
+                    {
+                        let offset = outs[0].kinds.len();
+                        let mut companions = outs[0].companions.clone();
+                        for (src, indices) in &outs[1].companions {
+                            companions.insert(*src, indices.map(|i| i + offset));
+                        }
+                        let mut kinds = outs[0].kinds.clone();
+                        kinds.extend(outs[1].kinds.iter().copied());
+                        Out { kinds, companions }
+                    }
+                    JoinType::LeftSemi | JoinType::LeftAnti => outs[0].clone(),
+                    _ => return refuse(format!("a {} join over a STDDEV result", j.join_type)),
+                };
+                if !changed {
+                    return Ok(Ok((None, out)));
+                }
+                // The inputs' schemas may hold companions: the join is rebuilt over them.
+                let rebuilt = LogicalPlan::Join(datafusion::logical_expr::Join::try_new(
+                    Arc::new(inputs[0].clone()),
+                    Arc::new(inputs[1].clone()),
+                    j.on.clone(),
+                    j.filter.clone(),
+                    j.join_type,
+                    j.join_constraint,
+                    j.null_equality,
+                )?);
+                Ok(Ok((Some(rebuilt), out)))
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                let out = outs.pop().expect("one input");
+                if !changed {
+                    return Ok(Ok((None, out)));
+                }
+                let input = inputs.pop().expect("one input");
+                let new = datafusion::logical_expr::SubqueryAlias::try_new(
+                    Arc::new(input),
+                    alias.alias.clone(),
+                )?;
+                Ok(Ok((Some(LogicalPlan::SubqueryAlias(new)), out)))
+            }
+            LogicalPlan::Limit(_) => {
+                let out = outs.pop().expect("one input");
+                Ok(Ok((rebuilt(inputs)?, out)))
+            }
+            other => refuse(format!(
+                "a {} over a STDDEV result",
+                other
+                    .display()
+                    .to_string()
+                    .split(':')
+                    .next()
+                    .unwrap_or("node")
+            )),
+        }
+    }
+
+    /// An aggregate over inputs without derived values: its STDDEVs make sources (with their
+    /// companions `count(*)` and `avg(a)` added if the first pass compared them), its group keys
+    /// of narrow integers and its [`divisor_aggregate`]s are divisors of its sources.
+    fn aggregate(
+        &mut self,
+        a: &datafusion::logical_expr::Aggregate,
+        mut inputs: Vec<LogicalPlan>,
+        changed: bool,
+    ) -> Result<std::result::Result<(Option<LogicalPlan>, Out), String>> {
+        let agg = self.aggregates;
+        self.aggregates += 1;
+        let keys = a.group_expr.len();
+        let mut kinds = vec![];
+        for (i, key) in a.group_expr.iter().enumerate() {
+            let narrow = matches!(
+                a.schema.field(i).data_type(),
+                DataType::Int8 | DataType::Int16 | DataType::Int32
+            );
+            kinds.push(
+                match narrow && matches!(strip_alias(key), Expr::Column(_)) {
+                    true => Kind::Divisor(agg),
+                    false => Kind::Exact,
+                },
+            );
+        }
+        let mut added = vec![];
+        let mut companions = HashMap::new();
+        let width = a.schema.fields().len();
+        for (j, e) in a.aggr_expr.iter().enumerate() {
+            if is_stddev_aggregate(e) {
+                match integer_argument(e, &a.input) {
+                    Some(argument) => {
+                        let src = self.sources.len();
+                        self.sources.push(agg);
+                        kinds.push(Kind::Checked(src));
+                        if self.build && self.compared.contains(&src) {
+                            // An equal aggregate of the query serves (DataFusion would merge
+                            // them under one name).
+                            let mut index = |companion: Expr, name: String| {
+                                let wanted = companion.schema_name().to_string();
+                                let existing = a.aggr_expr.iter().chain(&added).position(|e| {
+                                    strip_alias(e).schema_name().to_string() == wanted
+                                });
+                                match existing {
+                                    Some(k) => keys + k,
+                                    None => {
+                                        added.push(companion.alias(name));
+                                        width + added.len() - 1
+                                    }
+                                }
+                            };
+                            let n = index(count(lit(1i64)), format!("__gqe_f43_n{src}"));
+                            let mean = index(
+                                avg(cast(argument.clone(), DataType::Float64)),
+                                format!("__gqe_f43_mean{src}"),
+                            );
+                            companions.insert(src, [n, mean, keys + j]);
+                        }
+                    }
+                    None => kinds.push(Kind::Plain),
+                }
+            } else if divisor_aggregate(e, &a.input) {
+                kinds.push(Kind::Divisor(agg));
+            } else {
+                kinds.push(Kind::Exact);
+            }
+        }
+        let input = inputs.pop().expect("an aggregate has an input");
+        if added.is_empty() {
+            let new = match changed {
+                true => Some(LogicalPlan::Aggregate(
+                    datafusion::logical_expr::Aggregate::try_new(
+                        Arc::new(input),
+                        a.group_expr.clone(),
+                        a.aggr_expr.clone(),
+                    )?,
+                )),
+                false => None,
+            };
+            return Ok(Ok((new, Out { kinds, companions })));
+        }
+        kinds.extend(std::iter::repeat_n(Kind::Exact, added.len()));
+        let mut aggr_expr = a.aggr_expr.clone();
+        aggr_expr.extend(added);
+        let new = datafusion::logical_expr::Aggregate::try_new(
+            Arc::new(input),
+            a.group_expr.clone(),
+            aggr_expr,
+        )?;
+        Ok(Ok((
+            Some(LogicalPlan::Aggregate(new)),
+            Out { kinds, companions },
+        )))
     }
 }
 
@@ -128,55 +768,19 @@ fn comparison_literal(e: &Expr) -> Option<f64> {
     (c.is_finite() && c != 0.0).then_some(c)
 }
 
-fn margin_check(value: Expr, c: f64) -> Expr {
+/// `gqe_margin_check(value, n, mean, sd, c, MARGIN)`.
+fn margin_check(value: Expr, n: Column, mean: Column, sd: Column, c: f64) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         Arc::new(margin_check_udf()),
-        vec![value, lit(c), lit(MARGIN)],
+        vec![
+            value,
+            Expr::Column(n),
+            Expr::Column(mean),
+            Expr::Column(sd),
+            lit(c),
+            lit(MARGIN),
+        ],
     ))
-}
-
-/// The filter predicate `e` with each comparison of a derived value checked, or why not.
-fn checked_predicate(e: &Expr, derived: &Derived) -> std::result::Result<Expr, String> {
-    if !reads(e, derived) {
-        return Ok(e.clone());
-    }
-    match e {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And,
-            right,
-        }) => Ok(checked_predicate(left, derived)?.and(checked_predicate(right, derived)?)),
-        Expr::BinaryExpr(BinaryExpr { left, op, right })
-            if matches!(
-                op,
-                Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-            ) =>
-        {
-            let (left, right) = (left.as_ref(), right.as_ref());
-            if derived_form(left, derived)
-                && let Some(c) = comparison_literal(right)
-            {
-                return Ok(Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(margin_check(left.clone(), c)),
-                    *op,
-                    Box::new(right.clone()),
-                )));
-            }
-            if derived_form(right, derived)
-                && let Some(c) = comparison_literal(left)
-            {
-                return Ok(Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(left.clone()),
-                    *op,
-                    Box::new(margin_check(right.clone(), c)),
-                )));
-            }
-            Err(format!(
-                "the comparison {e}, not of a STDDEV-derived value with a non-zero literal"
-            ))
-        }
-        e => Err(format!("the predicate {e}, which reads a STDDEV result")),
-    }
 }
 
 /// A column type whose values sort alike in both engines.
@@ -191,220 +795,6 @@ fn exact_key_type(t: &DataType) -> bool {
                 | DataType::LargeUtf8
                 | DataType::Boolean
         )
-}
-
-/// What an output column holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// No STDDEV-derived value.
-    Exact,
-    /// A derived value of a STDDEV of an INTEGER column: comparisons and sort keys get checks.
-    Checked,
-    /// A STDDEV of another argument (F19a's log returns), or a bare column of one: only an
-    /// output, which a join may pass on (the margin is measured for INTEGER arguments only).
-    Plain,
-}
-
-/// The columns of `plan`'s output of `kind`, by qualified column.
-fn output_set(plan: &LogicalPlan, kinds: &[Kind], kind: Kind) -> Derived {
-    kinds
-        .iter()
-        .enumerate()
-        .filter(|(_, k)| **k == kind)
-        .map(|(i, _)| Column::from(plan.schema().qualified_field(i)))
-        .collect()
-}
-
-/// Whether the STDDEV aggregate `e` over `input` has an INTEGER column argument (Int8/16/32,
-/// through DataFusion's DOUBLE coercion), the argument of the margin measurement.
-fn integer_argument(e: &Expr, input: &LogicalPlan) -> bool {
-    let Expr::AggregateFunction(f) = strip_alias(e) else {
-        return false;
-    };
-    let [argument] = f.params.args.as_slice() else {
-        return false;
-    };
-    let mut argument = argument;
-    while let Expr::Cast(cast) = argument
-        && cast.data_type == DataType::Float64
-    {
-        argument = &cast.expr;
-    }
-    matches!(argument, Expr::Column(_))
-        && matches!(
-            argument.get_type(input.schema()),
-            Ok(DataType::Int8 | DataType::Int16 | DataType::Int32)
-        )
-}
-
-/// The lowering of one node: its plan if a check was added at or below it (None: unchanged), and
-/// what each of its output columns holds.
-type Lowered = (Option<LogicalPlan>, Vec<Kind>);
-
-/// `plan` with its admitted uses of STDDEV results checked at run time, and what each of its
-/// output columns holds; `Err(String)`: why a use is refused.
-fn lower_node(plan: &LogicalPlan) -> Result<std::result::Result<Lowered, String>> {
-    let mut changed = false;
-    let mut inputs = vec![];
-    let mut input_kinds = vec![];
-    for input in plan.inputs() {
-        match lower_node(input)? {
-            Ok((new, kinds)) => {
-                changed |= new.is_some();
-                input_kinds.push(kinds);
-                inputs.push(new.unwrap_or_else(|| input.clone()));
-            }
-            Err(why) => return Ok(Err(why)),
-        }
-    }
-    let width = plan.schema().fields().len();
-    let carried_of = |kind: Kind| -> Derived {
-        inputs
-            .iter()
-            .zip(&input_kinds)
-            .flat_map(|(input, kinds)| output_set(input, kinds, kind))
-            .collect()
-    };
-    let checked = carried_of(Kind::Checked);
-    let plain = carried_of(Kind::Plain);
-    let carried: Derived = checked.union(&plain).cloned().collect();
-    let rebuilt = |inputs: Vec<LogicalPlan>| -> Result<Option<LogicalPlan>> {
-        Ok(match changed {
-            true => Some(plan.with_new_exprs(plan.expressions(), inputs)?),
-            false => None,
-        })
-    };
-    if carried.is_empty() {
-        // No derived value reaches the node: only a STDDEV aggregate makes one.
-        let kinds = match plan {
-            LogicalPlan::Aggregate(a) => {
-                let keys = a.group_expr.len();
-                (0..width)
-                    .map(
-                        |i| match i >= keys && is_stddev_aggregate(&a.aggr_expr[i - keys]) {
-                            false => Kind::Exact,
-                            true if integer_argument(&a.aggr_expr[i - keys], &a.input) => {
-                                Kind::Checked
-                            }
-                            true => Kind::Plain,
-                        },
-                    )
-                    .collect()
-            }
-            _ => vec![Kind::Exact; width],
-        };
-        return Ok(Ok((rebuilt(inputs)?, kinds)));
-    }
-    let refuse = |why: String| Ok(Err(why));
-    let plain_use = |e: &Expr| {
-        format!("{e}, which reads a STDDEV result of a non-INTEGER argument (only an output)")
-    };
-    match plan {
-        LogicalPlan::Projection(p) => {
-            let mut kinds = vec![];
-            for e in &p.expr {
-                if reads(e, &plain) {
-                    match strip_alias(e) {
-                        Expr::Column(c) if plain.contains(c) => kinds.push(Kind::Plain),
-                        _ => return refuse(plain_use(e)),
-                    }
-                } else if !reads(e, &checked) {
-                    kinds.push(Kind::Exact);
-                } else if derived_form(e, &checked) {
-                    kinds.push(Kind::Checked);
-                } else {
-                    return refuse(format!("{e}, which computes with a STDDEV result"));
-                }
-            }
-            Ok(Ok((rebuilt(inputs)?, kinds)))
-        }
-        LogicalPlan::Filter(f) => {
-            if reads(&f.predicate, &plain) {
-                return refuse(plain_use(&f.predicate));
-            }
-            let predicate = match checked_predicate(&f.predicate, &checked) {
-                Ok(p) => p,
-                Err(why) => return refuse(why),
-            };
-            let input = inputs.pop().expect("a filter has an input");
-            let kinds = input_kinds.pop().expect("a filter has an input");
-            let new = Filter::try_new(predicate, Arc::new(input))?;
-            Ok(Ok((Some(LogicalPlan::Filter(new)), kinds)))
-        }
-        LogicalPlan::Sort(sort) => {
-            let input = inputs.pop().expect("a sort has an input");
-            let kinds = input_kinds.pop().expect("a sort has an input");
-            if let Some(key) = sort.expr.iter().find(|k| reads(&k.expr, &plain)) {
-                return refuse(plain_use(&key.expr));
-            }
-            let Some(first) = sort.expr.iter().position(|k| reads(&k.expr, &checked)) else {
-                return Ok(Ok((rebuilt(vec![input])?, kinds)));
-            };
-            for key in &sort.expr[first..] {
-                if reads(&key.expr, &checked) && !derived_form(&key.expr, &checked) {
-                    return refuse(format!(
-                        "the sort key {}, a computed STDDEV result",
-                        key.expr
-                    ));
-                }
-            }
-            let run: Vec<Expr> = sort.expr[..first]
-                .iter()
-                .take_while(|k| {
-                    matches!(&k.expr, Expr::Column(_))
-                        && k.expr
-                            .get_type(input.schema())
-                            .is_ok_and(|t| exact_key_type(&t))
-                })
-                .map(|k| k.expr.clone())
-                .collect();
-            if run.is_empty() {
-                return refuse(format!(
-                    "the sort key {}, a STDDEV result without exact sort keys before it",
-                    sort.expr[first].expr
-                ));
-            }
-            let tie_checked = tie_checked(input, run)?;
-            let new = datafusion::logical_expr::logical_plan::Sort {
-                expr: sort.expr.clone(),
-                input: Arc::new(tie_checked),
-                fetch: sort.fetch,
-            };
-            Ok(Ok((Some(LogicalPlan::Sort(new)), kinds)))
-        }
-        LogicalPlan::Join(j) => {
-            if plan.expressions().iter().any(|e| reads(e, &carried)) {
-                return refuse(format!(
-                    "the condition of the {} join, which reads a STDDEV result",
-                    j.join_type
-                ));
-            }
-            let kinds = match j.join_type {
-                JoinType::Inner
-                    if j.schema.fields().len()
-                        == j.left.schema().fields().len() + j.right.schema().fields().len() =>
-                {
-                    input_kinds.concat()
-                }
-                JoinType::LeftSemi | JoinType::LeftAnti => input_kinds[0].clone(),
-                _ => return refuse(format!("a {} join over a STDDEV result", j.join_type)),
-            };
-            Ok(Ok((rebuilt(inputs)?, kinds)))
-        }
-        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Limit(_) => {
-            let kinds = input_kinds.pop().expect("one input");
-            Ok(Ok((rebuilt(inputs)?, kinds)))
-        }
-        other => refuse(format!(
-            "a {} over a STDDEV result",
-            other
-                .display()
-                .to_string()
-                .split(':')
-                .next()
-                .unwrap_or("node")
-        )),
-    }
 }
 
 /// `input` with a check that no two rows share the `run` of sort keys: the window
@@ -443,7 +833,7 @@ fn tie_checked(input: LogicalPlan, run: Vec<Expr>) -> Result<LogicalPlan> {
 pub fn check(plan: &LogicalPlan) -> Result<Option<String>> {
     match plan {
         LogicalPlan::Explain(explain) => check(&explain.plan),
-        plan => Ok(lower_node(plan)?.err()),
+        plan => Ok(Lowering::default().lower_node(plan)?.err()),
     }
 }
 
@@ -453,10 +843,37 @@ pub fn lower(plan: LogicalPlan) -> Result<LogicalPlan> {
     if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)) {
         return Ok(plan);
     }
-    match lower_node(&plan)? {
-        Ok((lowered, _)) => Ok(lowered.unwrap_or(plan)),
-        Err(why) => plan_err!("GQE does not support this use of a STDDEV result: {why}"),
+    let mut lowering = Lowering::default();
+    if let Err(why) = lowering.lower_node(&plan)? {
+        return plan_err!("GQE does not support this use of a STDDEV result: {why}");
     }
+    let compared = std::mem::take(&mut lowering.compared);
+    let mut lowering = Lowering {
+        build: true,
+        compared,
+        ..Lowering::default()
+    };
+    let lowered = match lowering.lower_node(&plan)? {
+        Ok((lowered, _)) => lowered,
+        Err(why) => return plan_err!("GQE does not support this use of a STDDEV result: {why}"),
+    };
+    let Some(lowered) = lowered else {
+        return Ok(plan);
+    };
+    // The companions are hidden: the output keeps the plan's columns.
+    if lowered.schema().fields().len() == plan.schema().fields().len() {
+        return Ok(lowered);
+    }
+    let columns = plan
+        .schema()
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect();
+    Ok(LogicalPlan::Projection(Projection::try_new(
+        columns,
+        Arc::new(lowered),
+    )?))
 }
 
 /// Rejects a statement that calls [`MARGIN_CHECK`] or [`TIE_CHECK`]: only the lowering may.
@@ -497,7 +914,20 @@ fn margin_error(c: f64, m: f64) -> String {
     )
 }
 
-/// [`MARGIN_CHECK`]`(x, c, m)`: x, if no non-NULL x is NaN or within m * |c| of c.
+/// The text of GQE's error (`margin_check` in eval.cpp), with the offending group's row count and
+/// bound, which GQE does not report.
+fn bound_error(n: i64, bound: f64, m: f64) -> String {
+    format!(
+        "margin_check(): the error bound of a STDDEV-derived value exceeds half the comparison \
+         margin {m} (from its group's row count, mean and standard deviation, or 2^22 rows or \
+         more); GQE's and DuckDB's STDDEV could differ by more, so the comparison could decide \
+         differently (a group of {n} rows, bound {bound:e})"
+    )
+}
+
+/// [`MARGIN_CHECK`]`(x, n, mean, sd, c, m)`: x, if for every row with a non-NULL x, x is not NaN,
+/// |x - c| > m * |c|, the group's row count n is below [`MAX_ROWS`] and the error bound
+/// [`error_bound`]`(n, mean, sd)` is at most m / 2.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MarginCheck {
     signature: Signature,
@@ -521,8 +951,11 @@ impl ScalarUDFImpl for MarginCheck {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [value, c, m] = args.args.as_slice() else {
-            return exec_err!("{MARGIN_CHECK} takes a value, a literal and a margin");
+        let [value, n, mean, sd, c, m] = args.args.as_slice() else {
+            return exec_err!(
+                "{MARGIN_CHECK} takes a value, its group's count, mean and standard deviation, a \
+                 literal and a margin"
+            );
         };
         let (
             ColumnarValue::Scalar(ScalarValue::Float64(Some(c))),
@@ -531,20 +964,44 @@ impl ScalarUDFImpl for MarginCheck {
         else {
             return exec_err!("{MARGIN_CHECK} takes DOUBLE literals as its literal and margin");
         };
-        if !c.is_finite() || !(*m > 0.0 && *m < 1.0) {
-            return exec_err!("{MARGIN_CHECK} needs a finite literal and a margin in (0, 1)");
+        if !c.is_finite() || !(*m >= MIN_MARGIN && *m < 1.0) {
+            return exec_err!("{MARGIN_CHECK} needs a finite literal and a margin in [2^-48, 1)");
         }
-        let array = value.to_array(args.number_rows)?;
-        let Some(values) = array.as_any().downcast_ref::<Float64Array>() else {
-            return exec_err!("{MARGIN_CHECK} takes a DOUBLE, not {}", array.data_type());
+        let rows = args.number_rows;
+        let array = value.to_array(rows)?;
+        let (n, mean, sd) = (n.to_array(rows)?, mean.to_array(rows)?, sd.to_array(rows)?);
+        let (Some(values), Some(n), Some(mean), Some(sd)) = (
+            array.as_any().downcast_ref::<Float64Array>(),
+            n.as_any().downcast_ref::<Int64Array>(),
+            mean.as_any().downcast_ref::<Float64Array>(),
+            sd.as_any().downcast_ref::<Float64Array>(),
+        ) else {
+            return exec_err!("{MARGIN_CHECK} takes DOUBLE, BIGINT, DOUBLE and DOUBLE columns");
         };
-        let bound = m * c.abs();
+        // As GQE: first the values within the margin, then the bounds (of the rows with a value).
+        let margin = m * c.abs();
         if values
             .iter()
             .flatten()
-            .any(|x| x.is_nan() || (x - c).abs() <= bound)
+            .any(|x| x.is_nan() || (x - c).abs() <= margin)
         {
             return exec_err!("{}", margin_error(*c, *m));
+        }
+        for row in 0..values.len() {
+            if values.is_null(row) || n.is_null(row) {
+                continue;
+            }
+            let count = n.value(row);
+            if count >= MAX_ROWS {
+                return exec_err!("{}", bound_error(count, f64::INFINITY, *m));
+            }
+            if mean.is_null(row) || sd.is_null(row) {
+                continue;
+            }
+            let bound = error_bound(count as f64, mean.value(row), sd.value(row));
+            if bound > m / 2.0 {
+                return exec_err!("{}", bound_error(count, bound, *m));
+            }
         }
         Ok(ColumnarValue::Array(array))
     }
@@ -597,7 +1054,7 @@ impl ScalarUDFImpl for TieCheck {
 /// The functions, for `functions::register_gqe_functions` and the lowering.
 pub fn margin_check_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(MarginCheck {
-        signature: Signature::any(3, Volatility::Immutable),
+        signature: Signature::any(6, Volatility::Immutable),
     })
 }
 
@@ -623,17 +1080,23 @@ mod tests {
         })
     }
 
-    /// `margin_check(x, c, m)` fails where |x - c| <= m * |c| (both signs of c, the bound itself)
-    /// or x is NaN; NULL passes.
+    /// `margin_check(x, n, mean, sd, c, m)` fails where |x - c| <= m * |c| (both signs of c, the
+    /// bound itself) or x is NaN, and where the error bound exceeds m / 2; NULL passes.
     #[test]
     fn margin_check_fails_within_the_margin_and_for_nan() {
-        let values = |x: &str| format!("FROM (VALUES (1.0), (NULL), ({x})) t(x)");
+        let values = |x: &str, n: &str, mean: &str, sd: &str| {
+            format!(
+                "FROM (VALUES (1.0, CAST(3 AS BIGINT), 1.0, 1.0), (NULL, CAST(NULL AS BIGINT), \
+                 NULL, NULL), ({x}, CAST({n} AS BIGINT), {mean}, {sd})) t(x, n, mean, sd)"
+            )
+        };
+        let call = |c: &str| format!("SELECT {MARGIN_CHECK}(x, n, mean, sd, {c}, 1e-9)");
         for (x, c) in [
             ("1.999999997", "2.0"),
             ("2.000000003", "2.0"),
             ("-1.999999997", "-2.0"),
         ] {
-            let sql = format!("SELECT {MARGIN_CHECK}(x, {c}, 1e-9) {}", values(x));
+            let sql = format!("{} {}", call(c), values(x, "4", "5.0", "2.0"));
             assert_eq!(
                 run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")),
                 3,
@@ -647,13 +1110,40 @@ mod tests {
             ("-2.000000001", "-2.0"),
             ("CAST('NaN' AS DOUBLE)", "2.0"),
         ] {
-            let sql = format!("SELECT {MARGIN_CHECK}(x, {c}, 1e-9) {}", values(x));
+            let sql = format!("{} {}", call(c), values(x, "4", "5.0", "2.0"));
             let error = run(&sql).expect_err(&sql).to_string();
             assert!(
                 error.contains("within the comparison margin of"),
                 "{sql}: {error}"
             );
         }
+        // kappa ~ 1e6 over 4 rows: the bound (about 3.5e-9) exceeds m / 2.
+        let sql = format!(
+            "{} {}",
+            call("2.0"),
+            values("10.0", "4", "1000000.0", "1.0")
+        );
+        let error = run(&sql).expect_err(&sql).to_string();
+        assert!(error.contains("error bound"), "{sql}: {error}");
+        // A zero standard deviation: both engines compute it exactly.
+        let sql = format!(
+            "{} {}",
+            call("2.0"),
+            values("10.0", "4", "1000000.0", "0.0")
+        );
+        assert_eq!(run(&sql).unwrap(), 3);
+    }
+
+    /// query_5's groups (4 or 5 rows) stay inside the bound: coefficients near 1 (kappa about
+    /// 1.5) more than 5e4 times below half the margin, the worst of its 6.12 million groups (mean
+    /// 879.67, sd 0.577, kappa 1.7e3; review-f43c/evidence-r1/q5bound.py) more than 50 times.
+    #[test]
+    fn query_5_groups_are_far_inside_the_bound() {
+        let bound = error_bound(5.0, 1.0, 1.0);
+        assert!(bound < 1e-14 && bound * 5e4 < MARGIN / 2.0, "{bound}");
+        let worst = error_bound(5.0, 879.6666666666666, 0.5773502691896257);
+        assert!(worst > 7e-12 && worst * 50.0 < MARGIN / 2.0, "{worst}");
+        assert!(error_bound(2.0, 1.0, 0.0) == 16.0 * UNIT_ROUNDOFF);
     }
 
     /// `tie_check(n)` fails for a count above 1; NULL passes.

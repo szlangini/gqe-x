@@ -147,8 +147,11 @@ std::string gqe::stddev_check_expression::to_string() const noexcept
   }
   std::ostringstream text;
   text.precision(17);
-  text << "margin_check(" << children()[0]->to_string() << ", " << _literal << ", " << _margin
-       << ")";
+  text << "margin_check(";
+  for (auto const* child : children()) {
+    text << child->to_string() << ", ";
+  }
+  text << _literal << ", " << _margin << ")";
   return text.str();
 }
 

@@ -119,7 +119,8 @@ class scalar_function_expression : public expression {
     st_polygon_dwithin,
     // F43c (gqe-cli `stddev_checks.rs`, `stddev_check_expression`): the run-time checks that
     // confine a STDDEV-derived DOUBLE value, which can differ from DuckDB's in its last bits.
-    // margin_check(x; c, m): FLOAT64 x; fails if a non-NULL x is NaN or |x - c| <= m * |c|
+    // margin_check(x, n, mean, sd; c, m): FLOAT64 x; fails if a non-NULL x is NaN or
+    // |x - c| <= m * |c|, or if the error bound of its group (n rows, mean, sd) exceeds m / 2
     margin_check,
     // tie_check(n): INT64 n; fails if a non-NULL n exceeds 1
     tie_check
@@ -1013,26 +1014,43 @@ class spatial_polygon_dwithin_expression : public scalar_function_expression {
  * such a value in a comparison or a sort key only behind these checks; each returns its input and
  * fails the query (no result) where the value could decide differently from DuckDB.
  *
- * - `margin_check(x; c, m)` (a comparison `x <op> c`): fails if a non-NULL FLOAT64 x is NaN or
- *   |x - c| <= m * |c|, for a finite literal c and a margin 0 < m < 1.
+ * - `margin_check(x, n, mean, sd; c, m)` (a comparison `x <op> c`): fails if a non-NULL FLOAT64 x
+ *   is NaN or |x - c| <= m * |c|, for a finite literal c and a margin 2^-48 <= m < 1; and then if,
+ *   for a non-NULL x, its STDDEV's group has n >= 2^22 rows (INT64) or the analytic bound
+ *   B = (8 n kappa + 16) u + 2 n^2 kappa^2 u^2, kappa^2 = 1 + n mean^2 / ((n - 1) sd^2), u = 2^-53,
+ *   on the relative difference between GQE's and DuckDB's x exceeds m / 2 (n >= 2 and sd > 0;
+ *   FLOAT64 mean and sd of the STDDEV's argument, NULL: no bound check).
  * - `tie_check(n)` (a sort key): fails if a non-NULL INT64 n, the number of rows that share the
  *   exact sort keys before the STDDEV-derived one, exceeds 1.
  */
 class stddev_check_expression : public scalar_function_expression {
  public:
+  /** @brief The smallest margin of `margin_check`: 2^-48, twice the bound 16 u of an exact 0. */
+  static constexpr double min_margin = 0x1p-48;
+
   /**
-   * @brief `margin_check(input; literal, margin)`
+   * @brief `margin_check(input, rows, mean, sd; literal, margin)`
    *
-   * @throw std::invalid_argument for a null input, a non-finite literal or a margin outside (0, 1)
+   * @throw std::invalid_argument for a null input, a non-finite literal or a margin outside
+   * [2^-48, 1)
    */
-  stddev_check_expression(std::shared_ptr<expression> input, double literal, double margin)
-    : scalar_function_expression(function_kind::margin_check, {checked_input(std::move(input))}),
+  stddev_check_expression(std::shared_ptr<expression> input,
+                          std::shared_ptr<expression> rows,
+                          std::shared_ptr<expression> mean,
+                          std::shared_ptr<expression> sd,
+                          double literal,
+                          double margin)
+    : scalar_function_expression(function_kind::margin_check,
+                                 {checked_input(std::move(input)),
+                                  checked_input(std::move(rows)),
+                                  checked_input(std::move(mean)),
+                                  checked_input(std::move(sd))}),
       _literal(literal),
       _margin(margin)
   {
-    if (!std::isfinite(literal) || !(margin > 0.0 && margin < 1.0)) {
+    if (!std::isfinite(literal) || !(margin >= min_margin && margin < 1.0)) {
       throw std::invalid_argument("stddev_check_expression: margin_check needs a finite literal "
-                                  "and a margin in (0, 1)");
+                                  "and a margin in [2^-48, 1)");
     }
   }
 
@@ -1055,19 +1073,29 @@ class stddev_check_expression : public scalar_function_expression {
   /**
    * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
    *
-   * @throw std::invalid_argument if the input is not FLOAT64 (`margin_check`) or INT64
-   * (`tie_check`)
+   * @throw std::invalid_argument if the inputs are not FLOAT64, INT64, FLOAT64 and FLOAT64
+   * (`margin_check`) or INT64 (`tie_check`)
    */
   [[nodiscard]] cudf::data_type data_type(
     std::vector<cudf::data_type> const& column_types) const final
   {
-    auto const expected = cudf::data_type(
-      fn_kind() == function_kind::margin_check ? cudf::type_id::FLOAT64 : cudf::type_id::INT64);
-    if (children()[0]->data_type(column_types) != expected) {
-      throw std::invalid_argument(
-        "stddev_check_expression: margin_check needs a FLOAT64 input, tie_check an INT64 one");
+    auto const float64 = cudf::data_type(cudf::type_id::FLOAT64);
+    auto const int64   = cudf::data_type(cudf::type_id::INT64);
+    auto const inputs  = children();
+    if (fn_kind() == function_kind::tie_check) {
+      if (inputs[0]->data_type(column_types) != int64) {
+        throw std::invalid_argument("stddev_check_expression: tie_check needs an INT64 input");
+      }
+      return int64;
     }
-    return expected;
+    if (inputs[0]->data_type(column_types) != float64 ||
+        inputs[1]->data_type(column_types) != int64 ||
+        inputs[2]->data_type(column_types) != float64 ||
+        inputs[3]->data_type(column_types) != float64) {
+      throw std::invalid_argument(
+        "stddev_check_expression: margin_check needs FLOAT64, INT64, FLOAT64 and FLOAT64 inputs");
+    }
+    return float64;
   }
 
   /**

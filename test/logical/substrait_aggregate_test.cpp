@@ -1228,10 +1228,11 @@ TEST_F(SubstraitAggregateTest, DateAddDaysCarriesItsDayCount)
   }
 }
 
-// F43c (gqe-cli `stddev_checks.rs`): `gqe_margin_check(x, c, m)` of a DOUBLE x with DOUBLE
-// literals c and m in (0, 1), and `gqe_tie_check(n)` of a BIGINT n, keep their type and carry c
-// and m as parameters. Another arity, a non-literal or NULL c or m, a margin outside (0, 1) and
-// the wrong input type are rejected.
+// F43c (gqe-cli `stddev_checks.rs`): `gqe_margin_check(x, n, mean, sd, c, m)` of a DOUBLE x, its
+// group's BIGINT row count n and DOUBLE mean and sd, with DOUBLE literals c and m in [2^-48, 1),
+// and `gqe_tie_check(n)` of a BIGINT n, keep their type and carry c and m as parameters. Another
+// arity (the three arguments of F43c r0 among them), a non-literal or NULL c or m, a margin
+// outside [2^-48, 1) and wrong input types are rejected.
 TEST_F(SubstraitAggregateTest, StddevChecksCarryTheirLiteralAndMargin)
 {
   using kind                     = gqe::scalar_function_expression::function_kind;
@@ -1251,16 +1252,18 @@ TEST_F(SubstraitAggregateTest, StddevChecksCarryTheirLiteralAndMargin)
     std::ignore = project->data_types();
     return project->output_expressions_unsafe().front()->clone();
   };
+  // x, n, mean, sd
+  std::string const group = key_as_float + ", " + orderkey_argument + ", " + key_as_float + ", " +
+                            key_as_float + ", ";
 
   auto const margin = parse(
-    "gqe_margin_check",
-    call(key_as_float + ", " + fp64_literal("-2.5") + ", " + fp64_literal("1e-09"), fp64));
+    "gqe_margin_check", call(group + fp64_literal("-2.5") + ", " + fp64_literal("1e-09"), fp64));
   auto const* check = dynamic_cast<gqe::stddev_check_expression const*>(margin.get());
   ASSERT_NE(check, nullptr) << margin->to_string();
   EXPECT_EQ(check->fn_kind(), kind::margin_check);
   EXPECT_EQ(check->literal(), -2.5);
   EXPECT_EQ(check->margin(), 1e-9);
-  EXPECT_EQ(check->children().size(), 1u);
+  EXPECT_EQ(check->children().size(), 4u);
   EXPECT_EQ(check->data_type({cudf::data_type(cudf::type_id::INT64)}).id(),
             cudf::type_id::FLOAT64);
 
@@ -1271,17 +1274,20 @@ TEST_F(SubstraitAggregateTest, StddevChecksCarryTheirLiteralAndMargin)
   EXPECT_EQ(tie_check->data_type({cudf::data_type(cudf::type_id::INT64)}).id(),
             cudf::type_id::INT64);
 
-  for (auto const& arguments : {key_as_float + ", " + fp64_literal("2.0"),
-                                key_as_float + ", " + orderkey_argument + ", " +
-                                  fp64_literal("1e-09"),
-                                key_as_float + ", " + fp64_literal("2.0") + ", " +
-                                  literal(R"({"null": )" + fp64 + "}"),
-                                key_as_float + ", " + fp64_literal("2.0") + ", " +
-                                  fp64_literal("0.0"),
-                                key_as_float + ", " + fp64_literal("2.0") + ", " +
-                                  fp64_literal("1.0"),
-                                orderkey_argument + ", " + fp64_literal("2.0") + ", " +
-                                  fp64_literal("1e-09")}) {
+  for (auto const& arguments :
+       {key_as_float + ", " + fp64_literal("2.0") + ", " + fp64_literal("1e-09"),
+        group + fp64_literal("2.0"),
+        group + orderkey_argument + ", " + fp64_literal("1e-09"),
+        group + fp64_literal("2.0") + ", " + literal(R"({"null": )" + fp64 + "}"),
+        group + fp64_literal("2.0") + ", " + fp64_literal("0.0"),
+        group + fp64_literal("2.0") + ", " + fp64_literal("1e-15"),
+        group + fp64_literal("2.0") + ", " + fp64_literal("1.0"),
+        orderkey_argument + ", " + orderkey_argument + ", " + key_as_float + ", " + key_as_float +
+          ", " + fp64_literal("2.0") + ", " + fp64_literal("1e-09"),
+        key_as_float + ", " + key_as_float + ", " + key_as_float + ", " + key_as_float + ", " +
+          fp64_literal("2.0") + ", " + fp64_literal("1e-09"),
+        key_as_float + ", " + orderkey_argument + ", " + orderkey_argument + ", " + key_as_float +
+          ", " + fp64_literal("2.0") + ", " + fp64_literal("1e-09")}) {
     EXPECT_ANY_THROW(std::ignore = parse("gqe_margin_check", call(arguments, fp64)))
       << arguments;
   }

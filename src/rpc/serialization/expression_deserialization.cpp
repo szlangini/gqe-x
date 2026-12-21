@@ -28,6 +28,7 @@
 #include <gqe/rpc/serialization/expression.hpp>
 #include <gqe/utility/error.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -329,13 +330,26 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
           return std::make_unique<interval_function_expression>(
             fn_kind, std::move(arguments), msg.int64_parameter());
         }
-        case scalar_function_expression::function_kind::margin_check:
-          // The constructor checks the literal and the margin.
-          GQE_EXPECTS(msg.arguments_size() == 1 && msg.double_parameters_size() == 2,
-                      "margin_check expects 1 argument and 2 double parameters",
+        case scalar_function_expression::function_kind::margin_check: {
+          // The value, its group's row count, mean and standard deviation; the constructor checks
+          // the literal and the margin.
+          GQE_EXPECTS(msg.arguments_size() == 4 && msg.double_parameters_size() == 2,
+                      "margin_check expects 4 arguments and 2 double parameters",
                       std::invalid_argument);
-          return std::make_unique<stddev_check_expression>(
-            deserialize_unary_argument(), msg.double_parameters(0), msg.double_parameters(1));
+          std::array<std::shared_ptr<expression>, 4> arguments;
+          for (int i = 0; i < 4; ++i) {
+            arguments[i] = deserialize_expression_shared(msg.arguments(i));
+            GQE_EXPECTS(arguments[i] != nullptr,
+                        "margin_check requires valid argument expressions",
+                        std::invalid_argument);
+          }
+          return std::make_unique<stddev_check_expression>(arguments[0],
+                                                           arguments[1],
+                                                           arguments[2],
+                                                           arguments[3],
+                                                           msg.double_parameters(0),
+                                                           msg.double_parameters(1));
+        }
         case scalar_function_expression::function_kind::tie_check:
           GQE_EXPECTS(msg.arguments_size() == 1,
                       "tie_check expects 1 argument",

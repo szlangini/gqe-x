@@ -654,11 +654,12 @@ constexpr std::array<char const*, 2> decimal_range_dispatches{"minmax", "cast_co
  */
 constexpr std::array<char const*, 2> date_add_days_dispatches{"minmax", "binary_operation"};
 /**
- * @brief F43c: `margin_check` is a `compute_column` of the margin predicate, its `reduce` (ANY)
- * and the copy of its input; `tie_check` a `minmax` check and the copy of its input.
+ * @brief F43c: `margin_check` is a `compute_column` of the margin predicate and its `reduce`
+ * (ANY), the same for the error bound predicate, and the copy of its input; `tie_check` a
+ * `minmax` check and the copy of its input.
  */
-constexpr std::array<char const*, 3> margin_check_dispatches{
-  "compute_column", "reduce", "cast_copy"};
+constexpr std::array<char const*, 5> margin_check_dispatches{
+  "compute_column", "reduce", "compute_column", "reduce", "cast_copy"};
 constexpr std::array<char const*, 2> tie_check_dispatches{"minmax", "cast_copy"};
 
 /**
@@ -870,16 +871,46 @@ std::unique_ptr<cudf::column> decimal_range(cudf::column_view const& input,
 }
 
 /**
- * @brief F43c `margin_check(x; c, m)`: the FLOAT64 x, if no non-NULL x is NaN or lies within the
- * comparison margin of the literal c (|x - c| <= m * |c|). gqe-cli puts it around a STDDEV-derived
- * value compared with c: GQE's value can differ from DuckDB's in its last bits, so outside the
- * margin both compare alike, and within it the query fails instead of guessing. NULL rows stay
- * NULL (a NULL comparison is NULL in both engines).
+ * @brief Whether a non-NULL row of the BOOL8 `flags` is true (`cudf::reduce` ANY).
+ */
+bool any_true(cudf::column_view const& flags,
+              cuda::stream_ref stream,
+              rmm::device_async_resource_ref mr)
+{
+  auto const any = cudf::reduce(flags,
+                                *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
+                                cudf::data_type(cudf::type_id::BOOL8),
+                                stream,
+                                mr);
+  return any->is_valid(stream) &&
+         static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream);
+}
+
+/**
+ * @brief F43c `margin_check(x, n, mean, sd; c, m)`: the FLOAT64 x, if no non-NULL x is NaN or lies
+ * within the comparison margin of the literal c (|x - c| <= m * |c|), and if for no non-NULL x
+ * the analytic bound on the relative difference between GQE's and DuckDB's x exceeds m / 2.
+ * gqe-cli puts it around a STDDEV-derived value compared with c: GQE's value can differ from
+ * DuckDB's in its last bits, so outside the margin both compare alike, and within it the query
+ * fails instead of guessing. NULL rows stay NULL (a NULL comparison is NULL in both engines).
  *
- * @throws std::logic_error If `input` is not FLOAT64, c is not finite or m is not in (0, 1).
- * @throws std::domain_error If a value is NaN or within the margin.
+ * The bound (gqe-cli `stddev_checks::error_bound`, experiment/design/F43-HARD-SINGLES.md F43c r1)
+ * of a STDDEV_SAMP over a group of n rows (INT64; gqe-cli passes the group's COUNT(*), an upper
+ * bound of the STDDEV's count) whose argument has the mean `mean` and the standard deviation `sd`
+ * (FLOAT64) is B = (8 n kappa + 16) u + 2 n^2 kappa^2 u^2 with the condition number
+ * kappa^2 = 1 + n mean^2 / ((n - 1) sd^2) and u = 2^-53, evaluated in this order. It is checked
+ * where n >= 2 and sd > 0 (an exact 0 or a single row: 16 u <= m / 2 for every admitted m); a
+ * group of 2^22 rows or more fails (INTEGER sums are exact in DOUBLE below it). NULL n, mean or sd
+ * skip the bound.
+ *
+ * @throws std::logic_error If the inputs are not FLOAT64, INT64, FLOAT64 and FLOAT64, c is not
+ * finite or m is not in [2^-48, 1).
+ * @throws std::domain_error If a value is NaN or within the margin, or its bound exceeds m / 2.
  */
 std::unique_ptr<cudf::column> margin_check(cudf::column_view const& input,
+                                           cudf::column_view const& rows,
+                                           cudf::column_view const& mean,
+                                           cudf::column_view const& sd,
                                            double literal,
                                            double margin,
                                            cuda::stream_ref stream,
@@ -887,51 +918,129 @@ std::unique_ptr<cudf::column> margin_check(cudf::column_view const& input,
 {
   using cudf::ast::ast_operator;
   auto const float64 = cudf::data_type{cudf::type_id::FLOAT64};
-  GQE_EXPECTS(input.type() == float64,
-              "margin_check() is supported for DOUBLE only, not for " +
-                gqe::utility::data_type_to_string(input.type()),
+  auto const int64   = cudf::data_type{cudf::type_id::INT64};
+  GQE_EXPECTS(input.type() == float64 && rows.type() == int64 && mean.type() == float64 &&
+                sd.type() == float64,
+              "margin_check() is supported for DOUBLE values with BIGINT counts and DOUBLE means "
+              "and standard deviations only, not for " +
+                gqe::utility::data_type_to_string(input.type()) + ", " +
+                gqe::utility::data_type_to_string(rows.type()) + ", " +
+                gqe::utility::data_type_to_string(mean.type()) + " and " +
+                gqe::utility::data_type_to_string(sd.type()),
               std::logic_error);
-  GQE_EXPECTS(std::isfinite(literal) && margin > 0.0 && margin < 1.0,
-              "margin_check() needs a finite literal and a margin in (0, 1)",
+  GQE_EXPECTS(std::isfinite(literal) && margin >= gqe::stddev_check_expression::min_margin &&
+                margin < 1.0,
+              "margin_check() needs a finite literal and a margin in [2^-48, 1)",
               std::logic_error);
-  double const bound = margin * std::abs(literal);
-  // Non-const for `cudf::ast::literal`.
-  cudf::numeric_scalar<double> c{literal, true, stream, mr};
-  cudf::numeric_scalar<double> limit{bound, true, stream, mr};
-  cudf::ast::tree tree;
-  auto const& x        = tree.push(cudf::ast::column_reference(0));
-  auto const& distance = tree.push(cudf::ast::operation(
-    ast_operator::ABS,
-    tree.push(cudf::ast::operation(ast_operator::SUB, x, tree.push(cudf::ast::literal(c))))));
-  auto const& near     = tree.push(
-    cudf::ast::operation(ast_operator::LESS_EQUAL, distance, tree.push(cudf::ast::literal(limit))));
-  // NaN is the only value unequal to itself.
-  auto const& nan = tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, x, x));
-  tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, near, nan));
-  utility::evidence_expr_dispatch(margin_check_dispatches[0]);
-  auto const flags = cudf::compute_column(cudf::table_view{{input}}, tree.back(), stream, mr);
-  utility::evidence_expr_dispatch(margin_check_dispatches[1]);
-  auto const any = cudf::reduce(flags->view(),
-                                *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
-                                cudf::data_type(cudf::type_id::BOOL8),
-                                stream,
-                                mr);
-  if (any->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream)) {
-    // The shortest text that reads back as the same DOUBLE (as gqe-cli prints the literal).
-    auto const shortest = [](double value) {
-      std::array<char, 32> buffer{};
-      auto const [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
-      return error == std::errc{} ? std::string(buffer.data(), end) : std::to_string(value);
+  // The shortest text that reads back as the same DOUBLE (as gqe-cli prints the literal).
+  auto const shortest = [](double value) {
+    std::array<char, 32> buffer{};
+    auto const [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    return error == std::errc{} ? std::string(buffer.data(), end) : std::to_string(value);
+  };
+
+  // 1. The values within the margin of c, or NaN.
+  {
+    double const bound = margin * std::abs(literal);
+    // Non-const for `cudf::ast::literal`.
+    cudf::numeric_scalar<double> c{literal, true, stream, mr};
+    cudf::numeric_scalar<double> limit{bound, true, stream, mr};
+    cudf::ast::tree tree;
+    auto const& x        = tree.push(cudf::ast::column_reference(0));
+    auto const& distance = tree.push(cudf::ast::operation(
+      ast_operator::ABS,
+      tree.push(cudf::ast::operation(ast_operator::SUB, x, tree.push(cudf::ast::literal(c))))));
+    auto const& near     = tree.push(cudf::ast::operation(
+      ast_operator::LESS_EQUAL, distance, tree.push(cudf::ast::literal(limit))));
+    // NaN is the only value unequal to itself.
+    auto const& nan = tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, x, x));
+    tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, near, nan));
+    utility::evidence_expr_dispatch(margin_check_dispatches[0]);
+    auto const flags = cudf::compute_column(cudf::table_view{{input}}, tree.back(), stream, mr);
+    utility::evidence_expr_dispatch(margin_check_dispatches[1]);
+    if (any_true(flags->view(), stream, mr)) {
+      throw std::domain_error(
+        "margin_check(): a STDDEV-derived value is NaN or within the comparison margin of " +
+        shortest(literal) + " (|x - " + shortest(literal) + "| <= " + shortest(margin) + " * " +
+        shortest(std::abs(literal)) +
+        "); GQE's STDDEV can differ from DuckDB's in its last bits, so the comparison could "
+        "decide differently");
+    }
+  }
+
+  // 2. The rows with a value whose group has 2^22 rows or more, or whose bound exceeds m / 2.
+  {
+    // Non-const for `cudf::ast::literal`.
+    cudf::numeric_scalar<std::int64_t> max_rows{std::int64_t{1} << 22, true, stream, mr};
+    cudf::numeric_scalar<std::int64_t> two_rows{2, true, stream, mr};
+    cudf::numeric_scalar<double> zero{0.0, true, stream, mr};
+    cudf::numeric_scalar<double> one{1.0, true, stream, mr};
+    cudf::numeric_scalar<double> two{2.0, true, stream, mr};
+    cudf::numeric_scalar<double> eight{8.0, true, stream, mr};
+    cudf::numeric_scalar<double> sixteen{16.0, true, stream, mr};
+    cudf::numeric_scalar<double> u{0x1p-53, true, stream, mr};
+    cudf::numeric_scalar<double> half{margin / 2.0, true, stream, mr};
+    cudf::ast::tree tree;
+    auto const op = [&tree](ast_operator kind, auto const&... operands) -> auto const& {
+      return tree.push(cudf::ast::operation(kind, operands...));
     };
-    throw std::domain_error(
-      "margin_check(): a STDDEV-derived value is NaN or within the comparison margin of " +
-      shortest(literal) + " (|x - " + shortest(literal) + "| <= " + shortest(margin) + " * " +
-      shortest(std::abs(literal)) +
-      "); GQE's STDDEV can differ from DuckDB's in its last bits, so the comparison could decide "
-      "differently");
+    auto const& x   = tree.push(cudf::ast::column_reference(0));
+    auto const& n   = tree.push(cudf::ast::column_reference(1));
+    auto const& mu  = tree.push(cudf::ast::column_reference(2));
+    auto const& s   = tree.push(cudf::ast::column_reference(3));
+    auto const lit = [&tree](auto& scalar) -> auto const& {
+      return tree.push(cudf::ast::literal(scalar));
+    };
+    auto const& nf = op(ast_operator::CAST_TO_FLOAT64, n);
+    // kappa^2 = 1 + ((n * mean) * mean) / (((n - 1) * sd) * sd)
+    auto const& kappa2 = op(
+      ast_operator::ADD,
+      lit(one),
+      op(ast_operator::DIV,
+         op(ast_operator::MUL, op(ast_operator::MUL, nf, mu), mu),
+         op(ast_operator::MUL,
+            op(ast_operator::MUL, op(ast_operator::SUB, nf, lit(one)), s),
+            s)));
+    // B = ((8 * n) * sqrt(kappa^2) + 16) * u + ((((2 * n) * n) * kappa^2) * u) * u
+    auto const& first = op(
+      ast_operator::MUL,
+      op(ast_operator::ADD,
+         op(ast_operator::MUL,
+            op(ast_operator::MUL, lit(eight), nf),
+            op(ast_operator::SQRT, kappa2)),
+         lit(sixteen)),
+      lit(u));
+    auto const& two_n2 = op(ast_operator::MUL, op(ast_operator::MUL, lit(two), nf), nf);
+    auto const& second = op(
+      ast_operator::MUL,
+      op(ast_operator::MUL, op(ast_operator::MUL, two_n2, kappa2), lit(u)),
+      lit(u));
+    auto const& bound    = op(ast_operator::ADD, first, second);
+    auto const& checked  = op(ast_operator::NULL_LOGICAL_AND,
+                             op(ast_operator::GREATER_EQUAL, n, lit(two_rows)),
+                             op(ast_operator::GREATER, s, lit(zero)));
+    auto const& exceeds  = op(ast_operator::NULL_LOGICAL_AND,
+                             checked,
+                             op(ast_operator::GREATER, bound, lit(half)));
+    auto const& too_many = op(ast_operator::GREATER_EQUAL, n, lit(max_rows));
+    op(ast_operator::NULL_LOGICAL_AND,
+       op(ast_operator::NOT, op(ast_operator::IS_NULL, x)),
+       op(ast_operator::NULL_LOGICAL_OR, too_many, exceeds));
+    utility::evidence_expr_dispatch(margin_check_dispatches[2]);
+    auto const flags =
+      cudf::compute_column(cudf::table_view{{input, rows, mean, sd}}, tree.back(), stream, mr);
+    utility::evidence_expr_dispatch(margin_check_dispatches[3]);
+    if (any_true(flags->view(), stream, mr)) {
+      throw std::domain_error(
+        "margin_check(): the error bound of a STDDEV-derived value exceeds half the comparison "
+        "margin " +
+        shortest(margin) +
+        " (from its group's row count, mean and standard deviation, or 2^22 rows or more); GQE's "
+        "and DuckDB's STDDEV could differ by more, so the comparison could decide differently");
+    }
   }
   // A same-type cast copies the column.
-  utility::evidence_expr_dispatch(margin_check_dispatches[2]);
+  utility::evidence_expr_dispatch(margin_check_dispatches[4]);
   return cudf::cast(input, float64, stream, mr);
 }
 
@@ -2018,10 +2127,30 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                           "A STDDEV check must be a `stddev_check_expression`",
                           std::logic_error);
               auto const& input = table.column(col_ref->column_idx());
-              append_result(
-                scalar_func->fn_kind() == gqe::scalar_function_expression::function_kind::tie_check
-                  ? tie_check(input, _stream, output_mr)
-                  : margin_check(input, check->literal(), check->margin(), _stream, output_mr));
+              if (scalar_func->fn_kind() ==
+                  gqe::scalar_function_expression::function_kind::tie_check) {
+                append_result(tie_check(input, _stream, output_mr));
+                break;
+              }
+              // The group's row count, mean and standard deviation (materialized columns).
+              std::array<cudf::column_view, 3> group;
+              for (std::size_t i = 0; i < group.size(); ++i) {
+                auto const* ref =
+                  dynamic_cast<gqe::column_reference_expression const*>(children[i + 1]);
+                GQE_EXPECTS(ref != nullptr,
+                            "The inputs of `margin_check` must be column references but one is " +
+                              children[i + 1]->to_string(),
+                            std::logic_error);
+                group[i] = table.column(ref->column_idx());
+              }
+              append_result(margin_check(input,
+                                         group[0],
+                                         group[1],
+                                         group[2],
+                                         check->literal(),
+                                         check->margin(),
+                                         _stream,
+                                         output_mr));
               break;
             }
             case gqe::scalar_function_expression::function_kind::date_add_days: {

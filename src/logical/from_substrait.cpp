@@ -1197,11 +1197,11 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
       case gqe::scalar_function_expression::function_kind::st_dwithin:
         return parse_spatial_point_function(function_name, fn_kind, parsed_arguments);
       case gqe::scalar_function_expression::function_kind::margin_check: {
-        // F43c: gqe_margin_check(x, c, m) with non-NULL DOUBLE literals c and m; the constructor
-        // checks their range.
+        // F43c: gqe_margin_check(x, n, mean, sd, c, m) with non-NULL DOUBLE literals c and m; the
+        // constructor checks their range, data_type() the inputs' types.
         GQE_EXPECTS(
-          nargs == 3,
-          "gqe_margin_check() expects 3 arguments. Got " + std::to_string(nargs) + " arguments",
+          nargs == 6,
+          "gqe_margin_check() expects 6 arguments. Got " + std::to_string(nargs) + " arguments",
           std::invalid_argument);
         auto const parameter = [&](std::size_t i) {
           auto const* value =
@@ -1212,8 +1212,12 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
                       std::invalid_argument);
           return value->value();
         };
-        return std::make_unique<gqe::stddev_check_expression>(
-          parsed_arguments[0], parameter(1), parameter(2));
+        return std::make_unique<gqe::stddev_check_expression>(parsed_arguments[0],
+                                                              parsed_arguments[1],
+                                                              parsed_arguments[2],
+                                                              parsed_arguments[3],
+                                                              parameter(4),
+                                                              parameter(5));
       }
       case gqe::scalar_function_expression::function_kind::tie_check:
         GQE_EXPECTS(
