@@ -17,6 +17,7 @@
 
 pub mod client;
 pub mod collate;
+pub mod correlated_names;
 pub mod data_bounds;
 pub mod date_days;
 pub mod date_diff;

@@ -392,6 +392,22 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
                     .rules
                     .insert(i, Arc::new(crate::subqueries::HoistAggregateSubqueries::new()));
             }
+            // b094 (SNB bi-14): correlated inner columns of one name get distinct names before
+            // any rule decorrelates a subquery (crate::correlated_names).
+            let decorrelating = [
+                crate::left_mark::DECORRELATE_PREDICATE_SUBQUERY,
+                "gqe_mark_exists_in_expressions",
+                "gqe_hoist_aggregate_subqueries",
+                crate::subqueries::SCALAR_SUBQUERY_TO_JOIN,
+            ];
+            if let Some(i) =
+                optimizer.rules.iter().position(|r| decorrelating.contains(&r.name()))
+            {
+                optimizer.rules.insert(
+                    i,
+                    Arc::new(crate::correlated_names::DisambiguateCorrelatedColumns::new()),
+                );
+            }
         }
         // F27: the Substrait producer encodes GQE's recursive CTE nodes (crate::recursive).
         let builder =
