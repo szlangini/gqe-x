@@ -204,7 +204,8 @@ async fn sub_day_date_arithmetic_is_refused() {
                 "SELECT i FROM u WHERE dt < CAST('2000-01-01' AS DATE) + '15 hour'::INTERVAL",
                 "time of day",
             ),
-            ("SELECT dt - DATE '2000-01-01' AS n FROM u", "DATE - DATE"),
+            // F43e: DATE - DATE is DuckDB's BIGINT number of days now (gqe_date_diff_days,
+            // tests/date_diff.rs), no longer refused.
         ],
         BOTH,
     )

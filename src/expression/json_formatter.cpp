@@ -313,6 +313,9 @@ void gqe::expression_json_formatter::visit(const scalar_function_expression* exp
         if (interval != nullptr) { add_key_value_pair("part", std::to_string(interval->part())); }
       }
     } break;
+    case gqe::scalar_function_expression::function_kind::date_diff_days:
+      add_expression_type_key_value_pair("date_diff_days_expression");
+      break;
     case gqe::scalar_function_expression::function_kind::st_polygon_dwithin:
       add_expression_type_key_value_pair("st_polygon_dwithin_expression");
       add_key_value_pair("polygon", expression->to_string());

@@ -322,6 +322,15 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
           return std::make_unique<spatial_predicate_expression>(
             fn_kind, std::move(point), std::move(polygonal));
         }
+        case scalar_function_expression::function_kind::date_diff_days: {
+          GQE_EXPECTS(msg.arguments_size() == 2,
+                      "date_diff_days expects 2 arguments, got " +
+                        std::to_string(msg.arguments_size()),
+                      std::invalid_argument);
+          return std::make_unique<date_diff_days_expression>(
+            deserialize_expression_shared(msg.arguments(0)),
+            deserialize_expression_shared(msg.arguments(1)));
+        }
         case scalar_function_expression::function_kind::ts_diff:
         case scalar_function_expression::function_kind::interval_avg:
         case scalar_function_expression::function_kind::interval_micros: {

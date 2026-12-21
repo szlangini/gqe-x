@@ -3513,6 +3513,57 @@ TEST_P(EvalExpressionsTest, ScalarFunctionLowerOfAscii)
   }
 }
 
+/**
+ * F43e (MLFE uc06): DuckDB 1.5.6's DATE - DATE is the BIGINT difference of the day numbers, also
+ * for the infinities ('infinity' - '-infinity' is 4294967294, '-infinity' - 1970-01-01 is
+ * -2147483647) and DuckDB's first and last finite DATEs (4294967292); NULL if either is NULL. A
+ * non-DATE input is refused.
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionDateDiffDays)
+{
+  using days_t           = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  constexpr int infinity = std::numeric_limits<int32_t>::max();
+  auto const dates_of    = [](std::vector<int> const& days, std::vector<bool> const& valid) {
+    std::vector<cudf::timestamp_D> values;
+    for (auto const d : days) {
+      values.emplace_back(days_t{d});
+    }
+    return column_wrapper<cudf::timestamp_D>(values.begin(), values.end(), valid.begin());
+  };
+  std::vector<bool> const valid_a{true, true, true, true, true, false, true, true};
+  std::vector<bool> const valid_b{true, true, true, true, true, true, false, true};
+  auto a = dates_of({8, 4, infinity, -infinity, infinity - 1, 0, 3, infinity}, valid_a);
+  auto b = dates_of({4, 8, -infinity, 0, 1 - infinity, 1, 0, infinity}, valid_b);
+  auto table = cudf::table_view{{a, b}};
+  auto diff  = gqe::date_diff_days_expression(std::make_shared<gqe::column_reference_expression>(0),
+                                             std::make_shared<gqe::column_reference_expression>(1));
+  auto const date_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+  EXPECT_EQ(diff.data_type({date_type, date_type}).id(), cudf::type_id::INT64);
+  EXPECT_THROW(std::ignore = diff.data_type({date_type, cudf::data_type{cudf::type_id::INT32}}),
+               std::invalid_argument);
+  std::vector<gqe::expression const*> const expressions{&diff};
+  auto result =
+    gqe::evaluate_expressions(this->optimization_params, gqe::expression_input(table), expressions);
+  std::vector<bool> const valid{true, true, true, true, true, false, false, true};
+  std::vector<int64_t> const differences{4, -4, 4294967294, -2147483647, 4294967292, 0, 0, 0};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>(differences.begin(), differences.end(), valid.begin()),
+    result.evaluated_result[0]);
+
+  // A DATE literal operand is filled to a column.
+  auto literal_diff = gqe::date_diff_days_expression(
+    std::make_shared<gqe::column_reference_expression>(0),
+    std::make_shared<gqe::literal_expression<cudf::timestamp_D>>(cudf::timestamp_D{days_t{4}}));
+  std::vector<gqe::expression const*> const literal_expressions{&literal_diff};
+  result = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(table), literal_expressions);
+  std::vector<int64_t> const shifted{
+    4, 0, 2147483643, -2147483651, 2147483642, 0, -1, 2147483643};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    column_wrapper<int64_t>(shifted.begin(), shifted.end(), valid_a.begin()),
+    result.evaluated_result[0]);
+}
+
 TEST_P(EvalExpressionsTest, LogicalOperators)
 {
   // [true, false, null]
@@ -4415,6 +4466,50 @@ TEST(EvalExpressionsEvidenceTest, LowerAndIsoWeekDispatchTheirKernels)
     EXPECT_EQ(joined, kinds);
     EXPECT_EQ(planned, std::to_string(dispatched.size()) + kinds + ":cast?");
   }
+}
+
+/**
+ * F43e: date_diff_days dispatches one AST `compute_column`, which its plan declares.
+ */
+TEST(EvalExpressionsEvidenceTest, DateDiffDaysDispatchesOneComputeColumn)
+{
+  using days_t = cuda::std::chrono::duration<int, cuda::std::ratio<86400>>;
+  std::vector<cudf::timestamp_D> const a_values{cudf::timestamp_D{days_t{8401}},
+                                                cudf::timestamp_D{days_t{0}}};
+  std::vector<cudf::timestamp_D> const b_values{cudf::timestamp_D{days_t{8400}},
+                                                cudf::timestamp_D{days_t{7}}};
+  column_wrapper<cudf::timestamp_D> const a(a_values.begin(), a_values.end());
+  column_wrapper<cudf::timestamp_D> const b(b_values.begin(), b_values.end());
+  cudf::table_view const table{{a, b}};
+  auto const params = gqe::make_optimization_parameters(true);
+  gqe::date_diff_days_expression const diff(std::make_shared<gqe::column_reference_expression>(0),
+                                            std::make_shared<gqe::column_reference_expression>(1));
+  std::vector<gqe::expression const*> const expressions{&diff};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r3.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 1u);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_wrapper<int64_t>({1, -7}), evaluated.evaluated_result[0]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  std::string const site = "r3.project#0:0";
+  auto const has         = [&](std::string const& mark) {
+    return std::ranges::any_of(events, [&](auto const& event) {
+      return event.first == evidence_event::mark && event.second == mark;
+    });
+  };
+  EXPECT_TRUE(has("gqe_evidence:expr_plan:" + site + ":1:compute_column:cast?"));
+  EXPECT_TRUE(has("gqe_evidence:expr_dispatch:" + site + ":0:compute_column"));
+  EXPECT_TRUE(has("gqe_evidence:expr_dispatches:" + site + ":1"));
 }
 
 /**

@@ -318,10 +318,11 @@ fn gqe_plan_checked(df: datafusion::prelude::DataFrame) -> Result<LogicalPlan> {
 
 /// The written plan as every later step sees it: F43e's exact rewrites of DuckDB operators that
 /// DataFusion plans differently or that the Substrait producer would drop (MIN/MAX window FILTER,
-/// [`crate::window_filter`]).
+/// [`crate::window_filter`]; DATE - DATE as BIGINT days, [`crate::date_diff`]).
 fn lower_written(df: datafusion::prelude::DataFrame) -> Result<datafusion::prelude::DataFrame> {
     let (state, plan) = df.into_parts();
     let plan = crate::window_filter::lower_window_filters(plan)?;
+    let plan = crate::date_diff::lower_date_differences(plan)?;
     Ok(datafusion::prelude::DataFrame::new(state, plan))
 }
 

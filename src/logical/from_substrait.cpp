@@ -967,6 +967,8 @@ name_to_fkind_map() noexcept
     {"gqe_st_intersects", gqe::scalar_function_expression::function_kind::st_intersects},
     // Spatial T: TIMESTAMP - TIMESTAMP and its AVG (gqe-cli `intervals.rs`).
     {"gqe_ts_diff", gqe::scalar_function_expression::function_kind::ts_diff},
+    // F43e (gqe-cli `date_diff.rs`): DuckDB's DATE - DATE in days (BIGINT).
+    {"gqe_date_diff_days", gqe::scalar_function_expression::function_kind::date_diff_days},
     {"gqe_interval_avg", gqe::scalar_function_expression::function_kind::interval_avg},
     {"gqe_interval_micros", gqe::scalar_function_expression::function_kind::interval_micros},
     // F43c: the run-time checks of a STDDEV-derived value (gqe-cli `stddev_checks.rs`).
@@ -1252,6 +1254,13 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         return std::make_unique<gqe::interval_function_expression>(
           fn_kind, std::move(parsed_arguments), part);
       }
+      case gqe::scalar_function_expression::function_kind::date_diff_days:
+        GQE_EXPECTS(
+          nargs == 2,
+          function_name + "() expects 2 arguments. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        return std::make_unique<gqe::date_diff_days_expression>(std::move(parsed_arguments[0]),
+                                                                std::move(parsed_arguments[1]));
       case gqe::scalar_function_expression::function_kind::st_within:
       case gqe::scalar_function_expression::function_kind::st_intersects: {
         // Spatial S2 (gqe-cli `spatial.rs`): two geometries; `gqe_st_geomfromwkb(x)` is evaluated

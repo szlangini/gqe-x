@@ -327,6 +327,14 @@ TEST_F(ExpressionEqualTest, DecimalAverageAndRange)
   EXPECT_FALSE(*shift_5 == *range_a);
   EXPECT_EQ(*shift_5, *shift_5->clone());
   EXPECT_EQ(*range_a, *range_a->clone());
+  // F43e: date_diff_days compares its inputs in order.
+  auto const diff_01 = gqe::date_diff_days_expression(col_0, col_1);
+  auto const diff_10 = gqe::date_diff_days_expression(col_1, col_0);
+  EXPECT_FALSE(diff_01 == diff_10);
+  EXPECT_EQ(diff_01, *diff_01.clone());
+  EXPECT_NO_THROW(EXPECT_FALSE(diff_01 == *shift_5));
+  EXPECT_NO_THROW(EXPECT_FALSE(*shift_5 == diff_01));
+  EXPECT_THROW(std::ignore = gqe::date_diff_days_expression(col_0, nullptr), std::invalid_argument);
 }
 
 TEST_F(ExpressionEqualTest, SubstrScalarFunction)

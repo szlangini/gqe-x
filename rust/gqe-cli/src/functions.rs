@@ -347,6 +347,8 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     // F43c: the run-time checks of STDDEV results (crate::stddev_checks); SQL cannot call them.
     ctx.register_udf(crate::stddev_checks::margin_check_udf());
     ctx.register_udf(crate::stddev_checks::tie_check_udf());
+    // F43e: DATE - DATE as BIGINT days (crate::date_diff); SQL cannot call it.
+    ctx.register_udf(crate::date_diff::date_diff_days_udf());
     // Spatial T: TIMESTAMP - TIMESTAMP and its AVG (crate::intervals); SQL cannot call them.
     for udf in crate::intervals::interval_udfs() {
         ctx.register_udf(udf);

@@ -418,6 +418,7 @@ void gqe::zone_map_expression_transformer::visit(const scalar_function_expressio
     case gqe::scalar_function_expression::function_kind::margin_check:
     case gqe::scalar_function_expression::function_kind::tie_check:
     case gqe::scalar_function_expression::function_kind::lower:
+    case gqe::scalar_function_expression::function_kind::date_diff_days:
       // Not used for pruning.
       _transformation_map.emplace(expression, std::nullopt);
       break;

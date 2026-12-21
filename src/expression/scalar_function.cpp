@@ -99,6 +99,14 @@ bool gqe::lower_expression::operator==(const expression& other) const
          utility::compare_pointer_vectors(this->children(), other_lower->children());
 }
 
+bool gqe::date_diff_days_expression::operator==(const expression& other) const
+{
+  if (this->type() != other.type()) { return false; }
+  auto const* other_diff = dynamic_cast<const date_diff_days_expression*>(&other);
+  return other_diff != nullptr &&
+         utility::compare_pointer_vectors(this->children(), other_diff->children());
+}
+
 bool gqe::like_expression::operator==(const expression& other) const
 {
   if (this->type() != other.type()) { return false; }

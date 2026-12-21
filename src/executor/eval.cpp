@@ -1511,6 +1511,36 @@ std::unique_ptr<cudf::column> lower_ascii(cudf::column_view const& input,
 }
 
 /**
+ * @brief F43e (MLFE uc06): DuckDB 1.5.6's DATE - DATE, the BIGINT difference of the day numbers
+ * of two TIMESTAMP_DAYS columns (also for the infinities, the days +-2147483647, as DuckDB), NULL
+ * if either is NULL. One AST `compute_column` widens both INT32 day numbers to INT64 and
+ * subtracts them: exact, no overflow.
+ *
+ * @throws std::invalid_argument If an input is not TIMESTAMP_DAYS.
+ */
+std::unique_ptr<cudf::column> date_diff_days(cudf::column_view const& a,
+                                             cudf::column_view const& b,
+                                             cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr)
+{
+  if (a.type().id() != cudf::type_id::TIMESTAMP_DAYS ||
+      b.type().id() != cudf::type_id::TIMESTAMP_DAYS) {
+    throw std::invalid_argument("GQE subtracts DATE - DATE only of two DATEs");
+  }
+  using cudf::ast::ast_operator;
+  auto const int32 = cudf::data_type{cudf::type_id::INT32};
+  auto const days  = cudf::table_view({cudf::bit_cast(a, int32), cudf::bit_cast(b, int32)});
+  cudf::ast::tree tree;
+  auto const& left  = tree.push(cudf::ast::operation(
+    ast_operator::CAST_TO_INT64, tree.push(cudf::ast::column_reference(0))));
+  auto const& right = tree.push(cudf::ast::operation(
+    ast_operator::CAST_TO_INT64, tree.push(cudf::ast::column_reference(1))));
+  tree.push(cudf::ast::operation(ast_operator::SUB, left, right));
+  utility::evidence_expr_dispatch("compute_column");
+  return cudf::compute_column(days, tree.back(), stream, mr);
+}
+
+/**
  * @brief Throws if a valid value of `input` is outside the domain of the domain-checked unary
  * operator `op` (F19a, `gqe::is_domain_checked_unary`).
  *
@@ -2463,6 +2493,20 @@ expression_evaluator::evaluate(bool use_like_shift_and,
               }
               break;
             }
+            case gqe::scalar_function_expression::function_kind::date_diff_days: {
+              // F43e (MLFE uc06): DuckDB's DATE - DATE.
+              auto const* other = dynamic_cast<gqe::column_reference_expression const*>(
+                children.size() == 2 ? children[1] : nullptr);
+              GQE_EXPECTS(other != nullptr,
+                          "The arguments of " + scalar_func->to_string() +
+                            " must be column references",
+                          std::logic_error);
+              append_result(date_diff_days(table.column(col_ref->column_idx()),
+                                           table.column(other->column_idx()),
+                                           _stream,
+                                           output_mr));
+              break;
+            }
             case gqe::scalar_function_expression::function_kind::character_length: {
               utility::evidence_expr_dispatch("count_characters");
               // cuDF counts in INT32; the expression is INT64 (BIGINT, DuckDB).
@@ -2726,6 +2770,10 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::interval_avg:
             case gqe::scalar_function_expression::function_kind::interval_micros:
               plan.push_back(interval_dispatch(scalar_func->fn_kind()));
+              break;
+            // F43e: date_diff_days's one AST dispatch.
+            case gqe::scalar_function_expression::function_kind::date_diff_days:
+              plan.push_back("compute_column");
               break;
             default: plan.push_back("unsupported"); break;
           }

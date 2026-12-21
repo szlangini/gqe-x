@@ -1182,6 +1182,43 @@ std::string const nullable_date = R"({"date": {"nullability": "NULLABILITY_NULLA
 
 }  // namespace
 
+// F43e (gqe-cli `date_diff.rs`): `gqe_date_diff_days(a, b)` is DuckDB's DATE - DATE, BIGINT
+// (INT64), of a DATE column and a DATE literal in either order; another arity or a non-DATE input
+// is rejected.
+TEST_F(SubstraitAggregateTest, DateDiffDaysIsBigint)
+{
+  std::string const date_literal = R"({"value": {"literal": {"date": 8401}}})";
+  std::string const i64 = R"({"i64": {"nullability": "NULLABILITY_NULLABLE"}})";
+  for (auto const& arguments :
+       {orderdate_argument + ", " + date_literal, date_literal + ", " + orderdate_argument}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    auto const queries =
+      parser.from_json(orders_project_plan("gqe_date_diff_days", call(arguments, i64)));
+    ASSERT_EQ(queries.size(), 1u) << arguments;
+    auto const* project =
+      dynamic_cast<gqe::logical::project_relation const*>(queries[0].relation.get());
+    ASSERT_NE(project, nullptr);
+    EXPECT_EQ(project->data_types(),
+              std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)})
+      << arguments;
+    auto const* diff = project->output_expressions_unsafe().front();
+    EXPECT_NE(dynamic_cast<gqe::date_diff_days_expression const*>(diff), nullptr)
+      << diff->to_string();
+    EXPECT_EQ(diff->children().size(), 2u);
+  }
+  for (auto const& arguments : {orderdate_argument,
+                                orderdate_argument + ", " + orderdate_argument + ", " +
+                                  orderdate_argument,
+                                orderkey_argument + ", " + orderdate_argument}) {
+    gqe::substrait_parser parser(&catalog, &opms);
+    EXPECT_ANY_THROW({
+      auto const queries =
+        parser.from_json(orders_project_plan("gqe_date_diff_days", call(arguments, i64)));
+      static_cast<void>(queries.at(0).relation->data_types());
+    }) << arguments;
+  }
+}
+
 // F33 (gqe-cli `date_days.rs`): `gqe_date_add_days(d, n)` is DuckDB's DATE + INTEGER for a DATE
 // column d and a literal day count n (INT32 or INT64), |n| <= 106751; its type is the DATE's
 // (TIMESTAMP_DAYS). Before F33 the parser knew no such function (query_87 reached it as an

@@ -251,6 +251,9 @@ class serialize_expression_visitor : public expression_visitor {
       case scalar_function_expression::function_kind::st_intersects:
         // No parameters besides the point and the polygonal geometry.
         break;
+      case scalar_function_expression::function_kind::date_diff_days:
+        // F43e: no parameters besides the two DATEs.
+        break;
       case scalar_function_expression::function_kind::ts_diff:
       case scalar_function_expression::function_kind::interval_avg:
       case scalar_function_expression::function_kind::interval_micros: {

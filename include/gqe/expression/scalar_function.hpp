@@ -126,7 +126,10 @@ class scalar_function_expression : public expression {
     tie_check,
     // F43d (MLFE uc03, `lower_expression`): lower(s) of STRING s, DuckDB's `lower` of ASCII text
     // (A-Z to a-z); the evaluation fails on a string with any other byte
-    lower
+    lower,
+    // F43e (MLFE uc06, gqe-cli `date_diff.rs`, `date_diff_days_expression`): date_diff_days(a, b):
+    // INT64 DuckDB DATE - DATE of two TIMESTAMP_DAYS, the difference of their day numbers
+    date_diff_days
   };
 
   /**
@@ -608,6 +611,65 @@ class lower_expression : public scalar_function_expression {
   static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
   {
     if (input == nullptr) { throw std::invalid_argument("lower_expression: null input"); }
+    return input;
+  }
+};
+
+/**
+ * @brief F43e (MLFE uc06): DuckDB 1.5.6's `a - b` of two DATEs, the BIGINT difference of their
+ * day numbers (also for the infinities, the days +-2147483647); NULL if either is NULL. Exact for
+ * every pair of INT32 day numbers in INT64.
+ */
+class date_diff_days_expression : public scalar_function_expression {
+ public:
+  /**
+   * @throw std::invalid_argument if an input is null
+   */
+  date_diff_days_expression(std::shared_ptr<expression> a, std::shared_ptr<expression> b)
+    : scalar_function_expression(function_kind::date_diff_days,
+                                 {checked_input(std::move(a)), checked_input(std::move(b))})
+  {
+  }
+
+  /**
+   * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
+   *
+   * @throw std::invalid_argument if an input is not TIMESTAMP_DAYS (DATE)
+   */
+  [[nodiscard]] cudf::data_type data_type(
+    std::vector<cudf::data_type> const& column_types) const final
+  {
+    for (auto const* child : children()) {
+      if (child->data_type(column_types).id() != cudf::type_id::TIMESTAMP_DAYS) {
+        throw std::invalid_argument("date_diff_days_expression: DATE - DATE needs two DATEs");
+      }
+    }
+    return cudf::data_type(cudf::type_id::INT64);
+  }
+
+  /**
+   * @copydoc gqe::expression::to_string()
+   */
+  [[nodiscard]] std::string to_string() const noexcept final
+  {
+    return "date_diff_days(" + children()[0]->to_string() + ", " + children()[1]->to_string() +
+           ")";
+  }
+
+  /**
+   * @copydoc gqe::expression::clone()
+   */
+  [[nodiscard]] std::unique_ptr<expression> clone() const override
+  {
+    return std::make_unique<date_diff_days_expression>(*this);
+  }
+
+  bool operator==(const expression& other) const override;
+
+ private:
+  static std::shared_ptr<expression> checked_input(std::shared_ptr<expression> input)
+  {
+    if (input == nullptr) { throw std::invalid_argument("date_diff_days_expression: null input"); }
     return input;
   }
 };

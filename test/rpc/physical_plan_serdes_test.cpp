@@ -559,6 +559,33 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripStddevChecks)
   EXPECT_EQ(std::bit_cast<std::uint64_t>(margin->margin()), std::bit_cast<std::uint64_t>(1e-9));
 }
 
+// F43e: date_diff_days keeps its two inputs in order through the RPC plan; it is BIGINT.
+TEST(PhysicalPlanSerdesTest, Project_RoundTripDateDiffDays)
+{
+  auto const a = std::make_shared<column_reference_expression>(0);
+  auto const b = std::make_shared<column_reference_expression>(1);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<date_diff_days_expression>(a, b));
+  outputs.push_back(std::make_unique<date_diff_days_expression>(b, a));
+  auto original =
+    std::make_shared<physical::project_relation>(make_read(2, cudf::type_id::TIMESTAMP_DAYS),
+                                                 std::vector<std::shared_ptr<physical::relation>>{},
+                                                 std::move(outputs));
+  std::vector<cudf::data_type> const expected_types{cudf::data_type(cudf::type_id::INT64),
+                                                    cudf::data_type(cudf::type_id::INT64)};
+  EXPECT_EQ(original->output_data_types(), expected_types);
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->output_data_types(), expected_types);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 2u);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]) << i;
+  }
+  EXPECT_FALSE(*restored_outputs[0] == *restored_outputs[1]);
+}
+
 // Spatial S0/S1: the point functions keep their kind and geometry through the RPC plan, and
 // st_distance / st_dwithin their constant point and distance bit for bit (proto field
 // `double_parameters`), including POINT EMPTY's NaN coordinates, -0.0 and an infinite distance.

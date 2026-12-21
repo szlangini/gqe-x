@@ -19,6 +19,7 @@ pub mod client;
 pub mod collate;
 pub mod data_bounds;
 pub mod date_days;
+pub mod date_diff;
 pub mod decimal;
 pub mod distinct;
 pub mod distinct_on;
