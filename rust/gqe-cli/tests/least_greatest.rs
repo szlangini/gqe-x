@@ -274,7 +274,7 @@ const LEFT_JOIN: &str = "SELECT k.i, m.n FROM k LEFT JOIN m ON least(k.a, k.b) =
 #[test]
 fn least_and_greatest_execute_as_in_duckdb() {
     let ctx = context();
-    let cases: [(&str, &str, &[&str]); 9] = [
+    let cases: [(&str, &str, &[&str]); 10] = [
         (
             "two",
             TWO,
@@ -347,6 +347,13 @@ fn least_and_greatest_execute_as_in_duckdb() {
             "SELECT b, coalesce(sum(a), 0) + 10 AS s FROM k GROUP BY b ORDER BY coalesce(sum(a), \
              0) + 10, b",
             &["7|10", "4|14", "3|15", "2|17", "NULL|18"],
+        ),
+        // A SUM plus a column plus a literal: HUGEINT + BIGINT + 10 in DuckDB, admitted (the sum
+        // of two integers is the base grammar; an overflow is class B).
+        (
+            "sum_plus_column_plus_literal",
+            "SELECT b, sum(a) + b + 10 AS s FROM k GROUP BY b ORDER BY sum(a) + b + 10, b",
+            &["3|18", "4|18", "2|19", "7|NULL", "NULL|NULL"],
         ),
     ];
     let mut wrong = vec![];
@@ -438,6 +445,31 @@ fn least_greatest_and_literal_sums_outside_the_scope_are_refused() {
             "SELECT i FROM k ORDER BY coalesce(a, 0) + 10, i",
             "computed sort key over 10",
         ),
+        // A SUM cast to BIGINT plus a literal: BIGINT in DuckDB, which raises on an overflow.
+        (
+            "cast_sum",
+            "SELECT b FROM k GROUP BY b ORDER BY CAST(sum(a) AS BIGINT) + 10, b",
+            "computed sort key",
+        ),
+        // Arguments of two type families (DuckDB: "Cannot combine types of BIGINT and VARCHAR").
+        (
+            "mixed_family",
+            "SELECT least(a, s) AS x FROM k",
+            "one type family",
+        ),
+        // A computed DOUBLE key of a LEFT and of an anti join: bit equality is not DuckDB's
+        // (-0.0 = 0.0, NaN = NaN).
+        (
+            "double_left_join",
+            "SELECT k.i, m.n FROM k LEFT JOIN m ON k.d + 1.0 = CAST(m.n AS DOUBLE) ORDER BY k.i",
+            "its hash join compares bits",
+        ),
+        (
+            "double_anti_join",
+            "SELECT i FROM k WHERE NOT EXISTS (SELECT 1 FROM m WHERE CAST(m.n AS DOUBLE) = k.d / \
+             2.0) ORDER BY i",
+            "its hash join compares bits",
+        ),
         // A literal beyond 2^31.
         (
             "large_literal",
@@ -454,4 +486,36 @@ fn least_greatest_and_literal_sums_outside_the_scope_are_refused() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Computed keys on both sides, a join filter and a USING join (INTEGER `x.i` with BIGINT `y.i`:
+/// the analyzer casts `x.i`, a computed key): the client's schema holds the written columns only
+/// (no `__gqe_join_key_<n>`), and the rows are DuckDB's.
+#[test]
+fn computed_keys_leave_the_output_schema_unchanged() {
+    let ctx = context();
+    let sql = "SELECT * FROM (SELECT i, a, b FROM k) AS x LEFT JOIN (SELECT src AS i, n AS yn \
+               FROM m) AS y USING (i) LEFT JOIN m AS z ON least(x.a, x.b) = \
+               greatest(z.src, z.dst) AND z.n > 10 ORDER BY x.i, z.n";
+    let plan = plan(&ctx, sql).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<&str> = plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(names, ["i", "a", "b", "yn", "src", "dst", "n"], "{plan}");
+    assert_eq!(join_keys(&plan).0, 0, "{plan}");
+    assert_eq!(
+        execute(&ctx, sql),
+        [
+            "1|1|2|10|NULL|NULL|NULL",
+            "2|5|3|40|NULL|NULL|NULL",
+            "3|4|4|20|4|4|30",
+            "4|NULL|7|30|7|7|50",
+            "5|8|NULL|NULL|NULL|NULL|NULL",
+            "6|NULL|NULL|NULL|NULL|NULL|NULL",
+            "7|6|2|50|NULL|NULL|NULL",
+        ]
+    );
 }

@@ -11066,4 +11066,150 @@ TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyLeftJoins)
   expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
 }
 
+/**
+ * @brief F27e review: computed join keys on both sides (`x.k + 1 = z.s_nationkey + 1`), a join
+ * filter, and a USING join whose keys differ in type (INTEGER `CAST(r_regionkey AS INTEGER)` with
+ * the BIGINT `n_nationkey`: the analyzer casts one, a computed key). gqe-cli projects the keys
+ * below the joins; `SELECT *` prints the written columns only (no `__gqe_join_key_<n>`). Expected
+ * rows from DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesComputedKeyJoinShapes)
+{
+  constexpr std::array<exact_case, 1> cases{{
+    // f27e_computed_key_shapes
+    {"SELECT * FROM (SELECT n_nationkey AS k, n_name FROM nation) AS x LEFT JOIN (SELECT "
+     "CAST(r_regionkey AS INTEGER) AS k, r_name FROM region) AS y USING (k) LEFT JOIN (SELECT "
+     "s_suppkey, s_nationkey FROM supplier) AS z ON x.k + 1 = z.s_nationkey + 1 AND z.s_suppkey < "
+     "30 ORDER BY k, s_suppkey",
+     "Results (34 rows):\n"
+     "+----+----------------+-------------+-----------+-------------+\n"
+     "| k  | n_name         | r_name      | s_suppkey | s_nationkey |\n"
+     "+----+----------------+-------------+-----------+-------------+\n"
+     "| 0  | ALGERIA        | AFRICA      | 24        | 0           |\n"
+     "| 0  | ALGERIA        | AFRICA      | 28        | 0           |\n"
+     "| 1  | ARGENTINA      | AMERICA     | 3         | 1           |\n"
+     "| 1  | ARGENTINA      | AMERICA     | 29        | 1           |\n"
+     "| 2  | BRAZIL         | ASIA        | 21        | 2           |\n"
+     "| 3  | CANADA         | EUROPE      | 13        | 3           |\n"
+     "| 3  | CANADA         | EUROPE      | 20        | 3           |\n"
+     "| 4  | EGYPT          | MIDDLE EAST | 22        | 4           |\n"
+     "| 5  | ETHIOPIA       |             | 2         | 5           |\n"
+     "| 6  | FRANCE         |             |           |             |\n"
+     "| 7  | GERMANY        |             |           |             |\n"
+     "| 8  | INDIA          |             | 12        | 8           |\n"
+     "| 8  | INDIA          |             | 15        | 8           |\n"
+     "| 9  | INDONESIA      |             | 23        | 9           |\n"
+     "| 10 | IRAN           |             | 9         | 10          |\n"
+     "| 11 | IRAQ           |             | 5         | 11          |\n"
+     "| 12 | JAPAN          |             |           |             |\n"
+     "| 13 | JORDAN         |             |           |             |\n"
+     "| 14 | KENYA          |             | 6         | 14          |\n"
+     "| 15 | MOROCCO        |             | 4         | 15          |\n"
+     "| 15 | MOROCCO        |             | 14        | 15          |\n"
+     "| 16 | MOZAMBIQUE     |             | 18        | 16          |\n"
+     "| 17 | PERU           |             | 1         | 17          |\n"
+     "| 17 | PERU           |             | 8         | 17          |\n"
+     "| 18 | CHINA          |             | 11        | 18          |\n"
+     "| 18 | CHINA          |             | 27        | 18          |\n"
+     "| 19 | ROMANIA        |             | 17        | 19          |\n"
+     "| 20 | SAUDI ARABIA   |             |           |             |\n"
+     "| 21 | VIETNAM        |             | 26        | 21          |\n"
+     "| 22 | RUSSIA         |             | 16        | 22          |\n"
+     "| 22 | RUSSIA         |             | 25        | 22          |\n"
+     "| 23 | UNITED KINGDOM |             | 7         | 23          |\n"
+     "| 24 | UNITED STATES  |             | 10        | 24          |\n"
+     "| 24 | UNITED STATES  |             | 19        | 24          |\n"
+     "+----+----------------+-------------+-----------+-------------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
+ * @brief F27e review: a computed DOUBLE key of a LEFT and of an anti join (here -0.0 for region 0)
+ * is refused by gqe-cli: GQE's hash join compares bits, where DuckDB takes -0.0 as 0.0 and NaN as
+ * equal to NaN.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsComputedDoubleKeyJoins)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  for (auto const* sql : {
+         "SELECT n_nationkey, x.d FROM nation LEFT JOIN (SELECT CAST(r_regionkey AS DOUBLE) * -1.0 "
+         "AS d FROM region) AS x ON CAST(n_regionkey AS DOUBLE) * -1.0 = x.d ORDER BY n_nationkey",
+         "SELECT n_nationkey FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE "
+         "CAST(r_regionkey AS DOUBLE) * -1.0 = CAST(n_regionkey AS DOUBLE) * -1.0) ORDER BY "
+         "n_nationkey"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("its hash join compares bits"), std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
+ * @brief F27e review (F44 replacement): top-1 LATERAL subqueries ordered by a row-wise DOUBLE
+ * (F27b admits it as a ROW_NUMBER order key), INNER and LEFT, unique per customer. Expected rows
+ * from DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f27e_least_greatest_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLateralTopOneOverDoubles)
+{
+  constexpr std::array<exact_case, 2> cases{{
+    // f27e_lateral_double
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey, CAST(o_orderkey AS DOUBLE) / 7 AS x FROM orders AS o WHERE o.o_custkey = "
+     "c.c_custkey ORDER BY x DESC LIMIT 1) AS b ON true",
+     "Results (1 rows):\n"
+     "+------+----------+\n"
+     "| n    | s        |\n"
+     "+------+----------+\n"
+     "| 1000 | 55614903 |\n"
+     "+------+----------+\n"},
+    // f27e_lateral_double_left
+    {"SELECT count(*) AS n, count(b.o_orderkey) AS m, sum(b.o_orderkey) AS s FROM customer AS c "
+     "LEFT JOIN LATERAL (SELECT o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey AND "
+     "o.o_orderpriority = '1-URGENT' ORDER BY CAST(o_orderkey AS DOUBLE) / 3 LIMIT 1) AS b ON true",
+     "Results (1 rows):\n"
+     "+------+-----+----------+\n"
+     "| n    | m   | s        |\n"
+     "+------+-----+----------+\n"
+     "| 1500 | 923 | 15990155 |\n"
+     "+------+-----+----------+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
+ * @brief F27e review (F44 replacement): a DOUBLE top-1 order that DuckDB does not define fails in
+ * the engine's ordered window: ties (one value per customer) and -0.0 in every row (0.0 divided by
+ * a negative value), which DuckDB orders as 0.0.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsLateralTopOneOverTiedOrNonFiniteDoubles)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct refusal {
+    std::string_view sql;
+    std::string_view reason;
+  };
+  constexpr std::array<refusal, 2> cases{{
+    // f27e_lateral_double_ties
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY CAST(o_custkey AS "
+     "DOUBLE) / 7 LIMIT 1) AS b ON true",
+     "need unique (PARTITION BY, ORDER BY) values"},
+    // f27e_lateral_negative_zero
+    {"SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey AND o.o_orderkey > o.o_custkey "
+     "ORDER BY CAST(o_orderkey - o_orderkey AS DOUBLE) / CAST(o_custkey - o_orderkey AS DOUBLE), "
+     "o_orderkey LIMIT 1) AS b ON true",
+     "holds a NaN, an infinity or -0.0"},
+  }};
+  for (auto const& query : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_NE(exit_code, 0) << query.sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << query.sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(query.reason), std::string::npos) << query.sql << "\nOutput:\n" << output;
+  }
+}
+
 }  // namespace gqe_test

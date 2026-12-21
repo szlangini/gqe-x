@@ -173,12 +173,12 @@ async fn loaded(dir: &Path) -> (String, SpawnedTask<()>, L2Types) {
 /// padding for a tag without rows and a NULL id), a comma LATERAL with an uncorrelated predicate,
 /// a projection above the LIMIT and OFFSET 0, and two sort keys: DuckDB's rows. A duplicate outer
 /// id (h2, h2b) gets its key's row twice; cpu rows with a NULL tags_id or a key without a tag
-/// match nothing.
+/// match nothing. A DOUBLE order key (F27e review).
 #[tokio::test]
 async fn lateral_top_one_returns_duckdb_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _server, types) = loaded(dir.path()).await;
-    let cases: [(&str, &str, &[&str]); 4] = [
+    let cases: [(&str, &str, &[&str]); 5] = [
         (
             "lastpoint",
             "SELECT DISTINCT ON (t.hostname) * FROM tags t INNER JOIN LATERAL(SELECT * FROM cpu c \
@@ -221,6 +221,20 @@ async fn lateral_top_one_returns_duckdb_rows() {
                 "h1|1451827520000000",
                 "h2|1451827510000000",
                 "h2b|1451827510000000",
+                "h3|1451827505000000",
+            ],
+        ),
+        // F27e review (F44 replacement): a DOUBLE top-1 order key, unique per tag. F27b admits
+        // it as a ROW_NUMBER order key; the engine refuses NaN, infinities, -0.0 and ties on the
+        // GPU (ExecutesLateralTopOneOverDoubles, RejectsLateralTopOneOverTiedOrNonFiniteDoubles).
+        (
+            "double_order_key",
+            "SELECT t.hostname, b.time FROM tags t JOIN LATERAL (SELECT time FROM cpu c WHERE \
+             c.tags_id = t.id ORDER BY usage_user DESC LIMIT 1) b ON true ORDER BY t.hostname",
+            &[
+                "h1|1451827510000000",
+                "h2|1451827500000000",
+                "h2b|1451827500000000",
                 "h3|1451827505000000",
             ],
         ),

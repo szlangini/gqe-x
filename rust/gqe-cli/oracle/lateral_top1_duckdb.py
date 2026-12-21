@@ -50,6 +50,12 @@ CASES = [
      "SELECT t.hostname, b.time FROM tags t JOIN LATERAL (SELECT time FROM cpu c WHERE "
      "c.tags_id = t.id ORDER BY c.tags_id, c.time DESC LIMIT 1) b ON true ORDER BY t.hostname",
      "SELECT hostname, epoch_us(time) FROM ({sql})"),
+    # F27e review (F44 replacement): a DOUBLE top-1 order key, unique per tag (F27b admits it; the
+    # engine checks NaN, infinities, -0.0 and ties on the GPU).
+    ("double_order_key",
+     "SELECT t.hostname, b.time FROM tags t JOIN LATERAL (SELECT time FROM cpu c WHERE "
+     "c.tags_id = t.id ORDER BY usage_user DESC LIMIT 1) b ON true ORDER BY t.hostname",
+     "SELECT hostname, epoch_us(time) FROM ({sql})"),
 ]
 
 

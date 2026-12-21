@@ -55,6 +55,11 @@ RUST_CASES = [
      "ORDER BY i"),
     ("sum_plus_literal", "SELECT b, coalesce(sum(a), 0) + 10 AS s FROM k GROUP BY b ORDER BY "
      "coalesce(sum(a), 0) + 10, b"),
+    ("sum_plus_column_plus_literal", "SELECT b, sum(a) + b + 10 AS s FROM k GROUP BY b ORDER BY "
+     "sum(a) + b + 10, b"),
+    ("computed_keys_schema", "SELECT * FROM (SELECT i, a, b FROM k) AS x LEFT JOIN (SELECT src AS "
+     "i, n AS yn FROM m) AS y USING (i) LEFT JOIN m AS z ON least(x.a, x.b) = greatest(z.src, "
+     "z.dst) AND z.n > 10 ORDER BY x.i, z.n"),
     ("bi15_weights", "SELECT k.i, 10::DOUBLE PRECISION / (coalesce(x.w, 0) + 10) AS w FROM k LEFT "
      "JOIN (SELECT least(src, dst) AS lo, greatest(src, dst) AS hi, sum(n) AS w FROM m GROUP BY "
      "lo, hi) AS x ON least(k.a, k.b) = x.lo AND greatest(k.a, k.b) = x.hi ORDER BY k.i"),
@@ -87,6 +92,53 @@ F43B_CASES = [
      "SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER BY "
      "n_name"),
 ]
+
+# F27e review: computed keys on both sides, a join filter and a USING join whose keys differ in
+# type (the analyzer casts one: a computed key); SELECT * shows the written columns only.
+SHAPE_CASES = [
+    ("f27e_computed_key_shapes",
+     "SELECT * FROM (SELECT n_nationkey AS k, n_name FROM nation) AS x LEFT JOIN (SELECT "
+     "CAST(r_regionkey AS INTEGER) AS k, r_name FROM region) AS y USING (k) LEFT JOIN (SELECT "
+     "s_suppkey, s_nationkey FROM supplier) AS z ON x.k + 1 = z.s_nationkey + 1 AND "
+     "z.s_suppkey < 30 ORDER BY k, s_suppkey"),
+]
+
+# F27e review (F44 replacement): top-1 LATERAL subqueries ordered by a row-wise DOUBLE, unique per
+# customer.
+LATERAL_CASES = [
+    ("f27e_lateral_double",
+     "SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey, CAST(o_orderkey AS DOUBLE) / 7 AS x FROM orders AS o WHERE o.o_custkey = "
+     "c.c_custkey ORDER BY x DESC LIMIT 1) AS b ON true"),
+    ("f27e_lateral_double_left",
+     "SELECT count(*) AS n, count(b.o_orderkey) AS m, sum(b.o_orderkey) AS s FROM customer AS "
+     "c LEFT JOIN LATERAL (SELECT o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey "
+     "AND o.o_orderpriority = '1-URGENT' ORDER BY CAST(o_orderkey AS DOUBLE) / 3 LIMIT 1) AS b"
+     " ON true"),
+]
+
+# Refused (DuckDB's rows are printed for reference): a computed DOUBLE key of a LEFT and of an anti
+# join (gqe-cli), a DOUBLE top-1 order with ties and one that is -0.0 in every row (the engine's
+# ordered window).
+REFUSED_CASES = [
+    ("f27e_double_key_left",
+     "SELECT n_nationkey, x.d FROM nation LEFT JOIN (SELECT CAST(r_regionkey AS DOUBLE) * -1.0"
+     " AS d FROM region) AS x ON CAST(n_regionkey AS DOUBLE) * -1.0 = x.d ORDER BY n_nationkey"),
+    ("f27e_double_key_anti",
+     "SELECT n_nationkey FROM nation WHERE NOT EXISTS (SELECT 1 FROM region WHERE "
+     "CAST(r_regionkey AS DOUBLE) * -1.0 = CAST(n_regionkey AS DOUBLE) * -1.0) ORDER BY "
+     "n_nationkey"),
+    ("f27e_lateral_double_ties",
+     "SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY CAST(o_custkey AS "
+     "DOUBLE) / 7 LIMIT 1) AS b ON true"),
+    ("f27e_lateral_negative_zero",
+     "SELECT count(*) AS n, sum(b.o_orderkey) AS s FROM customer AS c JOIN LATERAL (SELECT "
+     "o_orderkey FROM orders AS o WHERE o.o_custkey = c.c_custkey AND o.o_orderkey > "
+     "o.o_custkey ORDER BY CAST(o_orderkey - o_orderkey AS DOUBLE) / CAST(o_custkey - "
+     "o_orderkey AS DOUBLE), o_orderkey LIMIT 1) AS b ON true"),
+]
+
 
 # SNB bi-15 (verbatim from `mm` on) over the nations: a person is a nation; two nations know
 # each other within a region and across a region border of neighbouring keys; an order is a
@@ -250,6 +302,15 @@ def main():
             assert rows == expected, (name, order, rows, expected)
         print(f"    // {iterations} iterations, {ties} with toExplore ties at its limit")
         entry(con, name, sql)
+    print("// ExecutesComputedKeyJoinShapes")
+    for name, sql in SHAPE_CASES:
+        entry(con, name, sql)
+    print("// ExecutesLateralTopOneOverDoubles")
+    for name, sql in LATERAL_CASES:
+        entry(con, name, sql)
+    print("// Refused (DuckDB rows for reference)")
+    for name, sql in REFUSED_CASES:
+        print(f"    // {name}: {con.execute(sql).fetchall()[:5]}")
     print("// ExecutesComputedKeyLeftJoins (load_manifest_f43b.json)")
     con.execute("CREATE VIEW part AS SELECT * REPLACE (CAST(p_retailprice AS DECIMAL(7,2)) AS "
                 "p_retailprice) FROM raw_part")
