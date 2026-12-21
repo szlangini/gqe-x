@@ -30,8 +30,10 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::optimizer::{OptimizerContext, OptimizerRule};
 use datafusion::prelude::SessionContext;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+use gqe_cli::correlated_names::DisambiguateCorrelatedColumns;
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
 /// The region of each TPC-H nation, by n_nationkey.
@@ -69,12 +71,15 @@ fn context() -> SessionContext {
 /// GQE's plan of `sql`, its Substrait plan produced, executed by DataFusion: the rows, columns
 /// joined by `|`.
 fn run(ctx: &SessionContext, sql: &str) -> Vec<String> {
+    try_run(ctx, sql).unwrap()
+}
+
+/// [`run`], or the planning or execution error.
+fn try_run(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
     let rt = runtime();
-    let plan: LogicalPlan = gqe_plan(rt.block_on(plan_sql(ctx, sql)).unwrap()).unwrap();
-    to_substrait_plan(&plan, &ctx.state()).unwrap();
-    let batches = rt
-        .block_on(async { ctx.execute_logical_plan(plan).await?.collect().await })
-        .unwrap();
+    let plan: LogicalPlan = gqe_plan(rt.block_on(plan_sql(ctx, sql))?)?;
+    to_substrait_plan(&plan, &ctx.state())?;
+    let batches = rt.block_on(async { ctx.execute_logical_plan(plan).await?.collect().await })?;
     let mut rows = vec![];
     for batch in batches {
         for i in 0..batch.num_rows() {
@@ -86,7 +91,7 @@ fn run(ctx: &SessionContext, sql: &str) -> Vec<String> {
             rows.push(row.join("|"));
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// A mark in an aggregate's CASE with a nested EXISTS on a correlated column (bi-14's shape),
@@ -97,7 +102,7 @@ fn run(ctx: &SessionContext, sql: &str) -> Vec<String> {
 #[test]
 fn correlations_through_columns_of_one_name_keep_both_keys() {
     let ctx = context();
-    let cases: [(&str, &str, &[&str]); 7] = [
+    let cases: [(&str, &str, &[&str]); 12] = [
         (
             "b094_mark_in_aggregate",
             "SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r \
@@ -155,13 +160,194 @@ fn correlations_through_columns_of_one_name_keep_both_keys() {
              r.n_nationkey) AS v FROM nation a WHERE a.n_nationkey < 8 ORDER BY k",
             &["0|0", "1|1", "2|1", "3|1", "4|4", "5|0", "6|3", "7|3"],
         ),
+        (
+            "b094_nested_binding",
+            "SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r \
+             WHERE m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND \
+             b.n_nationkey = m.n_nationkey AND EXISTS (SELECT 1 FROM nation x WHERE \
+             x.n_nationkey = r.n_nationkey AND x.n_nationkey > 4)) THEN 1 ELSE 0 END) AS hits \
+             FROM nation a JOIN nation b ON a.n_regionkey = b.n_regionkey GROUP BY a.n_regionkey \
+             ORDER BY g",
+            &["0|4", "1|2", "2|0", "3|0", "4|4"],
+        ),
+        (
+            "b094_shadowed_binding",
+            "SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON \
+             a.n_regionkey = b.n_regionkey WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE \
+             m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = \
+             m.n_nationkey AND EXISTS (SELECT 1 FROM nation r WHERE r.n_regionkey = \
+             m.n_regionkey AND EXISTS (SELECT 1 FROM nation y WHERE y.n_regionkey = \
+             r.n_nationkey))) GROUP BY a.n_regionkey ORDER BY g",
+            &["0|5", "1|5", "4|5"],
+        ),
+        (
+            "b094_scalar_aggregate",
+            "SELECT a.n_nationkey AS k, (SELECT sum(m.n_nationkey * 100 + r.n_nationkey) FROM \
+             nation m, nation r WHERE m.n_nationkey = r.n_regionkey AND a.n_regionkey = \
+             m.n_nationkey AND a.n_nationkey = r.n_nationkey) AS v FROM nation a WHERE \
+             a.n_nationkey < 8 ORDER BY k",
+            &[
+                "0|0", "1|101", "2|102", "3|103", "4|404", "5|5", "6|306", "7|307",
+            ],
+        ),
+        (
+            "b094_exists_output_name",
+            "SELECT count(*) AS c FROM nation a WHERE EXISTS (SELECT r.n_nationkey FROM nation \
+             m, nation r WHERE m.n_nationkey = a.n_nationkey AND m.n_regionkey = r.n_nationkey)",
+            &["25"],
+        ),
+        (
+            "b094_scalar_output_name",
+            "SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) AS n_nationkey FROM nation r \
+             WHERE r.n_nationkey = a.n_nationkey + 1) AS v FROM nation a WHERE a.n_nationkey < 8 \
+             ORDER BY k",
+            &["0|1", "1|1", "2|1", "3|4", "4|0", "5|3", "6|3", "7|2"],
+        ),
     ];
     let mut failures = vec![];
     for (name, sql, expected) in cases {
-        let got = run(&ctx, sql);
-        if got != expected {
-            failures.push(format!("{name}: got {got:?}, DuckDB {expected:?}"));
+        match try_run(&ctx, sql) {
+            Ok(got) if got == expected => {}
+            Ok(got) => failures.push(format!("{name}: got {got:?}, DuckDB {expected:?}")),
+            Err(e) => failures.push(format!("{name}: failed ({e}), DuckDB {expected:?}")),
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The output column names of GQE's plan of `sql`.
+fn output_names(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
+    let rt = runtime();
+    let plan = gqe_plan(rt.block_on(plan_sql(ctx, sql))?)?;
+    Ok(plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect())
+}
+
+/// b094 r2: the renaming keeps every output name. An unaliased scalar subquery whose aggregate
+/// reads a renamed column keeps the aggregate's name (`max(r.n_regionkey)`, as without a collision;
+/// DuckDB names the column by the subquery's SQL text, `(SELECT max(r.n_regionkey) FROM ...)`, for
+/// every unaliased scalar subquery, which GQE does not reproduce); a projected IN output and an
+/// aliased scalar subquery keep theirs. No generated `__gqe` name reaches the result.
+#[test]
+fn renamed_columns_keep_output_names() {
+    let ctx = context();
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "SELECT a.n_nationkey, (SELECT max(r.n_regionkey) FROM nation m, nation r WHERE \
+             m.n_nationkey = r.n_regionkey AND a.n_regionkey = m.n_nationkey AND a.n_nationkey = \
+             r.n_nationkey) FROM nation a WHERE a.n_nationkey < 8 ORDER BY a.n_nationkey",
+            &["n_nationkey", "max(r.n_regionkey)"],
+        ),
+        (
+            "SELECT a.n_nationkey, (SELECT sum(m.n_nationkey * 100 + r.n_nationkey) FROM nation m, \
+             nation r WHERE m.n_nationkey = r.n_regionkey AND a.n_regionkey = m.n_nationkey AND \
+             a.n_nationkey = r.n_nationkey) FROM nation a ORDER BY a.n_nationkey",
+            &[
+                "n_nationkey",
+                "sum(m.n_nationkey * Int64(100) + r.n_nationkey)",
+            ],
+        ),
+        (
+            "SELECT a.n_nationkey AS k, (SELECT max(r.n_regionkey) AS n_nationkey FROM nation r \
+             WHERE r.n_nationkey = a.n_nationkey + 1) AS v FROM nation a ORDER BY k",
+            &["k", "v"],
+        ),
+    ];
+    let mut failures = vec![];
+    for (sql, expected) in cases {
+        match output_names(&ctx, sql) {
+            Ok(names) if names == expected => {}
+            got => failures.push(format!("{sql}: {got:?}, expected {expected:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let rows = run(&ctx, cases[0].0);
+    assert_eq!(
+        rows,
+        ["0|0", "1|1", "2|1", "3|1", "4|4", "5|0", "6|3", "7|3"]
+    );
+}
+
+/// b094 r2: a NOT IN whose output column has the correlated column's name runs as its twin
+/// without the collision (the output renamed to `k`). Neither is DuckDB's result: DataFusion's
+/// anti join for a correlated NOT IN is not NULL-aware (KNOWN-GQE-LIMITS B-27, class B for numeric
+/// keys; DuckDB 1.5.6: 20, 20, 25, 25, 20); before the renaming the collision gave 20, 21, 20, 20,
+/// 20.
+#[test]
+fn not_in_with_null_keys_runs_as_without_the_collision() {
+    let ctx = context();
+    let colliding = "SELECT a.n_regionkey AS g, count(*) AS c FROM nation a JOIN nation b ON \
+                     a.n_regionkey = b.n_regionkey WHERE a.n_nationkey NOT IN (SELECT \
+                     r.n_nationkey FROM (SELECT CASE WHEN n_nationkey = 3 THEN NULL ELSE \
+                     n_nationkey END AS n_nationkey, n_regionkey FROM nation) r, nation m WHERE \
+                     m.n_nationkey = r.n_regionkey AND b.n_nationkey = m.n_nationkey) GROUP BY \
+                     a.n_regionkey ORDER BY g";
+    let twin = colliding.replace("r.n_nationkey FROM", "r.k FROM").replace(
+        "ELSE n_nationkey END AS n_nationkey",
+        "ELSE n_nationkey END AS k",
+    );
+    assert_ne!(colliding, twin);
+    let rows = run(&ctx, colliding);
+    assert_eq!(rows, run(&ctx, &twin));
+    assert_eq!(rows, ["0|20", "1|21", "2|25", "3|25", "4|20"]);
+}
+
+/// The analyzed plan of `sql`, as the optimizer receives it.
+fn analyzed(ctx: &SessionContext, sql: &str) -> LogicalPlan {
+    let rt = runtime();
+    let state = ctx.state();
+    let plan = rt.block_on(state.create_logical_plan(sql)).unwrap();
+    state
+        .analyzer()
+        .execute_and_check(plan, state.config_options(), |_, _| {})
+        .unwrap()
+}
+
+/// b094 r2: without a collision the rule changes nothing (the plan is identical), also for an
+/// output column that shares no name with a correlated column and for nested subqueries; with one
+/// it rewrites.
+#[test]
+fn plans_without_a_collision_are_unchanged() {
+    let ctx = context();
+    let rule = DisambiguateCorrelatedColumns::new();
+    let config = OptimizerContext::new();
+    let unchanged = [
+        "SELECT count(*) FROM nation a WHERE EXISTS (SELECT 1 FROM nation r WHERE r.n_regionkey = \
+         a.n_nationkey)",
+        "SELECT count(*) FROM nation a WHERE a.n_nationkey IN (SELECT r.n_nationkey FROM nation r \
+         WHERE r.n_regionkey = a.n_regionkey)",
+        "SELECT a.n_nationkey, (SELECT max(r.n_regionkey) FROM nation r WHERE r.n_nationkey = \
+         a.n_nationkey) AS v FROM nation a",
+        "SELECT count(*) FROM nation a WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE \
+         m.n_nationkey = r.n_regionkey AND m.n_regionkey = a.n_regionkey AND EXISTS (SELECT 1 \
+         FROM nation x WHERE x.n_nationkey = r.n_nationkey))",
+        "SELECT count(*) FROM nation a WHERE NOT EXISTS (SELECT 1 FROM nation m, nation r WHERE \
+         m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey)",
+    ];
+    for sql in unchanged {
+        let plan = analyzed(&ctx, sql);
+        let before = format!("{}", plan.display_indent_schema());
+        let result = rule.rewrite(plan, &config).unwrap();
+        assert!(!result.transformed, "{sql}");
+        assert_eq!(
+            format!("{}", result.data.display_indent_schema()),
+            before,
+            "{sql}"
+        );
+    }
+    let colliding = "SELECT count(*) FROM nation a JOIN nation b ON a.n_regionkey = b.n_regionkey \
+                     WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE m.n_nationkey = \
+                     r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = \
+                     m.n_nationkey)";
+    let result = rule.rewrite(analyzed(&ctx, colliding), &config).unwrap();
+    assert!(result.transformed);
+    let text = format!("{}", result.data.display_indent());
+    assert!(
+        text.contains("n_nationkey__gqe_m") && text.contains("n_nationkey__gqe_r"),
+        "{text}"
+    );
 }
