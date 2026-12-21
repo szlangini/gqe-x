@@ -332,8 +332,46 @@ fn semi_joins_below_inner_joins_return_duckdb_rows() {
             &["3|4|NULL", "5|NULL|NULL"],
         ),
     ];
+    let more: [(&str, &str, &[&str]); 4] = [
+        (
+            "cross_join",
+            "SELECT p.p1, p.p2, m.id FROM knows AS p CROSS JOIN msg AS m WHERE EXISTS (SELECT 1 \
+             FROM forum AS f WHERE f.id = m.forum AND f.d = 7) AND p.p1 = 4 ORDER BY p.p1, p.p2, \
+             m.id",
+            &["4|3|13", "4|3|20"],
+        ),
+        (
+            "both_sides_filter",
+            "SELECT p.p1, p.p2, m.id FROM knows AS p JOIN msg AS m ON p.p1 = m.creator AND p.p2 + \
+             10 < m.id WHERE EXISTS (SELECT 1 FROM forum AS f WHERE f.id = m.forum AND f.d < 6) \
+             ORDER BY p.p1, p.p2, m.id",
+            &[
+                "1|2|17", "1|3|17", "2|1|16", "2|3|16", "3|1|12", "3|1|19", "3|2|19", "3|4|19",
+                "4|3|14",
+            ],
+        ),
+        (
+            "not_in",
+            "SELECT p.p1, m.id FROM knows AS p JOIN msg AS m ON p.p1 = m.creator WHERE m.forum IS \
+             NOT NULL AND m.forum NOT IN (SELECT f.id FROM forum AS f WHERE f.d > 3 AND f.id IS \
+             NOT NULL) ORDER BY p.p1, m.id",
+            &[
+                "1|10", "1|10", "1|17", "1|17", "2|11", "2|11", "2|16", "2|16", "3|19", "3|19",
+                "3|19",
+            ],
+        ),
+        (
+            "using_join",
+            "SELECT q.p1, q.id FROM (SELECT p.p1, m.id, m.forum FROM knows AS p JOIN (SELECT \
+             creator AS p1, id, forum FROM msg) AS m USING (p1)) AS q WHERE EXISTS (SELECT 1 FROM \
+             forum AS f WHERE f.id = q.forum AND f.d >= 5) ORDER BY q.p1, q.id",
+            &[
+                "1|13", "1|13", "2|20", "2|20", "3|12", "3|12", "3|12", "4|14",
+            ],
+        ),
+    ];
     let mut wrong = vec![];
-    for (name, sql, expected) in cases {
+    for (name, sql, expected) in cases.into_iter().chain(more) {
         let rows = execute(&ctx, sql);
         if rows != expected {
             wrong.push(format!("{name}: {rows:?}, DuckDB {expected:?}"));
@@ -341,6 +379,78 @@ fn semi_joins_below_inner_joins_return_duckdb_rows() {
         let shape = plan(&ctx, sql);
         let (pushable, _) = semi_joins_above_inner_joins(&shape);
         if pushable > 0 {
+            wrong.push(format!(
+                "{name}: a semi join over one input above an inner join\n{shape}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A semi join in a recursive term, over the join of the work table with `knows`, filters
+/// `knows` (review of 34c3bba). DataFusion does not execute GQE's recursive extension, so the
+/// rows (DuckDB: oracle case `recursive`) are checked on the server (Flight
+/// ExecutesSemiJoinsBelowInnerJoins).
+#[test]
+fn semi_join_in_a_recursive_term_filters_its_table_input() {
+    let ctx = context();
+    let sql = "WITH RECURSIVE t(k, d) AS (SELECT CAST(1 AS BIGINT), 0 UNION ALL SELECT p.p2, t.d + \
+               1 FROM t JOIN knows AS p ON p.p1 = t.k WHERE t.d < 3 AND EXISTS (SELECT 1 FROM msg \
+               AS m WHERE m.creator = p.p2 AND m.forum = 100)) SELECT k, d, count(*) AS c FROM t \
+               GROUP BY k, d ORDER BY k, d";
+    let recursive = plan(&ctx, sql);
+    assert_eq!(
+        semi_joins_above_inner_joins(&recursive),
+        (0, 0),
+        "{recursive}"
+    );
+    let mut semis = 0;
+    recursive
+        .apply_with_subqueries(|node| {
+            if let LogicalPlan::Join(j) = node
+                && j.join_type == JoinType::LeftSemi
+            {
+                semis += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    assert_eq!(semis, 1, "{recursive}");
+}
+
+/// KNOWN-GQE-LIMITS B-27 (class B, numeric keys): DataFusion plans `x NOT IN (subquery)` as an anti
+/// join without NULL awareness and INTERSECT ALL as a semi join that ignores the right input's
+/// multiplicity. Over one input of an inner join these joins move below it like any other and
+/// return the same rows as the base, not DuckDB's (oracle cases `not_in_null`, `intersect_all`:
+/// DuckDB returns no row, and 100|101|102|103|103|NULL).
+#[test]
+fn class_b_semi_and_anti_joins_keep_their_base_rows_below_inner_joins() {
+    let ctx = context();
+    let cases: [(&str, &str, &[&str]); 2] = [
+        (
+            "not_in_null",
+            "SELECT p.p1, m.id FROM knows AS p JOIN msg AS m ON p.p1 = m.creator WHERE m.forum NOT \
+             IN (SELECT f.id FROM forum AS f) ORDER BY p.p1, m.id",
+            &["3|15", "3|15", "3|15"],
+        ),
+        (
+            "intersect_all",
+            "SELECT x FROM (SELECT m.forum AS x FROM knows AS p JOIN msg AS m ON p.p1 = m.creator \
+             INTERSECT ALL SELECT f.id FROM forum AS f) AS u ORDER BY x",
+            &[
+                "100", "100", "100", "100", "100", "100", "100", "101", "101", "101", "101", "102",
+                "102", "102", "102", "103", "103", "103", "103", "NULL", "NULL", "NULL",
+            ],
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, sql, base) in cases {
+        let rows = execute(&ctx, sql);
+        if rows != base {
+            wrong.push(format!("{name}: {rows:?}, base {base:?}"));
+        }
+        let shape = plan(&ctx, sql);
+        if semi_joins_above_inner_joins(&shape).0 > 0 {
             wrong.push(format!(
                 "{name}: a semi join over one input above an inner join\n{shape}"
             ));

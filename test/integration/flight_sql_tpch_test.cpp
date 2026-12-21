@@ -7131,6 +7131,77 @@ TEST_F(QepFlightSqlTpchTest, ExecutesKeylessExistsJoins)
 }
 
 /**
+ * @brief build-095 (SNB bi-15a/b out of device memory): gqe-cli moves a semi or anti join whose
+ * condition reads one input of an INNER join onto that input (rust/gqe-cli/src/semi_pushdown.rs).
+ *
+ * Inside a recursive term over the join of the work table with nation, an EXISTS over one input of
+ * a grouped join, a NOT EXISTS on a computed key below a join with a filter over both inputs, and
+ * an EXISTS below a cross join. Expected tables: DuckDB 1.5.6 at 1 and 4 threads over the fixture
+ * (test/resource/gqex_tpch_sf0.01/b095_semi_pushdown_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesSemiJoinsBelowInnerJoins)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // recursive
+    {"WITH RECURSIVE t(k, d) AS (SELECT CAST(0 AS BIGINT), 0 UNION ALL SELECT n.n_nationkey, t.d + "
+     "1 FROM t JOIN nation AS n ON n.n_regionkey = t.k WHERE t.d < 2 AND EXISTS (SELECT 1 FROM "
+     "supplier AS s WHERE s.s_nationkey = n.n_nationkey AND s.s_suppkey < 40)) SELECT k, d, "
+     "count(*) AS c FROM t GROUP BY k, d ORDER BY k, d",
+     "Results (11 rows):\n"
+     "+----+---+---+\n"
+     "| k  | d | c |\n"
+     "+----+---+---+\n"
+     "| 0  | 0 | 1 |\n"
+     "| 0  | 1 | 1 |\n"
+     "| 0  | 2 | 1 |\n"
+     "| 5  | 1 | 1 |\n"
+     "| 5  | 2 | 1 |\n"
+     "| 14 | 1 | 1 |\n"
+     "| 14 | 2 | 1 |\n"
+     "| 15 | 1 | 1 |\n"
+     "| 15 | 2 | 1 |\n"
+     "| 16 | 1 | 1 |\n"
+     "| 16 | 2 | 1 |\n"
+     "+----+---+---+\n"},
+    // exists_one_side
+    {"SELECT c.c_nationkey AS k, count(*) AS c, sum(o.o_orderkey) AS s FROM customer AS c JOIN "
+     "orders AS o ON c.c_custkey = o.o_custkey WHERE EXISTS (SELECT 1 FROM nation AS n WHERE "
+     "n.n_nationkey = c.c_nationkey AND n.n_regionkey = 1) GROUP BY c.c_nationkey ORDER BY k",
+     "Results (5 rows):\n"
+     "+----+-----+----------+\n"
+     "| k  | c   | s        |\n"
+     "+----+-----+----------+\n"
+     "| 1  | 527 | 15886353 |\n"
+     "| 2  | 700 | 20768412 |\n"
+     "| 3  | 775 | 22693016 |\n"
+     "| 17 | 464 | 13585603 |\n"
+     "| 24 | 456 | 14052576 |\n"
+     "+----+-----+----------+\n"},
+    // not_exists_both_filter
+    {"SELECT count(*) AS c, sum(o.o_orderkey) AS s FROM customer AS c JOIN orders AS o ON "
+     "c.c_custkey = o.o_custkey AND c.c_nationkey + 1000 < o.o_custkey WHERE NOT EXISTS (SELECT 1 "
+     "FROM supplier AS s WHERE s.s_suppkey = o.o_custkey - 1400)",
+     "Results (1 rows):\n"
+     "+------+-----------+\n"
+     "| c    | s         |\n"
+     "+------+-----------+\n"
+     "| 3917 | 117671314 |\n"
+     "+------+-----------+\n"},
+    // cross_semi
+    {"SELECT count(*) AS c, sum(r.r_regionkey) AS s FROM region AS r CROSS JOIN nation AS n WHERE "
+     "EXISTS (SELECT 1 FROM supplier AS s WHERE s.s_nationkey = n.n_nationkey AND s.s_suppkey < "
+     "20)",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 75 | 150 |\n"
+     "+----+-----+\n"},
+  }};
+  expect_exact_results(cases, gqe::execution_backend_type::qep_task_graph);
+}
+
+/**
  * @brief build-094: a project whose expressions reference no column over a count-only input (a
  * scan or join without output columns) fills each value to the row count.
  *

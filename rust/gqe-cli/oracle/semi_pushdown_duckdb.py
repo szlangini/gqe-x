@@ -53,6 +53,41 @@ CASES = [
      "SELECT p.p1, p.p2, m.id FROM knows AS p LEFT JOIN msg AS m ON p.p2 = m.creator AND m.id > "
      "15 WHERE NOT EXISTS (SELECT 1 FROM forum AS f WHERE f.id = m.forum) ORDER BY p.p1, p.p2, "
      "m.id"),
+    # Review follow-up (34c3bba): a cross join under a semi join over one side.
+    ("cross_join",
+     "SELECT p.p1, p.p2, m.id FROM knows AS p CROSS JOIN msg AS m WHERE EXISTS (SELECT 1 FROM "
+     "forum AS f WHERE f.id = m.forum AND f.d = 7) AND p.p1 = 4 ORDER BY p.p1, p.p2, m.id"),
+    # An inner join with a filter over both inputs and an EXISTS over one.
+    ("both_sides_filter",
+     "SELECT p.p1, p.p2, m.id FROM knows AS p JOIN msg AS m ON p.p1 = m.creator AND p.p2 + 10 < "
+     "m.id WHERE EXISTS (SELECT 1 FROM forum AS f WHERE f.id = m.forum AND f.d < 6) ORDER BY "
+     "p.p1, p.p2, m.id"),
+    # NOT IN with a NULL in the subquery: no row (SQL's three-valued NOT IN). GQE's plan differs
+    # before and after the semi pushdown alike (KNOWN-GQE-LIMITS B-27, class B).
+    ("not_in_null",
+     "SELECT p.p1, m.id FROM knows AS p JOIN msg AS m ON p.p1 = m.creator WHERE m.forum NOT IN "
+     "(SELECT f.id FROM forum AS f) ORDER BY p.p1, m.id"),
+    # NOT IN without a NULL on either side.
+    ("not_in",
+     "SELECT p.p1, m.id FROM knows AS p JOIN msg AS m ON p.p1 = m.creator WHERE m.forum IS NOT "
+     "NULL AND m.forum NOT IN (SELECT f.id FROM forum AS f WHERE f.d > 3 AND f.id IS NOT NULL) "
+     "ORDER BY p.p1, m.id"),
+    # INTERSECT ALL of one inner input's column (multiset intersection: min of the counts). GQE's
+    # semi join ignores the right multiplicity, before and after the pushdown (B-27, class B).
+    ("intersect_all",
+     "SELECT x FROM (SELECT m.forum AS x FROM knows AS p JOIN msg AS m ON p.p1 = m.creator "
+     "INTERSECT ALL SELECT f.id FROM forum AS f) AS u ORDER BY x"),
+    # A USING inner join under an EXISTS over one input.
+    ("using_join",
+     "SELECT q.p1, q.id FROM (SELECT p.p1, m.id, m.forum FROM knows AS p JOIN (SELECT creator AS "
+     "p1, id, forum FROM msg) AS m USING (p1)) AS q WHERE EXISTS (SELECT 1 FROM forum AS f WHERE "
+     "f.id = q.forum AND f.d >= 5) ORDER BY q.p1, q.id"),
+    # A semi join inside a recursive term, over the join of the work table with a table.
+    ("recursive",
+     "WITH RECURSIVE t(k, d) AS (SELECT CAST(1 AS BIGINT), 0 UNION ALL SELECT p.p2, t.d + 1 FROM "
+     "t JOIN knows AS p ON p.p1 = t.k WHERE t.d < 3 AND EXISTS (SELECT 1 FROM msg AS m WHERE "
+     "m.creator = p.p2 AND m.forum = 100)) SELECT k, d, count(*) AS c FROM t GROUP BY k, d ORDER "
+     "BY k, d"),
 ]
 
 
