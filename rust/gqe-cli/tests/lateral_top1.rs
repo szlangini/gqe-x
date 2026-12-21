@@ -238,8 +238,9 @@ async fn lateral_top_one_returns_duckdb_rows() {
 
 /// Outside the top-1 shape the LATERAL keeps DataFusion's correlated plan and its refusal: more
 /// than one row (LIMIT 2), an OFFSET, no ORDER BY (DuckDB: any row), a correlation that is not an
-/// equality; an outer column in a computed ORDER BY key is refused by the sort-key policy. A top-1 whose order key is outside the guard's keys
-/// (a DOUBLE) is refused by F19a's ordered-window policy.
+/// equality; an outer column in a computed ORDER BY key is refused by the sort-key policy. (F27b
+/// admits a row-wise DOUBLE ROW_NUMBER order key, which the engine checks on the GPU for NaN,
+/// infinities, -0.0 and ties, so a DOUBLE top-1 order key is no longer refused while planning.)
 #[tokio::test]
 async fn lateral_outside_the_top_one_shape_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -260,11 +261,6 @@ async fn lateral_outside_the_top_one_shape_is_refused() {
             "outer_order_key",
             lateral("c.tags_id = t.id ORDER BY c.tags_id + t.id, time LIMIT 1"),
             "computed sort key over <Outer>",
-        ),
-        (
-            "double_order_key",
-            lateral("c.tags_id = t.id ORDER BY usage_user DESC LIMIT 1"),
-            "ordered windows only as RANK or ROW_NUMBER",
         ),
     ];
     let mut wrong = vec![];
