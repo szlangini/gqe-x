@@ -295,3 +295,107 @@ fn the_lowered_statement() {
         assert_eq!(lower(sql), None, "{sql}");
     }
 }
+
+// F43e e1 review (Claude fallback, review-f43e/claude-fallback-review.md): the suggested tests.
+// Rows and errors from DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f43e_row_in_rust_duckdb.py).
+
+/// The refusal of `sql`'s planning (panics if it plans).
+fn refusal(sql: &str) -> String {
+    match plan(&context(), sql) {
+        Ok(plan) => panic!("planned: {sql}\n{}", plan.display_indent()),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// `sql` as [`gqe_cli::row_in::lower_row_values_in`] writes it (None: not lowered).
+fn lowered(sql: &str) -> Option<String> {
+    let ctx = context();
+    let statements = gqe_cli::validate::parse_sql(ctx.state().config().options(), sql).unwrap();
+    runtime()
+        .block_on(gqe_cli::row_in::lower_row_values_in(&ctx, &statements[0]))
+        .unwrap()
+        .map(|s| s.to_string())
+}
+
+/// A row-value IN in each branch of a UNION ALL (a WHERE conjunct of each SELECT), an IN of
+/// VALUES rows (one with a NULL, which matches nothing), and INTEGER against BIGINT (widened in
+/// both engines).
+#[test]
+fn row_value_in_of_union_branches_and_values_runs_as_in_duckdb() {
+    let union = "SELECT v FROM t WHERE (a, b) IN (SELECT x, y FROM s) UNION ALL SELECT w FROM s \
+                 WHERE (x, y) IN (SELECT a, b FROM t WHERE v > 2) ORDER BY 1";
+    assert_eq!(lowered(union).map(|s| s.matches("EXISTS").count()), Some(2));
+    expect_rows(union, &["-1", "1", "1", "2", "2", "3", "3", "6", "7"]);
+    expect_rows(
+        "SELECT v FROM t WHERE (a, b) IN (VALUES (1, 'x'), (2, NULL), (NULL, 'x'), (3, 'z')) \
+         ORDER BY v",
+        &["1", "6", "7"],
+    );
+    expect_rows(
+        "SELECT v FROM t WHERE (a, v) IN (SELECT x, CAST(w AS BIGINT) AS w2 FROM s) ORDER BY v",
+        &["1", "2", "3"],
+    );
+    // An unaliased CAST column: DataFusion cannot rename it in a derived table's column list
+    // ("No field named s.w", also without gqe-cli), so the lowered statement does not plan and
+    // the IN keeps DataFusion's refusal (DuckDB: the rows above). Fails closed.
+    let sql = "SELECT v FROM t WHERE (a, v) IN (SELECT x, CAST(w AS BIGINT) FROM s) ORDER BY v";
+    assert!(refusal(sql).contains("Too many columns"), "{sql}");
+}
+
+/// DuckDB refuses to compare INTEGER with VARCHAR in an IN ("Cannot compare values of type
+/// INTEGER and VARCHAR in IN/ANY/ALL clause - an explicit cast is required"); gqe-cli lowers the
+/// IN, and the EXISTS's equality is refused by the comparison check instead of DataFusion's
+/// coercion to text.
+#[test]
+fn mixed_type_row_value_ins_are_refused_as_in_duckdb() {
+    for sql in [
+        "SELECT v FROM t WHERE (v, b) IN (SELECT y, y AS y2 FROM s)",
+        "SELECT v FROM t WHERE (a, b) IN (SELECT y, x FROM s)",
+    ] {
+        let error = refusal(sql);
+        assert!(
+            error.contains("GQE does not support comparing Int32 with a string"),
+            "{sql}\n{error}"
+        );
+    }
+}
+
+/// Correlations that standalone planning of the subquery does not see are not lowered and fail:
+/// a CTE that shadows the catalog table `s` without its column `y` (standalone, `s` is the
+/// catalog table and the subquery plans; in the statement `y` is unknown, DuckDB "Referenced
+/// column "y" not found", or the outer `t2.y`, DuckDB "Correlated IN/ANY/ALL with multiple
+/// columns not yet supported"), a column of the grand-outer query (DuckDB: not supported), and an
+/// IN in a JOIN's ON (NULL and FALSE differ there; DuckDB answers, gqe-cli keeps DataFusion's
+/// refusal). Without the CTE check the first two would be lowered.
+#[test]
+fn hidden_correlations_and_join_conditions_keep_the_refusal() {
+    for (sql, why) in [
+        (
+            "WITH s AS (SELECT a AS x FROM t) SELECT v FROM t WHERE (a, b) IN (SELECT x, y FROM s)",
+            "No field named y",
+        ),
+        (
+            "WITH s AS (SELECT a AS x FROM t) SELECT v FROM (SELECT v, a, b, b AS y FROM t) AS t2 \
+             WHERE (a, b) IN (SELECT x, y FROM s)",
+            "Too many columns",
+        ),
+        (
+            "SELECT w FROM s WHERE EXISTS (SELECT 1 FROM t WHERE (a, b) IN (SELECT a, b FROM t \
+             AS t3 WHERE t3.v = w))",
+            "No field named w",
+        ),
+        (
+            "SELECT w FROM s WHERE EXISTS (SELECT 1 FROM t WHERE (a, b) IN (SELECT a, b FROM t \
+             AS t3 WHERE t3.v = s.w))",
+            "No field named s.w",
+        ),
+        (
+            "SELECT t.v FROM t JOIN s ON (t.a, t.b) IN (SELECT x, y FROM s AS u) AND t.v = s.w",
+            "Too many columns",
+        ),
+    ] {
+        assert_eq!(lowered(sql), None, "{sql}");
+        let error = refusal(sql);
+        assert!(error.contains(why), "{sql}\n{error}");
+    }
+}
