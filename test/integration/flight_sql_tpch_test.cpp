@@ -7299,7 +7299,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsMarkJoinsOutsideExistsSemantics)
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesSimpleCase)
 {
-  constexpr std::array<exact_case, 5> cases{{
+  constexpr std::array<exact_case, 6> cases{{
     // case_operand_strings: INT64 operand, STRING results, ELSE
     {"SELECT n_name, CASE n_regionkey WHEN 0 THEN 'africa' WHEN 1 THEN 'america' WHEN 2 THEN "
      "'asia' ELSE 'other' END AS region FROM nation WHERE n_nationkey < 10 ORDER BY n_name",
@@ -7334,6 +7334,27 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSimpleCase)
      "| UNITED STATES  |    |   |\n"
      "| VIETNAM        |    |   |\n"
      "+----------------+----+---+\n"},
+    // case_operand_null_operand_else (F43c r1): a NULL operand matches no WHEN; the ELSE applies
+    {"WITH t AS (SELECT n_name, CASE WHEN n_nationkey > 18 THEN NULL ELSE n_regionkey END AS rk "
+     "FROM nation) SELECT n_name, rk, CASE rk WHEN 0 THEN 'zero' WHEN 4 THEN 'four' ELSE 'other' "
+     "END AS v FROM t WHERE n_name > 'J' ORDER BY n_name",
+     "Results (12 rows):\n"
+     "+----------------+----+-------+\n"
+     "| n_name         | rk | v     |\n"
+     "+----------------+----+-------+\n"
+     "| JAPAN          | 2  | other |\n"
+     "| JORDAN         | 4  | four  |\n"
+     "| KENYA          | 0  | zero  |\n"
+     "| MOROCCO        | 0  | zero  |\n"
+     "| MOZAMBIQUE     | 0  | zero  |\n"
+     "| PERU           | 1  | other |\n"
+     "| ROMANIA        |    | other |\n"
+     "| RUSSIA         |    | other |\n"
+     "| SAUDI ARABIA   |    | other |\n"
+     "| UNITED KINGDOM |    | other |\n"
+     "| UNITED STATES  |    | other |\n"
+     "| VIETNAM        |    | other |\n"
+     "+----------------+----+-------+\n"},
     // case_operand_null_when: a column WHEN value, NULL in one row, matches nothing there
     {"WITH t AS (SELECT r_name, r_regionkey, CASE WHEN r_regionkey = 2 THEN NULL WHEN "
      "r_regionkey = 4 THEN 3 ELSE r_regionkey END AS w FROM region) SELECT r_name, "
@@ -7430,12 +7451,15 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSimpleCase)
  * plain outputs of two aggregates joined: Prod-DS query_5's shape on the fixture's part table. The
  * expected tables come from f43c_stddev_checks_duckdb.py (DuckDB 1.5.6, equal at 1, 4 and 16
  * threads); GQE's two-pass STDDEV may differ in the last bits, so DOUBLE cells match within the
- * strict-pass tolerance.
+ * strict-pass tolerance. r1: each gqe_margin_check also bounds the two engines' difference from
+ * its group's COUNT(*), mean and standard deviation (part's groups are far inside); a NULL exact
+ * sort key is one value of the run; a coefficient over a COUNT(*) or an INTEGER SUM of its own
+ * aggregate is compared under the checks.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesStddevComparisons)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
-  constexpr std::array<exact_case, 3> cases{{
+  constexpr std::array<exact_case, 5> cases{{
     // sd_query5_shape
     {"WITH s AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, avg(p_size) AS mean FROM "
      "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
@@ -7493,6 +7517,49 @@ TEST_F(QepFlightSqlTpchTest, ExecutesStddevComparisons)
      "| Manufacturer#4 | 13.983124750132847 | 9.521904571390467  |\n"
      "| Manufacturer#5 | 18.62644476126468  | 14.570027943889274 |\n"
      "+----------------+--------------------+--------------------+\n"},
+    // sd_null_run (r1): a NULL exact sort key, unique, before the coefficient
+    {"WITH s AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, avg(p_size) AS mean FROM "
+     "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
+     "THEN NULL ELSE sd / mean END AS cov FROM s WHERE CASE mean WHEN 0 THEN 0 ELSE sd / mean END "
+     "> 0.4) SELECT k, cov FROM (SELECT CASE WHEN p_mfgr = 'Manufacturer#3' THEN NULL ELSE p_mfgr "
+     "END AS k, cov FROM c WHERE p_container = 'SM BOX') AS t ORDER BY k NULLS FIRST, cov",
+     "Results (4 rows):\n"
+     "+----------------+--------------------+\n"
+     "| k              | cov                |\n"
+     "+----------------+--------------------+\n"
+     "|                | 0.5771061980439949 |\n"
+     "| Manufacturer#1 | 0.7095078297976828 |\n"
+     "| Manufacturer#4 | 0.5694485192361792 |\n"
+     "| Manufacturer#5 | 0.8278419893895413 |\n"
+     "+----------------+--------------------+\n"},
+    // sd_divisors (r1): coefficients over a COUNT(*) and an INTEGER SUM of their aggregate
+    {"WITH d AS (SELECT p_mfgr, p_container, stddev_samp(p_size) AS sd, count(*) AS n, sum(p_size) "
+     "AS t FROM part GROUP BY p_mfgr, p_container) SELECT p_mfgr, p_container, sd / CAST(n AS "
+     "DOUBLE) AS r FROM d WHERE sd / CAST(n AS DOUBLE) > 2.3 AND sd / CAST(t AS DOUBLE) > 0.08 "
+     "ORDER BY p_mfgr, p_container",
+     "Results (18 rows):\n"
+     "+----------------+-------------+--------------------+\n"
+     "| p_mfgr         | p_container | r                  |\n"
+     "+----------------+-------------+--------------------+\n"
+     "| Manufacturer#1 | MED DRUM    | 4.249387210724232  |\n"
+     "| Manufacturer#1 | SM BOX      | 2.48327740429189   |\n"
+     "| Manufacturer#1 | SM CASE     | 3.9934947101504967 |\n"
+     "| Manufacturer#2 | JUMBO DRUM  | 2.3199202956839864 |\n"
+     "| Manufacturer#2 | LG BAG      | 2.665364265286579  |\n"
+     "| Manufacturer#2 | MED BAG     | 2.7121127475743987 |\n"
+     "| Manufacturer#2 | MED BOX     | 6.363961030678928  |\n"
+     "| Manufacturer#3 | JUMBO PACK  | 7.5006172585500765 |\n"
+     "| Manufacturer#3 | LG BAG      | 3.76988063471511   |\n"
+     "| Manufacturer#3 | LG BOX      | 2.714106689405772  |\n"
+     "| Manufacturer#4 | LG BAG      | 2.5416894352349946 |\n"
+     "| Manufacturer#4 | SM PKG      | 2.597374767939967  |\n"
+     "| Manufacturer#4 | WRAP BOX    | 2.9033824463252564 |\n"
+     "| Manufacturer#5 | MED BOX     | 3.43394816501356   |\n"
+     "| Manufacturer#5 | MED CAN     | 2.3420472209554584 |\n"
+     "| Manufacturer#5 | MED PACK    | 2.617604219864388  |\n"
+     "| Manufacturer#5 | SM CASE     | 2.566161566461704  |\n"
+     "| Manufacturer#5 | WRAP PKG    | 2.8305476501906837 |\n"
+     "+----------------+-------------+--------------------+\n"},
   }};
   expect_close_results(cases);
 }
@@ -7501,8 +7568,10 @@ TEST_F(QepFlightSqlTpchTest, ExecutesStddevComparisons)
  * F43c: the run-time checks fail the query instead of answering. A coefficient within 1e-9
  * relative of its literal (the literal is Manufacturer#3 / SM BOX's coefficient to 15 digits;
  * DuckDB answers 96 rows) fails in gqe_margin_check on the GPU; exact sort keys that several rows
- * share before a coefficient fail in gqe_tie_check. A coefficient sort key without exact keys
- * before it, an equality and a join on a coefficient are refused before execution.
+ * share before a coefficient fail in gqe_tie_check, also two NULL keys (r1). A coefficient sort key
+ * without exact keys before it, an equality, a join on a coefficient and (r1) a coefficient divided
+ * by the other join side's mean, a DECIMAL sum or a difference of averages are refused before
+ * execution.
  */
 TEST_F(QepFlightSqlTpchTest, RejectsStddevComparisonsOutsideTheChecks)
 {
@@ -7516,7 +7585,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsStddevComparisonsOutsideTheChecks)
     "part GROUP BY p_mfgr, p_container), c AS (SELECT p_mfgr, p_container, mean, CASE mean WHEN 0 "
     "THEN NULL ELSE sd / mean END AS cov FROM s WHERE CASE mean WHEN 0 THEN 0 ELSE sd / mean END "
     "> ";
-  constexpr std::array<rejected_case, 5> cases{{
+  constexpr std::array<rejected_case, 9> cases{{
     {"0.577106198043995) SELECT p_mfgr, p_container, cov FROM c",
      "a STDDEV-derived value is NaN or within the comparison margin of 0.577106198043995"},
     {"0.4) SELECT p_mfgr, cov FROM c ORDER BY p_mfgr, cov",
@@ -7524,6 +7593,22 @@ TEST_F(QepFlightSqlTpchTest, RejectsStddevComparisonsOutsideTheChecks)
     {"0.4) SELECT p_mfgr, cov FROM c ORDER BY cov, p_mfgr", "GQE supports STDDEV only"},
     {"0.4) SELECT p_mfgr, cov FROM c WHERE cov = 0.5", "GQE supports STDDEV only"},
     {"0.4) SELECT a.p_mfgr FROM c AS a JOIN c AS b ON a.cov = b.cov", "GQE supports STDDEV only"},
+    // r1: two NULL exact sort keys tie (a NULL key is one value of the run)
+    {"0.4) SELECT k, cov FROM (SELECT CASE WHEN p_mfgr IN ('Manufacturer#3', 'Manufacturer#4') "
+     "THEN NULL ELSE p_mfgr END AS k, cov FROM c WHERE p_container = 'SM BOX') AS t ORDER BY k "
+     "NULLS FIRST, cov",
+     "rows share the sort keys before a STDDEV-derived sort key"},
+    // r1: divisors other than a COUNT, an INTEGER SUM or AVG or an INTEGER key of the same
+    // aggregate: the other join side's mean, a DECIMAL sum, a difference of averages
+    {"0.4) SELECT a.p_mfgr, a.cov / b.mean AS r FROM c AS a JOIN c AS b ON a.p_mfgr = b.p_mfgr "
+     "AND a.p_container = b.p_container",
+     "GQE supports STDDEV only"},
+    {"0.4), d AS (SELECT p_mfgr, stddev_samp(p_size) AS sd, sum(p_retailprice) AS t FROM part "
+     "GROUP BY p_mfgr) SELECT p_mfgr FROM d WHERE sd / CAST(t AS DOUBLE) > 0.001",
+     "GQE supports STDDEV only"},
+    {"0.4), d AS (SELECT p_mfgr, stddev_samp(p_size) AS sd, avg(p_size) AS a, avg(p_partkey) AS "
+     "b FROM part GROUP BY p_mfgr) SELECT p_mfgr FROM d WHERE sd / (a - b) < -0.001",
+     "GQE supports STDDEV only"},
   }};
   for (auto const& [tail, error] : cases) {
     auto const sql           = std::string(coefficients) + std::string(tail);
