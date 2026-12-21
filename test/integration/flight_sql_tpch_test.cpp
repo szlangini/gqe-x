@@ -8805,6 +8805,109 @@ TEST_F(QepFlightSqlTpchTest, RejectsWindowFiltersOutsideMinMax)
   }
 }
 
+/**
+ * F43e (MLFE uc06, `MAX(date) FILTER (...) OVER (...) - date AS ttf_int`): DuckDB's DATE - DATE is
+ * the BIGINT difference of the day numbers. gqe-cli plans it as gqe_date_diff_days (DataFusion's
+ * Duration failed a comparison with an integer, and gqe-cli refused it), which GQE computes as the
+ * INT64 difference of the INT32 day numbers. The cases subtract a DATE literal and a column, two
+ * columns, in WHERE, SUM and MIN, and uc06's shape. The expected tables come from
+ * f43e_date_diff_duckdb.py (DuckDB 1.5.6, equal at 1, 4 and 16 threads).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesDateDifferences)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 4> cases{{
+    // literals
+    {"SELECT o_orderkey, o_orderdate - DATE '1992-01-01' AS d, DATE '1998-12-31' - o_orderdate AS "
+     "r FROM orders WHERE o_orderkey < 70 ORDER BY o_orderkey",
+     "Results (21 rows):\n"
+     "+------------+------+------+\n"
+     "| o_orderkey | d    | r    |\n"
+     "+------------+------+------+\n"
+     "| 1          | 1462 | 1094 |\n"
+     "| 2          | 1796 | 760  |\n"
+     "| 3          | 652  | 1904 |\n"
+     "| 4          | 1379 | 1177 |\n"
+     "| 5          | 941  | 1615 |\n"
+     "| 6          | 51   | 2505 |\n"
+     "| 7          | 1470 | 1086 |\n"
+     "| 32         | 1292 | 1264 |\n"
+     "| 33         | 665  | 1891 |\n"
+     "| 34         | 2393 | 163  |\n"
+     "| 35         | 1391 | 1165 |\n"
+     "| 36         | 1402 | 1154 |\n"
+     "| 37         | 154  | 2402 |\n"
+     "| 38         | 1694 | 862  |\n"
+     "| 39         | 1724 | 832  |\n"
+     "| 64         | 927  | 1629 |\n"
+     "| 65         | 1172 | 1384 |\n"
+     "| 66         | 750  | 1806 |\n"
+     "| 67         | 1814 | 742  |\n"
+     "| 68         | 2299 | 257  |\n"
+     "| 69         | 885  | 1671 |\n"
+     "+------------+------+------+\n"},
+    // columns
+    {"SELECT a.o_orderkey, b.o_orderkey AS k2, a.o_orderdate - b.o_orderdate AS d, b.o_orderdate - "
+     "a.o_orderdate AS e FROM orders AS a JOIN orders AS b ON a.o_custkey = b.o_custkey WHERE "
+     "a.o_custkey = 26 AND a.o_orderkey <> b.o_orderkey ORDER BY 1, 2",
+     "Results (6 rows):\n"
+     "+------------+-------+------+------+\n"
+     "| o_orderkey | k2    | d    | e    |\n"
+     "+------------+-------+------+------+\n"
+     "| 865        | 4451  | -515 | 515  |\n"
+     "| 865        | 10149 | -508 | 508  |\n"
+     "| 4451       | 865   | 515  | -515 |\n"
+     "| 4451       | 10149 | 7    | -7   |\n"
+     "| 10149      | 865   | 508  | -508 |\n"
+     "| 10149      | 4451  | -7   | 7    |\n"
+     "+------------+-------+------+------+\n"},
+    // aggregates
+    {"SELECT o_orderstatus, count(*) AS n, sum(o_orderdate - DATE '1992-01-01') AS s, min(DATE "
+     "'1998-08-02' - o_orderdate) AS m FROM orders WHERE o_orderdate - DATE '1995-01-01' > 30 "
+     "GROUP BY o_orderstatus ORDER BY o_orderstatus",
+     "Results (3 rows):\n"
+     "+---------------+------+----------+------+\n"
+     "| o_orderstatus | n    | s        | m    |\n"
+     "+---------------+------+----------+------+\n"
+     "| F             | 273  | 315895   | 1163 |\n"
+     "| O             | 7333 | 13349384 | 0    |\n"
+     "| P             | 363  | 436633   | 1148 |\n"
+     "+---------------+------+----------+------+\n"},
+    // uc06_shape
+    {"WITH w AS (SELECT o_orderkey, o_shippriority, MAX(o_orderdate) FILTER (WHERE c_nationkey = "
+     "3) OVER (PARTITION BY o_orderstatus, o_orderpriority) - o_orderdate AS ttf FROM orders JOIN "
+     "customer ON o_custkey = c_custkey WHERE o_custkey IN (1, 5, 26)) SELECT o_orderkey, CASE "
+     "WHEN ttf = 0 THEN 1 ELSE o_shippriority END AS f, ttf FROM w ORDER BY o_orderkey",
+     "Results (21 rows):\n"
+     "+------------+---+------+\n"
+     "| o_orderkey | f | ttf  |\n"
+     "+------------+---+------+\n"
+     "| 865        | 0 | -360 |\n"
+     "| 4451       | 0 | -787 |\n"
+     "| 7141       | 1 | 0    |\n"
+     "| 8260       | 1 | 0    |\n"
+     "| 9154       | 0 |      |\n"
+     "| 10149      | 0 | -503 |\n"
+     "| 11682      | 1 | 0    |\n"
+     "| 11746      | 1 | 0    |\n"
+     "| 14308      | 0 | 261  |\n"
+     "| 14656      | 0 |      |\n"
+     "| 18725      | 0 | 168  |\n"
+     "| 24322      | 0 |      |\n"
+     "| 31653      | 0 | -27  |\n"
+     "| 34019      | 0 | -618 |\n"
+     "| 36422      | 0 | 421  |\n"
+     "| 43879      | 0 | -96  |\n"
+     "| 44129      | 0 | 46   |\n"
+     "| 52263      | 0 |      |\n"
+     "| 52673      | 1 | 0    |\n"
+     "| 53283      | 0 |      |\n"
+     "| 54886      | 1 | 0    |\n"
+     "+------------+---+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
