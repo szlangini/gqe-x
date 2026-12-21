@@ -109,19 +109,28 @@ enum class task_manager_state : std::uint8_t {
  */
 class service final : public proto::TaskManagerService::Service {
  public:
-  /** @brief Result returned by the execute callback. */
+  /**
+   * @brief Result returned by the execute callback. The result rows went to the
+   * @ref result_sink (UC08 E2).
+   */
   struct execution_result {
-    std::string arrow_ipc;
     bool has_write_stats = false;
     proto::TableStatistics write_stats;
   };
+
+  /**
+   * @brief Takes one result slice (an Arrow IPC stream, gqe/rpc/result_stream.hpp) and sends it to
+   * the node manager before the next is built. Throws if the node manager no longer reads.
+   */
+  using result_sink = std::function<void(std::string arrow_ipc)>;
 
   /** @brief Callback invoked to execute a deserialized physical plan. */
   using execute_callback =
     std::function<execution_result(physical::identified_plan plan,
                                    utility::uuid query_id,
                                    std::vector<storage::descriptor> descriptors,
-                                   gqe::optimization_parameters opt_params)>;
+                                   gqe::optimization_parameters opt_params,
+                                   result_sink const& send_slice)>;
 
   /** @brief One statistics table's freshly-projected contents to materialize. */
   struct stats_table_write {
@@ -226,7 +235,7 @@ class service final : public proto::TaskManagerService::Service {
 
   grpc::Status ExecutePlan(grpc::ServerContext* context,
                            proto::ExecutePlanRequest const* request,
-                           proto::ExecutePlanResponse* response) override;
+                           grpc::ServerWriter<proto::ExecutePlanResponse>* writer) override;
 
   /**
    * @brief Overwrite the contents of one or more shared_segment_memory statistics tables.

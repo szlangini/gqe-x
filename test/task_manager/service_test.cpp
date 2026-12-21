@@ -17,9 +17,11 @@
 
 #include <gqe/task_manager/service.hpp>
 
+#include <gqe/node_manager/fault_boundary.hpp>
 #include <gqe/physical/plan.hpp>
 #include <gqe/physical/read.hpp>
 #include <gqe/physical/set.hpp>
+#include <gqe/rpc/result_stream.hpp>
 #include <gqe/rpc/serialization/physical_plan.hpp>
 #include <gqe/rpc/serialization/plan_message.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
@@ -33,6 +35,8 @@
 #include <boost/interprocess/exceptions.hpp>
 #include <grpcpp/grpcpp.h>
 #include <proto/node_task_manager.grpc.pb.h>
+
+#include <arrow/api.h>
 
 #include <chrono>
 #include <functional>
@@ -468,12 +472,18 @@ TEST_F(TaskManagerServicePoisoningTest, ExecutePlanReportsNodeFatalInsteadOfFata
   set_test_deadline(ctx);
   gqe::proto::ExecutePlanRequest request;
   *request.mutable_query_id() = gqe::rpc::serialize_uuid(gqe::utility::uuid::generate());
+  // UC08 E2: the stream holds only the status message.
+  auto reader = stub->ExecutePlan(&ctx, request);
   gqe::proto::ExecutePlanResponse response;
-  ASSERT_TRUE(stub->ExecutePlan(&ctx, request, &response).ok());
+  ASSERT_TRUE(reader->Read(&response));
+  gqe::proto::ExecutePlanResponse extra;
+  EXPECT_FALSE(reader->Read(&extra));
+  ASSERT_TRUE(reader->Finish().ok());
   EXPECT_FALSE(response.success());
   EXPECT_TRUE(response.node_fatal());
   EXPECT_FALSE(response.rank_fatal());
   EXPECT_TRUE(response.arrow_ipc_result().empty());
+  EXPECT_EQ(response.result_slices(), 0);
   EXPECT_NE(response.error_message().find("earlier operation"), std::string::npos);
 }
 
@@ -519,9 +529,14 @@ class TaskManagerServiceDeepPlanTest : public ::testing::Test {
  protected:
   TaskManagerServiceDeepPlanTest()
     : svc(owner,
-          [this](gqe::physical::identified_plan plan, auto&&...) -> service::execution_result {
+          [this](gqe::physical::identified_plan plan,
+                 gqe::utility::uuid,
+                 std::vector<gqe::storage::descriptor>,
+                 gqe::optimization_parameters,
+                 service::result_sink const& send_slice) -> service::execution_result {
             received_union_depth = union_depth(plan.root().get());
-            return {"result", false, {}};
+            execute_behavior(send_slice);
+            return {false, {}};
           })
   {
     svc.on_init_nvshmem([](int, int, std::string_view) -> service::init_nvshmem_result {
@@ -579,15 +594,32 @@ class TaskManagerServiceDeepPlanTest : public ::testing::Test {
     return request;
   }
 
+  /**
+   * @brief Calls ExecutePlan and reads its stream (UC08 E2): the slices into @ref received_slices,
+   * the last message into @p response.
+   */
   grpc::Status execute(gqe::proto::ExecutePlanRequest const& request,
                        gqe::proto::ExecutePlanResponse& response)
   {
     grpc::ClientContext ctx;
     set_test_deadline(ctx);
-    return stub->ExecutePlan(&ctx, request, &response);
+    received_slices.clear();
+    auto reader = stub->ExecutePlan(&ctx, request);
+    gqe::proto::ExecutePlanResponse message;
+    while (reader->Read(&message)) {
+      if (!message.arrow_ipc_result().empty()) {
+        received_slices.push_back(message.arrow_ipc_result());
+      }
+      response = message;
+    }
+    return reader->Finish();
   }
 
   int received_union_depth = -1;  ///< Written by the execute callback on the owner thread.
+  /// What the execute callback does with its slice sink; by default it sends one slice.
+  std::function<void(service::result_sink const&)> execute_behavior =
+    [](service::result_sink const& send_slice) { send_slice("result"); };
+  std::vector<std::string> received_slices;  ///< The slices of the last `execute`.
   owner_thread owner;
   service svc;
   std::unique_ptr<grpc::Server> server;
@@ -603,8 +635,69 @@ TEST_F(TaskManagerServiceDeepPlanTest, DeepPlanAsBytesIsExecuted)
   gqe::proto::ExecutePlanResponse response;
   ASSERT_TRUE(execute(make_request(make_union_chain(300), /*as_bytes=*/true), response).ok());
   EXPECT_TRUE(response.success()) << response.error_message();
-  EXPECT_EQ(response.arrow_ipc_result(), "result");
+  EXPECT_TRUE(response.arrow_ipc_result().empty());
+  EXPECT_EQ(received_slices, std::vector<std::string>{"result"});
+  EXPECT_EQ(response.result_slices(), 1);
   EXPECT_EQ(received_union_depth, 300);
+}
+
+// UC08 E2: every slice the execute callback sends arrives in order, before the status message,
+// which carries no slice.
+TEST_F(TaskManagerServiceDeepPlanTest, ExecutePlanStreamsSlicesBeforeTheStatus)
+{
+  execute_behavior = [](service::result_sink const& send_slice) {
+    send_slice("first");
+    send_slice("second");
+    send_slice("third");
+  };
+  gqe::proto::ExecutePlanResponse response;
+  ASSERT_TRUE(execute(make_request(make_union_chain(1), /*as_bytes=*/true), response).ok());
+  EXPECT_TRUE(response.success()) << response.error_message();
+  EXPECT_TRUE(response.arrow_ipc_result().empty());
+  EXPECT_EQ(response.rank(), 0);
+  EXPECT_EQ(received_slices, (std::vector<std::string>{"first", "second", "third"}));
+  // UC08 E2 r2: the status counts the slices sent, for the node manager's cross-check.
+  EXPECT_EQ(response.result_slices(), 3);
+}
+
+// UC08 E2 (design review F4a): a failure after some slices went out is reported in the status
+// message, and the node manager's client discards the slices, so the partial result never counts.
+TEST_F(TaskManagerServiceDeepPlanTest, ExecutePlanFailureAfterSlicesDiscardsThem)
+{
+  auto const slice = [] {
+    arrow::Int64Builder builder;
+    EXPECT_TRUE(builder.AppendValues({1, 2, 3}).ok());
+    auto const schema = arrow::schema({arrow::field("column_0", arrow::int64())});
+    auto const batch = arrow::RecordBatch::Make(schema, 3, {builder.Finish().ValueOrDie()});
+    return gqe::rpc::to_arrow_ipc(*batch);
+  }();
+  execute_behavior = [&](service::result_sink const& send_slice) {
+    send_slice(slice);
+    throw std::runtime_error("failed after one slice");
+  };
+  gqe::proto::ExecutePlanResponse response;
+  ASSERT_TRUE(execute(make_request(make_union_chain(1), /*as_bytes=*/true), response).ok());
+  EXPECT_FALSE(response.success());
+  EXPECT_EQ(response.error_message(), "failed after one slice");
+  EXPECT_EQ(received_slices, std::vector<std::string>{slice});
+  EXPECT_EQ(response.result_slices(), 1);
+
+  gqe::node_manager::task_manager_client client(server->InProcessChannel({}), 0);
+  grpc::ClientContext ctx;
+  set_test_deadline(ctx);
+  auto const result = client.execute_plan(ctx, make_request(make_union_chain(1), true));
+  EXPECT_EQ(result.outcome, gqe::node_manager::rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_EQ(svc.state(), task_manager_state::ready);
+
+  // The same slice with a success status is the rank's result.
+  execute_behavior = [&](service::result_sink const& send_slice) { send_slice(slice); };
+  grpc::ClientContext next_ctx;
+  set_test_deadline(next_ctx);
+  auto const next = client.execute_plan(next_ctx, make_request(make_union_chain(1), true));
+  ASSERT_EQ(next.outcome, gqe::node_manager::rank_outcome::success) << next.message;
+  ASSERT_EQ(next.batches.size(), 1U);
+  EXPECT_EQ(next.batches[0]->num_rows(), 3);
 }
 
 // The old transport: the same plan as the message field fails in gRPC's own parse, before the

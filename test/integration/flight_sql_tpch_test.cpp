@@ -10186,4 +10186,105 @@ TEST_F(QepFlightSqlTpchTest, RejectsSpatialTemporalOutsideTheScope)
   }
 }
 
+/**
+ * UC08 E1 (experiment/design/UC08-OOM.md, E1 r4): uc08_train's pivot shape within the harness's
+ * pinned 1 GiB query pool (GQE_MAX_QUERY_MEMORY). The fold `c` has 1,875,000 groups (every
+ * (order, nation, region) of the cross join); the pivot `p` projects 50 MAX(CASE ...) columns per
+ * fold row (1.875M x 408 B) and its hash partial aggregate allocates one sparse INT64 column per
+ * aggregate and input row (1.875M x 400 B). Together they exceed the pool, so the single-chunk
+ * reader runs out of memory (06b13cf: expected in `aggregate_partial`, a GPU check). The
+ * key-partitioned reader runs the pivot in key-disjoint chunks and concatenates the partials.
+ * The outer query reads every pivot column (DataFusion drops unread aggregates); `orders` would
+ * exceed 15000 if a key reached two partials. Rows: DuckDB 1.5.6, e1_wide_pivot_duckdb.py.
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesWidePivotsWithinTheQueryPool)
+{
+  constexpr std::array<exact_case, 1> cases{{
+    // e1_pivot_summary
+    {"WITH c AS (SELECT o_orderkey, n_nationkey, r_regionkey, max(o_custkey) AS v FROM orders, "
+     "nation, region GROUP BY o_orderkey, n_nationkey, r_regionkey), p AS (SELECT o_orderkey, "
+     "max(CASE WHEN n_nationkey = 0 AND r_regionkey = 0 THEN v ELSE 0 END) AS m0, max(CASE WHEN "
+     "n_nationkey = 0 AND r_regionkey = 1 THEN v ELSE 0 END) AS m1, max(CASE WHEN n_nationkey = 1 "
+     "AND r_regionkey = 0 THEN v ELSE 0 END) AS m2, max(CASE WHEN n_nationkey = 1 AND r_regionkey "
+     "= 1 THEN v ELSE 0 END) AS m3, max(CASE WHEN n_nationkey = 2 AND r_regionkey = 0 THEN v ELSE "
+     "0 END) AS m4, max(CASE WHEN n_nationkey = 2 AND r_regionkey = 1 THEN v ELSE 0 END) AS m5, "
+     "max(CASE WHEN n_nationkey = 3 AND r_regionkey = 0 THEN v ELSE 0 END) AS m6, max(CASE WHEN "
+     "n_nationkey = 3 AND r_regionkey = 1 THEN v ELSE 0 END) AS m7, max(CASE WHEN n_nationkey = 4 "
+     "AND r_regionkey = 0 THEN v ELSE 0 END) AS m8, max(CASE WHEN n_nationkey = 4 AND r_regionkey "
+     "= 1 THEN v ELSE 0 END) AS m9, max(CASE WHEN n_nationkey = 5 AND r_regionkey = 0 THEN v ELSE "
+     "0 END) AS m10, max(CASE WHEN n_nationkey = 5 AND r_regionkey = 1 THEN v ELSE 0 END) AS m11, "
+     "max(CASE WHEN n_nationkey = 6 AND r_regionkey = 0 THEN v ELSE 0 END) AS m12, max(CASE WHEN "
+     "n_nationkey = 6 AND r_regionkey = 1 THEN v ELSE 0 END) AS m13, max(CASE WHEN n_nationkey = 7 "
+     "AND r_regionkey = 0 THEN v ELSE 0 END) AS m14, max(CASE WHEN n_nationkey = 7 AND r_regionkey "
+     "= 1 THEN v ELSE 0 END) AS m15, max(CASE WHEN n_nationkey = 8 AND r_regionkey = 0 THEN v ELSE "
+     "0 END) AS m16, max(CASE WHEN n_nationkey = 8 AND r_regionkey = 1 THEN v ELSE 0 END) AS m17, "
+     "max(CASE WHEN n_nationkey = 9 AND r_regionkey = 0 THEN v ELSE 0 END) AS m18, max(CASE WHEN "
+     "n_nationkey = 9 AND r_regionkey = 1 THEN v ELSE 0 END) AS m19, max(CASE WHEN n_nationkey = "
+     "10 AND r_regionkey = 0 THEN v ELSE 0 END) AS m20, max(CASE WHEN n_nationkey = 10 AND "
+     "r_regionkey = 1 THEN v ELSE 0 END) AS m21, max(CASE WHEN n_nationkey = 11 AND r_regionkey = "
+     "0 THEN v ELSE 0 END) AS m22, max(CASE WHEN n_nationkey = 11 AND r_regionkey = 1 THEN v ELSE "
+     "0 END) AS m23, max(CASE WHEN n_nationkey = 12 AND r_regionkey = 0 THEN v ELSE 0 END) AS m24, "
+     "max(CASE WHEN n_nationkey = 12 AND r_regionkey = 1 THEN v ELSE 0 END) AS m25, max(CASE WHEN "
+     "n_nationkey = 13 AND r_regionkey = 0 THEN v ELSE 0 END) AS m26, max(CASE WHEN n_nationkey = "
+     "13 AND r_regionkey = 1 THEN v ELSE 0 END) AS m27, max(CASE WHEN n_nationkey = 14 AND "
+     "r_regionkey = 0 THEN v ELSE 0 END) AS m28, max(CASE WHEN n_nationkey = 14 AND r_regionkey = "
+     "1 THEN v ELSE 0 END) AS m29, max(CASE WHEN n_nationkey = 15 AND r_regionkey = 0 THEN v ELSE "
+     "0 END) AS m30, max(CASE WHEN n_nationkey = 15 AND r_regionkey = 1 THEN v ELSE 0 END) AS m31, "
+     "max(CASE WHEN n_nationkey = 16 AND r_regionkey = 0 THEN v ELSE 0 END) AS m32, max(CASE WHEN "
+     "n_nationkey = 16 AND r_regionkey = 1 THEN v ELSE 0 END) AS m33, max(CASE WHEN n_nationkey = "
+     "17 AND r_regionkey = 0 THEN v ELSE 0 END) AS m34, max(CASE WHEN n_nationkey = 17 AND "
+     "r_regionkey = 1 THEN v ELSE 0 END) AS m35, max(CASE WHEN n_nationkey = 18 AND r_regionkey = "
+     "0 THEN v ELSE 0 END) AS m36, max(CASE WHEN n_nationkey = 18 AND r_regionkey = 1 THEN v ELSE "
+     "0 END) AS m37, max(CASE WHEN n_nationkey = 19 AND r_regionkey = 0 THEN v ELSE 0 END) AS m38, "
+     "max(CASE WHEN n_nationkey = 19 AND r_regionkey = 1 THEN v ELSE 0 END) AS m39, max(CASE WHEN "
+     "n_nationkey = 20 AND r_regionkey = 0 THEN v ELSE 0 END) AS m40, max(CASE WHEN n_nationkey = "
+     "20 AND r_regionkey = 1 THEN v ELSE 0 END) AS m41, max(CASE WHEN n_nationkey = 21 AND "
+     "r_regionkey = 0 THEN v ELSE 0 END) AS m42, max(CASE WHEN n_nationkey = 21 AND r_regionkey = "
+     "1 THEN v ELSE 0 END) AS m43, max(CASE WHEN n_nationkey = 22 AND r_regionkey = 0 THEN v ELSE "
+     "0 END) AS m44, max(CASE WHEN n_nationkey = 22 AND r_regionkey = 1 THEN v ELSE 0 END) AS m45, "
+     "max(CASE WHEN n_nationkey = 23 AND r_regionkey = 0 THEN v ELSE 0 END) AS m46, max(CASE WHEN "
+     "n_nationkey = 23 AND r_regionkey = 1 THEN v ELSE 0 END) AS m47, max(CASE WHEN n_nationkey = "
+     "24 AND r_regionkey = 0 THEN v ELSE 0 END) AS m48, max(CASE WHEN n_nationkey = 24 AND "
+     "r_regionkey = 1 THEN v ELSE 0 END) AS m49 FROM c GROUP BY o_orderkey) SELECT count(*) AS "
+     "orders, min(o_orderkey) AS lo, max(o_orderkey) AS hi, max(m0) AS max0, max(m1) AS max1, "
+     "max(m2) AS max2, max(m3) AS max3, max(m4) AS max4, max(m5) AS max5, max(m6) AS max6, max(m7) "
+     "AS max7, max(m8) AS max8, max(m9) AS max9, max(m10) AS max10, max(m11) AS max11, max(m12) AS "
+     "max12, max(m13) AS max13, max(m14) AS max14, max(m15) AS max15, max(m16) AS max16, max(m17) "
+     "AS max17, max(m18) AS max18, max(m19) AS max19, max(m20) AS max20, max(m21) AS max21, "
+     "max(m22) AS max22, max(m23) AS max23, max(m24) AS max24, max(m25) AS max25, max(m26) AS "
+     "max26, max(m27) AS max27, max(m28) AS max28, max(m29) AS max29, max(m30) AS max30, max(m31) "
+     "AS max31, max(m32) AS max32, max(m33) AS max33, max(m34) AS max34, max(m35) AS max35, "
+     "max(m36) AS max36, max(m37) AS max37, max(m38) AS max38, max(m39) AS max39, max(m40) AS "
+     "max40, max(m41) AS max41, max(m42) AS max42, max(m43) AS max43, max(m44) AS max44, max(m45) "
+     "AS max45, max(m46) AS max46, max(m47) AS max47, max(m48) AS max48, max(m49) AS max49 FROM p",
+     "Results (1 rows):\n"
+     "+--------+----+-------+------+------+------+------+------+------+------+------+------+----"
+     "--+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------"
+     "+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-"
+     "------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+---"
+     "----+-------+-------+-------+-------+-------+-------+\n"
+     "| orders | lo | hi    | max0 | max1 | max2 | max3 | max4 | max5 | max6 | max7 | max8 | max"
+     "9 | max10 | max11 | max12 | max13 | max14 | max15 | max16 | max17 | max18 | max19 | max20 "
+     "| max21 | max22 | max23 | max24 | max25 | max26 | max27 | max28 | max29 | max30 | max31 | "
+     "max32 | max33 | max34 | max35 | max36 | max37 | max38 | max39 | max40 | max41 | max42 | ma"
+     "x43 | max44 | max45 | max46 | max47 | max48 | max49 |\n"
+     "+--------+----+-------+------+------+------+------+------+------+------+------+------+----"
+     "--+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------"
+     "+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-"
+     "------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+---"
+     "----+-------+-------+-------+-------+-------+-------+\n"
+     "| 15000  | 1  | 60000 | 1499 | 1499 | 1499 | 1499 | 1499 | 1499 | 1499 | 1499 | 1499 | 149"
+     "9 | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  "
+     "| 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | "
+     "1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  | 14"
+     "99  | 1499  | 1499  | 1499  | 1499  | 1499  | 1499  |\n"
+     "+--------+----+-------+------+------+------+------+------+------+------+------+------+----"
+     "--+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------"
+     "+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-"
+     "------+-------+-------+-------+-------+-------+-------+-------+-------+-------+-------+---"
+     "----+-------+-------+-------+-------+-------+-------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 }  // namespace gqe_test

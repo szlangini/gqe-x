@@ -703,7 +703,7 @@ node_manager::execution_result node_manager::execute_on_task_managers(
 
   struct in_flight_rpc {
     grpc::ClientContext ctx;
-    std::future<rank_result<proto::ExecutePlanResponse>> future;
+    std::future<execute_plan_result> future;
   };
   std::vector<in_flight_rpc> rpcs(channels.size());
 
@@ -803,15 +803,11 @@ node_manager::execution_result node_manager::execute_on_task_managers(
         aggregated_write_stats.append_table_statistics(
           rpc::deserialize_table_statistics(response.write_statistics()));
       }
-      if (!response.arrow_ipc_result().empty()) {
-        // Move IPC bytes out of the response — response.arrow_ipc_result() is invalid after this.
-        auto owned_buffer =
-          arrow::Buffer::FromString(std::move(*response.mutable_arrow_ipc_result()));
-        auto reader = arrow::ipc::RecordBatchStreamReader::Open(
-                        std::make_shared<arrow::io::BufferReader>(owned_buffer))
-                        .ValueOrDie();
-        auto batch = reader->Next().ValueOrDie();
-        if (batch) { partial_results.push_back(batch); }
+      // UC08 E2: every batch of every slice the rank streamed, in order; the client kept them only
+      // because the rank's status is success (execute_plan_stream). Ranks in rank order, so the
+      // rows are rank 0's, then rank 1's, and so on. A later failure of any rank fails the query.
+      for (auto& batch : result.batches) {
+        partial_results.push_back(std::move(batch));
       }
     }
   } catch (std::exception const& error) {

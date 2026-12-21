@@ -29,11 +29,15 @@
 #include <gqe/utility/logger.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/stream_compaction.hpp>
+#include <cudf/unary.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <memory>
 #include <mutex>
@@ -194,6 +198,66 @@ void validate_fold_schema(
   return cudf::table(std::move(result_columns));
 }
 
+/**
+ * @brief Whether a SUM over one `partial` value gives exactly that value as `final_type`: the
+ * same type, an integer widened to a wider integer of compatible signedness (COUNT partials to
+ * INT64), or a decimal widened to a wider decimal of the same scale (UC08 E1, check 3).
+ */
+[[nodiscard]] bool is_exact_widening(cudf::data_type partial, cudf::data_type final_type)
+{
+  if (partial == final_type) { return true; }
+  if (cudf::is_integral_not_bool(partial) && cudf::is_integral_not_bool(final_type)) {
+    auto const wider = cudf::size_of(final_type) > cudf::size_of(partial);
+    // Signed to unsigned is never exact; unsigned to a strictly wider signed type is.
+    if (cudf::is_signed(partial)) { return wider && cudf::is_signed(final_type); }
+    return wider;
+  }
+  if (cudf::is_fixed_point(partial) && cudf::is_fixed_point(final_type)) {
+    return partial.scale() == final_type.scale() &&
+           cudf::size_of(final_type) >= cudf::size_of(partial);
+  }
+  return false;
+}
+
+/**
+ * @brief Whether the concat finalize may replace the regroup for these partial columns (UC08 E1,
+ * check 3). Every combining kind must return the one value of a group unchanged: SUM, MIN or MAX
+ * (any other kind, such as COUNT over a partial or PRODUCT, regroups). Each value column must have
+ * its final type already, or, for SUM, widen exactly to it (COUNT partials INT32 to INT64).
+ */
+[[nodiscard]] bool concat_types_match(
+  cudf::table_view partial,
+  std::span<cudf::size_type const> key_indices,
+  std::span<std::pair<cudf::aggregation::Kind, cudf::size_type> const> value_indices,
+  std::span<cudf::data_type const> final_output_types)
+{
+  for (std::size_t i = 0; i < value_indices.size(); ++i) {
+    auto const [kind, index] = value_indices[i];
+    if (kind != cudf::aggregation::SUM && kind != cudf::aggregation::MIN &&
+        kind != cudf::aggregation::MAX) {
+      return false;
+    }
+    auto const partial_type   = partial.column(index).type();
+    auto const final_type     = final_output_types[key_indices.size() + i];
+    bool const same           = partial_type == final_type;
+    bool const exactly_summed = kind == cudf::aggregation::SUM &&
+                                is_exact_widening(partial_type, final_type);
+    if (!same && !exactly_summed) { return false; }
+  }
+  return true;
+}
+
+/** @brief Whether finalize checks that concatenated keys are unique (UC08 E1, check 5). */
+[[nodiscard]] bool key_disjoint_check_enabled()
+{
+#ifndef NDEBUG
+  return true;
+#else
+  auto const* value = std::getenv("GQE_TEST_CHECK_KEY_DISJOINT");
+  return value != nullptr && value[0] == '1';
+#endif
+}
+
 }  // namespace
 
 hash_partial_aggregate_task::hash_partial_aggregate_task(
@@ -283,7 +347,10 @@ hash_aggregate_task::hash_aggregate_task(
 
 std::unique_ptr<task> hash_aggregate_task::clone() const
 {
-  return std::make_unique<hash_aggregate_task>(_key_indices, _value_indices, _final_output_types);
+  auto copy =
+    std::make_unique<hash_aggregate_task>(_key_indices, _value_indices, _final_output_types);
+  copy->set_key_disjoint_partials(_key_disjoint);
+  return copy;
 }
 
 state_container hash_aggregate_task::initialize(context_reference /* ctx_ref */,
@@ -342,6 +409,19 @@ state_container hash_aggregate_task::finalize(state_container&& accumulator,
 {
   utility::nvtx_scoped_range range{"hash_aggregate_task::finalize"};
   auto& accumulator_data = get_task_private_state<hash_aggregate_accumulator>(accumulator, 0);
+
+  // UC08 E1 (S1): key-disjoint partials are concatenated without a regroup when their value types
+  // allow it (check 3); empty partials are dropped first (check 4).
+  if (_key_disjoint && !accumulator_data.chunks.empty()) {
+    auto const first = to_table_view(accumulator_data.chunks.front());
+    assert(first.has_value());
+    if (concat_types_match(*first, _key_indices, _value_indices, _final_output_types)) {
+      return finalize_key_disjoint(accumulator_data.chunks, stream_handle, mr);
+    }
+    GQE_LOG_DEBUG(
+      "Finalize QEP hash aggregate: key-disjoint partials regrouped (a combining kind other than "
+      "SUM, MIN or MAX, or a value type that does not widen exactly to its final type)");
+  }
   // Opt-in evidence: the concatenation sites, then one `groupby` site.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(
@@ -375,6 +455,105 @@ state_container hash_aggregate_task::finalize(state_container&& accumulator,
                 chunk_count,
                 accumulator_data.input_row_count,
                 result.num_rows());
+  return state_container_builder().add_state(std::move(result), stream_handle).build();
+}
+
+state_container hash_aggregate_task::finalize_key_disjoint(std::vector<state_container>& chunks,
+                                                           query_stream const& stream_handle,
+                                                           rmm::device_async_resource_ref mr) const
+{
+  auto const stream = stream_handle.ref();
+  std::vector<state_container> present;
+  present.reserve(chunks.size());
+  for (auto& chunk : chunks) {
+    if (get_row_count(chunk) > 0) { present.push_back(std::move(chunk)); }
+  }
+  chunks.clear();
+  if (utility::evidence_enabled()) {
+    std::size_t casts = 0;
+    if (!present.empty()) {
+      auto const first = to_table_view(present.front());
+      for (std::size_t i = 0; i < _value_indices.size(); ++i) {
+        casts += first->column(_value_indices[i].second).type() ==
+                     _final_output_types[_key_indices.size() + i]
+                   ? 0
+                   : 1;
+      }
+    }
+    utility::evidence_op_inventory(
+      present.empty() ? 0 : detail::evidence_materialized_chunks_op_count(present) + casts,
+      "empty_input");
+  }
+  if (present.empty()) {
+    GQE_LOG_TRACE("Finalize QEP hash aggregate: key-disjoint, all partials empty");
+    return make_empty_state_container(_final_output_types);
+  }
+
+  auto const chunk_count = present.size();
+  auto concatenated      = detail::concatenate_materialized_chunks(present, stream_handle, mr);
+  auto const num_columns = concatenated.table->num_columns();
+  auto columns           = concatenated.table->release();
+  std::vector<std::size_t> uses(static_cast<std::size_t>(num_columns), 0);
+  for (auto const index : _key_indices) {
+    ++uses[static_cast<std::size_t>(index)];
+  }
+  for (auto const& [kind, index] : _value_indices) {
+    static_cast<void>(kind);
+    ++uses[static_cast<std::size_t>(index)];
+  }
+  auto const output_column = [&](cudf::size_type index) -> std::unique_ptr<cudf::column> {
+    auto& remaining = uses[static_cast<std::size_t>(index)];
+    --remaining;
+    // A repeated index is copied until its last use, which takes the column.
+    if (remaining > 0) {
+      return std::make_unique<cudf::column>(
+        columns[static_cast<std::size_t>(index)]->view(), stream, mr);
+    }
+    return std::move(columns[static_cast<std::size_t>(index)]);
+  };
+
+  std::vector<std::unique_ptr<cudf::column>> result_columns;
+  result_columns.reserve(_key_indices.size() + _value_indices.size());
+  for (auto const index : _key_indices) {
+    result_columns.push_back(output_column(index));
+  }
+  for (std::size_t i = 0; i < _value_indices.size(); ++i) {
+    auto const final_type = _final_output_types[_key_indices.size() + i];
+    auto column           = output_column(_value_indices[i].second);
+    if (column->type() != final_type) {
+      column = cudf::cast(column->view(), final_type, stream, mr);
+    }
+    result_columns.push_back(std::move(column));
+  }
+  cudf::table result{std::move(result_columns)};
+
+  if (key_disjoint_check_enabled()) {
+    std::vector<cudf::column_view> keys;
+    keys.reserve(_key_indices.size());
+    for (std::size_t i = 0; i < _key_indices.size(); ++i) {
+      keys.push_back(result.view().column(static_cast<cudf::size_type>(i)));
+    }
+    // NULL keys are equal, as in the groupby; NaN keys count as distinct, so the check never
+    // rejects a correct result.
+    auto const distinct = cudf::distinct_indices(cudf::table_view{keys},
+                                                 cudf::duplicate_keep_option::KEEP_ANY,
+                                                 cudf::null_equality::EQUAL,
+                                                 cudf::nan_equality::UNEQUAL,
+                                                 stream,
+                                                 mr)
+                            ->size();
+    GQE_EXPECTS(distinct == result.num_rows(),
+                std::format("hash_aggregate_task: key-disjoint partials share keys ({} rows, {} "
+                            "distinct keys)",
+                            result.num_rows(),
+                            distinct),
+                std::logic_error);
+  }
+
+  GQE_LOG_TRACE(
+    "Finalize QEP hash aggregate: key-disjoint concat, chunk_count={}, output_groups={}",
+    chunk_count,
+    result.num_rows());
   return state_container_builder().add_state(std::move(result), stream_handle).build();
 }
 

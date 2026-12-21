@@ -348,6 +348,13 @@ void* multi_process_task_manager_context::pgas_base_ptr() const
   return _upstream_pgas_mr->get_local_base_ptr();
 }
 
+std::optional<std::size_t> multi_process_task_manager_context::query_memory_pool_bytes()
+  const noexcept
+{
+  if (_upstream_pgas_mr == nullptr) { return std::nullopt; }
+  return _upstream_pgas_mr->get_bytes();
+}
+
 std::string multi_process_task_manager_context::migration_grpc_address() const
 {
   return _rpc_server.get_server_address();

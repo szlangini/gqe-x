@@ -21,18 +21,24 @@
 
 #include <gqe/physical/read.hpp>
 #include <gqe/physical/write.hpp>
+#include <gqe/rpc/result_stream.hpp>
 #include <gqe/rpc/serialization/physical_plan.hpp>
 #include <gqe/rpc/serialization/statistics.hpp>
 #include <gqe/storage/descriptor.hpp>
+#include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/uuid.hpp>
 #include <gqe_test/base_fixture.hpp>
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
 
+#include <cudf/copying.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 
 #include <arrow/api.h>
@@ -41,9 +47,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 auto const temp_env = static_cast<cudf::test::TempDirTestEnvironment*>(
@@ -95,19 +103,18 @@ TEST_F(PlanExecutorTest, ExecutesQepTaskGraphBackend)
         .table_name = "input", .table_id = table_id, .storage_revision = 0, .file_paths = {filepath}};
   gqe::task_manager::plan_executor executor(get_task_manager_ctx(), 0, false);
 
-  auto result = executor(make_deserialized_plan(make_read_plan()),
+  std::vector<std::string> slices;
+  std::ignore = executor(make_deserialized_plan(make_read_plan()),
                          gqe::utility::uuid::from_string("550e8400-e29b-41d4-a716-446655440002"),
                          {gqe::storage::descriptor{std::move(descriptor)}},
-                         make_qep_parameters());
+                         make_qep_parameters(),
+                         [&](std::string ipc) { slices.push_back(std::move(ipc)); });
 
-  ASSERT_FALSE(result.arrow_ipc.empty());
-  auto buffer = arrow::Buffer::FromString(result.arrow_ipc);
-  auto reader = arrow::ipc::RecordBatchStreamReader::Open(
-                  std::make_shared<arrow::io::BufferReader>(std::move(buffer)))
-                  .ValueOrDie();
-  std::shared_ptr<arrow::RecordBatch> batch;
-  ASSERT_TRUE(reader->ReadNext(&batch).ok());
-  ASSERT_NE(batch, nullptr);
+  // UC08 E2: a result of 48 bytes is one slice at the default slice size.
+  ASSERT_EQ(slices.size(), 1U);
+  auto const batches = gqe::rpc::read_result_slice(slices[0]);
+  ASSERT_EQ(batches.size(), 1U);
+  auto const& batch = batches[0];
   ASSERT_EQ(batch->num_columns(), 1);
 
   auto values = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(0));
@@ -126,8 +133,11 @@ TEST_F(PlanExecutorTest, RejectsQepTaskGraphBackendForMultipleProcesses)
   gqe::task_manager::plan_executor executor(get_task_manager_ctx(), 0, true);
 
   EXPECT_THROW(
-    std::ignore = executor(
-      make_deserialized_plan(make_read_plan()), gqe::utility::uuid{}, {}, make_qep_parameters()),
+    std::ignore = executor(make_deserialized_plan(make_read_plan()),
+                           gqe::utility::uuid{},
+                           {},
+                           make_qep_parameters(),
+                           [](std::string) {}),
     std::invalid_argument);
 }
 
@@ -155,13 +165,15 @@ TEST_F(PlanExecutorTest, ExecutesQepTaskGraphBackendForWritePlans)
     .file_paths       = {output_filepath}};
   gqe::task_manager::plan_executor executor(get_task_manager_ctx(), 0, false);
 
+  int slices  = 0;
   auto result = executor(make_deserialized_plan(plan),
                          gqe::utility::uuid::from_string("550e8400-e29b-41d4-a716-446655440005"),
                          {gqe::storage::descriptor{std::move(input_descriptor)},
                           gqe::storage::descriptor{std::move(output_descriptor)}},
-                         make_qep_parameters());
+                         make_qep_parameters(),
+                         [&](std::string) { ++slices; });
 
-  EXPECT_TRUE(result.arrow_ipc.empty());
+  EXPECT_EQ(slices, 0);
   ASSERT_TRUE(result.has_write_stats);
   auto const statistics = gqe::rpc::deserialize_table_statistics(result.write_stats);
   EXPECT_EQ(statistics.num_rows, 6);
@@ -172,4 +184,226 @@ TEST_F(PlanExecutorTest, ExecutesQepTaskGraphBackendForWritePlans)
     cudf::io::parquet_reader_options::builder(cudf::io::source_info(output_filepath)).build();
   auto output = cudf::io::read_parquet(read_options).tbl;
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input->view(), output->view());
+}
+
+namespace {
+
+/// Owns the columns of a test table of every result type; `views` are their views in order.
+struct template_columns {
+  std::vector<std::unique_ptr<cudf::column>> owned;
+  std::vector<cudf::column_view> views;
+
+  cudf::column_view own(std::unique_ptr<cudf::column> column)
+  {
+    owned.push_back(std::move(column));
+    return owned.back()->view();
+  }
+
+  template <typename T, typename Valid>
+  void push_fixed(std::vector<std::int64_t> const& values, Valid valid)
+  {
+    std::vector<T> typed;
+    for (auto const value : values) {
+      if constexpr (std::is_same_v<T, bool>) {
+        typed.push_back(value % 2 != 0);
+      } else {
+        typed.push_back(static_cast<T>(value));
+      }
+    }
+    views.push_back(own(
+      cudf::test::fixed_width_column_wrapper<T>(typed.begin(), typed.end(), valid).release()));
+  }
+
+  template <typename Decimal, typename Valid>
+  void push_decimal(std::vector<std::int64_t> const& values, Valid valid, int scale)
+  {
+    using rep = typename Decimal::rep;
+    std::vector<rep> typed;
+    for (auto const value : values) {
+      // DECIMAL128 values beyond 64 bits, so that both words of the rep travel.
+      typed.push_back(sizeof(rep) == 16 ? static_cast<rep>(value) * static_cast<rep>(1'000'000'007) *
+                                            static_cast<rep>(1'000'000'009) * 97
+                                        : static_cast<rep>(value));
+    }
+    views.push_back(own(cudf::test::fixed_point_column_wrapper<rep>(
+                          typed.begin(), typed.end(), valid, numeric::scale_type{scale})
+                          .release()));
+  }
+
+  template <typename Timestamp, typename Valid>
+  void push_timestamp(std::vector<std::int64_t> const& values, Valid valid)
+  {
+    using rep = typename Timestamp::rep;
+    std::vector<rep> typed;
+    for (auto const value : values) {
+      typed.push_back(static_cast<rep>(value) * 86'400);  // Days to whole units apart.
+    }
+    views.push_back(own(cudf::test::fixed_width_column_wrapper<Timestamp, rep>(
+                          typed.begin(), typed.end(), valid)
+                          .release()));
+  }
+};
+
+/// @p batch with every field nullable (slices may differ in the flags: a slice without NULLs says
+/// NOT NULL, which the node manager's merge allows).
+std::shared_ptr<arrow::RecordBatch> all_nullable(std::shared_ptr<arrow::RecordBatch> const& batch)
+{
+  arrow::FieldVector fields;
+  for (auto const& field : batch->schema()->fields()) {
+    fields.push_back(field->WithNullable(true));
+  }
+  return arrow::RecordBatch::Make(arrow::schema(fields), batch->num_rows(), batch->columns());
+}
+
+/// The rows of @p slices, in order, as one batch (every slice holds exactly one batch).
+std::shared_ptr<arrow::RecordBatch> rows_of(std::vector<std::string> const& slices)
+{
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  for (auto const& slice : slices) {
+    auto part = gqe::rpc::read_result_slice(slice);
+    EXPECT_EQ(part.size(), 1U);
+    batches.push_back(all_nullable(part.at(0)));
+  }
+  auto const table = arrow::Table::FromRecordBatches(batches).ValueOrDie();
+  return table->CombineChunksToBatch().ValueOrDie();
+}
+
+/// @p view copied to the host in one piece, as before UC08 E2 (the reference).
+std::shared_ptr<arrow::RecordBatch> rows_at_once(cudf::table_view const& view)
+{
+  std::vector<std::string> names;
+  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+    names.push_back("column_" + std::to_string(i));
+  }
+  return all_nullable(gqe::utility::cudf_table_to_arrow(std::span<cudf::table_view const>(&view, 1),
+                                                        names,
+                                                        cudf::get_default_stream(),
+                                                        cudf::get_current_device_resource_ref()));
+}
+
+}  // namespace
+
+// UC08 E2: with a tiny slice bound the result views go out in many slices, whose rows in order
+// are exactly the views' rows. The columns are every type a result can have (the types
+// `substrait_to_cudf_column_type` produces; LIST and STRUCT are not among them), each nullable with
+// NULLs at rows that are not multiples of 8, so that slices start inside a null-mask word. The
+// views are sliced (offset 3), and an empty view lies between two others.
+TEST_F(PlanExecutorTest, SendsResultViewsInSlicesOfExactlyTheirRows)
+{
+  constexpr int rows = 61;
+  std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59};
+  auto const valid = cudf::test::iterators::nulls_at(null_rows);
+  auto const ints  = [](int factor) {
+    std::vector<std::int64_t> values(rows);
+    for (int i = 0; i < rows; ++i) {
+      values[i] = (i * factor) % 1000 - 500;
+    }
+    return values;
+  };
+  auto const i64 = ints(7);
+
+  template_columns columns;
+  columns.push_fixed<std::int8_t>(ints(3), valid);
+  columns.push_fixed<std::int16_t>(ints(11), valid);
+  columns.push_fixed<std::int32_t>(ints(13), valid);
+  columns.push_fixed<std::int64_t>(i64, valid);
+  columns.push_fixed<float>(ints(17), valid);
+  columns.push_fixed<double>(ints(19), valid);
+  columns.push_fixed<bool>(ints(1), valid);  // value % 2 != 0
+  columns.push_decimal<numeric::decimal32>(ints(23), valid, -2);
+  columns.push_decimal<numeric::decimal64>(ints(29), valid, -4);
+  columns.push_decimal<numeric::decimal128>(ints(31), valid, -10);
+  columns.push_timestamp<cudf::timestamp_D>(ints(37), valid);
+  columns.push_timestamp<cudf::timestamp_s>(ints(41), valid);
+  columns.push_timestamp<cudf::timestamp_ms>(ints(43), valid);
+  columns.push_timestamp<cudf::timestamp_us>(ints(47), valid);
+  columns.push_timestamp<cudf::timestamp_ns>(ints(53), valid);
+  std::vector<std::string> texts(rows);
+  for (int i = 0; i < rows; ++i) {
+    texts[i] = std::string(static_cast<std::size_t>(i % 9), static_cast<char>('a' + i % 26));
+  }
+  columns.views.push_back(
+    columns.own(cudf::test::strings_column_wrapper(texts.begin(), texts.end(), valid).release()));
+  cudf::table_view const whole(columns.views);
+  ASSERT_EQ(whole.num_columns(), 16);
+
+  // Three views as root tasks would deliver them: rows [3, 30), none, [30, 61).
+  auto const parts = cudf::slice(whole, {3, 30, 30, 30, 30, rows});
+  std::vector<cudf::table_view> const views{parts[0], parts[1], parts[2]};
+  auto const expected = rows_at_once(whole)->Slice(3, rows - 3);
+
+  for (std::int64_t const slice_bytes : {1, 64, 300, 4096}) {
+    std::vector<std::string> slices;
+    auto const sent = gqe::task_manager::send_result_views(views,
+                                                           slice_bytes,
+                                                           gqe::rpc::max_result_message_bytes,
+                                                           cudf::get_default_stream(),
+                                                           cudf::get_current_device_resource_ref(),
+                                                           [&](std::string ipc) {
+                                                             slices.push_back(std::move(ipc));
+                                                           });
+    EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
+    if (slice_bytes == 1) { EXPECT_EQ(slices.size(), static_cast<std::size_t>(rows - 3)); }
+    if (slice_bytes <= 300) { EXPECT_GT(slices.size(), 2U) << "slice_bytes " << slice_bytes; }
+    auto const received = rows_of(slices);
+    ASSERT_EQ(received->num_rows(), rows - 3);
+    EXPECT_TRUE(received->Equals(*expected)) << "slice_bytes " << slice_bytes << "\n"
+                                             << received->ToString() << "\nvs\n"
+                                             << expected->ToString();
+  }
+}
+
+// The message bound halves a slice on the device side as well: every slice fits, the rows are
+// exact.
+TEST_F(PlanExecutorTest, HalvesResultSlicesOverTheMessageBound)
+{
+  std::vector<std::string> texts(40);
+  for (int i = 0; i < 40; ++i) {
+    texts[i] = std::string(static_cast<std::size_t>(50 + i), static_cast<char>('a' + i % 26));
+  }
+  auto const valid = cudf::test::iterators::nulls_at({3, 17, 33});
+  cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end(), valid);
+  cudf::table_view const whole({text_column});
+  std::vector<cudf::table_view> const views{whole};
+  std::int64_t const bound = 1024;
+  std::vector<std::string> slices;
+  std::ignore = gqe::task_manager::send_result_views(views,
+                                                      std::int64_t{1} << 40,
+                                                      bound,
+                                                      cudf::get_default_stream(),
+                                                      cudf::get_current_device_resource_ref(),
+                                                      [&](std::string ipc) {
+                                                        slices.push_back(std::move(ipc));
+                                                      });
+  EXPECT_GT(slices.size(), 2U);
+  for (auto const& slice : slices) {
+    EXPECT_LE(static_cast<std::int64_t>(slice.size()), bound);
+  }
+  auto const received = rows_of(slices);
+  EXPECT_TRUE(received->Equals(*rows_at_once(whole)));
+}
+
+// An empty result is one slice without rows, with the schema (the node manager answers it as
+// empty, B-34).
+TEST_F(PlanExecutorTest, SendsAnEmptyResultAsOneSliceWithItsSchema)
+{
+  cudf::test::fixed_width_column_wrapper<std::int64_t> key_column{};
+  cudf::test::strings_column_wrapper text_column{};
+  cudf::table_view const empty({key_column, text_column});
+  std::vector<cudf::table_view> const views{empty, empty};
+  std::vector<std::string> slices;
+  auto const sent = gqe::task_manager::send_result_views(views,
+                                                         1,
+                                                         gqe::rpc::max_result_message_bytes,
+                                                         cudf::get_default_stream(),
+                                                         cudf::get_current_device_resource_ref(),
+                                                         [&](std::string ipc) {
+                                                           slices.push_back(std::move(ipc));
+                                                         });
+  ASSERT_EQ(sent, 1);
+  ASSERT_EQ(slices.size(), 1U);
+  auto const batches = gqe::rpc::read_result_slice(slices[0]);
+  ASSERT_EQ(batches.size(), 1U);
+  EXPECT_EQ(batches[0]->num_rows(), 0);
+  EXPECT_EQ(batches[0]->num_columns(), 2);
 }

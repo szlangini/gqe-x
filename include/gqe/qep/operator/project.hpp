@@ -23,6 +23,7 @@
 
 #include <cudf/types.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -64,6 +65,23 @@ class project_task : public stateless_transform_task {
    * @copydoc task::clone
    */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
+
+  /** @brief The number of output columns (projection expressions). */
+  [[nodiscard]] std::size_t num_output_columns() const noexcept
+  {
+    return _output_expressions.size();
+  }
+
+  /**
+   * @brief The input column that output column `output_index` passes through unchanged.
+   *
+   * UC08 E1 (pipeline normalization traces grouping keys through projects with it).
+   *
+   * @return The input data-column index if the expression is a bare column reference, otherwise
+   * (a computed expression, or an index out of range) `std::nullopt`.
+   */
+  [[nodiscard]] std::optional<cudf::size_type> passthrough_input_column(
+    std::size_t output_index) const noexcept;
 
  private:
   std::vector<std::unique_ptr<gqe::expression>> _output_expressions;

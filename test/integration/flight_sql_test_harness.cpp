@@ -115,6 +115,9 @@ bool ServerInstance::start(ServerConfiguration const& config,
     // F15: the node manager's internal test hook for the size of a result message (DoGet
     // slices), so that small fixture results arrive in several Flight messages.
     setenv("GQE_TEST_RESULT_SLICE_BYTES", "1024", /*overwrite=*/0);
+    // UC08 E2: the task managers' hook for the device bytes of a result slice (ExecutePlan
+    // stream), so that every fixture result travels from the task managers in several slices.
+    setenv("GQE_TEST_TASK_RESULT_SLICE_BYTES", "1024", /*overwrite=*/0);
     auto port_str     = std::to_string(port_);
     auto num_gpus_str = std::to_string(config.num_gpus);
     execl(node_manager_bin,

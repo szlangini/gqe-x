@@ -24,6 +24,7 @@
 #include <gqe/qep/pipeline_normalization.hpp>
 #include <gqe/qep/shapes/write_statistics.hpp>
 #include <gqe/query_context.hpp>
+#include <gqe/rpc/result_stream.hpp>
 #include <gqe/rpc/serialization/statistics.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/task_manager_context.hpp>
@@ -34,7 +35,12 @@
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/multi_process_helpers.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/interop.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 #include <cudf/table/table.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
@@ -44,6 +50,7 @@
 #include <arrow/ipc/api.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <format>
 #include <stdexcept>
@@ -107,32 +114,34 @@ class query_memory_frame {
   rmm::mr::statistics_resource_adaptor* _statistics;  ///< Null when peak tracking is off.
 };
 
-/// Serialize result views to Arrow IPC bytes.
-std::string serialize_to_arrow_ipc(std::span<cudf::table_view const> result_views,
-                                   cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+/// The device bytes of @p column: its data, null mask, string characters and offsets, children.
+std::int64_t device_bytes(cudf::column_view const& column, cuda::stream_ref stream)
 {
-  std::vector<std::string> column_names;
-  auto num_cols = result_views[0].num_columns();
-  column_names.reserve(num_cols);
-  for (cudf::size_type i = 0; i < num_cols; ++i) {
-    column_names.push_back(std::format("column_{}", i));
+  std::int64_t bytes = 0;
+  if (column.nullable()) {
+    bytes = static_cast<std::int64_t>(cudf::bitmask_allocation_size_bytes(column.size()));
   }
+  if (cudf::is_fixed_width(column.type())) {
+    return bytes + static_cast<std::int64_t>(cudf::size_of(column.type())) * column.size();
+  }
+  if (column.type().id() == cudf::type_id::STRING) {
+    return bytes + cudf::strings_column_view(column).chars_size(stream) +
+           std::int64_t{8} * (column.size() + 1);
+  }
+  for (auto child = column.child_begin(); child != column.child_end(); ++child) {
+    bytes += device_bytes(*child, stream);
+  }
+  return bytes;
+}
 
-  auto batch  = gqe::utility::cudf_table_to_arrow(result_views, column_names, stream, mr);
-  auto sink   = arrow::io::BufferOutputStream::Create().ValueOrDie();
-  auto writer = arrow::ipc::MakeStreamWriter(sink, batch->schema()).ValueOrDie();
-  auto status = writer->WriteRecordBatch(*batch);
-  if (!status.ok()) {
-    throw std::runtime_error(std::format("Failed to write Arrow IPC: {}", status.ToString()));
+/// The device bytes of @p view (an estimate for sizing the result slices).
+std::int64_t device_bytes(cudf::table_view const& view, cuda::stream_ref stream)
+{
+  std::int64_t bytes = 0;
+  for (auto const& column : view) {
+    bytes += device_bytes(column, stream);
   }
-  status = writer->Close();
-  if (!status.ok()) {
-    throw std::runtime_error(
-      std::format("Failed to close Arrow IPC writer: {}", status.ToString()));
-  }
-  auto buffer = sink->Finish().ValueOrDie();
-  return std::string(reinterpret_cast<char const*>(buffer->data()), buffer->size());
+  return bytes;
 }
 
 /// Read the single record batch out of an Arrow IPC stream buffer.
@@ -274,10 +283,55 @@ plan_executor::plan_executor(task_manager_context* ctx, int rank, bool multi_pro
 {
 }
 
+std::int64_t send_result_views(std::span<cudf::table_view const> views,
+                               std::int64_t slice_bytes,
+                               std::int64_t max_message_bytes,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr,
+                               service::result_sink const& send_slice)
+{
+  GQE_EXPECTS(!views.empty(), "send_result_views: no result view", std::invalid_argument);
+  std::vector<std::string> column_names;
+  auto const num_cols = views[0].num_columns();
+  column_names.reserve(num_cols);
+  for (cudf::size_type i = 0; i < num_cols; ++i) {
+    column_names.push_back(std::format("column_{}", i));
+  }
+  auto const to_host = [&](cudf::table_view const& view) {
+    return gqe::utility::cudf_table_to_arrow(
+      std::span<cudf::table_view const>(&view, 1), column_names, stream, mr);
+  };
+  bool const all_empty =
+    std::ranges::all_of(views, [](auto const& view) { return view.num_rows() == 0; });
+  if (all_empty) {
+    // The schema of an empty result, as before (the node manager answers it as empty).
+    send_slice(rpc::to_arrow_ipc(*to_host(views[0])));
+    return 1;
+  }
+  std::int64_t sent = 0;
+  for (auto const& view : views) {
+    if (view.num_rows() == 0) { continue; }
+    sent += rpc::send_result_slices(
+      view.num_rows(),
+      device_bytes(view, stream),
+      slice_bytes,
+      max_message_bytes,
+      [&](rpc::row_range range) {
+        std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(range.begin),
+                                                    static_cast<cudf::size_type>(range.end)};
+        auto const slice = cudf::slice(view, bounds, stream).front();
+        return to_host(slice);
+      },
+      send_slice);
+  }
+  return sent;
+}
+
 service::execution_result plan_executor::operator()(physical::identified_plan physical_plan,
                                                     utility::uuid query_id,
                                                     std::vector<storage::descriptor> descriptors,
-                                                    gqe::optimization_parameters opt_params)
+                                                    gqe::optimization_parameters opt_params,
+                                                    service::result_sink const& send_slice)
 {
   GQE_LOG_INFO("Task manager rank {} executing query {}", _rank, query_id);
   // Opt-in evidence (`GQE_EVIDENCE=1`): bracket the query with identity marks. The guard emits the
@@ -422,7 +476,17 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
       }
 
       if (!result_views.empty()) {
-        result.arrow_ipc = serialize_to_arrow_ipc(result_views, result_stream, result_mr);
+        // UC08 E2: in slices, one host copy at a time (gqe/rpc/result_stream.hpp).
+        auto const slices = send_result_views(result_views,
+                                              rpc::task_result_slice_bytes(),
+                                              rpc::max_result_message_bytes,
+                                              result_stream,
+                                              result_mr,
+                                              send_slice);
+        GQE_LOG_DEBUG("Task manager rank {}: sent the result of query {} in {} slices",
+                      _rank,
+                      query_id,
+                      slices);
       }
     }
   }

@@ -39,7 +39,11 @@ message OptimizationParameters {
 
 // Service exposed by each task manager, called by the node manager.
 service TaskManagerService {
-  rpc ExecutePlan(ExecutePlanRequest) returns (ExecutePlanResponse) {}
+  // UC08 E2: a stream. Every message but the last carries one result slice in arrow_ipc_result
+  // and no other field; the last message carries no slice and the status fields
+  // (gqe/rpc/result_stream.hpp). The node manager uses the slices only if the last message
+  // reports success.
+  rpc ExecutePlan(ExecutePlanRequest) returns (stream ExecutePlanResponse) {}
   rpc RefreshStatsTables(RefreshStatsRequest) returns (RefreshStatsResponse) {}
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse) {}
   rpc GenerateNvshmemUid(GenerateUidRequest) returns (GenerateUidResponse) {}
@@ -87,6 +91,9 @@ message ExecutePlanRequest {
 }
 
 message ExecutePlanResponse {
+  // One result slice (an Arrow IPC stream) in a slice message; empty in the last message, which
+  // holds the remaining fields. A protobuf message cannot exceed 2 GiB, so a result of any size
+  // travels as several slices of at most gqe::rpc::max_result_message_bytes.
   bytes arrow_ipc_result = 1;
   string error_message = 2;
   bool success = 3;
@@ -102,6 +109,9 @@ message ExecutePlanResponse {
   // task managers. Implies success == false and takes precedence over rank_fatal and over the
   // operation's own error.
   bool node_fatal = 7;
+  // UC08 E2: in the status message, the number of slice messages this task manager sent before it.
+  // The node manager rejects the rank's answer if another number arrived.
+  int64 result_slices = 8;
 }
 
 message HealthCheckRequest {}

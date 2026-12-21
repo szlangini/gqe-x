@@ -23,7 +23,14 @@
 #include <gqe/task_manager/remote_table_cache.hpp>
 #include <gqe/task_manager/service.hpp>
 
+#include <cudf/table/table_view.hpp>
+
+#include <cuda/stream_ref>
+#include <rmm/resource_ref.hpp>
+
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace gqe {
@@ -68,7 +75,9 @@ class plan_executor {
    * @param[in] query_id    Unique identifier for this query.
    * @param[in] descriptors Storage descriptors for the tables referenced by the plan.
    * @param[in] opt_params  Optimization parameters forwarded from the node manager for this query.
-   * @return The execution result, containing Arrow IPC bytes for SELECT queries.
+   * @param[in] send_slice  Takes the result slices of a SELECT query, in order (UC08 E2,
+   *            @ref send_result_views); a write plan sends none.
+   * @return The execution result: the write statistics of a write plan.
    * @throws std::invalid_argument If `qep_task_graph` is selected for multi-process execution or a
    *         write plan, because QEP state migration and write-statistics propagation are not
    *         supported.
@@ -76,7 +85,8 @@ class plan_executor {
   service::execution_result operator()(physical::identified_plan plan,
                                        utility::uuid query_id,
                                        std::vector<storage::descriptor> descriptors,
-                                       gqe::optimization_parameters opt_params);
+                                       gqe::optimization_parameters opt_params,
+                                       service::result_sink const& send_slice);
 
   /**
    * @brief Overwrite the contents of shared_segment_memory statistics tables from projected Arrow
@@ -104,5 +114,27 @@ class plan_executor {
   int _rank;
   bool _multi_process;
 };
+
+/**
+ * @brief UC08 E2: sends the result views as slices (gqe/rpc/result_stream.hpp), in order: each
+ * view's rows in ranges of about @p slice_bytes device bytes, each range copied to the host
+ * (`cudf::slice`, `cudf_table_to_arrow`) and serialized only when it is sent, so the host holds one
+ * slice at a time. A serialized slice over @p max_message_bytes is halved. Views without rows send
+ * nothing, unless every view is empty: then one slice without rows carries the schema.
+ *
+ * @param[in] views The result views of the root tasks, all of one schema. Must not be empty.
+ * @param[in] slice_bytes The target device bytes of one slice (`rpc::task_result_slice_bytes()`).
+ * @param[in] max_message_bytes The largest serialized slice (`rpc::max_result_message_bytes`).
+ * @param[in] stream The stream of the device-to-host copies.
+ * @param[in] mr The memory resource of the copies.
+ * @param[in] send_slice Takes one serialized slice.
+ * @return The number of slices sent.
+ */
+std::int64_t send_result_views(std::span<cudf::table_view const> views,
+                               std::int64_t slice_bytes,
+                               std::int64_t max_message_bytes,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr,
+                               service::result_sink const& send_slice);
 
 }  // namespace gqe::task_manager

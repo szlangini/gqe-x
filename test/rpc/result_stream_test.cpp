@@ -1,0 +1,290 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file UC08 E2: a task manager's result travels as slices (gqe/rpc/result_stream.hpp). The rows
+ * of the slices, in order, are exactly the result's rows; a slice over the message bound is halved;
+ * one row over it fails loudly; a result without rows is one slice without rows. CPU only.
+ */
+
+#include <gqe/rpc/result_stream.hpp>
+
+#include <gtest/gtest.h>
+
+#include <arrow/api.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/writer.h>
+
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace gqe::rpc {
+namespace {
+
+/// A batch of @p rows rows: an INT64 key (0, 1, ...) and a STRING of @p width characters per row,
+/// every fifth row NULL.
+std::shared_ptr<arrow::RecordBatch> make_batch(std::int64_t rows, int width)
+{
+  arrow::Int64Builder keys;
+  arrow::StringBuilder text;
+  for (std::int64_t i = 0; i < rows; ++i) {
+    EXPECT_TRUE(keys.Append(i).ok());
+    if (i % 5 == 4) {
+      EXPECT_TRUE(text.AppendNull().ok());
+    } else {
+      EXPECT_TRUE(text.Append(std::string(static_cast<std::size_t>(width), 'a' + i % 26)).ok());
+    }
+  }
+  auto const schema = arrow::schema(
+    {arrow::field("column_0", arrow::int64()), arrow::field("column_1", arrow::utf8())});
+  return arrow::RecordBatch::Make(
+    schema, rows, {keys.Finish().ValueOrDie(), text.Finish().ValueOrDie()});
+}
+
+/// Sends @p batch as slices and returns the decoded slices.
+struct sent_slices {
+  std::int64_t count = 0;
+  std::vector<std::string> ipc;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+};
+
+sent_slices send(std::shared_ptr<arrow::RecordBatch> const& batch,
+                 std::int64_t slice_bytes,
+                 std::int64_t max_message_bytes)
+{
+  sent_slices sent;
+  // The estimate a task manager would make: the batch's buffer bytes.
+  std::int64_t bytes = 0;
+  for (auto const& column : batch->columns()) {
+    for (auto const& buffer : column->data()->buffers) {
+      if (buffer != nullptr) { bytes += buffer->size(); }
+    }
+  }
+  sent.count = send_result_slices(
+    batch->num_rows(),
+    bytes,
+    slice_bytes,
+    max_message_bytes,
+    [&](row_range range) { return batch->Slice(range.begin, range.end - range.begin); },
+    [&](std::string ipc) {
+      sent.ipc.push_back(ipc);
+      for (auto& part : read_result_slice(std::move(ipc))) {
+        sent.batches.push_back(std::move(part));
+      }
+    });
+  return sent;
+}
+
+/// The rows of @p batches, concatenated, equal @p expected's.
+void expect_same_rows(std::vector<std::shared_ptr<arrow::RecordBatch>> const& batches,
+                      arrow::RecordBatch const& expected)
+{
+  auto const table = arrow::Table::FromRecordBatches(expected.schema(), batches).ValueOrDie();
+  auto const combined = table->CombineChunksToBatch().ValueOrDie();
+  EXPECT_TRUE(combined->Equals(expected))
+    << combined->ToString() << "\nvs\n"
+    << expected.ToString();
+}
+
+// ----- result_row_ranges -----
+
+TEST(ResultRowRanges, NoRowsIsOneEmptyRange)
+{
+  EXPECT_EQ(result_row_ranges(0, 0, 1024), (std::vector<row_range>{{0, 0}}));
+}
+
+TEST(ResultRowRanges, CoversTheRowsExactlyAtTheAverageRowSize)
+{
+  // 10 rows of 10 bytes each, 25-byte slices: 2 rows per range (rounded down), 5 ranges.
+  EXPECT_EQ(result_row_ranges(10, 100, 25),
+            (std::vector<row_range>{{0, 2}, {2, 4}, {4, 6}, {6, 8}, {8, 10}}));
+  // 7 rows, 3 rows per range: the last range has the remainder.
+  EXPECT_EQ(result_row_ranges(7, 70, 30), (std::vector<row_range>{{0, 3}, {3, 6}, {6, 7}}));
+}
+
+TEST(ResultRowRanges, ASmallResultIsOneRange)
+{
+  EXPECT_EQ(result_row_ranges(10, 100, 100), (std::vector<row_range>{{0, 10}}));
+  EXPECT_EQ(result_row_ranges(10, 100, std::int64_t{1} << 40), (std::vector<row_range>{{0, 10}}));
+}
+
+TEST(ResultRowRanges, AtLeastOneRowPerRange)
+{
+  auto const ranges = result_row_ranges(4, 4000, 1);
+  EXPECT_EQ(ranges, (std::vector<row_range>{{0, 1}, {1, 2}, {2, 3}, {3, 4}}));
+  // Rows without bytes (an estimate of zero) still advance.
+  EXPECT_EQ(result_row_ranges(3, 0, 1), (std::vector<row_range>{{0, 1}, {1, 2}, {2, 3}}));
+}
+
+TEST(ResultRowRanges, LargeResultsDoNotOverflow)
+{
+  // uc08_train's scale: 28 million rows of 77 columns, about 17 GiB, in 64 MiB slices.
+  std::int64_t const rows  = 28'000'000;
+  std::int64_t const bytes = std::int64_t{17} << 30;
+  auto const ranges        = result_row_ranges(rows, bytes, default_task_result_slice_bytes);
+  ASSERT_FALSE(ranges.empty());
+  EXPECT_EQ(ranges.front().begin, 0);
+  EXPECT_EQ(ranges.back().end, rows);
+  EXPECT_GE(ranges.size(), 272U);  // 17 GiB / 64 MiB
+  for (std::size_t i = 1; i < ranges.size(); ++i) {
+    ASSERT_EQ(ranges[i].begin, ranges[i - 1].end);
+  }
+  // Bytes near the int64 bound.
+  auto const huge = result_row_ranges(3, std::int64_t{1} << 62, 1);
+  EXPECT_EQ(huge.size(), 3U);
+}
+
+TEST(ResultRowRanges, RejectsInvalidArguments)
+{
+  EXPECT_THROW(std::ignore = result_row_ranges(-1, 0, 1), std::invalid_argument);
+  EXPECT_THROW(std::ignore = result_row_ranges(1, -1, 1), std::invalid_argument);
+  EXPECT_THROW(std::ignore = result_row_ranges(1, 1, 0), std::invalid_argument);
+}
+
+// ----- send_result_slices -----
+
+TEST(SendResultSlices, SeveralSlicesHoldExactlyTheRowsInOrder)
+{
+  auto const batch = make_batch(1000, 7);
+  auto const sent  = send(batch, /*slice_bytes=*/1024, max_result_message_bytes);
+  EXPECT_GT(sent.count, 5);
+  EXPECT_EQ(sent.count, static_cast<std::int64_t>(sent.ipc.size()));
+  EXPECT_EQ(sent.batches.size(), sent.ipc.size());  // One batch per slice.
+  expect_same_rows(sent.batches, *batch);
+}
+
+TEST(SendResultSlices, OneSliceIfTheResultFits)
+{
+  auto const batch = make_batch(100, 3);
+  auto const sent  = send(batch, default_task_result_slice_bytes, max_result_message_bytes);
+  EXPECT_EQ(sent.count, 1);
+  expect_same_rows(sent.batches, *batch);
+}
+
+TEST(SendResultSlices, AResultWithoutRowsIsOneSliceWithItsSchema)
+{
+  auto const batch = make_batch(0, 3);
+  auto const sent  = send(batch, 1024, max_result_message_bytes);
+  ASSERT_EQ(sent.count, 1);
+  ASSERT_EQ(sent.batches.size(), 1U);
+  EXPECT_EQ(sent.batches[0]->num_rows(), 0);
+  EXPECT_TRUE(sent.batches[0]->schema()->Equals(*batch->schema()));
+}
+
+TEST(SendResultSlices, HalvesASliceOverTheMessageBound)
+{
+  // One range by size (a huge slice target), but each message holds only about 2 KiB: the range is
+  // halved until every serialized slice fits.
+  auto const batch          = make_batch(200, 40);
+  std::int64_t const bound  = 2048;
+  auto const sent           = send(batch, std::int64_t{1} << 40, bound);
+  EXPECT_GT(sent.count, 2);
+  for (auto const& ipc : sent.ipc) {
+    EXPECT_LE(static_cast<std::int64_t>(ipc.size()), bound);
+  }
+  expect_same_rows(sent.batches, *batch);
+}
+
+TEST(SendResultSlices, ARowOverTheMessageBoundFailsLoudly)
+{
+  auto const batch = make_batch(4, 4096);
+  try {
+    std::ignore = send(batch, 1024, /*max_message_bytes=*/1024);
+    FAIL() << "expected a failure";
+  } catch (std::runtime_error const& error) {
+    EXPECT_NE(std::string(error.what()).find("more than one result message holds"),
+              std::string::npos)
+      << error.what();
+  }
+}
+
+TEST(SendResultSlices, RejectsAHostCopyWithOtherRows)
+{
+  auto const batch = make_batch(10, 3);
+  EXPECT_THROW(std::ignore = send_result_slices(
+                 10,
+                 100,
+                 1 << 20,
+                 max_result_message_bytes,
+                 [&](row_range) { return batch->Slice(0, 3); },
+                 [](std::string) {}),
+               std::runtime_error);
+}
+
+TEST(SendResultSlices, PropagatesAFailedSend)
+{
+  auto const batch = make_batch(100, 3);
+  int calls        = 0;
+  EXPECT_THROW(std::ignore = send_result_slices(
+                 100,
+                 1000,
+                 100,
+                 max_result_message_bytes,
+                 [&](row_range range) {
+                   return batch->Slice(range.begin, range.end - range.begin);
+                 },
+                 [&](std::string) {
+                   if (++calls == 2) { throw std::runtime_error("the node manager left"); }
+                 }),
+               std::runtime_error);
+  EXPECT_EQ(calls, 2);  // No slice after the failed one.
+}
+
+// ----- read_result_slice -----
+
+TEST(ReadResultSlice, ReadsEveryBatchOfTheStream)
+{
+  // Design review F4b: the node manager reads all batches, not only the first.
+  auto const first  = make_batch(3, 2);
+  auto const second = make_batch(4, 2);
+  auto sink         = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto writer       = arrow::ipc::MakeStreamWriter(sink, first->schema()).ValueOrDie();
+  ASSERT_TRUE(writer->WriteRecordBatch(*first).ok());
+  ASSERT_TRUE(writer->WriteRecordBatch(*second).ok());
+  ASSERT_TRUE(writer->Close().ok());
+  auto const batches = read_result_slice(sink->Finish().ValueOrDie()->ToString());
+  ASSERT_EQ(batches.size(), 2U);
+  EXPECT_TRUE(batches[0]->Equals(*first));
+  EXPECT_TRUE(batches[1]->Equals(*second));
+}
+
+TEST(ReadResultSlice, RoundTripsOneBatch)
+{
+  auto const batch   = make_batch(17, 5);
+  auto const batches = read_result_slice(to_arrow_ipc(*batch));
+  ASSERT_EQ(batches.size(), 1U);
+  EXPECT_TRUE(batches[0]->Equals(*batch));
+}
+
+TEST(ReadResultSlice, RejectsBytesThatAreNotArrowIpc)
+{
+  EXPECT_THROW(std::ignore = read_result_slice("not arrow ipc"), std::runtime_error);
+}
+
+TEST(TaskResultSliceBytes, DefaultsTo64MiB)
+{
+  // The ctest entry runs without the test hook (GQE_TEST_TASK_RESULT_SLICE_BYTES).
+  EXPECT_EQ(task_result_slice_bytes(), std::int64_t{64} << 20);
+  EXPECT_LT(max_result_message_bytes, std::int64_t{2} << 30);
+}
+
+}  // namespace
+}  // namespace gqe::rpc

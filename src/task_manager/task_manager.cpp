@@ -128,9 +128,13 @@ void task_manager::run()
                   [this](physical::identified_plan plan,
                          utility::uuid query_id,
                          std::vector<storage::descriptor> descriptors,
-                         gqe::optimization_parameters opt_params) -> service::execution_result {
-                    return (*_executor)(
-                      std::move(plan), query_id, std::move(descriptors), std::move(opt_params));
+                         gqe::optimization_parameters opt_params,
+                         service::result_sink const& send_slice) -> service::execution_result {
+                    return (*_executor)(std::move(plan),
+                                        query_id,
+                                        std::move(descriptors),
+                                        std::move(opt_params),
+                                        send_slice);
                   });
 
   service.on_refresh_stats([this](std::vector<service::stats_table_write> writes,

@@ -287,6 +287,11 @@ class transform_visitor : public qep::qep_visitor {
         GQE_EXPECTS(N > 0 && N <= splittable->max_splits(),
                     "qep_task_graph_transform: required fold input-adapter count exceeds scan "
                     "split capacity");
+      } else if (auto const fixed = splittable->fixed_split_count()) {
+        // UC08 E1: a fixed count (key-partitioned reads), not capped by `num_partitions`.
+        N = *fixed;
+        GQE_EXPECTS(N > 0 && N <= splittable->max_splits(),
+                    "qep_task_graph_transform: fixed split count is outside [1, max_splits]");
       } else {
         N = decide_iterate_split_count(*splittable, *_query_ctx);
       }

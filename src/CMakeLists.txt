@@ -187,6 +187,7 @@ add_library(
   qep/operator/mixed_semi_anti_join.cpp
   qep/operator/unique_key_inner_join.cpp
   qep/operator/intermediate_state_read.cpp
+  qep/operator/key_partitioned_read.cpp
   qep/operator/union_all.cpp
   qep/operator/intermediate_state_write.cpp
   qep/operator/join_materialized_column_layout.cpp
@@ -224,6 +225,7 @@ add_library(
   rpc/serialization/statistics.cpp
   rpc/serialization/storage.cpp
   rpc/serialization/uuid.cpp
+  rpc/result_stream.cpp
   rpc/task_migration.cpp
   scheduling/sm_idle_monitor.cpp
   storage/buffer.cpp
