@@ -805,6 +805,8 @@ namespace {
  * @brief The datepart expression of `input` for the datetime component string `s`, with DuckDB
  * 1.5.6's numbering.
  *
+ * F43d: WEEK is the ISO 8601 week (DuckDB's WEEK), counted from the days of a DATE.
+ *
  * F38b: cuDF's WEEKDAY is ISODOW (Monday = 1 to Sunday = 7); DuckDB's DOW and its alias WEEKDAY
  * number from Sunday = 0 to Saturday = 6. DuckDB's MILLISECOND counts the seconds in (12.345 s is
  * 12345), cuDF's only the fraction, and DuckDB has no NANOSECOND part: both are refused.
@@ -822,6 +824,11 @@ std::unique_ptr<gqe::datepart_expression> datepart_from_str(std::shared_ptr<gqe:
   if (s == "day") return part(component::DAY);
   if (s == "dow" || s == "weekday") return part(component::WEEKDAY, true);
   if (s == "isodow") return part(component::WEEKDAY);
+  // F43d (MLFE uc03): DuckDB's WEEK, the ISO 8601 week; the evaluation takes a DATE only.
+  if (s == "week") {
+    return std::make_unique<gqe::datepart_expression>(
+      std::move(input), component::DAY, false, true);
+  }
   if (s == "hour") return part(component::HOUR);
   if (s == "minute") return part(component::MINUTE);
   if (s == "second") return part(component::SECOND);
@@ -905,6 +912,8 @@ name_to_fkind_map() noexcept
     {"octet_length", gqe::scalar_function_expression::function_kind::octet_length},
     // UTF-8 characters (code points): `character_length`, `char_length` and `length`.
     {"character_length", gqe::scalar_function_expression::function_kind::character_length},
+    // F43d (MLFE uc03): lower of ASCII text (the evaluation fails on any other byte).
+    {"lower", gqe::scalar_function_expression::function_kind::lower},
     // F16: exact DECIMAL keys as scaled integers (gqe-cli `decimal.rs`).
     {"gqe_decimal_scale", gqe::scalar_function_expression::function_kind::decimal_scale},
     {"gqe_decimal_unscale", gqe::scalar_function_expression::function_kind::decimal_unscale},
@@ -1222,6 +1231,12 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::_parse_scalar_function_e
         return std::make_unique<gqe::string_length_expression>(fn_kind,
                                                                std::move(parsed_arguments[0]));
       }
+      case gqe::scalar_function_expression::function_kind::lower:
+        GQE_EXPECTS(
+          nargs == 1,
+          function_name + "() expects 1 argument. Got " + std::to_string(nargs) + " arguments",
+          std::invalid_argument);
+        return std::make_unique<gqe::lower_expression>(std::move(parsed_arguments[0]));
       case gqe::scalar_function_expression::function_kind::substr: {
         GQE_EXPECTS(nargs == 3,
                     "substr() expects 3 arguments. Got " + std::to_string(nargs) + " arguments",
@@ -1362,10 +1377,11 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_scalar_function_ex
         throw std::invalid_argument("SubstraitParser: " + function_name +
                                     " with an output type other than signed i64 is not supported");
       }
-    } else if (function_name == "str_concat") {
+    } else if (function_name == "str_concat" || function_name == "lower") {
+      // F43d: lower is STRING as well.
       if (!output_type.has_string() || output_type.string().type_variation_reference() != 0) {
-        throw std::invalid_argument(
-          "SubstraitParser: str_concat with an output type other than string is not supported");
+        throw std::invalid_argument("SubstraitParser: " + function_name +
+                                    " with an output type other than string is not supported");
       }
     }
   }

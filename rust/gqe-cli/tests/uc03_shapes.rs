@@ -262,3 +262,29 @@ fn other_keys_are_refused() {
     let error = refusal(&sql);
     assert!(error.contains("upper"), "{sql}\n{error}");
 }
+
+/// The verified arithmetic and comparisons are only those of a date part of a DATE (at most 32767
+/// in magnitude in GQE): an integer column plus a literal may overflow (DuckDB fails, GQE wraps),
+/// a literal beyond 2^31 is refused, a column compared with a literal is not a date part, and the
+/// YEAR of a TIMESTAMP is not range-checked in GQE.
+#[test]
+fn only_date_parts_of_dates_take_literals() {
+    let base = shape("EXTRACT(WEEK FROM d)");
+    for (from, to) in [
+        ("EXTRACT(YEAR FROM d) - 1", "store - 1"),
+        (
+            "EXTRACT(YEAR FROM d) - 1",
+            "EXTRACT(YEAR FROM d) - 4294967296",
+        ),
+        ("EXTRACT(MONTH FROM d) = 1", "amount = 1"),
+        (
+            "EXTRACT(YEAR FROM d) - 1",
+            "EXTRACT(YEAR FROM CAST(d AS TIMESTAMP)) - 1",
+        ),
+    ] {
+        assert!(base.contains(from), "{from}");
+        let sql = base.replacen(from, to, 1);
+        let error = refusal(&sql);
+        assert!(error.contains(WINDOWS), "{sql}\n{error}");
+    }
+}

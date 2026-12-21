@@ -381,6 +381,40 @@ TEST(PhysicalPlanSerdesTest, Project_RoundTripStringFunctions)
   }
 }
 
+// F43d: lower round-trips, and a date part keeps its ISO WEEK flag (WEEK and DAY stay distinct).
+TEST(PhysicalPlanSerdesTest, Project_RoundTripLowerAndIsoWeek)
+{
+  auto const text = std::make_shared<column_reference_expression>(0);
+  auto const date = std::make_shared<column_reference_expression>(1);
+  std::vector<std::unique_ptr<expression>> outputs;
+  outputs.push_back(std::make_unique<lower_expression>(text));
+  outputs.push_back(std::make_unique<datepart_expression>(
+    date, cudf::datetime::datetime_component::DAY, false, true));
+  outputs.push_back(
+    std::make_unique<datepart_expression>(date, cudf::datetime::datetime_component::DAY));
+  std::vector<std::string> expected;
+  for (auto const& output : outputs) {
+    expected.push_back(output->to_string());
+  }
+  auto original = std::make_shared<physical::project_relation>(
+    make_read(2, cudf::type_id::STRING),
+    std::vector<std::shared_ptr<physical::relation>>{},
+    std::move(outputs));
+  auto restored = deserialize_physical_plan(serialize_plan(original));
+  auto* p       = dynamic_cast<physical::project_relation*>(restored.root().get());
+  ASSERT_NE(p, nullptr);
+  auto const restored_outputs = p->output_expressions_unsafe();
+  ASSERT_EQ(restored_outputs.size(), 3u);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(restored_outputs[i]->to_string(), expected[i]);
+    EXPECT_TRUE(*restored_outputs[i] == *original->output_expressions_unsafe()[i]);
+  }
+  auto const* week = dynamic_cast<datepart_expression const*>(restored_outputs[1]);
+  ASSERT_NE(week, nullptr);
+  EXPECT_TRUE(week->iso_week());
+  EXPECT_FALSE(*restored_outputs[1] == *restored_outputs[2]);
+}
+
 // F21a: regexp_replace keeps its pattern, replacement and max_count (the grammar is checked again
 // on deserialization), and CAST(VARCHAR AS BIGINT) of it is typed INT64.
 TEST(PhysicalPlanSerdesTest, Project_RoundTripRegexpReplace)

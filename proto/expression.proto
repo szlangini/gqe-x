@@ -105,6 +105,7 @@ message ScalarFunctionExpr {
   repeated double double_parameters = 12;
 
   bool sunday_zero = 13;         // datepart: F38b, DuckDB's DOW (WEEKDAY with Sunday = 0)
+  bool iso_week = 14;            // datepart: F43d, DuckDB's WEEK (ISO 8601 week of a DATE, DAY)
 }
 
 message InPredicateExpr {

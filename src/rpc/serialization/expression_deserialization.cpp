@@ -237,7 +237,8 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
           return std::make_unique<datepart_expression>(
             deserialize_unary_argument(),
             static_cast<cudf::datetime::datetime_component>(msg.datetime_component()),
-            msg.sunday_zero());
+            msg.sunday_zero(),
+            msg.iso_week());
         case scalar_function_expression::function_kind::like:
           return std::make_unique<like_expression>(
             deserialize_unary_argument(), msg.pattern(), msg.escape_character(), msg.ignore_case());
@@ -264,6 +265,8 @@ std::unique_ptr<expression> deserialize_expression(proto::Expression const& prot
         case scalar_function_expression::function_kind::octet_length:
         case scalar_function_expression::function_kind::character_length:
           return std::make_unique<string_length_expression>(fn_kind, deserialize_unary_argument());
+        case scalar_function_expression::function_kind::lower:
+          return std::make_unique<lower_expression>(deserialize_unary_argument());
         case scalar_function_expression::function_kind::date_add_days:
           // The constructor checks the range of the day count.
           return std::make_unique<date_add_days_expression>(deserialize_unary_argument(),

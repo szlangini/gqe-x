@@ -723,6 +723,36 @@ fn string_literal(value: &Expr) -> bool {
     )
 }
 
+/// F43d: whether the arguments after the input of `regexp_replace` (as written) or of
+/// [`crate::regexp::REGEXP_REPLACE`] (as lowered, which only the lowering of the grammar makes)
+/// are F21a's grammar.
+fn regexp_in_grammar(name: &str, rest: &[Expr]) -> bool {
+    let text = |e: &Expr| match e {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)),
+            _,
+        ) => Some(s.clone()),
+        _ => None,
+    };
+    if name != "regexp_replace" {
+        return matches!(rest, [p, r, n] if text(p).is_some() && text(r).is_some()
+            && integer_literal(n).is_some());
+    }
+    match rest {
+        [p, r] => matches!((text(p), text(r)), (Some(p), Some(r))
+            if crate::regexp::translate(&p, &r, None).is_some()),
+        [p, r, f] => matches!((text(p), text(r), text(f)), (Some(p), Some(r), Some(f))
+            if crate::regexp::translate(&p, &r, Some(&f)).is_some()),
+        _ => false,
+    }
+}
+
+/// F43d: whether `e` is a `date_part` call (as the guard admits only YEAR, MONTH, DAY and the ISO
+/// WEEK of a DATE: a BIGINT whose magnitude GQE bounds by 32767, failing loudly beyond).
+fn is_date_part(e: &Expr) -> bool {
+    matches!(e, Expr::ScalarFunction(f) if f.func.name() == "date_part")
+}
+
 /// `YYYY-MM-DD`, optionally followed by a midnight time.
 fn is_plain_date(text: &str) -> bool {
     let text = text.trim();
@@ -1429,8 +1459,22 @@ impl Tracer {
                 self.column(plan, index, phase, depth + 1)
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let l = self.value(left, plan, phase, depth + 1)?;
-                let r = self.value(right, plan, phase, depth + 1)?;
+                // F43d (MLFE uc03, `EXTRACT(YEAR FROM d) - 1`): a date part plus or minus an
+                // integer literal of at most 2^31 is exact in BIGINT (the part is at most 32767 in
+                // magnitude in GQE, which fails beyond). Other integer sums may overflow.
+                let date_part_and_literal = matches!(op, Operator::Plus | Operator::Minus)
+                    && [(left, right), (right, left)].iter().any(|(a, b)| {
+                        is_date_part(a)
+                            && integer_literal(b).is_some_and(|v| v.unsigned_abs() <= 1 << 31)
+                    });
+                let mut operand = |e: &Expr| match e {
+                    Expr::Literal(literal, _) if date_part_and_literal => {
+                        Ok(Value::integer(integer_type(&literal.data_type())))
+                    }
+                    e => self.value(e, plan, phase, depth + 1),
+                };
+                let l = operand(left)?;
+                let r = operand(right)?;
                 match op {
                     // An overflow wraps in INT64 where DuckDB widens: the base SUM's INT64 domain
                     // (class B, Codex framework r3).
@@ -1470,6 +1514,48 @@ impl Tracer {
                 },
                 ("coalesce", arguments) => {
                     self.alternatives(arguments.iter(), None, e, plan, phase, depth)
+                }
+                // F43d (MLFE uc03): `lower` of a text value, which GQE computes only over ASCII
+                // text (it fails loudly on any other byte, where cuDF's and DuckDB's (utf8proc)
+                // case mappings are not proven equal).
+                ("lower", [argument]) => match self.value(argument, plan, phase, depth + 1)? {
+                    v if v.class == Class::Varchar => Ok(v),
+                    _ => Err(why!("{}, lower of a non-text value", render(e))),
+                },
+                // F43d: `regexp_replace` of a text value with a pattern of F21a's grammar
+                // (crate::regexp), as written or as lowered for GQE.
+                ("regexp_replace" | crate::regexp::REGEXP_REPLACE, [argument, rest @ ..])
+                    if regexp_in_grammar(function.name(), rest) =>
+                {
+                    match self.value(argument, plan, phase, depth + 1)? {
+                        v if v.class == Class::Varchar => Ok(v),
+                        _ => Err(why!("{}, regexp_replace of a non-text value", render(e))),
+                    }
+                }
+                // F43d: YEAR, MONTH, DAY and the ISO WEEK of a DATE, which GQE extracts as DuckDB's
+                // BIGINT (and fails on a DATE beyond cuDF's years). Parts of a TIMESTAMP are not
+                // range-checked in GQE.
+                ("date_part", [part, argument]) => {
+                    let part = match part {
+                        Expr::Literal(
+                            ScalarValue::Utf8(Some(p))
+                            | ScalarValue::Utf8View(Some(p))
+                            | ScalarValue::LargeUtf8(Some(p)),
+                            _,
+                        ) => p.to_ascii_lowercase(),
+                        _ => return Err(why!("the function call {}", render(e))),
+                    };
+                    let v = self.temporal(argument, plan, phase, depth + 1)?;
+                    match (part.as_str(), v.class) {
+                        ("year" | "month" | "day" | "week", Class::Date) => {
+                            Ok(Value::integer(INT64).with(v))
+                        }
+                        _ => Err(why!(
+                            "the function call {}, a date part other than year, month, day and \
+                             week of a DATE",
+                            render(e)
+                        )),
+                    }
                 }
                 _ => Err(why!("the function call {}", render(e))),
             },
@@ -1790,9 +1876,30 @@ impl Tracer {
             Expr::IsNull(value) | Expr::IsNotNull(value) => {
                 self.value(value, plan, phase, depth + 1)
             }
+            // F43d (MLFE uc03): a conjunction of predicates.
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: And,
+                right,
+            }) => {
+                let l = self.predicate(left, plan, phase, depth + 1)?;
+                let r = self.predicate(right, plan, phase, depth + 1)?;
+                Ok(l.with(r))
+            }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 for (value, literal) in [(left, right), (right, left)] {
                     self.visit(depth + 1)?;
+                    // F43d (MLFE uc03, `EXTRACT(WEEK FROM d) > 51`): a date part compared with an
+                    // integer literal, exact in both engines.
+                    if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+                        && is_date_part(value)
+                        && integer_literal(literal).is_some()
+                        && let Ok(v) = self.value(value, plan, phase, depth + 1)
+                        && v.class == Class::Integer
+                        && v.is_key()
+                    {
+                        return Ok(v);
+                    }
                     if matches!(op, Eq | NotEq)
                         && integer_literal(literal).is_some()
                         && self.grouping_value(value, plan, depth + 1)?
