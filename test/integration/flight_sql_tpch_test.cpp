@@ -8457,6 +8457,59 @@ TEST_F(QepFlightSqlTpchTest, RejectsDistinctOnWithoutAUniqueOrder)
 }
 
 /**
+ * @brief build-092: `SELECT count(*) FROM (SELECT ... ORDER BY ... [LIMIT n]) AS x` reads no column
+ * of the subquery, which DataFusion plans as an ungrouped COUNT(*) over a project without output
+ * expressions above the subquery's SortRel. The aggregate reads the sort instead (a project task
+ * needs an output expression): a top-n subquery, F23b's DISTINCT ON, an empty subquery (COUNT over
+ * no rows is 0), and as a control two counts over a subquery whose ORDER BY DataFusion drops (an
+ * empty project above a filter, which stays count-only). Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/b092_count_over_ordered_subqueries_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCountOverOrderedSubqueries)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 4> cases{{
+    // top_n
+    {"SELECT count(*) AS n FROM (SELECT o_custkey FROM orders ORDER BY o_totalprice DESC LIMIT "
+     "100) AS x",
+     "Results (1 rows):\n"
+     "+-----+\n"
+     "| n   |\n"
+     "+-----+\n"
+     "| 100 |\n"
+     "+-----+\n"},
+    // distinct_on
+    {"SELECT count(*) AS n FROM (SELECT DISTINCT ON (o_custkey) o_custkey, o_orderkey FROM orders "
+     "ORDER BY o_custkey, o_orderkey DESC) AS x",
+     "Results (1 rows):\n"
+     "+------+\n"
+     "| n    |\n"
+     "+------+\n"
+     "| 1000 |\n"
+     "+------+\n"},
+    // two_counts
+    {"SELECT count(*) + 1 AS n, count(*) AS m FROM (SELECT c_custkey FROM customer WHERE "
+     "c_nationkey = 7 ORDER BY c_acctbal) AS x",
+     "Results (1 rows):\n"
+     "+----+----+\n"
+     "| n  | m  |\n"
+     "+----+----+\n"
+     "| 58 | 57 |\n"
+     "+----+----+\n"},
+    // empty
+    {"SELECT count(*) AS n FROM (SELECT o_custkey FROM orders WHERE o_custkey < 0 ORDER BY "
+     "o_totalprice LIMIT 10) AS x",
+     "Results (1 rows):\n"
+     "+---+\n"
+     "| n |\n"
+     "+---+\n"
+     "| 0 |\n"
+     "+---+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * @brief F44 (TSBS lastpoint): a correlated top-1 LATERAL subquery `JOIN LATERAL (SELECT ... FROM
  * orders AS o WHERE o.o_custkey = c.c_custkey ORDER BY o LIMIT 1) ON true`, which DataFusion
  * leaves correlated and gqe-cli plans as F19a's ordered `ROW_NUMBER() OVER (PARTITION BY
