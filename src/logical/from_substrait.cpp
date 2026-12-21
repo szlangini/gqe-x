@@ -537,9 +537,12 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_if_then_expression
 
   // b094 (SNB bi-13): the producer coerced the THEN and ELSE values to one type, but GQE widens
   // arithmetic (FLOAT32 to FLOAT64, integers to INT64), so the branches may differ in GQE. Cast
-  // the narrower branches to the lossless common type (`widened_branch_type`); the evaluator
-  // requires equal branch types. A branch whose type cannot be resolved here leaves the CASE as
-  // written.
+  // every branch to the lossless common type (`widened_branch_type`); the evaluator requires
+  // equal branch types. build-094: also a branch that GQE already types as the common type is
+  // cast, since its column may be narrower: cuDF's AST computes an operation of two equal operand
+  // types in that type (a FLOAT32 quotient GQE types FLOAT64 is a FLOAT32 column), and
+  // `copy_if_else` compares the columns; a cast always yields its type. A branch whose type cannot
+  // be resolved here leaves the CASE as written.
   if (_expression_input_types != nullptr) {
     std::vector<cudf::data_type> types;
     bool resolved = true;
@@ -555,18 +558,17 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_if_then_expression
     }
     if (else_expr != nullptr) { branch_type(*else_expr); }
     if (auto const common = resolved ? widened_branch_type(types) : std::nullopt) {
-      auto const widen = [&](std::unique_ptr<gqe::expression>& branch, cudf::data_type type) {
-        if (type == *common) { return; }
-        GQE_LOG_DEBUG("SubstraitParser: CASE branch {} widened to {} (GQE's arithmetic widening)",
+      auto const widen = [&](std::unique_ptr<gqe::expression>& branch) {
+        GQE_LOG_DEBUG("SubstraitParser: CASE branch {} cast to {} (GQE's arithmetic widening)",
                       branch->to_string(),
                       gqe::utility::data_type_to_string(*common));
         branch = std::make_unique<gqe::cast_expression>(
           std::shared_ptr<gqe::expression>(std::move(branch)), *common);
       };
-      for (std::size_t k = 0; k < values.size(); ++k) {
-        widen(values[k], types[k]);
+      for (auto& value : values) {
+        widen(value);
       }
-      if (else_expr != nullptr) { widen(else_expr, types.back()); }
+      if (else_expr != nullptr) { widen(else_expr); }
     }
   }
 

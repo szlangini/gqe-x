@@ -5838,7 +5838,11 @@ TEST_F(QepFlightSqlTpchTest, RejectsFullJoinsWithWidenedCasts)
  * refused: `*`, FULL residuals that are no equality (also DOUBLE comparisons), DOUBLE keys (NaN
  * matches NaN in DuckDB) and CASE keys with an integer predicate. G-CF: gqe-cli now refuses every
  * integer division and every cast of a DOUBLE to an integer before the policies decide
- * (crate::folding, R1 and R3), so those cases fail with its reasons.
+ * (crate::folding, R1 and R3), so those cases fail with its reasons. F27c (crate::division): an
+ * integer divided by a positive integer literal is DuckDB's DOUBLE division, so the `*_int_div`
+ * cases no longer truncate; they stay refused by the SortKey policy (a computed DOUBLE sort key)
+ * and the FullJoin policy (a residual that is no equality), whose reasons they now expect
+ * (build-094).
  */
 TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
 {
@@ -5848,13 +5852,12 @@ TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
   };
   constexpr std::string_view sort_message = "GQE does not support a computed sort key over";
   constexpr std::string_view full_message = "GQE does not support a FULL OUTER join condition over";
-  constexpr std::string_view division_message = "GQE does not support the integer division";
   constexpr std::string_view cast_message =
     "DuckDB rounds to an integer, DataFusion and GQE truncate";
   constexpr std::array<rejected_case, 16> cases{{
     // sort_int_div
     {"SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2, n_nationkey DESC LIMIT 1",
-     division_message},
+     sort_message},
     // sort_double_to_bigint
     {"SELECT n_nationkey FROM nation WHERE n_nationkey IN (2, 3) ORDER BY CAST(CAST(n_nationkey "
      "AS DOUBLE) / 2 AS BIGINT), n_nationkey DESC LIMIT 1",
@@ -5862,7 +5865,7 @@ TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
     // sort_repeated_int_div: DataFusion extracts the common `n_nationkey / 2` into a projection
     {"SELECT n_nationkey FROM nation ORDER BY n_nationkey / 2 + n_nationkey / 2, n_nationkey DESC "
      "LIMIT 1",
-     division_message},
+     sort_message},
     // sort_repeated_double_to_bigint
     {"SELECT n_nationkey FROM nation WHERE n_nationkey IN (2, 3) ORDER BY CAST(CAST(n_nationkey "
      "AS DOUBLE) / 2 AS BIGINT) + CAST(CAST(n_nationkey AS DOUBLE) / 2 AS BIGINT), n_nationkey "
@@ -5871,32 +5874,32 @@ TEST_F(QepFlightSqlTpchTest, RejectsTruncatingSortKeysAndFullResiduals)
     // sort_projected_int_div
     {"SELECT n_nationkey FROM (SELECT n_nationkey / 2 AS h, n_nationkey FROM nation) AS t ORDER BY "
      "h * 2, n_nationkey DESC LIMIT 1",
-     division_message},
+     sort_message},
     // sort_cte_int_div
     {"WITH t AS (SELECT n_nationkey / 2 AS h, n_nationkey FROM nation) SELECT n_nationkey FROM t "
      "ORDER BY h * 2, n_nationkey DESC LIMIT 1",
-     division_message},
+     sort_message},
     // full_int_div
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
      "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
      "r_regionkey = 1) AS b ON a.rk = b.rk AND a.id / 2 > b.rk ORDER BY a.id",
-     division_message},
+     full_message},
     // full_double_to_bigint
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
      "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
      "r_regionkey = 1) AS b ON a.rk = b.rk AND CAST(CAST(a.id AS DOUBLE) / 2 AS BIGINT) > b.rk "
      "ORDER BY a.id",
      cast_message},
-    // full_constant_int_div: DataFusion folds `1 / 2` to 0
+    // full_constant_int_div: F27c folds `1 / 2` to DuckDB's 0.5
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk FROM nation WHERE "
      "n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM region WHERE "
      "r_regionkey = 1) AS b ON a.rk = b.rk AND a.id * (1 / 2) > b.rk ORDER BY a.id",
-     division_message},
+     full_message},
     // full_projected_int_div
     {"SELECT a.id, b.rk FROM (SELECT n_nationkey AS id, n_regionkey AS rk, n_nationkey / 2 AS h "
      "FROM nation WHERE n_nationkey IN (2, 3)) AS a FULL JOIN (SELECT r_regionkey AS rk FROM "
      "region WHERE r_regionkey = 1) AS b ON a.rk = b.rk AND a.h > b.rk ORDER BY a.id",
-     division_message},
+     full_message},
     // full_residual: a non-equality residual
     {"SELECT n.n_name, r.r_name FROM (SELECT n_name, n_regionkey, n_nationkey FROM nation "
      "WHERE n_nationkey < 12) AS n FULL JOIN region AS r ON n.n_regionkey = r.r_regionkey AND "
@@ -6288,7 +6291,8 @@ TEST_F(QepFlightSqlTpchTest, RefusesMixedCastResidualsAfterTheJoin)
 // these split joins; an explicit DOUBLE division (inner_case_residual, Prod-DS query_50) runs.
 // G-CF: gqe-cli now refuses every integer division and every cast of a DOUBLE to an integer
 // before it plans (crate::folding, R1 and R3), so these statements fail there; QEP's refusal of
-// such split joins stays as the second line.
+// such split joins stays as the second line. F27c (crate::division, build-094): the integer
+// divisions by 2 are DuckDB's DOUBLE divisions and return DuckDB's (27, 463).
 TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
 {
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
@@ -6298,8 +6302,7 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
   };
   constexpr std::string_view cast_message =
     "DuckDB rounds to an integer, DataFusion and GQE truncate";
-  constexpr std::string_view division_message = "GQE does not support the integer division";
-  constexpr std::array<refused_case, 4> refused{{
+  constexpr std::array<refused_case, 2> refused{{
     // fractional_bigint_cast_non_ast (DuckDB 1.5.6: 46 / 764)
     {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
      "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
@@ -6311,17 +6314,6 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
      "TRY_CAST((CAST(a.n_nationkey AS DOUBLE) + CAST(b.n_nationkey AS DOUBLE)) * 1e10 * 1e9 AS "
      "BIGINT) IS NULL",
      cast_message},
-    // integer_division_non_ast (DuckDB 1.5.6: 27 / 463)
-    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
-     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
-     "a.n_nationkey / 2 > b.n_nationkey",
-     division_message},
-    // integer_division_case_non_ast (DuckDB 1.5.6: 27 / 463): the division stays inside the CASE
-    // (Codex F8a r8: a Boolean CASE is simplified into conjuncts, this integer CASE is not)
-    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
-     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND CASE WHEN "
-     "a.n_nationkey > b.n_nationkey THEN a.n_nationkey / 2 ELSE 0 END > b.n_nationkey",
-     division_message},
   }};
   for (auto const& [sql, message] : refused) {
     auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
@@ -6329,6 +6321,32 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
     EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
   }
+  // F27c (build-094): the integer divisions are DuckDB's DOUBLE divisions, which give DuckDB's
+  // rows (`test/resource/gqex_tpch_sf0.01/b094_duckdb_division_duckdb.py`).
+  constexpr std::array<exact_case, 2> divisions{{
+    // integer_division_non_ast
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND "
+     "a.n_nationkey / 2 > b.n_nationkey",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 27 | 463 |\n"
+     "+----+-----+\n"},
+    // integer_division_case_non_ast: the division stays inside the CASE (Codex F8a r8: a Boolean
+    // CASE is simplified into conjuncts, this integer CASE is not)
+    {"SELECT count(*) AS c, sum(a.n_nationkey) AS s FROM nation a JOIN nation b ON "
+     "a.n_regionkey=b.n_regionkey AND substr(a.n_name,1,1)<>substr(b.n_name,1,1) AND CASE WHEN "
+     "a.n_nationkey > b.n_nationkey THEN a.n_nationkey / 2 ELSE 0 END > b.n_nationkey",
+     "Results (1 rows):\n"
+     "+----+-----+\n"
+     "| c  | s   |\n"
+     "+----+-----+\n"
+     "| 27 | 463 |\n"
+     "+----+-----+\n"},
+  }};
+  expect_exact_results(divisions, gqe::execution_backend_type::qep_task_graph);
 }
 
 /**
@@ -6337,7 +6355,8 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
  * `> 10 ^ (-1)` (`^` is XOR in DataFusion, a power in DuckDB: 0.1), `< 1995-01-02` for
  * `< DATE '1995-01-01' + INTERVAL '36 hours'` (DuckDB: the TIMESTAMP 1995-01-02 12:00, which keeps
  * the orders of 1995-01-02) and a truncating cast of a DOUBLE to INTEGER (DuckDB rounds 1.5 to 2).
- * gqe-cli refuses each form before it plans (crate::folding). G-CF r3 (Codex review-gcf-f32 r2):
+ * gqe-cli refuses each form before it plans (crate::folding); since F27c (crate::division) `1/10`
+ * is DuckDB's 0.1 and returns DuckDB's rows (build-094). G-CF r3 (Codex review-gcf-f32 r2):
  * the reviewed grammar of constants holds only the campaign's forms; Codex's counterexamples are
  * refused (`2147483647::INTEGER + EXTRACT(...)`, DuckDB 2147483648, was refused while DataFusion's
  * INT32 EXTRACT wrapped; since F38b r2 EXTRACT is BIGINT and ExecutesExtractDayOfWeek checks
@@ -6348,7 +6367,7 @@ TEST_F(QepFlightSqlTpchTest, RefusesInexactCastsAndIntegerDivisionAfterTheJoin)
 TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
 {
   constexpr std::string_view grammar = "outside the reviewed grammar of constant expressions";
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 8> cases{{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 7> cases{{
     {"SELECT count(*) AS c FROM orders WHERE o_orderkey > CAST(regexp_replace(CAST(30 AS TEXT), "
      "'[^0-9--0-]', '', 'g') AS BIGINT)",
      grammar},
@@ -6358,8 +6377,6 @@ TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
     {"SELECT n_nationkey, CAST(0.9 AS DECIMAL(18,18)) + CAST(0.9 AS DECIMAL(18,18)) AS v FROM "
      "nation",
      grammar},
-    {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 1/10 ORDER BY n_nationkey",
-     "GQE does not support the integer division"},
     {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 10 ^ (-1) ORDER BY "
      "n_nationkey",
      "GQE does not support the bitwise operator"},
@@ -6374,6 +6391,41 @@ TEST_F(QepFlightSqlTpchTest, RejectsConstantsFoldedUnlikeDuckDB)
     EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
     EXPECT_NE(output.find(message), std::string::npos) << sql << "\nOutput:\n" << output;
   }
+  // F27c (build-094): `1/10` folds to DuckDB's DOUBLE 0.1, which keeps nations 1 to 24
+  // (`test/resource/gqex_tpch_sf0.01/b094_duckdb_division_duckdb.py`).
+  constexpr std::array<exact_case, 1> folded{{
+    {"SELECT n_nationkey FROM nation WHERE CAST(n_nationkey AS DOUBLE) > 1/10 ORDER BY n_nationkey",
+     "Results (24 rows):\n"
+     "+-------------+\n"
+     "| n_nationkey |\n"
+     "+-------------+\n"
+     "| 1           |\n"
+     "| 2           |\n"
+     "| 3           |\n"
+     "| 4           |\n"
+     "| 5           |\n"
+     "| 6           |\n"
+     "| 7           |\n"
+     "| 8           |\n"
+     "| 9           |\n"
+     "| 10          |\n"
+     "| 11          |\n"
+     "| 12          |\n"
+     "| 13          |\n"
+     "| 14          |\n"
+     "| 15          |\n"
+     "| 16          |\n"
+     "| 17          |\n"
+     "| 18          |\n"
+     "| 19          |\n"
+     "| 20          |\n"
+     "| 21          |\n"
+     "| 22          |\n"
+     "| 23          |\n"
+     "| 24          |\n"
+     "+-------------+\n"},
+  }};
+  expect_exact_results(folded);
 }
 
 /**
@@ -11452,7 +11504,11 @@ TEST_F(QepFlightSqlTpchTest, RejectsLateralTopOneOverTiedOrNonFiniteDoubles)
  * 0.000000) must be equal". The cases are bi-13's shape over columns and over an aggregate, an
  * INT32 sum against an INT32 literal, and a CASE without ELSE whose THEN values differ. DuckDB's
  * FLOAT is 32-bit; GQE's widened quotients are within the comparator's tolerance (rows from
- * `test/resource/gqex_tpch_sf0.01/b094_case_branch_types_duckdb.py`).
+ * `test/resource/gqex_tpch_sf0.01/b094_case_branch_types_duckdb.py`). build-094: the parser's casts
+ * of only the narrower branches left cuDF a FLOAT32 THEN (GQE types the FLOAT32 quotient FLOAT64,
+ * but cuDF's AST divides two FLOAT32 columns in FLOAT32) against a FLOAT64 ELSE ("Both inputs
+ * must be of the same type"); the aggregate case counted even keys with `%`, which GQE's
+ * Substrait parser does not read, and now counts the keys below 10.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
 {
@@ -11488,19 +11544,19 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
      "| 24          | 24.0 |\n"
      "+-------------+------+\n"},
     // b094_case_aggregate_quotient
-    {"SELECT n_regionkey, CASE WHEN count(*) > 0 THEN CAST(sum(CASE WHEN n_nationkey % 2 = 0 THEN "
-     "1 ELSE 0 END) AS FLOAT) / count(*) ELSE 0 END AS score FROM nation GROUP BY n_regionkey "
-     "ORDER BY score DESC, n_regionkey",
+    {"SELECT n_regionkey, CASE WHEN count(*) > 0 THEN CAST(sum(CASE WHEN n_nationkey < 10 THEN 1 "
+     "ELSE 0 END) AS FLOAT) / count(*) ELSE 0 END AS score FROM nation GROUP BY n_regionkey ORDER "
+     "BY score DESC, n_regionkey",
      "Results (5 rows):\n"
-     "+-------------+--------------------+\n"
-     "| n_regionkey | score              |\n"
-     "+-------------+--------------------+\n"
-     "| 0           | 0.6000000238418579 |\n"
-     "| 2           | 0.6000000238418579 |\n"
-     "| 4           | 0.6000000238418579 |\n"
-     "| 1           | 0.4000000059604645 |\n"
-     "| 3           | 0.4000000059604645 |\n"
-     "+-------------+--------------------+\n"},
+     "+-------------+---------------------+\n"
+     "| n_regionkey | score               |\n"
+     "+-------------+---------------------+\n"
+     "| 1           | 0.6000000238418579  |\n"
+     "| 0           | 0.4000000059604645  |\n"
+     "| 2           | 0.4000000059604645  |\n"
+     "| 3           | 0.4000000059604645  |\n"
+     "| 4           | 0.20000000298023224 |\n"
+     "+-------------+---------------------+\n"},
     // b094_case_int_sum
     {"SELECT n_nationkey, CASE WHEN n_regionkey > 1 THEN CAST(n_nationkey AS INTEGER) + "
      "CAST(n_regionkey AS INTEGER) ELSE 0 END AS t FROM nation ORDER BY n_nationkey",

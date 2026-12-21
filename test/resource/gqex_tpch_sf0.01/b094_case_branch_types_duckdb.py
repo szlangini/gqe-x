@@ -9,7 +9,9 @@ GQE widens FLOAT32 arithmetic to FLOAT64 and integer arithmetic to INT64
 to one type before that widening: bi-13's `CASE WHEN t > 0 THEN z::float / t ELSE 0 END` has a
 FLOAT64 THEN and a FLOAT32 ELSE in GQE. Each case has a CASE whose branches GQE types differently:
 a FLOAT32 quotient against a FLOAT32 literal (bi-13's shape, also over an aggregate), an INT32 sum
-against an INT32 literal, and a CASE without ELSE whose THEN values differ.
+against an INT32 literal, and a CASE without ELSE whose THEN values differ. (build-094: the
+aggregate case counted even nation keys with `%`, which GQE's Substrait parser does not read; it
+counts the keys below 10.)
 
 DuckDB's FLOAT is 32-bit (as DataFusion's); GQE's widened values are within the comparator's
 tolerance of DuckDB's FLOAT values (expect_close_results).
@@ -29,7 +31,7 @@ CASES = [
      "CAST(n_regionkey AS FLOAT) ELSE 0 END AS s FROM nation WHERE n_regionkey IN (0, 1, 2, 4) "
      "ORDER BY n_nationkey"),
     ("b094_case_aggregate_quotient",
-     "SELECT n_regionkey, CASE WHEN count(*) > 0 THEN CAST(sum(CASE WHEN n_nationkey % 2 = 0 "
+     "SELECT n_regionkey, CASE WHEN count(*) > 0 THEN CAST(sum(CASE WHEN n_nationkey < 10 "
      "THEN 1 ELSE 0 END) AS FLOAT) / count(*) ELSE 0 END AS score FROM nation GROUP BY "
      "n_regionkey ORDER BY score DESC, n_regionkey"),
     ("b094_case_int_sum",

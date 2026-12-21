@@ -422,7 +422,11 @@ substrait::Rel create_project_over_w(substrait::Expression expression)
  * to INT64, so bi-13's `CASE WHEN t > 0 THEN z::float / t ELSE 0 END` has a FLOAT64 THEN and a
  * FLOAT32 ELSE. Here the columns stand in for the widened branches: the parser casts the narrower
  * branch to the lossless common type (FLOAT64; the widest signed integer), so the evaluator sees
- * equal branch types. Mixed families and agreeing branches stay as written.
+ * equal branch types. Mixed families and agreeing branches stay as written. build-094: every branch
+ * is cast, also one GQE already types as the common type. A FLOAT32 quotient is typed FLOAT64, but
+ * cuDF's AST divides two FLOAT32 columns in FLOAT32, so an uncast THEN reached `copy_if_else` as
+ * FLOAT32 against the widened FLOAT64 ELSE ("Both inputs must be of the same type"); a cast always
+ * yields its type.
  */
 class SubstraitIfThenWideningTest : public SubstraitIfThenTest {
  protected:
@@ -459,6 +463,8 @@ TEST_F(SubstraitIfThenWideningTest, FloatBranchesWidenToDouble)
     create_if_then_expression(std::move(when_clauses), create_fp32_literal_expression(0.0f)));
   EXPECT_NE(text.find("ELSE (cast(literal("), std::string::npos) << text;
   EXPECT_NE(text.find(" as double))"), std::string::npos) << text;
+  // The THEN that is already FLOAT64 is cast too (build-094).
+  EXPECT_NE(text.find("THEN (cast(column_reference(0) as double))"), std::string::npos) << text;
   EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64)}));
 
   // The narrower THEN widens as well (the FLOAT32 column against a FLOAT64 ELSE).
@@ -468,6 +474,8 @@ TEST_F(SubstraitIfThenWideningTest, FloatBranchesWidenToDouble)
   auto const [then_text, then_types] = parse_case(
     create_if_then_expression(std::move(float_then), create_field_reference_expression(0)));
   EXPECT_NE(then_text.find("THEN (cast(column_reference(1) as double))"), std::string::npos)
+    << then_text;
+  EXPECT_NE(then_text.find("ELSE (cast(column_reference(0) as double))"), std::string::npos)
     << then_text;
   EXPECT_EQ(then_types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64)}));
 }
@@ -480,6 +488,8 @@ TEST_F(SubstraitIfThenWideningTest, IntegerBranchesWidenToTheWidest)
   auto const [text, types] = parse_case(
     create_if_then_expression(std::move(when_clauses), create_literal_expression(0)));
   EXPECT_NE(text.find("ELSE (cast(literal("), std::string::npos) << text;
+  // The INT64 THEN is cast too (build-094).
+  EXPECT_NE(text.find("THEN (cast(column_reference(3) as "), std::string::npos) << text;
   EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::INT64)}));
 }
 
@@ -494,6 +504,7 @@ TEST_F(SubstraitIfThenWideningTest, CaseWithoutElseWidensItsThenValues)
   }
   auto const [text, types] = parse_case(std::move(expr));
   EXPECT_NE(text.find("THEN (cast(column_reference(1) as double))"), std::string::npos) << text;
+  EXPECT_NE(text.find("THEN (cast(column_reference(0) as double))"), std::string::npos) << text;
   EXPECT_EQ(types, (std::vector<cudf::data_type>{cudf::data_type(cudf::type_id::FLOAT64)}));
 }
 
