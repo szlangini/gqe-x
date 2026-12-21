@@ -15,6 +15,9 @@
 //! least(a, b, c) = least(least(a, b), c)
 //! ```
 //!
+//! The arguments must be of one type family as written (under the casts of type coercion): signed
+//! integers, unsigned integers, strings, or one other type.
+//!
 //! Equal arguments are the same value for the types admitted: integers, BOOLEAN, DATE, TIMESTAMP
 //! and VARCHAR (byte order in both engines). A floating-point or DECIMAL argument (NaN, -0.0, a
 //! DECIMAL that GQE holds as FLOAT64) and a volatile argument (evaluated more than once) are
@@ -90,6 +93,43 @@ fn lower(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             );
         }
     }
+    // Codex/Claude F27e review: one type family. Type coercion may cast an argument to the
+    // common type of the others (an integer to VARCHAR, a VARCHAR to DATE), where DuckDB's
+    // comparison could differ; the written argument under its casts must be of the family of
+    // every other argument.
+    let mut first: Option<(String, &Expr)> = None;
+    for argument in &function.args {
+        let mut written = argument;
+        while let Expr::Cast(cast) = written {
+            written = &cast.expr;
+        }
+        while let Expr::TryCast(cast) = written {
+            written = &cast.expr;
+        }
+        let written_type = written.get_type(schema)?;
+        if written_type == DataType::Null {
+            continue;
+        }
+        let kind = family(&written_type);
+        if family(&argument.get_type(schema)?) != kind {
+            return plan_err!(
+                "GQE supports {} only of arguments of one type family, not {written} cast to \
+                 another family",
+                function.name()
+            );
+        }
+        match &first {
+            None => first = Some((kind, written)),
+            Some((k, other)) if *k != kind => {
+                return plan_err!(
+                    "GQE supports {} only of arguments of one type family, not {other} and \
+                     {written}",
+                    function.name()
+                );
+            }
+            Some(_) => {}
+        }
+    }
     let mut arguments = function.args.iter().cloned();
     let Some(mut result) = arguments.next() else {
         return Ok(Transformed::no(e));
@@ -104,4 +144,17 @@ fn lower(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         result = when(takes_b, b).otherwise(a)?;
     }
     Ok(Transformed::yes(result))
+}
+
+/// The type family of `t`: signed integers, unsigned integers and strings are one family each;
+/// every other type is its own.
+fn family(t: &DataType) -> String {
+    match t {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => "signed".into(),
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            "unsigned".into()
+        }
+        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => "string".into(),
+        other => other.to_string(),
+    }
 }

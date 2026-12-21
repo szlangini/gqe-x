@@ -478,6 +478,8 @@ fn plan_for_gqe(
         };
         check_lowered(&plan, &written, attempt)?;
         // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).
+        // F27e review: computed DOUBLE keys of outer, semi and anti joins, after every other check.
+        crate::join_keys::refuse_inexact_keys(&plan)?;
         return finish(plan, &written, attempt).and_then(crate::intervals::finish).map(Some);
     }
     let (state, written) = df.into_parts();
@@ -542,6 +544,8 @@ fn plan_for_gqe(
     };
     check_lowered(&plan, &query, attempt)?;
     // Spatial T: the INTERVAL outputs as DuckDB's client receives them (crate::intervals).
+    // F27e review: computed DOUBLE keys of outer, semi and anti joins, after every other check.
+    crate::join_keys::refuse_inexact_keys(&plan)?;
     finish(plan, &query, attempt).and_then(crate::intervals::finish).map(Some)
 }
 

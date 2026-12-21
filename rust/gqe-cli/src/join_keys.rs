@@ -15,15 +15,20 @@
 //! matches, and every row that finds no match, is the same as in the written join; the padding
 //! NULLs of an outer join fall on the input's columns as before (the key columns are dropped).
 //!
+//! A computed floating-point or DECIMAL key is refused (bit equality is not DuckDB's: -0.0, NaN).
+//!
 //! INNER joins keep their plan (a computed INNER key is evaluated by the conditional join), as
 //! do mark joins (lowered by crate::left_mark). A join with a volatile key keeps its plan, and its
 //! refusal on the server.
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, Result};
-use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan, Projection};
+use datafusion::common::{Column, Result, plan_err};
+use datafusion::logical_expr::{
+    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Projection,
+};
 
 /// Every non-INNER join of `plan` (subqueries included) with bare-column keys (module
 /// documentation).
@@ -31,12 +36,57 @@ pub fn lower_join_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     let mut next = 0usize;
     Ok(plan
         .transform_up_with_subqueries(|node| match node {
-            LogicalPlan::Join(join) if computed(&join) => {
+            // A join with a computed floating-point or DECIMAL key keeps its plan: the guard's
+            // policies refuse it first where they apply (a FULL join's conditions, STDDEV), and
+            // [`refuse_inexact_keys`] after every other check.
+            LogicalPlan::Join(join) if computed(&join) && inexact_key(&join)?.is_none() => {
                 lower(join, &mut next).map(Transformed::yes)
             }
             node => Ok(Transformed::no(node)),
         })?
         .data)
+}
+
+/// The first computed floating-point or DECIMAL key of `join`, with its type.
+fn inexact_key(join: &Join) -> Result<Option<(Expr, DataType)>> {
+    for (l, r) in &join.on {
+        for (key, input) in [(l, &join.left), (r, &join.right)] {
+            if matches!(key, Expr::Column(_)) {
+                continue;
+            }
+            let t = key.get_type(input.schema())?;
+            if t.is_floating() || matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..)) {
+                return Ok(Some((key.clone(), t)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// F27e review: a computed floating-point or DECIMAL key of an outer, semi or anti join (any
+/// depth of `plan`) is refused. A hash join compares bits, where DuckDB takes -0.0 as 0.0 and NaN
+/// as equal to NaN (and GQE may hold a DECIMAL as FLOAT64). Called after every other check.
+pub fn refuse_inexact_keys(plan: &LogicalPlan) -> Result<()> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut refusal = None;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Join(join) = node
+            && computed(join)
+            && let Some((key, t)) = inexact_key(join)?
+        {
+            refusal = Some(format!(
+                "GQE does not compute the {t} key {key} of a {} join: its hash join compares \
+                 bits, where DuckDB takes -0.0 as 0.0 and NaN as equal to NaN",
+                join.join_type
+            ));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match refusal {
+        Some(why) => plan_err!("{why}"),
+        None => Ok(()),
+    }
 }
 
 fn computed(join: &Join) -> bool {
@@ -93,7 +143,9 @@ fn lower(join: Join, next: &mut usize) -> Result<LogicalPlan> {
         on,
         join.filter.clone(),
         join.join_type,
-        join.join_constraint,
+        // The output projection keeps the written columns; a USING join's keys are now the
+        // projected columns, which the Substrait producer takes only as ON keys.
+        JoinConstraint::On,
         join.null_equality,
     )?;
     Ok(LogicalPlan::Projection(Projection::try_new(
