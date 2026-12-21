@@ -264,3 +264,34 @@ fn other_row_value_ins_keep_the_refusal() {
         assert!(error.contains("Too many columns"), "{sql}\n{error}");
     }
 }
+
+/// The lowered statement: the IN's subquery as a derived table with fresh names, in an EXISTS
+/// that compares its columns with the row's (the form `$SP/f43/e1/uc06_lowered.py` runs on
+/// uc06 in DuckDB: equal rows). A statement without an admitted IN is not lowered.
+#[test]
+fn the_lowered_statement() {
+    let ctx = context();
+    let lower = |sql: &str| {
+        let statements = gqe_cli::validate::parse_sql(ctx.state().config().options(), sql).unwrap();
+        runtime()
+            .block_on(gqe_cli::row_in::lower_row_values_in(&ctx, &statements[0]))
+            .unwrap()
+            .map(|s| s.to_string())
+    };
+    assert_eq!(
+        lower("SELECT v FROM t WHERE v > 1 AND (a, b) IN (SELECT x, y FROM s GROUP BY x, y)")
+            .as_deref(),
+        Some(
+            "SELECT v FROM t WHERE v > 1 AND EXISTS (SELECT 1 FROM (SELECT x, y FROM s GROUP BY \
+             x, y) AS __gqe_in1 (__gqe_in1_c0, __gqe_in1_c1) WHERE __gqe_in1_c0 = a AND \
+             __gqe_in1_c1 = b)"
+        )
+    );
+    for sql in [
+        "SELECT v FROM t WHERE (a, b) IN (SELECT x, y FROM s) OR v = 1",
+        "SELECT v AS __gqe_in1 FROM t WHERE (a, b) IN (SELECT x, y FROM s)",
+        "SELECT v FROM t WHERE a IN (SELECT x FROM s)",
+    ] {
+        assert_eq!(lower(sql), None, "{sql}");
+    }
+}

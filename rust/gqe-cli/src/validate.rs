@@ -142,6 +142,11 @@ pub async fn plan_statement(
     ctx: &datafusion::prelude::SessionContext,
     statement: &datafusion::sql::sqlparser::ast::Statement,
 ) -> Result<datafusion::prelude::DataFrame> {
+    // F43e e1 (MLFE uc06): an admitted row-value IN as an EXISTS (crate::row_in); a lowered
+    // statement that does not plan keeps the error of the statement as written.
+    let written = statement;
+    let row_in = crate::row_in::lower_row_values_in(ctx, statement).await?;
+    let statement = row_in.as_ref().unwrap_or(statement);
     // F38 (MLFE uc08): `<column> COLLATE "C"` as an ORDER BY item is the column's byte order.
     let collated = crate::collate::strip_c(statement)?;
     let statement = collated.as_ref().map_or(statement, |c| &c.stripped);
@@ -169,6 +174,17 @@ pub async fn plan_statement(
                 .map_err(|_| error),
             None => Err(error),
         },
+        planned => planned,
+    };
+    let planned = match planned {
+        Err(error) if row_in.is_some() => Err(ctx
+            .state()
+            .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
+                written.clone(),
+            )))
+            .await
+            .err()
+            .unwrap_or(error)),
         planned => planned,
     };
     let plan = match planned {
