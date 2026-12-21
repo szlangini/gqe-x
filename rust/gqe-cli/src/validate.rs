@@ -1101,7 +1101,12 @@ fn check_plan_deferring(plan: &LogicalPlan, pass: Pass, defer: bool) -> Result<(
     // F27: the work tables of the plan's recursive queries are traced to their definitions.
     let _scope = crate::recursive::Scope::enter(plan);
     let allowed_casts = if pass == Pass::Coerced {
-        comparison_casts(plan)
+        let mut allowed = comparison_casts(plan);
+        // F43c r2: a checked comparison of a STDDEV-derived value with a DECIMAL literal.
+        allowed.extend(crate::stddev_checks::compared_casts(plan));
+        allowed
+    } else if pass == Pass::Written {
+        crate::stddev_checks::checked_casts(plan)
     } else {
         HashSet::new()
     };
@@ -1517,8 +1522,11 @@ fn check_decimal_cast(
         match &from {
             DataType::Null => true,
             DataType::Float16 | DataType::Float32 | DataType::Float64 => match context.pass {
-                Pass::Written => false,
-                Pass::Coerced => context.allowed_casts.contains(&(cast as *const Expr)),
+                // F43c r2: in the written plan only a cast of a checked STDDEV-derived value
+                // (`stddev_checks::checked_casts`; a cast that SQL writes stays refused).
+                Pass::Written | Pass::Coerced => {
+                    context.allowed_casts.contains(&(cast as *const Expr))
+                }
                 Pass::Optimized => is_comparison_coercion(to),
             },
             DataType::Decimal32(p, s)
@@ -1720,7 +1728,7 @@ const FLOAT_COMPARISON_SCALE: i8 = 15;
 const FLOAT_COMPARISON_PRECISIONS: [u8; 2] = [30, 38];
 
 /// Whether `to` is the target of DataFusion's DOUBLE-to-DECIMAL comparison coercion.
-fn is_comparison_coercion(to: &DataType) -> bool {
+pub(crate) fn is_comparison_coercion(to: &DataType) -> bool {
     matches!(to, DataType::Decimal128(p, s)
         if *s == FLOAT_COMPARISON_SCALE && FLOAT_COMPARISON_PRECISIONS.contains(p))
 }

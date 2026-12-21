@@ -64,7 +64,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Float64Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::TreeNode;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result, ScalarValue, exec_err, plan_err};
 use datafusion::functions_aggregate::expr_fn::{avg, count};
 use datafusion::logical_expr::expr::{ScalarFunction, WindowFunction};
@@ -158,6 +158,26 @@ fn integer_argument<'e>(e: &'e Expr, input: &LogicalPlan) -> Option<&'e Expr> {
     };
     let column = strip_double_casts(argument);
     narrow_integer_column(column, input).then_some(column)
+}
+
+/// F43c r2: the STDDEV aggregate `e` over `input` with its INTEGER argument ([`integer_argument`])
+/// cast to DOUBLE, if the argument is not DOUBLE yet.
+fn double_argument(e: &Expr, input: &LogicalPlan) -> Result<Option<Expr>> {
+    let Expr::AggregateFunction(f) = strip_alias(e) else {
+        return Ok(None);
+    };
+    if !is_stddev_aggregate(e) || integer_argument(e, input).is_none() {
+        return Ok(None);
+    }
+    let [argument] = f.params.args.as_slice() else {
+        return Ok(None);
+    };
+    if argument.get_type(input.schema())? == DataType::Float64 {
+        return Ok(None);
+    }
+    let mut f = f.clone();
+    f.params.args = vec![cast(argument.clone(), DataType::Float64)];
+    Ok(Some(Expr::AggregateFunction(f)))
 }
 
 /// Whether the aggregate `e` over `input` is an exact or correctly rounded divisor: COUNT, or SUM
@@ -264,6 +284,8 @@ struct Lowering {
     aggregates: usize,
     /// The sources compared in filters (first pass), whose companions the second pass adds.
     compared: HashSet<usize>,
+    /// F43c r2: the DECIMAL comparison coercions of checked comparisons ([`decimal_coercion`]).
+    coercions: HashSet<*const Expr>,
 }
 
 impl Lowering {
@@ -327,6 +349,28 @@ impl Lowering {
         if !reads(e, columns) {
             return Ok(e.clone());
         }
+        // F43c r2: a comparison coercion of a value that reads a STDDEV result is left to this
+        // module (admitted and checked, or refused with its reason by the guard).
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e
+            && matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            )
+        {
+            for (value, literal) in [(left, right), (right, left)] {
+                if let Some((operand, _)) = decimal_coercion(value)
+                    && reads(operand, columns)
+                    && decimal_value(literal).is_some()
+                {
+                    self.coercions.insert(strip_alias(value) as *const Expr);
+                }
+            }
+        }
         match e {
             Expr::BinaryExpr(BinaryExpr {
                 left,
@@ -342,13 +386,18 @@ impl Lowering {
                 ) =>
             {
                 for (value, literal, value_left) in [(left, right, true), (right, left, false)] {
-                    let (Some(src), Some(c)) = (
-                        self.derived_source(value, columns),
-                        comparison_literal(literal),
-                    ) else {
+                    let coercion = decimal_coercion(value);
+                    let (operand, c) = match coercion {
+                        Some((operand, _)) => (operand, decimal_literal(literal)),
+                        None => (value.as_ref(), comparison_literal(literal)),
+                    };
+                    let (Some(src), Some(c)) = (self.derived_source(operand, columns), c) else {
                         continue;
                     };
                     self.compared.insert(src);
+                    if coercion.is_some() {
+                        self.coercions.insert(strip_alias(value) as *const Expr);
+                    }
                     if !self.build {
                         return Ok(e.clone());
                     }
@@ -356,7 +405,11 @@ impl Lowering {
                         .get(&src)
                         .ok_or_else(|| format!("the comparison {e} without its group's counts"))?
                         .clone();
-                    let checked = margin_check(value.as_ref().clone(), n, mean, sd, c);
+                    let checked = margin_check(operand.clone(), n, mean, sd, c);
+                    let checked = match coercion {
+                        Some((_, to)) => cast(checked, to.clone()),
+                        None => checked,
+                    };
                     let (l, r) = match value_left {
                         true => (checked, literal.as_ref().clone()),
                         false => (literal.as_ref().clone(), checked),
@@ -725,13 +778,28 @@ impl Lowering {
             }
         }
         let input = inputs.pop().expect("an aggregate has an input");
+        // F43c r2: GQE computes STDDEV of FLOAT64 values only (stddev_decomposition), and
+        // DataFusion's coercion of an INTEGER argument to DOUBLE stays implicit in the plan. The
+        // plan for GQE casts it, as DuckDB's STDDEV_SAMP does (exact for INTEGER), under the
+        // aggregate's output name.
+        let mut aggr_expr = a.aggr_expr.clone();
+        let mut cast_arguments = false;
+        if self.build {
+            for (j, e) in aggr_expr.iter_mut().enumerate() {
+                if let Some(double) = double_argument(e, &a.input)? {
+                    let name = a.schema.field(keys + j).name().clone();
+                    *e = double.alias(name);
+                    cast_arguments = true;
+                }
+            }
+        }
         if added.is_empty() {
-            let new = match changed {
+            let new = match changed || cast_arguments {
                 true => Some(LogicalPlan::Aggregate(
                     datafusion::logical_expr::Aggregate::try_new(
                         Arc::new(input),
                         a.group_expr.clone(),
-                        a.aggr_expr.clone(),
+                        aggr_expr,
                     )?,
                 )),
                 false => None,
@@ -739,7 +807,6 @@ impl Lowering {
             return Ok(Ok((new, Out { kinds, companions })));
         }
         kinds.extend(std::iter::repeat_n(Kind::Exact, added.len()));
-        let mut aggr_expr = a.aggr_expr.clone();
         aggr_expr.extend(added);
         let new = datafusion::logical_expr::Aggregate::try_new(
             Arc::new(input),
@@ -753,9 +820,10 @@ impl Lowering {
     }
 }
 
-/// A finite non-zero numeric literal as DOUBLE (an integer exactly).
+/// A finite non-zero numeric literal as DOUBLE (an integer exactly), also under the DOUBLE casts of
+/// the coerced plan (F43c r2: [`compared_casts`] reads the coerced plan, before constant folding).
 fn comparison_literal(e: &Expr) -> Option<f64> {
-    let value = match strip_alias(e) {
+    let value = match strip_double_casts(strip_alias(e)) {
         Expr::Literal(v, _) => v,
         _ => return None,
     };
@@ -766,6 +834,53 @@ fn comparison_literal(e: &Expr) -> Option<f64> {
         _ => return None,
     };
     (c.is_finite() && c != 0.0).then_some(c)
+}
+
+/// F43c r2: the DOUBLE operand of a comparison coercion `CAST(d AS DECIMAL(30 or 38, 15))` and its
+/// type. gqe-cli's Flight client parses `0.4` as a DECIMAL literal, and DataFusion compares a
+/// DOUBLE with a DECIMAL by casting the DOUBLE; DuckDB 1.5.6 compares both as DOUBLE
+/// (`0.1::DOUBLE * 3 > 0.3` is true), and so does GQE, which holds DECIMAL as FLOAT64: the cast keeps the value
+/// (`validate::comparison_casts` admits it for the checked comparisons that [`compared_casts`]
+/// reports).
+fn decimal_coercion(e: &Expr) -> Option<(&Expr, &DataType)> {
+    match strip_alias(e) {
+        Expr::Cast(c) if crate::validate::is_comparison_coercion(&c.data_type) => {
+            Some((c.expr.as_ref(), &c.data_type))
+        }
+        _ => None,
+    }
+}
+
+/// F43c r2: DuckDB's DOUBLE value of a DECIMAL literal (possibly under a cast to
+/// another DECIMAL): the nearest DOUBLE, as DuckDB's `unscaled / 10^scale` with both exact.
+fn decimal_value(e: &Expr) -> Option<f64> {
+    /// The powers of ten that DOUBLE holds exactly.
+    const POWERS: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let e = match strip_alias(e) {
+        Expr::Cast(c) if matches!(c.data_type, DataType::Decimal128(..)) => strip_alias(&c.expr),
+        e => e,
+    };
+    let (mut v, mut s) = match e {
+        Expr::Literal(ScalarValue::Decimal128(Some(v), _, s), _) => (*v, i32::from(*s)),
+        _ => return None,
+    };
+    while s > 0 && v % 10 == 0 {
+        v /= 10;
+        s -= 1;
+    }
+    let power = POWERS.get(usize::try_from(s).ok()?)?;
+    if v.unsigned_abs() > 1 << 53 {
+        return None;
+    }
+    Some(v as f64 / power)
+}
+
+/// [`decimal_value`] if it is not zero: a literal that a checked comparison takes.
+fn decimal_literal(e: &Expr) -> Option<f64> {
+    decimal_value(e).filter(|c| *c != 0.0)
 }
 
 /// `gqe_margin_check(value, n, mean, sd, c, MARGIN)`.
@@ -835,6 +950,40 @@ pub fn check(plan: &LogicalPlan) -> Result<Option<String>> {
         LogicalPlan::Explain(explain) => check(&explain.plan),
         plan => Ok(Lowering::default().lower_node(plan)?.err()),
     }
+}
+
+/// F43c r2: the comparison coercions to DECIMAL ([`decimal_coercion`]) of the values that
+/// `plan`'s filters compare with a DECIMAL literal and that read a STDDEV result, and the
+/// [`checked_casts`]. Each is admitted here and left to this module: a plan with a STDDEV result
+/// always passes the guard's STDDEV policy, which refuses every use outside the checked
+/// comparisons with its own reason (`guard::check_stddev_outputs`; a refused use elsewhere keeps
+/// the coercions found before it), and a plan that passes it gets every check ([`lower`]).
+pub fn compared_casts(plan: &LogicalPlan) -> HashSet<*const Expr> {
+    let mut lowering = Lowering::default();
+    let _ = lowering.lower_node(plan);
+    let mut casts = lowering.coercions;
+    casts.extend(checked_casts(plan));
+    casts
+}
+
+/// F43c r2: the comparison coercions to DECIMAL of values that [`lower`] already checked (only it
+/// writes [`MARGIN_CHECK`], [`check_statement_functions`]), as in a plan for GQE that is read back
+/// and planned again (the tests execute GQE's plans in DataFusion).
+pub fn checked_casts(plan: &LogicalPlan) -> HashSet<*const Expr> {
+    let mut casts = HashSet::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|e| {
+            e.apply(|e| {
+                if let Some((Expr::ScalarFunction(f), _)) = decimal_coercion(e)
+                    && f.name() == MARGIN_CHECK
+                {
+                    casts.insert(e as *const Expr);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
+    casts
 }
 
 /// The final `plan` with the run-time checks of its STDDEV-derived comparisons and sort keys
