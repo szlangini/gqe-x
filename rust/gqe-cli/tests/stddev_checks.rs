@@ -717,6 +717,8 @@ fn integer_stddev_arguments_reach_gqe_as_double() {
             2,
         ),
         (query_5_shape("1"), 2),
+        // F43c r2 review: a SMALLINT column.
+        (SMALLINT_STDDEV.to_string(), 1),
     ] {
         for decimal in [false, true] {
             DECIMAL_LITERALS.with(|d| d.set(decimal));
@@ -747,7 +749,7 @@ fn integer_stddev_arguments_reach_gqe_as_double() {
         }
     }
     DECIMAL_LITERALS.with(|d| d.set(false));
-    // DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f43c_stddev_join_duckdb.py)
+    // DuckDB 1.5.6 (test/resource/gqex_tpch_sf0.01/f43c_stddev_join_duckdb.py, also below)
     expect_rows(
         "SELECT a.wh, a.sd, b.sd AS sd2 FROM (SELECT wh, stddev_samp(q) AS sd FROM inv WHERE moy \
          = 1 GROUP BY wh) AS a JOIN (SELECT wh, stddev_samp(q) AS sd FROM inv WHERE moy = 2 GROUP \
@@ -758,4 +760,25 @@ fn integer_stddev_arguments_reach_gqe_as_double() {
             "3|5.656854249492381|2.6457513110645907",
         ],
     );
+    expect_rows(
+        SMALLINT_STDDEV,
+        &[
+            "1|3.173551413074723",
+            "2|3.062834043978286",
+            "3|3.7682887362833544",
+        ],
+    );
+    // STDDEV_POP stays refused (the guard admits STDDEV_SAMP of an INTEGER column only).
+    for sql in [
+        "SELECT wh, stddev_pop(q) AS sd FROM inv GROUP BY wh",
+        "SELECT wh, stddev_pop(q16) AS sd FROM (SELECT wh, CAST(q AS SMALLINT) AS q16 FROM inv) \
+         AS d GROUP BY wh",
+    ] {
+        let error = refusal(sql);
+        assert!(error.contains("only STDDEV_SAMP"), "{sql}\n{error}");
+    }
 }
+
+/// STDDEV_SAMP of a SMALLINT column (a derived table's cast; the fixture has no SMALLINT).
+const SMALLINT_STDDEV: &str = "SELECT wh, stddev_samp(q16) AS sd FROM (SELECT wh, CAST(q AS \
+                               SMALLINT) AS q16 FROM inv) AS d GROUP BY wh ORDER BY wh";

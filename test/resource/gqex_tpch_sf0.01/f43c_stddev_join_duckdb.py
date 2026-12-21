@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""F43c r2: the DuckDB 1.5.6 rows of the join of two STDDEV outputs in
-rust/gqe-cli/tests/stddev_checks.rs (integer_stddev_arguments_reach_gqe_as_double), over that
-test's GROUPS (the inv table; name is w<wh>).
+"""F43c r2: the DuckDB 1.5.6 rows of integer_stddev_arguments_reach_gqe_as_double in
+rust/gqe-cli/tests/stddev_checks.rs (the join of two STDDEV outputs; STDDEV_SAMP of a SMALLINT
+column), over that test's GROUPS (the inv table; name is w<wh>).
 
 Run: python -I f43c_stddev_join_duckdb.py
 """
@@ -29,6 +29,11 @@ SQL = (
     "AS b ON a.wh = b.wh ORDER BY a.wh"
 )
 
+SMALLINT_SQL = (
+    "SELECT wh, stddev_samp(q16) AS sd FROM (SELECT wh, CAST(q AS SMALLINT) AS q16 FROM inv) AS d "
+    "GROUP BY wh ORDER BY wh"
+)
+
 
 def main():
     assert duckdb.__version__ == "1.5.6", duckdb.__version__
@@ -37,8 +42,10 @@ def main():
     for wh, item, moy, quantities in GROUPS:
         for q in quantities:
             con.execute("INSERT INTO inv VALUES (?, ?, ?, ?, ?)", [wh, item, moy, q, f"w{wh}"])
-    for row in con.execute(SQL).fetchall():
-        print("|".join("NULL" if v is None else repr(v) for v in row))
+    for sql in (SQL, SMALLINT_SQL):
+        print(sql)
+        for row in con.execute(sql).fetchall():
+            print("|".join("NULL" if v is None else repr(v) for v in row))
 
 
 if __name__ == "__main__":
