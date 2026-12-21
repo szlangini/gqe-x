@@ -33,6 +33,7 @@ pub mod grouping_sets;
 pub mod guard;
 pub mod intervals;
 pub mod join_keys;
+pub mod semi_pushdown;
 pub mod l2;
 pub mod least_greatest;
 pub mod lateral;

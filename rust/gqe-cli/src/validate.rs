@@ -457,6 +457,9 @@ fn plan_for_gqe(
         let plan = crate::spatial::lower_spatial(plan)?;
         // F27 (SNB bi-15): least and greatest as CASEs (crate::least_greatest).
         let plan = crate::least_greatest::lower_least_greatest(plan)?;
+        // build-095 (SNB bi-15): semi and anti joins over one input of an INNER join filter that
+        // input (crate::semi_pushdown).
+        let plan = crate::semi_pushdown::push_semi_joins(plan)?;
         // F27 (SNB bi-15): computed keys of outer, semi and anti joins as columns (crate::join_keys).
         let plan = crate::join_keys::lower_join_keys(plan)?;
         // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
@@ -519,6 +522,9 @@ fn plan_for_gqe(
     let plan = crate::spatial::lower_spatial(plan)?;
     // F27 (SNB bi-15): least and greatest as CASEs (crate::least_greatest).
     let plan = crate::least_greatest::lower_least_greatest(plan)?;
+    // build-095 (SNB bi-15): semi and anti joins over one input of an INNER join filter that
+    // input (crate::semi_pushdown).
+    let plan = crate::semi_pushdown::push_semi_joins(plan)?;
     // F27 (SNB bi-15): computed keys of outer, semi and anti joins as columns (crate::join_keys).
     let plan = crate::join_keys::lower_join_keys(plan)?;
     // F25a: the LeftMark joins, with the IN subqueries checked on the analyzed plan.
