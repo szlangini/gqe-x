@@ -8697,6 +8697,114 @@ TEST_F(QepFlightSqlTpchTest, RejectsRecursiveCtesOutsideTheScope)
   }
 }
 
+/**
+ * F43e (MLFE uc06, `MAX(date) FILTER (WHERE failure = 1) OVER (PARTITION BY serial_number,
+ * model)`): a MIN or MAX window FILTER is the argument `CASE WHEN p THEN x END` (gqe-cli
+ * window_filter.rs; the Substrait producer drops a FILTER), and MIN/MAX windows of a DATE are a
+ * grouped MIN/MAX joined back on the partition keys. Partitions without a passing row are NULL.
+ * The expected tables come from f43e_window_filters_duckdb.py (DuckDB 1.5.6, equal at 1, 4 and 16
+ * threads).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesMinMaxWindowFilters)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  constexpr std::array<exact_case, 2> cases{{
+    // max_filter
+    {"SELECT o_orderkey, o_orderstatus, o_orderpriority, o_orderdate, MAX(o_orderdate) FILTER "
+     "(WHERE c_nationkey = 3) OVER (PARTITION BY o_orderstatus, o_orderpriority) AS m FROM orders "
+     "JOIN customer ON o_custkey = c_custkey WHERE o_custkey IN (1, 5, 26) ORDER BY o_orderkey",
+     "Results (21 rows):\n"
+     "+------------+---------------+-----------------+-------------+------------+\n"
+     "| o_orderkey | o_orderstatus | o_orderpriority | o_orderdate | m          |\n"
+     "+------------+---------------+-----------------+-------------+------------+\n"
+     "| 865        | F             | 3-MEDIUM        | 1993-05-04  | 1992-05-09 |\n"
+     "| 4451       | F             | 1-URGENT        | 1994-10-01  | 1992-08-05 |\n"
+     "| 7141       | O             | 5-LOW           | 1996-07-19  | 1996-07-19 |\n"
+     "| 8260       | F             | 2-HIGH          | 1993-05-09  | 1993-05-09 |\n"
+     "| 9154       | O             | 4-NOT SPECIFIED | 1997-06-23  |            |\n"
+     "| 10149      | F             | 2-HIGH          | 1994-09-24  | 1993-05-09 |\n"
+     "| 11682      | F             | 5-LOW           | 1993-07-05  | 1993-07-05 |\n"
+     "| 11746      | O             | 3-MEDIUM        | 1998-04-29  | 1998-04-29 |\n"
+     "| 14308      | O             | 3-MEDIUM        | 1997-08-11  | 1998-04-29 |\n"
+     "| 14656      | O             | 2-HIGH          | 1997-11-18  |            |\n"
+     "| 18725      | F             | 2-HIGH          | 1992-11-22  | 1993-05-09 |\n"
+     "| 24322      | O             | 1-URGENT        | 1997-01-29  |            |\n"
+     "| 31653      | F             | 2-HIGH          | 1993-06-05  | 1993-05-09 |\n"
+     "| 34019      | O             | 5-LOW           | 1998-03-29  | 1996-07-19 |\n"
+     "| 36422      | O             | 3-MEDIUM        | 1997-03-04  | 1998-04-29 |\n"
+     "| 43879      | F             | 2-HIGH          | 1993-08-13  | 1993-05-09 |\n"
+     "| 44129      | O             | 3-MEDIUM        | 1998-03-14  | 1998-04-29 |\n"
+     "| 52263      | F             | 4-NOT SPECIFIED | 1994-05-08  |            |\n"
+     "| 52673      | F             | 3-MEDIUM        | 1992-05-09  | 1992-05-09 |\n"
+     "| 53283      | O             | 2-HIGH          | 1995-10-29  |            |\n"
+     "| 54886      | F             | 1-URGENT        | 1992-08-05  | 1992-08-05 |\n"
+     "+------------+---------------+-----------------+-------------+------------+\n"},
+    // min_case_plain
+    {"SELECT o_orderkey, MIN(o_orderdate) FILTER (WHERE c_nationkey <> 3) OVER (PARTITION BY "
+     "o_orderstatus) AS a, MIN(o_custkey) FILTER (WHERE c_nationkey = 22) OVER (PARTITION BY "
+     "o_orderpriority) AS b, MAX(CASE WHEN c_nationkey = 15 THEN o_orderdate END) OVER (PARTITION "
+     "BY o_orderstatus) AS c, MAX(o_orderdate) OVER (PARTITION BY c_name) AS d FROM orders JOIN "
+     "customer ON o_custkey = c_custkey WHERE o_custkey IN (1, 5, 26) ORDER BY o_orderkey",
+     "Results (21 rows):\n"
+     "+------------+------------+----+------------+------------+\n"
+     "| o_orderkey | a          | b  | c          | d          |\n"
+     "+------------+------------+----+------------+------------+\n"
+     "| 865        | 1993-05-04 | 26 | 1994-05-08 | 1994-10-01 |\n"
+     "| 4451       | 1993-05-04 | 26 | 1994-05-08 | 1994-10-01 |\n"
+     "| 7141       | 1995-10-29 |    | 1998-03-29 | 1998-04-29 |\n"
+     "| 8260       | 1993-05-04 | 26 | 1994-05-08 | 1998-04-29 |\n"
+     "| 9154       | 1995-10-29 |    | 1998-03-29 | 1998-03-29 |\n"
+     "| 10149      | 1993-05-04 | 26 | 1994-05-08 | 1994-10-01 |\n"
+     "| 11682      | 1993-05-04 |    | 1994-05-08 | 1998-04-29 |\n"
+     "| 11746      | 1995-10-29 | 26 | 1998-03-29 | 1998-04-29 |\n"
+     "| 14308      | 1995-10-29 | 26 | 1998-03-29 | 1998-04-29 |\n"
+     "| 14656      | 1995-10-29 | 26 | 1998-03-29 | 1998-03-29 |\n"
+     "| 18725      | 1993-05-04 | 26 | 1994-05-08 | 1998-04-29 |\n"
+     "| 24322      | 1995-10-29 | 26 | 1998-03-29 | 1998-03-29 |\n"
+     "| 31653      | 1993-05-04 | 26 | 1994-05-08 | 1998-03-29 |\n"
+     "| 34019      | 1995-10-29 |    | 1998-03-29 | 1998-03-29 |\n"
+     "| 36422      | 1995-10-29 | 26 | 1998-03-29 | 1998-03-29 |\n"
+     "| 43879      | 1993-05-04 | 26 | 1994-05-08 | 1998-03-29 |\n"
+     "| 44129      | 1995-10-29 | 26 | 1998-03-29 | 1998-04-29 |\n"
+     "| 52263      | 1993-05-04 |    | 1994-05-08 | 1998-03-29 |\n"
+     "| 52673      | 1993-05-04 | 26 | 1994-05-08 | 1998-04-29 |\n"
+     "| 53283      | 1995-10-29 | 26 | 1998-03-29 | 1998-03-29 |\n"
+     "| 54886      | 1993-05-04 | 26 | 1994-05-08 | 1998-04-29 |\n"
+     "+------------+------------+----+------------+------------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
+/**
+ * F43e: a FILTER of another window function (SUM, COUNT) keeps the base refusal, and a MIN/MAX
+ * FILTER whose predicate is outside the verified grammar (a DECIMAL comparison) is refused.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsWindowFiltersOutsideMinMax)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct rejected_case {
+    std::string_view sql;
+    std::string_view error;
+  };
+  constexpr std::array<rejected_case, 3> cases{{
+    {"SELECT SUM(o_custkey) FILTER (WHERE o_shippriority = 0) OVER (PARTITION BY o_orderstatus) "
+     "AS s FROM orders",
+     "FILTER in window function sum"},
+    {"SELECT COUNT(o_custkey) FILTER (WHERE o_shippriority = 0) OVER (PARTITION BY "
+     "o_orderstatus) AS s FROM orders",
+     "FILTER in window function count"},
+    {"SELECT MAX(o_orderdate) FILTER (WHERE o_totalprice > 1000) OVER (PARTITION BY "
+     "o_orderstatus) AS s FROM orders",
+     "the predicate"},
+  }};
+  for (auto const& [sql, error] : cases) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), std::string(sql));
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find(error), std::string::npos) << sql << "\nOutput:\n" << output;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
   LocalContiguousTableSingleGPU,
   TpchQueryTest,
