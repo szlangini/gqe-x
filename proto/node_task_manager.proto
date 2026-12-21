@@ -109,6 +109,9 @@ message ExecutePlanResponse {
   // task managers. Implies success == false and takes precedence over rank_fatal and over the
   // operation's own error.
   bool node_fatal = 7;
+  // UC08 E2: in the status message, the number of slice messages this task manager sent before it.
+  // The node manager rejects the rank's answer if another number arrived.
+  int64 result_slices = 8;
 }
 
 message HealthCheckRequest {}

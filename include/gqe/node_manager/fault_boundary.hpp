@@ -254,8 +254,8 @@ struct rank_result {
  * The answer is a stream: result slices, then one status message. @ref batches holds the record
  * batches of every slice, in stream order, and only if the outcome is
  * @ref rank_outcome::success. Any failure (a transport failure, a failure status, a node-fatal
- * status, a malformed slice, a missing or repeated status message) discards them, so a partial
- * result never counts.
+ * status, a malformed slice, a missing or repeated status message, a status whose slice count
+ * differs from the slices that arrived) discards them, so a partial result never counts.
  */
 struct execute_plan_result : rank_result<proto::ExecutePlanResponse> {
   /// The rank's result rows, in order; empty unless the outcome is success.

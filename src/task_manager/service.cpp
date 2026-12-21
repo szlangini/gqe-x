@@ -30,6 +30,7 @@
 
 #include <nvshmemx.h>
 
+#include <cstdint>
 #include <format>
 #include <future>
 #include <stdexcept>
@@ -198,6 +199,7 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
     // last message carries the status (gqe/rpc/result_stream.hpp). The node manager uses the
     // slices only if that status is success, so a failure after some slices discards them.
     proto::ExecutePlanResponse response;
+    std::int64_t slices_sent = 0;
     auto const send_slice = [&](std::string arrow_ipc) {
       proto::ExecutePlanResponse slice;
       slice.set_arrow_ipc_result(std::move(arrow_ipc));
@@ -205,6 +207,7 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
         throw std::runtime_error(
           "ExecutePlan: the node manager stopped reading the result (cancelled or disconnected)");
       }
+      ++slices_sent;
     };
     node_manager::respond_to_operation(response, _rank, "ExecutePlan", [&] {
       auto const query_id = rpc::deserialize_uuid(request->query_id());
@@ -247,6 +250,7 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
     // The status message: no slice (respond_to_operation sets none; a node-fatal response is
     // cleared anyway).
     response.clear_arrow_ipc_result();
+    response.set_result_slices(slices_sent);
     if (!writer->Write(response)) {
       GQE_LOG_ERROR("Task manager rank {}: the node manager did not take the ExecutePlan status",
                     _rank);

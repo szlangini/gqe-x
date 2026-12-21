@@ -22,7 +22,8 @@
  *
  * `ExecutePlan` is a server-streaming RPC. Every message but the last carries one slice of the
  * result in `arrow_ipc_result`: an Arrow IPC stream with the schema and one record batch. The last
- * message carries no slice and the status fields. A protobuf message cannot exceed 2 GiB, and the
+ * message carries no slice and the status fields, among them `result_slices`, the number of slices
+ * sent; the node manager rejects the answer if another number arrived. A protobuf message cannot exceed 2 GiB, and the
  * task manager used to hold the whole result about four times in host memory (to_arrow_host,
  * CombineChunks, the IPC sink and a string copy). Now it holds one slice at a time:
  * - The task manager cuts each result view into row ranges of about

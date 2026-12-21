@@ -110,24 +110,29 @@ execute_plan_stream::execute_plan_stream(int rank) : _rank(rank) {}
 
 void execute_plan_stream::add(proto::ExecutePlanResponse message)
 {
-  if (!_protocol_error.empty()) { return; }  // Drain the stream; the outcome is decided.
-  if (_status.has_value()) {
-    _protocol_error = "a message after the status message";
+  auto const fail = [&](std::string error) {
+    if (_protocol_error.empty()) { _protocol_error = std::move(error); }
     _batches.clear();
+  };
+  if (_status.has_value()) {
+    // Nothing may follow the status message, neither a slice nor a second status.
+    fail("a message after the status message");
     return;
   }
   if (message.arrow_ipc_result().empty()) {
+    // The status is kept even after a malformed slice: a failure status (node-fatal, rank-fatal)
+    // is the more specific diagnosis and must reach the node manager.
     _status = std::move(message);
     return;
   }
   ++_slices;
+  if (!_protocol_error.empty()) { return; }  // Already rejected; only count and drain.
   try {
     for (auto& batch : rpc::read_result_slice(std::move(*message.mutable_arrow_ipc_result()))) {
       _batches.push_back(std::move(batch));
     }
   } catch (std::exception const& error) {
-    _protocol_error = std::format("result slice {} is malformed: {}", _slices, error.what());
-    _batches.clear();
+    fail(std::format("result slice {} is malformed: {}", _slices, error.what()));
   }
 }
 
@@ -153,6 +158,15 @@ execute_plan_result execute_plan_stream::finish(grpc::Status const& status) &&
   }
   auto result = classify(status, std::move(*_status), prefix);
   if (result.outcome != rank_outcome::success) { return {std::move(result), {}}; }
+  if (result.response.result_slices() != _slices) {
+    // A lost or duplicated slice: the rows are not the rank's result.
+    auto message = std::format("{}: malformed ExecutePlan stream: the status reports {} result "
+                               "slices, {} arrived",
+                               prefix,
+                               result.response.result_slices(),
+                               _slices);
+    return {{rank_outcome::error, std::move(message), std::move(result.response)}, {}};
+  }
   return {std::move(result), std::move(_batches)};
 }
 
