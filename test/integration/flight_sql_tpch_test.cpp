@@ -9196,7 +9196,7 @@ TEST_F(QepFlightSqlTpchTest, ExecutesSpatialPointFunctions)
  * DuckDB 1.5.6 computes it, Sunday = 0 (ISODOW Sunday = 7), for every Int64 including values
  * before 1970, -1 and 0. The cases cover all seven days and NULLs (f38b_extract_dow_duckdb.py).
  * A DATE part in the same query (DOW of gqex_temporal.d) stays refused by the timestamp lowering,
- * a scope limit older than F38b.
+ * a scope limit older than F38b (F25b admits YEAR and MONTH of a DATE there).
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
 {
@@ -9275,14 +9275,17 @@ TEST_F(QepFlightSqlTpchTest, ExecutesExtractDayOfWeekOfTimestamps)
   }};
   expect_exact_results(cases);
 
-  // A DATE part beside timestamp columns stays refused by the timestamp lowering (a scope limit
-  // older than F38b, also for YEAR of a DATE): loudly, before execution.
+  // A DATE part beside timestamp columns other than YEAR and MONTH (F25b, dd794cd: those pass to
+  // F38b's date_part) stays refused by the timestamp lowering (a scope limit older than F38b):
+  // loudly, before execution, with F25b's message (timestamps_oracle.rs has the same case).
   auto const* mixed =
     "SELECT k, EXTRACT(DOW FROM a) AS dow, EXTRACT(DOW FROM d) AS ddow FROM gqex_temporal ORDER BY k";
   auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), mixed);
   EXPECT_NE(exit_code, 0) << mixed << "\nOutput:\n" << output;
   EXPECT_EQ(output.find("Results ("), std::string::npos) << mixed << "\nOutput:\n" << output;
-  EXPECT_NE(output.find("GQE supports date_part only of a timestamp, not Date32"), std::string::npos)
+  EXPECT_NE(output.find("GQE supports date_part of a DATE in a query on timestamp columns only "
+                        "with the units [\"year\", \"month\"], not 'dow'"),
+            std::string::npos)
     << mixed << "\nOutput:\n"
     << output;
 }
