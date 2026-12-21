@@ -11442,4 +11442,92 @@ TEST_F(QepFlightSqlTpchTest, ExecutesCaseOverWidenedArithmetic)
   expect_close_results(cases);
 }
 
+
+/**
+ * @brief b094 triage (SNB bi-14a/b): correlated subqueries whose correlation runs through two
+ * inner columns of one name (bi-14's `Message m, Message r ... Person1Id = r.CreatorPersonId AND
+ * Person2Id = m.CreatorPersonId`), or through an inner column with the name of an IN's output
+ * column. DataFusion's decorrelation and GQE's F25b marks re-qualified the pulled-up columns by the
+ * subquery alias only, so both join keys named one column: bi-14's reply scores were 0 (11 for 16).
+ * A self-join of nation correlated through two n_nationkey columns: a mark in an aggregate's CASE
+ * with a nested EXISTS (bi-14's shape), semi, anti, a mark from a filter, an IN (rows from
+ * `test/resource/gqex_tpch_sf0.01/b094_correlated_name_collisions_duckdb.py`).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesCorrelatedSubqueriesOverSelfJoins)
+{
+  constexpr std::array<exact_case, 5> cases{{
+    // b094_mark_in_aggregate
+    {"SELECT a.n_regionkey AS g, sum(CASE WHEN EXISTS (SELECT 1 FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
+     "m.n_nationkey AND EXISTS (SELECT 1 FROM nation x WHERE x.n_nationkey = r.n_nationkey AND "
+     "x.n_regionkey < 5)) THEN 4 ELSE 0 END) AS score, count(*) AS pairs FROM nation a JOIN nation "
+     "b ON a.n_regionkey = b.n_regionkey GROUP BY a.n_regionkey ORDER BY g",
+     "Results (5 rows):\n"
+     "+---+-------+-------+\n"
+     "| g | score | pairs |\n"
+     "+---+-------+-------+\n"
+     "| 0 | 20    | 25    |\n"
+     "| 1 | 20    | 25    |\n"
+     "| 2 | 0     | 25    |\n"
+     "| 3 | 0     | 25    |\n"
+     "| 4 | 20    | 25    |\n"
+     "+---+-------+-------+\n"},
+    // b094_semi
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE EXISTS (SELECT 1 FROM nation m, nation r WHERE m.n_nationkey = "
+     "r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = m.n_nationkey) GROUP BY "
+     "a.n_regionkey ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 5    |\n"
+     "| 1 | 5    |\n"
+     "| 4 | 5    |\n"
+     "+---+------+\n"},
+    // b094_anti
+    {"SELECT a.n_regionkey AS g, count(*) AS misses FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE NOT EXISTS (SELECT 1 FROM nation m, nation r WHERE m.n_nationkey = "
+     "r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = m.n_nationkey) GROUP BY "
+     "a.n_regionkey ORDER BY g",
+     "Results (5 rows):\n"
+     "+---+--------+\n"
+     "| g | misses |\n"
+     "+---+--------+\n"
+     "| 0 | 20     |\n"
+     "| 1 | 20     |\n"
+     "| 2 | 25     |\n"
+     "| 3 | 25     |\n"
+     "| 4 | 20     |\n"
+     "+---+--------+\n"},
+    // b094_mark_in_filter
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE a.n_nationkey < 0 OR EXISTS (SELECT 1 FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND a.n_nationkey = r.n_nationkey AND b.n_nationkey = "
+     "m.n_nationkey) GROUP BY a.n_regionkey ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 5    |\n"
+     "| 1 | 5    |\n"
+     "| 4 | 5    |\n"
+     "+---+------+\n"},
+    // b094_in_output_name
+    {"SELECT a.n_regionkey AS g, count(*) AS hits FROM nation a JOIN nation b ON a.n_regionkey = "
+     "b.n_regionkey WHERE a.n_nationkey IN (SELECT r.n_nationkey FROM nation m, nation r WHERE "
+     "m.n_nationkey = r.n_regionkey AND b.n_nationkey = m.n_nationkey) GROUP BY a.n_regionkey "
+     "ORDER BY g",
+     "Results (3 rows):\n"
+     "+---+------+\n"
+     "| g | hits |\n"
+     "+---+------+\n"
+     "| 0 | 5    |\n"
+     "| 1 | 5    |\n"
+     "| 4 | 5    |\n"
+     "+---+------+\n"},
+  }};
+  expect_exact_results(cases);
+}
+
 }  // namespace gqe_test
