@@ -20,7 +20,8 @@
 //! (`ttf = 1`) fails type coercion, and gqe-cli refused it (`folding`, R5).
 //! [`lower_date_differences`] writes every `a - b` of two DATE operands in the written plan as
 //! [`DATE_DIFF_DAYS`]`(a, b)` (BIGINT), before the analyzer, the guard and every check see it;
-//! the expression keeps its name, and the schemas above it are recomputed with the BIGINT type.
+//! the expression keeps its name, and the schemas above it (a union's too) are recomputed with
+//! the BIGINT type.
 //! GQE evaluates it as the INT64 difference of the INT32 day numbers (eval.cpp
 //! `date_diff_days`), exact for every pair of DATEs. DATE minus anything else keeps its meaning
 //! (`crate::date_days`) or its refusal.
@@ -36,7 +37,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ScalarUDF, ScalarUDFImpl, Signature, Union, Volatility,
 };
 
 /// The name of `DATE - DATE` in the plans for GQE (GQE's `date_diff_days`).
@@ -97,8 +98,22 @@ fn lower_node(node: LogicalPlan, changed: &mut bool) -> Result<Transformed<Logic
     })?;
     *changed |= node.transformed;
     match changed {
-        true => Ok(Transformed::yes(node.data.recompute_schema()?)),
+        true => Ok(Transformed::yes(recompute_schema(node.data)?)),
         false => Ok(Transformed::no(node.data)),
+    }
+}
+
+/// `node` with its schema derived from its (lowered) inputs. DataFusion's `recompute_schema`
+/// keeps a `Union`'s schema while its width is unchanged, so a union of DATE differences would
+/// keep the written Duration type (F43e r1); it is rebuilt as the SQL planner builds it (the
+/// first input's types, which the analyzer coerces over all inputs). A `Values` node keeps its
+/// schema too, but holds only constants, and the constant grammar refuses `DATE_DIFF_DAYS`.
+fn recompute_schema(node: LogicalPlan) -> Result<LogicalPlan> {
+    match node {
+        LogicalPlan::Union(union) => Ok(LogicalPlan::Union(Union::try_new_with_loose_types(
+            union.inputs,
+        )?)),
+        node => node.recompute_schema(),
     }
 }
 
