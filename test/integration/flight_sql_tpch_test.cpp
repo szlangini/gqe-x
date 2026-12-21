@@ -1920,6 +1920,33 @@ TEST_F(QepFlightSqlTpchTest, ExecutesProductSumRanks)
 }
 
 /**
+ * F43b r2 (fix43 review): a LEFT join on a computed key (`p_partkey = n_nationkey + 1990`, the
+ * former f43b_null_products case) stays outside GQE: its join analysis leaves the key as a
+ * residual, and the keyless broadcast join takes inner predicates (or a LEFT spatial predicate)
+ * only. gqe-cli plans it; the server refuses it loudly, before any result (build-092 observed the
+ * first case). DuckDB answers both; Prod-DS query_35 has no such join.
+ */
+TEST_F(QepFlightSqlTpchTest, RejectsComputedKeyLeftJoins)
+{
+  scoped_f22_manifest const manifest("load_manifest_f43b.json");
+  for (auto const* sql :
+       {"SELECT n_name, sum(coalesce(p_size * p_retailprice, 0)) AS s, rank() OVER (ORDER BY "
+        "sum(coalesce(p_size * p_retailprice, 0)) DESC) AS r FROM nation LEFT JOIN part ON "
+        "p_partkey = n_nationkey + 1990 GROUP BY n_name ORDER BY s DESC, n_name",
+        "SELECT n_name, p_size FROM nation LEFT JOIN part ON p_partkey = n_nationkey + 1990 ORDER "
+        "BY n_name"}) {
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_NE(exit_code, 0) << sql << "\nOutput:\n" << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << sql << "\nOutput:\n" << output;
+    EXPECT_NE(output.find("keyless broadcast joins require an inner predicate (or a LEFT spatial "
+                          "predicate)"),
+              std::string::npos)
+      << sql << "\nOutput:\n"
+      << output;
+  }
+}
+
+/**
  * F31 (experiment/design/F31-SUM-MINUS-WINDOW-AVG.md): `sum_sales - avg_monthly_sales`, a DECIMAL
  * SUM minus the partition-only window AVG of such SUMs (Prod-DS query_42, query_56, query_70), as a
  * sort key and in the filter `CASE WHEN avg <> 0 (avg > 0) THEN CAST(ABS(sum - avg) AS DOUBLE) /
