@@ -232,3 +232,68 @@ fn date_minus_days_stays_a_date() {
     assert!(!text.contains("gqe_date_diff_days"), "{text}");
     assert_eq!(planned.schema().field(0).data_type(), &DataType::Date32);
 }
+
+/// F43e r1: a UNION ALL of DATE differences, also filtered above the union (the union's schema
+/// is rebuilt after its inputs are lowered; rows from DuckDB 1.5.6 at 1 and 4 threads,
+/// `$SP/f43/r1/oracle_r1.py`).
+#[test]
+fn union_all_of_date_differences_runs_as_in_duckdb() {
+    expect_rows(
+        "SELECT k, a - b AS d FROM t UNION ALL SELECT k, b - a FROM t ORDER BY k, d NULLS LAST",
+        &[
+            "1|-4",
+            "1|0",
+            "1|0",
+            "1|4",
+            "2|-1",
+            "2|1",
+            "3|-4",
+            "3|4",
+            "4|NULL",
+            "4|NULL",
+            "5|NULL",
+            "5|NULL",
+            "6|-4294967292",
+            "6|4294967292",
+            "7|-4294967292",
+            "7|4294967292",
+        ],
+    );
+    expect_rows(
+        "SELECT x FROM (SELECT a - b AS x FROM t UNION ALL SELECT b - a FROM t) AS u WHERE x > 1 \
+         ORDER BY x",
+        &["4", "4", "4294967292", "4294967292"],
+    );
+}
+
+/// F43e r1: a subquery whose outer reference is a DATE difference would keep its written Duration
+/// type; the lowering leaves such a plan as written, and it keeps the base refusal (R5).
+#[test]
+fn stale_outer_references_keep_the_base_refusal() {
+    let sql = "SELECT k FROM (SELECT k, a - b AS d FROM t) AS w WHERE EXISTS (SELECT 1 FROM t AS u \
+               WHERE u.k = w.k AND u.a - u.b = w.d)";
+    let error = match plan(&context(), sql) {
+        Ok(plan) => panic!("planned: {sql}\n{}", plan.display_indent()),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("GQE does not support DATE - DATE"),
+        "{sql}\n{error}"
+    );
+}
+
+/// F43e r1: a DATE difference in VALUES is a constant expression outside the reviewed constant
+/// grammar, refused; a VALUES row compared with a DATE difference runs as in DuckDB ("2|1").
+#[test]
+fn date_differences_and_values() {
+    let sql = "SELECT x FROM (VALUES (DATE '1970-01-09' - DATE '1970-01-05')) AS v(x)";
+    let error = match plan(&context(), sql) {
+        Ok(plan) => panic!("planned: {sql}\n{}", plan.display_indent()),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("constant expression"), "{sql}\n{error}");
+    expect_rows(
+        "SELECT k, x FROM t, (VALUES (1)) AS v(x) WHERE a - b = x",
+        &["2|1"],
+    );
+}

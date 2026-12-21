@@ -25,7 +25,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Date32Array, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, Date32Array, Int16Array, Int32Array, RecordBatch, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::TableReference;
@@ -35,13 +37,15 @@ use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use gqe_cli::validate::{gqe_plan, plan_sql};
 
-/// `f(d DATE, sn VARCHAR, m VARCHAR, flag INTEGER, v INTEGER)`, every column in the manifest.
-const COLUMNS: [(&str, &str); 5] = [
+/// `f(d DATE, sn VARCHAR, m VARCHAR, flag INTEGER, v INTEGER, s SMALLINT)`, every column in the
+/// manifest.
+const COLUMNS: [(&str, &str); 6] = [
     ("d", "DATE"),
     ("sn", "VARCHAR"),
     ("m", "VARCHAR"),
     ("flag", "INTEGER"),
     ("v", "INTEGER"),
+    ("s", "SMALLINT"),
 ];
 
 /// The rows: the DATE as days since 1970-01-01, sn, m, flag, v.
@@ -52,6 +56,21 @@ type Row = (
     Option<i32>,
     Option<i32>,
 );
+/// F43e r1: the SMALLINT column s, row by row.
+const S: [Option<i16>; 11] = [
+    Some(1),
+    Some(1),
+    Some(0),
+    Some(1),
+    None,
+    Some(0),
+    Some(1),
+    Some(1),
+    Some(0),
+    Some(1),
+    Some(1),
+];
+
 const ROWS: [Row; 11] = [
     (Some(4), Some("A"), Some("x"), Some(0), Some(1)), // 1970-01-05
     (Some(8), Some("A"), Some("x"), Some(1), Some(2)), // 1970-01-09
@@ -89,6 +108,7 @@ fn schema() -> SchemaRef {
         .map(|(name, t)| {
             let t = match *t {
                 "INTEGER" => DataType::Int32,
+                "SMALLINT" => DataType::Int16,
                 "DATE" => DataType::Date32,
                 _ => DataType::Utf8,
             };
@@ -123,6 +143,7 @@ fn data_context() -> SessionContext {
         Arc::new(StringArray::from_iter(ROWS.iter().map(|r| r.2))),
         Arc::new(Int32Array::from_iter(ROWS.iter().map(|r| r.3))),
         Arc::new(Int32Array::from_iter(ROWS.iter().map(|r| r.4))),
+        Arc::new(Int16Array::from_iter(S)),
     ];
     let schema = schema();
     let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
@@ -286,6 +307,82 @@ fn other_filters_and_predicates_are_refused() {
         (
             "SELECT v FROM f ORDER BY CASE WHEN flag = 1 THEN v END, v",
             "computed sort key",
+        ),
+    ] {
+        let error = refusal(sql);
+        assert!(error.contains(why), "{sql}\n{error}");
+    }
+}
+
+/// F43e r1: the wider predicates of a MIN/MAX window argument, positive: a SMALLINT key that the
+/// analyzer widens to the literal's BIGINT (the cast branch), and an AND of two integer key
+/// comparisons (rows from DuckDB 1.5.6 at 1 and 4 threads, `$SP/f43/r1/oracle_r1.py`).
+#[test]
+fn smallint_and_conjunction_predicates_run_as_in_duckdb() {
+    expect_rows(
+        "SELECT v, MAX(d) FILTER (WHERE s = 1) OVER (PARTITION BY sn, m) AS a, MIN(d) FILTER \
+         (WHERE flag = 1 AND s = 1) OVER (PARTITION BY m) AS b FROM f ORDER BY v NULLS LAST",
+        &[
+            "1|1970-01-20|1970-01-09",
+            "2|1970-01-20|1970-01-09",
+            "3|1970-01-20|1970-01-09",
+            "4|1970-01-20|1970-01-09",
+            "5|1970-01-20|1970-01-09",
+            "6|1970-02-03|NULL",
+            "7|1970-02-03|NULL",
+            "8|1970-03-01|1970-01-09",
+            "9|1970-03-04|1970-01-09",
+            "10|1970-03-04|1970-01-09",
+            "NULL|1970-03-07|NULL",
+        ],
+    );
+}
+
+/// F43e r1: the FILTER rewrite also reaches F34's running windows (an ORDER BY, the default frame
+/// UNBOUNDED PRECEDING to CURRENT ROW). F34 traces their argument with the query's own tracer,
+/// so the CASE takes only the base predicates there: a text equality runs as in DuckDB.
+#[test]
+fn running_windows_with_a_filter_run_as_in_duckdb() {
+    expect_rows(
+        "SELECT v, MAX(d) FILTER (WHERE sn = 'A') OVER (PARTITION BY m ORDER BY v) AS r FROM f \
+         WHERE v IS NOT NULL ORDER BY v",
+        &[
+            "1|1970-01-05",
+            "2|1970-01-09",
+            "3|1970-01-09",
+            "4|1970-01-20",
+            "5|1970-01-20",
+            "6|1970-02-01",
+            "7|1970-02-03",
+            "8|1970-01-20",
+            "9|1970-01-20",
+            "10|1970-01-20",
+        ],
+    );
+}
+
+/// F43e r1: refused: an OR predicate, a bounded ROWS frame, DISTINCT with a FILTER, and an
+/// integer comparison in a running window (outside the partition-only MIN/MAX tracer).
+#[test]
+fn or_rows_frames_and_distinct_filters_are_refused() {
+    for (sql, why) in [
+        (
+            "SELECT MAX(d) FILTER (WHERE flag = 1 OR s = 1) OVER (PARTITION BY sn) AS r FROM f",
+            "whose predicate holds the predicate ((f.flag = 1) OR (f.s = 1))",
+        ),
+        (
+            "SELECT MAX(d) FILTER (WHERE sn = 'A') OVER (PARTITION BY m ORDER BY v ROWS BETWEEN \
+             1 PRECEDING AND CURRENT ROW) AS r FROM f",
+            "the frame ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+        ),
+        (
+            "SELECT MAX(DISTINCT d) FILTER (WHERE flag = 1) OVER (PARTITION BY sn) AS r FROM f",
+            "GQE does not support DISTINCT in window function max",
+        ),
+        (
+            "SELECT v, MAX(d) FILTER (WHERE flag = 1) OVER (PARTITION BY m ORDER BY v) AS r \
+             FROM f",
+            "whose predicate holds the predicate (f.flag = 1)",
         ),
     ] {
         let error = refusal(sql);
