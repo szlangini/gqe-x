@@ -21,7 +21,8 @@
 //! rows with sum 0.4). F16 admits exactly the keys of Prod-DS query_3 (`price - COALESCE(returned,
 //! 0.0)` under UNION, its SUM, the SUM of SUMs and the difference of two SUMs) and query_95
 //! (`SUM(price)` as a key) by computing them as exact scaled integers; everything else stays
-//! refused (query_19: `0.9 * SUM` predicates; query_81: DOUBLE to INT cast of a SUM).
+//! refused (query_81: DOUBLE to INT cast of a SUM). query_19's key is dependent on its other key
+//! and carried as MIN (F48, tests/dependent_keys.rs).
 //!
 //! The tables are planned as the campaign's batch client plans them (default session options, so
 //! `0.0` is a DOUBLE literal; the server's types, FLOAT64 advertised as DECIMAL(15, 2); every
@@ -367,7 +368,7 @@ const ADMITTED: [(&str, &str); 4] = [
 ];
 
 /// Computed DECIMAL keys that stay refused.
-const REFUSED_KEYS: [(&str, &str); 34] = [
+const REFUSED_KEYS: [(&str, &str); 33] = [
     (
         "price + returned",
         "SELECT price + returned, count(*) FROM sales GROUP BY price + returned",
@@ -375,12 +376,6 @@ const REFUSED_KEYS: [(&str, &str); 34] = [
     (
         "price * 3",
         "SELECT price * 3, count(*) FROM sales GROUP BY price * 3",
-    ),
-    (
-        "query_19 (0.9 * SUM predicates)",
-        "SELECT s.k, s.rev FROM (SELECT k, SUM(price) AS rev FROM sales GROUP BY k) s, (SELECT k, \
-         SUM(returned) AS rev2 FROM sales GROUP BY k) c WHERE s.k = c.k AND s.rev BETWEEN 0.9 * \
-         c.rev2 AND 1.1 * c.rev2 GROUP BY s.k, s.rev",
     ),
     // F36: only CAST(CAST(SUM AS DOUBLE) / CAST(L AS DOUBLE) AS INT), 1 <= L, L * 10^s < 2^20.
     (
