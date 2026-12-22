@@ -551,21 +551,24 @@ TEST(QepHashAggregateTaskTest, KeyDisjointCheckRejectsSharedKeys)
 }
 
 /**
- * Check 3: a combining kind that does not return a group's one value (here PRODUCT; COUNT over a
- * partial would count it) regroups, so overlapping keys still combine and nothing throws.
+ * Check 3: a value column whose partial type does not widen exactly to its final type regroups, so
+ * overlapping keys still combine and nothing throws. The fold task takes SUM, MIN and MAX only (a
+ * PRODUCT or COUNT fold is rejected by its constructor), so the fallback is driven by the type
+ * rule: cuDF sums UINT64 into INT64, which is not an exact widening.
  */
 TEST(QepHashAggregateTaskTest, KeyDisjointOtherKindsFallBackToTheRegroup)
 {
   scoped_environment check{"GQE_TEST_CHECK_KEY_DISJOINT", "1"};
+  using uint64_column_wrapper = cudf::test::fixed_width_column_wrapper<uint64_t>;
   auto const partial1 =
-    make_table(int32_column_wrapper{1, 2}.release(), int64_column_wrapper{5, 8}.release());
+    make_table(int32_column_wrapper{1, 2}.release(), uint64_column_wrapper{5, 8}.release());
   auto const partial2 =
-    make_table(int32_column_wrapper{2, 3}.release(), int64_column_wrapper{4, 9}.release());
+    make_table(int32_column_wrapper{2, 3}.release(), uint64_column_wrapper{4, 9}.release());
   qep::hash_aggregate_task final_task{
-    {0}, {{cudf::aggregation::PRODUCT, 1}}, {int32_type(), int64_type()}};
+    {0}, {{cudf::aggregation::SUM, 1}}, {int32_type(), int64_type()}};
   final_task.set_key_disjoint_partials(true);
   auto const result   = run_fold(final_task, {partial1, partial2});
   auto const expected = make_cudf_table(int32_column_wrapper{1, 2, 3}.release(),
-                                        int64_column_wrapper{5, 32, 9}.release());
+                                        int64_column_wrapper{5, 12, 9}.release());
   expect_tables_equal_unordered(result_table(result), expected.view());
 }
