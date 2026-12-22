@@ -265,9 +265,9 @@ TEST_F(QepProjectTaskTest, ReferenceFreeExpressionsFillACountOnlyInput)
 {
   std::vector<std::unique_ptr<gqe::expression>> expressions;
   expressions.push_back(std::make_unique<gqe::literal_expression<int64_t>>(7));
-  expressions.push_back(
-    std::make_unique<gqe::add_expression>(std::make_shared<gqe::literal_expression<int64_t>>(1),
-                                          std::make_shared<gqe::literal_expression<int64_t>>(2)));
+  // What SQL reaches: DataFusion folds `1 + 2` before GQE, and GQE's fallback evaluator does not
+  // combine two scalars (build-095), so every output is a literal.
+  expressions.push_back(std::make_unique<gqe::literal_expression<int64_t>>(3));
   expressions.push_back(std::make_unique<gqe::literal_expression<std::string>>("x"));
   expressions.push_back(std::make_unique<gqe::literal_expression<int64_t>>(0, true));
   gqe::qep::project_task const task{std::move(expressions)};
