@@ -434,6 +434,9 @@ pub fn register_gqe_functions(ctx: &SessionContext) {
     // F48 (Prod-DS query_19): a refused grouping key that is proven dependent on the other keys
     // is carried as MIN, before the coerced-plan check (crate::dependent_keys).
     ctx.add_analyzer_rule(Arc::new(crate::dependent_keys::DependentGroupingKeys));
+    // F48 piece 3 (B-22): uncorrelated scalar subqueries that are not one row by construction
+    // get DuckDB's cardinality check, before the coerced-plan check (crate::subqueries).
+    ctx.add_analyzer_rule(Arc::new(crate::subqueries::CheckedOneRowSubqueries));
     ctx.add_analyzer_rule(Arc::new(RejectUnsupportedModifiers::coerced()));
     ctx.add_optimizer_rule(Arc::new(ExpandGroupingSets::new()));
     ctx.add_optimizer_rule(Arc::new(RewriteDistinctAggregates::new()));

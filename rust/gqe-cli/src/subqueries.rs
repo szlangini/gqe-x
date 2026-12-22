@@ -31,12 +31,23 @@
 //!   `VALUES` input (Codex F18 r1 #2).
 //! - [`OneRowSubqueryLimits`] (F42a, analyzer) removes a LIMIT at the root of a scalar subquery
 //!   whose input has at most one row (query_7's correlated `limit 100`).
+//! - [`CheckedOneRowSubqueries`] (F48 piece 3, analyzer; KNOWN-GQE-LIMITS B-22) gives an
+//!   uncorrelated scalar subquery that is not at most one row by construction (query_19's
+//!   `(SELECT d_week_seq FROM date_dim WHERE d_date = '2002-04-24')`) DuckDB's cardinality check:
+//!   `CASE WHEN gqe_decimal_range(n, 2) < 2 THEN m END` over `Aggregate([], [MIN(x) AS m,
+//!   COUNT(*) AS n])` of its plan. No row gives NULL (MIN of nothing), one row its value x (NULL
+//!   included), more rows fail the query in `gqe_decimal_range` (|n| >= 2; GQE's `decimal_range`,
+//!   F22a), where DuckDB 1.5.6 fails with "More than one row returned by a subquery used as an
+//!   expression". MIN of one value is that value for every type. The result has exactly one row,
+//!   so DataFusion's decorrelation (a join on the one row) is exact, and the F18 hoist admits it
+//!   as a nested subquery ([`checked_one_row`]).
 //!
 //! A subquery is admitted (Codex F18 design review #5-#8) if:
 //! - its root, under aliases and projections of plain output columns, is an aggregate without
 //!   grouping keys, so it has exactly one row per correlation (no HAVING above it);
 //! - its plan has no LIMIT (also none pushed into a sort or scan), no further scalar subquery
-//!   (also none already joined in as `__scalar_sq_N`) and no volatile expression;
+//!   (also none already joined in as `__scalar_sq_N`) other than an uncorrelated checked one-row
+//!   subquery ([`checked_one_row`], F48), and no volatile expression;
 //! - every outer reference is one side of a conjunct `inner column = outer column` of a filter of
 //!   its own plan, both of the same type (no cast), and that plan has no window and no second
 //!   aggregate;
@@ -116,7 +127,9 @@ fn admitted(subquery: &Subquery, correlated: bool) -> bool {
             LogicalPlan::Limit(_) => ok = false,
             LogicalPlan::Sort(sort) if sort.fetch.is_some() => ok = false,
             LogicalPlan::TableScan(scan) if scan.fetch.is_some() => ok = false,
-            LogicalPlan::SubqueryAlias(a) if a.alias.table().starts_with("__scalar_sq") => {
+            LogicalPlan::SubqueryAlias(a)
+                if a.alias.table().starts_with("__scalar_sq") && !checked_one_row(&a.input) =>
+            {
                 ok = false
             }
             _ => {}
@@ -124,7 +137,11 @@ fn admitted(subquery: &Subquery, correlated: bool) -> bool {
         let _ = node.apply_expressions(|e| {
             e.apply(|x| {
                 match x {
-                    Expr::ScalarSubquery(_) => ok = false,
+                    Expr::ScalarSubquery(s)
+                        if !(s.outer_ref_columns.is_empty() && checked_one_row(&s.subquery)) =>
+                    {
+                        ok = false
+                    }
                     Expr::OuterReferenceColumn(..) => outer += 1,
                     x if x.is_volatile_node() => ok = false,
                     _ => {}
@@ -432,6 +449,152 @@ fn at_most_one_row(plan: &LogicalPlan) -> bool {
             matches!(f.input.as_ref(), LogicalPlan::Aggregate(a) if a.group_expr.is_empty())
         }
         LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        _ => false,
+    }
+}
+
+/// The name of the MIN of a checked one-row subquery.
+const ONE_ROW_VALUE: &str = "__gqe_one_row_value";
+/// The name of the COUNT(*) of a checked one-row subquery.
+const ONE_ROW_COUNT: &str = "__gqe_one_row_count";
+
+/// F48 piece 3 (module documentation): uncorrelated scalar subqueries with DuckDB's cardinality
+/// check. An analyzer rule after type coercion, before the coerced-plan check.
+#[derive(Debug, Default)]
+pub struct CheckedOneRowSubqueries;
+
+impl AnalyzerRule for CheckedOneRowSubqueries {
+    fn name(&self) -> &str {
+        "gqe_checked_one_row_subqueries"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        Ok(plan
+            .transform_up_with_subqueries(|node| {
+                node.map_expressions(|expr| {
+                    expr.transform_up(|e| match e {
+                        Expr::ScalarSubquery(s) => match checked(&s)? {
+                            Some(plan) => Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
+                                subquery: Arc::new(plan),
+                                ..s
+                            }))),
+                            None => Ok(Transformed::no(Expr::ScalarSubquery(s))),
+                        },
+                        e => Ok(Transformed::no(e)),
+                    })
+                })
+            })?
+            .data)
+    }
+}
+
+/// Whether `plan` (a subquery's plan, nested subqueries included) reads an outer column.
+fn correlated(plan: &LogicalPlan) -> bool {
+    let mut outer = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        let _ = node.apply_expressions(|e| {
+            e.apply(|x| {
+                if matches!(x, Expr::OuterReferenceColumn(..)) {
+                    outer = true;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        });
+        Ok(TreeNodeRecursion::Continue)
+    });
+    outer
+}
+
+/// The checked one-row plan of an uncorrelated scalar subquery that is not at most one row by
+/// construction, or None (correlated, already at most one row or checked, or not one column).
+fn checked(subquery: &Subquery) -> Result<Option<LogicalPlan>> {
+    let plan = subquery.subquery.as_ref();
+    if !subquery.outer_ref_columns.is_empty()
+        || correlated(plan)
+        || at_most_one_row(plan)
+        || exactly_one_row(plan)
+        || limited_to_one_row(plan)
+        || checked_one_row(plan)
+        || plan.schema().fields().len() != 1
+        || !checked_type(plan.schema().field(0).data_type())
+    {
+        return Ok(None);
+    }
+    use datafusion::functions_aggregate::expr_fn::{count, min};
+    let (qualifier, field) = plan.schema().qualified_field(0);
+    let x = Expr::Column(datafusion::common::Column::new(qualifier.cloned(), field.name()));
+    let aggregate = LogicalPlanBuilder::from(plan.clone())
+        .aggregate(
+            Vec::<Expr>::new(),
+            vec![
+                min(x).alias(ONE_ROW_VALUE),
+                count(Expr::Literal(ScalarValue::Int64(Some(1)), None)).alias(ONE_ROW_COUNT),
+            ],
+        )?
+        .build()?;
+    let n = crate::decimal::call(
+        crate::rank::RANGE,
+        vec![col(ONE_ROW_COUNT), Expr::Literal(ScalarValue::Int64(Some(2)), None)],
+    );
+    let value = datafusion::logical_expr::when(
+        n.lt(Expr::Literal(ScalarValue::Int64(Some(2)), None)),
+        col(ONE_ROW_VALUE),
+    )
+    .end()?
+    .alias_qualified(qualifier.cloned(), field.name());
+    Ok(Some(LogicalPlanBuilder::from(aggregate).project(vec![value])?.build()?))
+}
+
+/// The types whose MIN GQE computes as one of the values: integers, FLOAT64, DECIMAL, DATE,
+/// TIMESTAMP and strings. Others (a geometry's BLOB, Spatial q02) keep their plans and refusals.
+fn checked_type(t: &datafusion::arrow::datatypes::DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType;
+    t.is_integer()
+        || matches!(
+            t,
+            DataType::Float64
+                | DataType::Decimal128(..)
+                | DataType::Date32
+                | DataType::Timestamp(..)
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        )
+}
+
+/// Whether `plan`, under aliases and projections, is a LIMIT of at most one row without OFFSET
+/// (Spatial q02's `LIMIT 1`): at most one row by construction, which keeps its plan.
+fn limited_to_one_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => limited_to_one_row(&p.input),
+        LogicalPlan::SubqueryAlias(a) => limited_to_one_row(&a.input),
+        LogicalPlan::Limit(limit) => {
+            let skip_zero = match limit.skip.as_deref() {
+                None => true,
+                Some(Expr::Literal(ScalarValue::Int64(Some(0)), _)) => true,
+                Some(_) => false,
+            };
+            let fetch_one = matches!(
+                limit.fetch.as_deref(),
+                Some(Expr::Literal(ScalarValue::Int64(Some(0 | 1)), _))
+            );
+            skip_zero && fetch_one
+        }
+        _ => false,
+    }
+}
+
+/// Whether `plan` is a checked one-row subquery plan of [`CheckedOneRowSubqueries`] (also after
+/// the optimizer, under aliases and projections): exactly one row, uncorrelated.
+pub(crate) fn checked_one_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => checked_one_row(&p.input),
+        LogicalPlan::SubqueryAlias(a) => checked_one_row(&a.input),
+        LogicalPlan::Aggregate(a) => {
+            a.group_expr.is_empty()
+                && a.schema.fields().iter().any(|f| f.name() == ONE_ROW_COUNT)
+                && !correlated(plan)
+        }
         _ => false,
     }
 }
