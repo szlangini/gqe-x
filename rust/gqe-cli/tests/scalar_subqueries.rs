@@ -261,7 +261,7 @@ fn other_shapes_keep_the_base_error() {
     let substrait = "This feature is not implemented: Cannot convert <subquery> to Substrait";
     let no_field = "Optimizer rule 'scalar_subquery_to_join' failed\ncaused by\nSchema error: No \
                     field named t.k. Valid fields are t.n.";
-    let cases: [(&str, &str); 10] = [
+    let cases: [(&str, &str); 9] = [
         (
             "SELECT a.k, (SELECT count(*) FROM b WHERE CAST(b.k AS DOUBLE) = CAST(a.k AS \
              DOUBLE)) AS x, (SELECT max(v) FROM b WHERE b.k = a.k) AS y FROM a",
@@ -286,13 +286,9 @@ fn other_shapes_keep_the_base_error() {
             "SELECT max((SELECT max(d) FROM (SELECT d FROM dd LIMIT 1) t)) AS m FROM a",
             substrait,
         ),
-        // query_19's shape: the nested scalar subquery (not provably one row) is already joined
-        // in when the aggregate is seen.
-        (
-            "SELECT max((SELECT max(d) FROM dd WHERE y = (SELECT y FROM dd WHERE d = DATE \
-             '2001-01-01'))) AS m FROM a",
-            substrait,
-        ),
+        // query_19's shape (a nested scalar subquery that is not provably one row) plans since
+        // F48 piece 3, which checks the nested subquery's cardinality
+        // (tests/one_row_subqueries.rs, with DuckDB's rows).
         // Codex F18 r1 #3-#5 (shared reproducer): a correlation across a window, across a second
         // aggregate, and a derived projection above the correlated aggregate.
         (
