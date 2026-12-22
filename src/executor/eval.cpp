@@ -1280,7 +1280,11 @@ void check_abs_range(cudf::column_view const& input,
  *
  * F43d (MLFE uc03): WEEK (`iso_week`, DuckDB's EXTRACT(WEEK)) is the ISO 8601 week of a DATE:
  * the week's Thursday t = days + 4 - ISODOW (the ISO year is t's year), and the week is
- * (day_of_year(t) - 1) / 7 + 1. One AST `compute_column` computes t in INT64, a `cast` narrows it
+ * (day_of_year(t) - 1) / 7 + 1. A `copy_if_else` keeps the finite days and makes the others (the
+ * infinities, and NULL rows, whose stored days are arbitrary) day 0, so cuDF's `day_of_year` reads
+ * only checked days and their Thursdays, never the wrapped Thursdays of the infinities or arbitrary
+ * stored days under NULL (build-093b: memcheck failed the WEEK tests, whose rows hold the
+ * infinities and a NULL). One AST `compute_column` computes t in INT64, a `cast` narrows it
  * to the INT32 days (exact: t is within 3 days of a checked day), cuDF's `day_of_year` reads t's
  * proleptic Gregorian day of the year, and one AST `compute_column` divides it into weeks. t's
  * year must be cuDF's: a finite DATE outside -32767-01-04 to 32767-12-28 fails loudly (DuckDB's
@@ -1402,8 +1406,14 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
       }
     }
     if (iso_week) {
+      // Only the finite (checked) days: a NULL or infinite day becomes day 0, whose part is
+      // replaced by NULL below.
+      cudf::numeric_scalar<int32_t> const epoch(0, true, stream, temporary_mr);
+      utility::evidence_expr_dispatch("copy_if_else");
+      auto const finite_days =
+        cudf::copy_if_else(days, epoch, finite->view(), stream, temporary_mr);
       // t = days + 4 - ISODOW, ISODOW = (days + 3) mod 7 + 1 (floored modulo; 1970-01-01 was a
-      // Thursday), in INT64: no overflow next to the infinities, whose parts become NULL below.
+      // Thursday), in INT64.
       cudf::numeric_scalar<int64_t> three(3, true, stream, temporary_mr);
       cudf::numeric_scalar<int64_t> days_per_week(7, true, stream, temporary_mr);
       cudf::ast::tree thursday_tree;
@@ -1419,10 +1429,9 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
         thursday_tree.push(cudf::ast::operation(ast_operator::SUB, shifted, weekday));
       }
       utility::evidence_expr_dispatch("compute_column");
-      auto const thursday_days =
-        cudf::compute_column(days_table, thursday_tree.back(), stream, temporary_mr);
-      // The finite days are checked above, so t is an INT32 day; the infinite ones wrap and are
-      // replaced by NULL.
+      auto const thursday_days = cudf::compute_column(
+        cudf::table_view({finite_days->view()}), thursday_tree.back(), stream, temporary_mr);
+      // Every day is checked above or 0, so t is an INT32 day within cuDF's calendar.
       utility::evidence_expr_dispatch("cast");
       auto const thursday_int32 = cudf::cast(
         thursday_days->view(), cudf::data_type{cudf::type_id::INT32}, stream, temporary_mr);
@@ -2671,7 +2680,9 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
                   plan.push_back("reduce");
                 }
                 if (datepart->iso_week()) {
-                  // F43d: the week's Thursday, its INT32 days, its day of the year, the week.
+                  // F43d: the finite days, the week's Thursday, its INT32 days, its day of the
+                  // year, the week.
+                  plan.push_back("copy_if_else");
                   plan.push_back("compute_column");
                   plan.push_back("cast");
                   plan.push_back("day_of_year");
