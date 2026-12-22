@@ -235,23 +235,20 @@ fn dependent_decimal_keys_plan_and_compute_duckdb_rows() {
 }
 
 /// query_19's key with its `0.9 * SUM` predicates (formerly pinned as refused in
-/// tests/decimal_keys.rs): the key is carried as MIN; the predicate's FLOAT64 literal times a
-/// DECIMAL SUM is refused by the coerced check until F48 piece 2.
+/// tests/decimal_keys.rs): the key is carried as MIN, the predicates are exact INT64 comparisons
+/// (F48 piece 2, tests/scaled_compare.rs); DuckDB 1.5.6's rows.
 const Q19_PREDICATES: &str = "SELECT s.k, s.rev FROM (SELECT k, SUM(price) AS rev FROM sales GROUP \
                               BY k) s, (SELECT k, SUM(price) AS rev2 FROM sales WHERE item <> 'd' \
                               GROUP BY k) c WHERE s.k = c.k AND s.rev BETWEEN 0.9 * c.rev2 AND \
                               1.1 * c.rev2 GROUP BY s.k, s.rev ORDER BY s.k";
 
 #[test]
-fn query_19_predicates_are_refused_after_the_key() {
+fn query_19_predicates_plan_after_the_key() {
     let ctx = context();
-    match plan(&ctx, Q19_PREDICATES) {
-        Ok(p) => panic!("plans\n{}", p.display_indent()),
-        Err(e) => assert!(
-            e.to_string().contains("GQE does not support a cast from Float64"),
-            "{e}"
-        ),
-    }
+    assert_eq!(
+        execute(&ctx, Q19_PREDICATES).unwrap_or_else(|e| panic!("{e}")),
+        ["1|30.00", "2|12.50"]
+    );
 }
 
 #[test]
