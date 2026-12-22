@@ -59,7 +59,7 @@ fn planning_schema(table: &str) -> SchemaRef {
 }
 
 /// `store` rows (k, price in cents, p3 in thousandths).
-const STORE: [(i32, Option<i128>, Option<i128>); 9] = [
+const STORE: [(i32, Option<i128>, Option<i128>); 10] = [
     (1, Some(4000), Some(1500)),
     (1, Some(5000), None),
     (2, Some(11000), Some(1)),
@@ -69,10 +69,11 @@ const STORE: [(i32, Option<i128>, Option<i128>); 9] = [
     (5, Some(20), None),
     (6, Some(-900), None),
     (7, Some(18), None),
+    (8, Some(17), None),
 ];
 
 /// `cat` rows (k, price in cents).
-const CAT: [(i32, Option<i128>); 8] = [
+const CAT: [(i32, Option<i128>); 9] = [
     (1, Some(10000)),
     (2, Some(6000)),
     (2, Some(4000)),
@@ -81,6 +82,7 @@ const CAT: [(i32, Option<i128>); 8] = [
     (5, Some(30)),
     (6, Some(-1000)),
     (7, Some(20)),
+    (8, Some(15)),
 ];
 
 fn decimals(values: Vec<Option<i128>>, scale: i8) -> ArrayRef {
@@ -94,7 +96,19 @@ fn decimals(values: Vec<Option<i128>>, scale: i8) -> ArrayRef {
 /// The batch client's context over the rows above, `big` with `big_rows` rows of
 /// 9999999999999.99 in group 1.
 fn context(big_rows: usize) -> SessionContext {
-    let ctx = SessionContext::new_with_config(SessionConfig::new());
+    context_with(big_rows, SessionConfig::new())
+}
+
+/// [`context`] in a session that reads `0.9` as a DECIMAL literal (`parse_float_as_decimal`).
+fn decimal_context() -> SessionContext {
+    context_with(
+        1,
+        SessionConfig::new().set_str("datafusion.sql_parser.parse_float_as_decimal", "true"),
+    )
+}
+
+fn context_with(big_rows: usize, config: SessionConfig) -> SessionContext {
+    let ctx = SessionContext::new_with_config(config);
     gqe_cli::functions::register_gqe_functions(&ctx);
     let ints = |v: Vec<i32>| -> ArrayRef { Arc::new(Int32Array::from(v)) };
     // The server's DECIMAL(15, 2) carries the values of the DECIMAL(7,3) source p3 at scale 2 as
@@ -186,7 +200,7 @@ const WITH: &str = "WITH s AS (SELECT k, SUM(price) AS rev, SUM(p3) AS r3 FROM s
                     c AS (SELECT k, SUM(price) AS rev2 FROM cat GROUP BY k) ";
 
 /// The admitted comparisons (after [`WITH`]) and DuckDB 1.5.6's rows in their ORDER BY.
-const ADMITTED: [(&str, &str, &[&str]); 6] = [
+const ADMITTED: [(&str, &str, &[&str]); 9] = [
     (
         "query_19's BETWEEN pair",
         "SELECT s.k, s.rev, c.rev2 FROM s, c WHERE s.k = c.k AND s.rev BETWEEN 0.9 * c.rev2 AND \
@@ -196,33 +210,67 @@ const ADMITTED: [(&str, &str, &[&str]); 6] = [
     (
         "lower bound ties",
         "SELECT s.k, s.rev FROM s, c WHERE s.k = c.k AND s.rev >= 0.9 * c.rev2 ORDER BY s.k",
-        &["1|90.00", "2|110.00", "3|110.01", "5|0.30", "6|-9.00", "7|0.18"],
+        &["1|90.00", "2|110.00", "3|110.01", "5|0.30", "6|-9.00", "7|0.18", "8|0.17"],
     ),
     (
         "literal on the left",
         "SELECT s.k FROM s, c WHERE s.k = c.k AND 0.9 * c.rev2 < s.rev ORDER BY s.k",
-        &["2", "3", "5"],
+        &["2", "3", "5", "8"],
     ),
     (
         "products on both sides",
         "SELECT s.k FROM s, c WHERE s.k = c.k AND 2.5 * s.rev <> 0.25 * c.rev2 ORDER BY s.k",
-        &["1", "2", "3", "5", "6", "7"],
+        &["1", "2", "3", "5", "6", "7", "8"],
     ),
     (
         "sums of two scales",
         "SELECT s.k FROM s, c WHERE s.k = c.k AND s.r3 <= 0.015 * c.rev2 ORDER BY s.k",
         &["1", "2"],
     ),
+    // Review B3: 0.17 <= 1.1 * 0.15 is false (DuckDB 1.5.6: 1.1 * 0.15 = 0.165, DECIMAL(38,3)).
+    (
+        "upper bound, 0.17 against 1.1 * 0.15",
+        "SELECT s.k FROM s, c WHERE s.k = c.k AND s.rev <= 1.1 * c.rev2 ORDER BY s.k",
+        &["1", "2", "5", "7"],
+    ),
+    // Review B4: a negative literal, and products of literals of different signs.
+    (
+        "negative literal",
+        "SELECT s.k FROM s, c WHERE s.k = c.k AND -0.9 * c.rev2 <= s.rev ORDER BY s.k",
+        &["1", "2", "3", "5", "7", "8"],
+    ),
+    (
+        "products of literals of different signs",
+        "SELECT s.k FROM s, c WHERE s.k = c.k AND 2.5 * s.rev > -0.25 * c.rev2 ORDER BY s.k",
+        &["1", "2", "3", "5", "7", "8"],
+    ),
     (
         "inner join on",
         "SELECT s.k FROM s JOIN c ON s.k = c.k WHERE s.rev >= 0.9 * c.rev2 ORDER BY s.k",
-        &["1", "2", "3", "5", "6", "7"],
+        &["1", "2", "3", "5", "6", "7", "8"],
     ),
 ];
 
 #[test]
 fn scaled_sum_comparisons_compute_duckdb_rows() {
     let ctx = context(1);
+    let mut failures = vec![];
+    for (origin, sql, rows) in ADMITTED {
+        let sql = format!("{WITH}{sql}");
+        match execute(&ctx, &sql) {
+            Ok(got) if got == rows => {}
+            Ok(got) => failures.push(format!("{origin}: rows {got:?}, DuckDB {rows:?}")),
+            Err(e) => failures.push(format!("{origin}: {e}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review B4: with DECIMAL literals (`parse_float_as_decimal`, the srvdec mode) the same
+/// comparisons are lowered and compute the same DuckDB rows.
+#[test]
+fn decimal_literals_compute_duckdb_rows() {
+    let ctx = decimal_context();
     let mut failures = vec![];
     for (origin, sql, rows) in ADMITTED {
         let sql = format!("{WITH}{sql}");

@@ -251,6 +251,19 @@ fn query_19_predicates_plan_after_the_key() {
     );
 }
 
+/// Review B1: only DECIMAL keys are carried as MIN (a DOUBLE key would carry MIN over NaN); a
+/// DOUBLE SUM key of the dependent shape keeps its base plan or refusal.
+#[test]
+fn double_keys_are_not_carried() {
+    let ctx = context();
+    let sql = "SELECT s.id, s.rev FROM (SELECT item AS id, SUM(CAST(price AS DOUBLE)) AS rev FROM \
+               sales GROUP BY item) s GROUP BY s.id, s.rev";
+    if let Ok(p) = plan(&ctx, sql) {
+        let text = p.display_indent().to_string();
+        assert!(!text.contains("__gqe_dependent_key"), "{text}");
+    }
+}
+
 #[test]
 fn dependent_keys_are_carried_as_min() {
     let ctx = context();

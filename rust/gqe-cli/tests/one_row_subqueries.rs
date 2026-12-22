@@ -29,6 +29,12 @@ const MAY01: i32 = 11808;
 
 /// A context with `t` and the `d` rows (d_date, d_week_seq).
 fn context(d: &[(i32, i32)]) -> SessionContext {
+    let d: Vec<(i32, Option<i32>)> = d.iter().map(|r| (r.0, Some(r.1))).collect();
+    context_nullable(&d)
+}
+
+/// [`context`] with NULL week numbers.
+fn context_nullable(d: &[(i32, Option<i32>)]) -> SessionContext {
     let ctx = SessionContext::new_with_config(SessionConfig::new());
     gqe_cli::functions::register_gqe_functions(&ctx);
     let d_schema = Arc::new(Schema::new(vec![
@@ -195,4 +201,58 @@ fn other_subqueries_are_not_checked() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review B8: the date once with a NULL week number: the subquery's one value is NULL (DuckDB
+/// 1.5.6: the filter keeps no row, the select list is NULL).
+#[test]
+fn one_null_row_is_null() {
+    let ctx = context_nullable(&[(APR24, None), (APR25, Some(10)), (MAY01, Some(11))]);
+    let filter = format!("SELECT k, w FROM t WHERE w = {W} ORDER BY k, dt");
+    assert_eq!(execute(&ctx, &filter).unwrap(), Vec::<String>::new());
+    let select = format!("SELECT k, {W} AS w FROM t ORDER BY k, dt");
+    assert_eq!(
+        execute(&ctx, &select).unwrap(),
+        ["1|NULL", "1|NULL", "2|NULL", "3|NULL"]
+    );
+}
+
+/// Review B8: a correlated scalar subquery with a checked nested one. DuckDB 1.5.6:
+/// `1|2002-04-25, 1|2002-04-25, 2|NULL, 3|NULL` (date once), all NULL (once with a NULL week).
+#[test]
+fn correlated_subqueries_with_a_checked_nested_one() {
+    let sql = format!(
+        "SELECT k, (SELECT max(d_date) FROM d WHERE d.d_week_seq = t.w AND d.d_week_seq = {W}) \
+         AS m FROM t ORDER BY k, dt"
+    );
+    let cases: [(Vec<(i32, Option<i32>)>, &[&str]); 2] = [
+        (
+            ONE.iter().map(|r| (r.0, Some(r.1))).collect(),
+            &["1|2002-04-25", "1|2002-04-25", "2|NULL", "3|NULL"],
+        ),
+        (
+            vec![(APR24, None), (APR25, Some(10)), (MAY01, Some(11))],
+            &["1|NULL", "1|NULL", "2|NULL", "3|NULL"],
+        ),
+    ];
+    for (d, rows) in cases {
+        let ctx = context_nullable(&d);
+        assert_eq!(execute(&ctx, &sql).unwrap(), rows, "{d:?}");
+    }
+    let ctx = context(&TWO);
+    assert!(execute(&ctx, &sql).is_err(), "two rows must fail");
+}
+
+/// Review B7: a DOUBLE subquery output is not checked (MIN over NaN is not a value of the
+/// subquery in every engine); it keeps the base plan or refusal.
+#[test]
+fn double_outputs_are_not_checked() {
+    let ctx = context(&ONE);
+    let sql = format!(
+        "SELECT k FROM t WHERE CAST(w AS DOUBLE) = (SELECT CAST(d_week_seq AS DOUBLE) FROM d \
+         WHERE d_date = '2002-04-24')"
+    );
+    if let Ok(p) = plan(&ctx, &sql) {
+        assert!(!checked(&p), "{}", p.display_indent());
+    }
 }
