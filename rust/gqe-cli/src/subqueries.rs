@@ -32,7 +32,8 @@
 //! - [`OneRowSubqueryLimits`] (F42a, analyzer) removes a LIMIT at the root of a scalar subquery
 //!   whose input has at most one row (query_7's correlated `limit 100`).
 //! - [`CheckedOneRowSubqueries`] (F48 piece 3, analyzer; KNOWN-GQE-LIMITS B-22) gives an
-//!   uncorrelated scalar subquery that is not at most one row by construction (query_19's
+//!   uncorrelated scalar subquery of a non-floating scalar type that is not at most one row by
+//!   construction (query_19's
 //!   `(SELECT d_week_seq FROM date_dim WHERE d_date = '2002-04-24')`) DuckDB's cardinality check:
 //!   `CASE WHEN gqe_decimal_range(n, 2) < 2 THEN m END` over `Aggregate([], [MIN(x) AS m,
 //!   COUNT(*) AS n])` of its plan. No row gives NULL (MIN of nothing), one row its value x (NULL
@@ -545,15 +546,15 @@ fn checked(subquery: &Subquery) -> Result<Option<LogicalPlan>> {
     Ok(Some(LogicalPlanBuilder::from(aggregate).project(vec![value])?.build()?))
 }
 
-/// The types whose MIN GQE computes as one of the values: integers, FLOAT64, DECIMAL, DATE,
-/// TIMESTAMP and strings. Others (a geometry's BLOB, Spatial q02) keep their plans and refusals.
+/// The types whose MIN GQE computes as one of the values: integers, DECIMAL, DATE, TIMESTAMP and
+/// strings. Others keep their plans and refusals: FLOAT32/64 (review B7: MIN over NaN), a
+/// geometry's BLOB (Spatial q02).
 fn checked_type(t: &datafusion::arrow::datatypes::DataType) -> bool {
     use datafusion::arrow::datatypes::DataType;
     t.is_integer()
         || matches!(
             t,
-            DataType::Float64
-                | DataType::Decimal128(..)
+            DataType::Decimal128(..)
                 | DataType::Date32
                 | DataType::Timestamp(..)
                 | DataType::Utf8

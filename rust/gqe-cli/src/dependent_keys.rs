@@ -16,7 +16,7 @@
 //! `Aggregate(keys K' ∪ {k}, aggs A)` becomes
 //! `Projection(K', MIN(k) AS k, A in the original order and names) ← Aggregate(K', A ∪ {MIN(k)})`
 //!
-//! for a key k that the coerced check would refuse as a grouping key (nothing else changes) and
+//! for a DECIMAL key k that the coerced check would refuse as a grouping key (nothing else changes) and
 //! that the proof below shows dependent on K'. Then every group of K' holds one value of k (NULL
 //! included: MIN of only NULLs is NULL), so the groups of K' are the groups of K' ∪ {k}, and
 //! MIN(k) is that value. The output schema is the original aggregate's.
@@ -45,7 +45,7 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, NullEquality, Result};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Expr, JoinType, LogicalPlan, Operator, Projection,
+    Aggregate, BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, Operator, Projection,
 };
 use datafusion::optimizer::AnalyzerRule;
 
@@ -91,7 +91,13 @@ fn rewrite(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
     let refused: Vec<bool> = aggregate
         .group_expr
         .iter()
-        .map(|k| crate::distinct::check_physical_domain(k, input, "a grouping key").is_err())
+        .map(|k| {
+            // Review B1: only DECIMAL keys, the documented target (a FLOAT key would carry MIN
+            // over NaN).
+            k.get_type(input.schema()).is_ok_and(|t| {
+                matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..))
+            }) && crate::distinct::check_physical_domain(k, input, "a grouping key").is_err()
+        })
         .collect();
     if !refused.iter().any(|r| *r) {
         return unchanged(aggregate);
