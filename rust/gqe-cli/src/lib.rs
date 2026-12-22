@@ -44,6 +44,7 @@ pub mod rank;
 pub mod recursive;
 pub mod regexp;
 pub mod sample;
+pub mod scaled_compare;
 pub mod semi_anti;
 pub mod server;
 pub mod spatial;

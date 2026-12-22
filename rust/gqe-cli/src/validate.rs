@@ -341,6 +341,14 @@ fn lower_written(df: datafusion::prelude::DataFrame) -> Result<datafusion::prelu
     let (state, plan) = df.into_parts();
     let plan = crate::window_filter::lower_window_filters(plan)?;
     let plan = crate::date_diff::lower_date_differences(plan)?;
+    // F48 piece 2 (F16c): comparisons of DECIMAL SUMs scaled by a written literal as exact INT64
+    // comparisons (crate::scaled_compare).
+    let numerics = state
+        .config()
+        .get_extension::<crate::decimal::WrittenNumerics>()
+        .map(|n| *n)
+        .unwrap_or_default();
+    let plan = crate::scaled_compare::lower_scaled_comparisons(plan, numerics)?;
     Ok(datafusion::prelude::DataFrame::new(state, plan))
 }
 
