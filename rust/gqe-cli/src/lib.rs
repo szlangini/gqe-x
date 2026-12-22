@@ -23,6 +23,7 @@ pub mod date_days;
 pub mod date_diff;
 pub mod row_in;
 pub mod decimal;
+pub mod dependent_keys;
 pub mod distinct;
 pub mod distinct_on;
 pub mod division;
