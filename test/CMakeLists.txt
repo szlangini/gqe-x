@@ -1085,6 +1085,15 @@ target_link_libraries(device_column_cache_test PUBLIC GTest::gtest_main
 target_link_libraries(device_column_cache_test PUBLIC cudf::cudftestutil
                                                       cudf::cudftestutil_impl)
 add_test(NAME device_column_cache COMMAND device_column_cache_test)
+set_tests_properties(device_column_cache PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=unset:)
+# The evidence marks of the cache, with evidence on. The flag is cached at its first use.
+add_test(NAME device_column_cache_evidence
+         COMMAND device_column_cache_test --gtest_filter=*EvidenceMarksAreLazyPerExecutionAndExact*)
+set_tests_properties(
+  device_column_cache_evidence
+  PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=set:1 FAIL_REGULAR_EXPRESSION
+             "\\[  SKIPPED \\]|\\[  FAILED  \\]" PASS_REGULAR_EXPRESSION
+             "\\[  PASSED  \\] 2 tests")
 
 add_executable(chunked_parquet_reader_test
                storage/chunked_parquet_reader_test.cpp)
@@ -1708,11 +1717,6 @@ add_executable(context_test node_manager/context_test.cpp
                             ${CMAKE_SOURCE_DIR}/src/node_manager/context.cpp)
 target_link_libraries(context_test PRIVATE gqe GTest::gtest_main GTest::gmock)
 add_test(NAME context_test COMMAND context_test)
-# These tests create or attach to the fixed shared-memory segment `gqe_shared_memory` and unlink it;
-# concurrent ctest jobs must not share it.
-set_tests_properties(
-  device_column_cache in_memory_read_task chunked_in_memory_writer stats_tables_test context_test
-  PROPERTIES RESOURCE_LOCK gqe_shared_memory)
 
 # The root find_package(Boost) requests no components, so the compiled `process`
 # library target (Boost::process) is never defined; request it explicitly here.
@@ -1824,3 +1828,23 @@ target_compile_definitions(task_manager_process_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
 add_test(NAME task_manager_process_test COMMAND task_manager_process_test)
 add_dependencies(task_manager_process_test gqe_task_manager)
+
+# Every test that creates, attaches to or unlinks the fixed shared-memory segment
+# `gqe_shared_memory` (directly, or through the node manager that the Flight SQL tests start) takes
+# this lock, so that concurrent ctest jobs never share or remove each other's segment.
+set_tests_properties(
+  memory_resource
+  device_column_cache
+  device_column_cache_evidence
+  in_memory_read_task
+  chunked_in_memory_writer
+  stats_tables_test
+  context_test
+  flight_sql_ddl_test
+  flight_sql_stats_test
+  flight_sql_tpch_test
+  flight_sql_gqex_semantics_test
+  flight_sql_query_id_test
+  flight_sql_physical_plan_tpch_test
+  flight_sql_lifecycle_test
+  PROPERTIES RESOURCE_LOCK gqe_shared_memory)

@@ -89,7 +89,8 @@ device_column_cache::~device_column_cache()
 
 void device_column_cache::begin_execution(std::optional<utility::uuid> scope,
                                           optimization_parameters const& params,
-                                          bool is_repeating_plan)
+                                          bool is_repeating_plan,
+                                          std::optional<utility::uuid> execution)
 {
   std::optional<detail::column_cache_uuid> scope_bytes;
   if (scope.has_value()) { scope_bytes = detail::to_column_cache_uuid(*scope); }
@@ -98,7 +99,8 @@ void device_column_cache::begin_execution(std::optional<utility::uuid> scope,
     // without marks, because they belong to no execution of this one.
     std::lock_guard guard(_mark_mutex);
     _is_marked.store(false, std::memory_order_release);
-    _scope_text = scope.has_value() ? scope->to_string() : std::string{};
+    _scope_text     = scope.has_value() ? scope->to_string() : std::string{};
+    _execution_text = execution.value_or(utility::uuid{}).to_string();
   }
   _min_free_bytes.store(params.device_column_cache_min_free_bytes, std::memory_order_relaxed);
 
@@ -114,6 +116,11 @@ void device_column_cache::begin_execution(std::optional<utility::uuid> scope,
   bool const is_dropped = !evictions.empty();
   release(std::move(evictions));
   if (is_dropped) { trim_arena(); }
+  if (_peak_scope != scope) {
+    // A request boundary: the arena peak starts anew, after the old request's memory went back.
+    reset_arena_peak();
+    _peak_scope = scope;
+  }
 }
 
 void device_column_cache::end_execution(bool is_final) noexcept
@@ -139,6 +146,10 @@ void device_column_cache::end_scope(utility::uuid const& scope) noexcept
       evictions.size());
     release(std::move(evictions));
     trim_arena();
+    if (_peak_scope == scope) {
+      reset_arena_peak();
+      _peak_scope.reset();
+    }
   } catch (std::exception const& error) {
     GQE_LOG_ERROR("Failed to end a device column cache scope: {}", error.what());
   } catch (...) {
@@ -235,7 +246,7 @@ void device_column_cache::mark_execution() noexcept
   try {
     std::lock_guard guard(_mark_mutex);
     if (_is_marked.load(std::memory_order_relaxed)) { return; }
-    utility::evidence_mark("cache_scope", _scope_text);
+    utility::evidence_mark("cache_scope", _scope_text, _execution_text);
     _is_marked.store(true, std::memory_order_release);
   } catch (...) {
     utility::evidence_record_loss();
@@ -290,6 +301,17 @@ std::uint64_t device_column_cache::take_arena_peak_bytes() noexcept
   std::ignore =
     cudaMemPoolSetAttribute(_arena->pool_handle(), cudaMemPoolAttrReservedMemHigh, &zero);
   return bytes;
+}
+
+void device_column_cache::reset_arena_peak() noexcept
+{
+  std::lock_guard guard(_arena_mutex);
+  if (!_arena.has_value()) { return; }
+  std::uint64_t zero = 0;
+  if (cudaMemPoolSetAttribute(_arena->pool_handle(), cudaMemPoolAttrReservedMemHigh, &zero) !=
+      cudaSuccess) {
+    std::ignore = cudaGetLastError();
+  }
 }
 
 void device_column_cache::trim_arena() noexcept

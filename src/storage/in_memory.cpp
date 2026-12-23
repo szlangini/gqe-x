@@ -85,6 +85,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -3061,13 +3062,17 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   if (_device_cache_identity.has_value() && parameters.use_device_column_cache &&
       cache != nullptr && cache->is_active() && !_pruning_results->empty()) {
     cache_session.emplace(*cache);
+    // The output positions whose repeat the plan proves, as a mask.
+    std::vector<bool> is_repeated(_column_indexes.size(), false);
+    for (auto const position : _device_cache_identity->repeated_positions) {
+      if (position < is_repeated.size()) { is_repeated[position] = true; }
+    }
     for (std::size_t i = 0; i < _column_indexes.size(); ++i) {
       auto column = make_cache_read_column(
         *_device_cache_identity, *_pruning_results, _column_indexes[i], _data_types[i]);
       if (!column.has_value()) { continue; }
       column->position           = i;
-      auto const& repeated       = _device_cache_identity->repeated_positions;
-      column->is_repeat_expected = std::ranges::find(repeated, i) != repeated.end();
+      column->is_repeat_expected = is_repeated[i];
       cache_session->columns.push_back(std::move(*column));
     }
     if (!cache_session->columns.empty()) { cache_session->acquire(); }
@@ -3189,20 +3194,24 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
     utility::evidence_payload hit_payload;
     for (auto const& column : cache_session->columns) {
       if (column.pinned == nullptr) { continue; }
-      evidence_cache_mark("cache_hit", column, *_device_cache_identity, column.pinned->bytes());
+      // The exact bytes the hit copies; the rounded `bytes()` is for the budget only.
+      evidence_cache_mark(
+        "cache_hit", column, *_device_cache_identity, column.pinned->parts().total());
       add_payload(hit_payload, column.pinned->parts());
     }
     utility::evidence_op_range evidence_hit;
     if (utility::evidence_op_plan_active()) {
       evidence_hit.open_copy(utility::evidence_copy_direction::d2d, hit_payload);
     }
-    std::uint64_t copies = 0;
+    std::uint64_t copies        = 0;
+    std::uint64_t string_copies = 0;
     try {
       for (auto& column : cache_session->columns) {
         if (column.pinned == nullptr) { continue; }
         hit_columns[column.position] =
           detail::copy_hit(*column.pinned, std::move(column.buffers), stream);
         ++copies;
+        if (_data_types[column.position].id() == cudf::type_id::STRING) { ++string_copies; }
       }
       evidence_hit.close();
       // The cache stream frees entries: it waits for the copies before any pin ends.
@@ -3213,7 +3222,7 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
       std::ignore = cudaStreamSynchronize(stream.get());
       throw;
     }
-    hit_cache.index().record_hits(copies);
+    hit_cache.index().record_hits(copies, string_copies);
     cache_session->unpin_hits();
   }
 
@@ -3346,15 +3355,22 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
     detail::column_cache_evictions evictions;
     for (auto& column : session.columns) {
       if (column.fill == nullptr) { continue; }
-      auto const bytes  = static_cast<device_column_payload const&>(*column.fill).bytes();
-      column.is_settled = true;
+      auto const& filled = static_cast<device_column_payload const&>(*column.fill);
+      // The budget counts rounded buffers; the mark carries the exact bytes the fill copied.
+      auto const bytes        = filled.bytes();
+      auto const copied_bytes = filled.parts().total();
       // The mark is emitted inside the publication, before any other read can see the entry.
-      std::ignore =
-        fill_cache.index().publish(column.lookup.entry_id, column.fill, bytes, evictions, [&] {
-          fill_cache.mark_execution();
-          evidence_cache_mark(
-            "cache_fill", column, *_device_cache_identity, bytes, sources[column.position]);
-        });
+      // Built before the claim counts as settled: if this allocation throws, the session still
+      // abandons the claim.
+      std::function<void()> const mark_fill = [&] {
+        fill_cache.mark_execution();
+        evidence_cache_mark(
+          "cache_fill", column, *_device_cache_identity, copied_bytes, sources[column.position]);
+      };
+      // From here the claim is settled by `publish`, which removes it on every path.
+      column.is_settled = true;
+      std::ignore       = fill_cache.index().publish(
+        column.lookup.entry_id, column.fill, bytes, evictions, mark_fill);
       // An unpublished entry's buffers are freed on the cache stream, after its copies.
       column.fill.reset();
     }

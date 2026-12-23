@@ -248,13 +248,15 @@ class device_column_cache_execution {
  public:
   device_column_cache_execution(storage::device_column_cache* cache,
                                 std::optional<storage::device_cache_scope> const& scope,
-                                gqe::optimization_parameters const& params)
+                                gqe::optimization_parameters const& params,
+                                utility::uuid const& query_id)
     : _cache(cache), _is_final(!scope.has_value() || scope->is_final)
   {
     if (_cache == nullptr) { return; }
     _cache->begin_execution(scope.has_value() ? std::optional{scope->id} : std::nullopt,
                             params,
-                            scope.has_value() && scope->is_repeating_plan);
+                            scope.has_value() && scope->is_repeating_plan,
+                            query_id);
   }
 
   ~device_column_cache_execution()
@@ -468,8 +470,11 @@ service::execution_result plan_executor::operator()(
   // P-CACHE: reads of this execution may share device columns with the other executions of the
   // same client request. Declared before the query state, so the final execution's entries are
   // dropped after every task that read them is gone, also when the execution fails.
+  // Constructed after `evidence_guard` and destroyed before it, so that every cache mark of this
+  // execution, including the final execution's `cache_evict` marks, lies within its `query` and
+  // `query_end` marks.
   device_column_cache_execution cache_execution{
-    _ctx->device_column_cache(), cache_scope, opt_params};
+    _ctx->device_column_cache(), cache_scope, opt_params, query_id};
   if (auto* const cache = _ctx->device_column_cache();
       cache != nullptr && cache_scope.has_value() && _cache_request != cache_scope->id) {
     // The first execution of a request: its cache counters start here.
@@ -654,13 +659,14 @@ service::execution_result plan_executor::operator()(
     // A log line, not an evidence mark: tests and A/B runs read it with the cache on and off.
     auto const now = cache->statistics();
     GQE_LOG_INFO(
-      "GQE_DEVICE_COLUMN_CACHE request={} query={} rank={} fills={} hits={} counted_reads={} "
-      "evictions={}",
+      "GQE_DEVICE_COLUMN_CACHE request={} query={} rank={} fills={} hits={} string_hits={} "
+      "counted_reads={} evictions={}",
       cache_scope->id,
       query_id,
       _rank,
       now.fills - _cache_request_start.fills,
       now.hits - _cache_request_start.hits,
+      now.string_hits - _cache_request_start.string_hits,
       now.counted_reads - _cache_request_start.counted_reads,
       now.evictions - _cache_request_start.evictions);
     _cache_request.reset();

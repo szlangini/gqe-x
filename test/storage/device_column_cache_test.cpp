@@ -41,6 +41,7 @@
 #include <gqe/storage/zone_map.hpp>
 #include <gqe/task_manager/remote_table_cache.hpp>
 #include <gqe/task_manager_context.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/uuid.hpp>
 #include <gqe_test/base_fixture.hpp>
 
@@ -72,10 +73,13 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -666,20 +670,25 @@ TEST_P(DeviceColumnCacheTest, TheFreeMemoryReserveBlocksFills)
 TEST_P(DeviceColumnCacheTest, ARepeatThePlanProvesFillsOnTheFirstRead)
 {
   ASSERT_NE(cache(), nullptr);
+  // The index's counters are cumulative since construction: compare deltas.
+  auto const start = cache()->statistics();
   cache()->begin_execution(_scope, _params, true);
   std::ignore = build(_identity);
-  EXPECT_EQ(cache()->statistics().fills, 2U);
+  EXPECT_EQ(cache()->statistics().fills - start.fills, 2U);
+  EXPECT_EQ(cache()->statistics().counted_reads - start.counted_reads, 0U);
   cache()->end_execution(true);
 
+  auto const before = cache()->statistics();
   ASSERT_NO_FATAL_FAILURE(begin(gqe::utility::uuid::generate()));
   auto hinted               = _identity;
   hinted.repeated_positions = {1};
   std::ignore               = build(hinted);
-  EXPECT_EQ(cache()->statistics().fills, 1U) << "Only the string column is hinted";
-  EXPECT_EQ(cache()->statistics().counted_reads, 1U);
+  EXPECT_EQ(cache()->statistics().fills - before.fills, 1U) << "Only the string column is hinted";
+  EXPECT_EQ(cache()->statistics().counted_reads - before.counted_reads, 1U);
   auto const second = build(hinted);
-  EXPECT_EQ(cache()->statistics().fills, 2U);
-  EXPECT_EQ(cache()->statistics().hits, 1U);
+  EXPECT_EQ(cache()->statistics().fills - before.fills, 2U);
+  EXPECT_EQ(cache()->statistics().hits - before.hits, 1U);
+  EXPECT_EQ(cache()->statistics().string_hits - before.string_hits, 1U);
   CUDF_TEST_EXPECT_TABLES_EQUAL(second->view(), expected()->view());
 }
 
@@ -765,6 +774,122 @@ TEST_P(DeviceColumnCacheTest, ConcurrentReadsFillOnce)
   EXPECT_EQ(stats.claims, 0U);
   EXPECT_EQ(stats.pins, 0U);
   EXPECT_EQ(stats.reserved_bytes, 0U);
+}
+
+namespace {
+
+std::mutex evidence_mutex;
+std::vector<std::string> evidence_marks;
+
+void collect_evidence(gqe::utility::detail::evidence_event event, std::string_view message) noexcept
+{
+  if (event != gqe::utility::detail::evidence_event::mark) { return; }
+  if (!message.starts_with("gqe_evidence:cache_")) { return; }
+  try {
+    std::lock_guard guard(evidence_mutex);
+    evidence_marks.emplace_back(message);
+  } catch (...) {
+  }
+}
+
+/** @brief The collected cache marks since the last call. */
+std::vector<std::string> take_evidence_marks()
+{
+  std::lock_guard guard(evidence_mutex);
+  return std::exchange(evidence_marks, {});
+}
+
+/** @brief The `:`-separated fields of a mark. */
+std::vector<std::string> mark_fields(std::string const& mark)
+{
+  std::vector<std::string> fields;
+  std::size_t start = 0;
+  while (true) {
+    auto const end = mark.find(':', start);
+    fields.push_back(mark.substr(start, end - start));
+    if (end == std::string::npos) { break; }
+    start = end + 1;
+  }
+  return fields;
+}
+
+}  // namespace
+
+// Opt-in evidence (ctest entry `device_column_cache_evidence`, GQE_EVIDENCE=1): each execution
+// with a fill or hit emits its own `cache_scope:<scope>:<execution>` mark before its cache marks,
+// an execution without either emits none, and `cache_fill` and `cache_hit` carry the exact bytes
+// that their copies move, not the budget's 256-byte-rounded bytes.
+TEST_P(DeviceColumnCacheTest, EvidenceMarksAreLazyPerExecutionAndExact)
+{
+  if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "Needs GQE_EVIDENCE=1"; }
+  gqe::utility::detail::set_evidence_sink(&collect_evidence);
+  std::ignore = take_evidence_marks();
+  ASSERT_NE(cache(), nullptr);
+  auto const scope_text = _scope.to_string();
+
+  // Execution 1 counts: no mark.
+  auto const first = gqe::utility::uuid::generate();
+  cache()->begin_execution(_scope, _params, false, first);
+  std::ignore = build(_identity);
+  cache()->end_execution(false);
+  EXPECT_TRUE(take_evidence_marks().empty());
+
+  // Execution 2 fills both columns.
+  auto const second = gqe::utility::uuid::generate();
+  cache()->begin_execution(_scope, _params, false, second);
+  std::ignore = build(_identity);
+  cache()->end_execution(false);
+  auto marks = take_evidence_marks();
+  ASSERT_EQ(marks.size(), 3U);
+  EXPECT_EQ(marks[0], "gqe_evidence:cache_scope:" + scope_text + ":" + second.to_string());
+  std::vector<std::string> fill_bytes(2);
+  for (std::size_t i = 1; i < marks.size(); ++i) {
+    auto const fields = mark_fields(marks[i]);
+    // gqe_evidence, cache_fill, task, entry, position, t=, r=, c=, g=, bytes=, src=.
+    ASSERT_EQ(fields.size(), 11U) << marks[i];
+    EXPECT_EQ(fields[1], "cache_fill");
+    EXPECT_TRUE(fields[10] == "src=copy" || fields[10] == "src=concatenate") << marks[i];
+    auto const position = std::stoul(fields[4]);
+    ASSERT_LT(position, 2U);
+    fill_bytes[position] = fields[9];
+  }
+  // Seven INT32 values without nulls: 28 bytes, where the budget counts 256.
+  EXPECT_EQ(fill_bytes[0], "bytes=28");
+  // 30 characters, eight 4-byte offsets and the null mask: far below its rounded 768 bytes.
+  ASSERT_TRUE(fill_bytes[1].starts_with("bytes="));
+  EXPECT_LT(std::stoul(fill_bytes[1].substr(6)), 256U);
+
+  // Execution 3 hits both, with its own scope mark and the fills' exact bytes.
+  auto const third = gqe::utility::uuid::generate();
+  cache()->begin_execution(_scope, _params, false, third);
+  std::ignore = build(_identity);
+  cache()->end_execution(false);
+  marks = take_evidence_marks();
+  ASSERT_EQ(marks.size(), 3U);
+  EXPECT_EQ(marks[0], "gqe_evidence:cache_scope:" + scope_text + ":" + third.to_string());
+  for (std::size_t i = 1; i < marks.size(); ++i) {
+    auto const fields = mark_fields(marks[i]);
+    ASSERT_EQ(fields.size(), 10U) << marks[i];
+    EXPECT_EQ(fields[1], "cache_hit");
+    EXPECT_EQ(fields[9], fill_bytes.at(std::stoul(fields[4])));
+  }
+
+  // The final execution of a new request reads once: no mark, also for the dropped entries.
+  cache()->begin_execution(
+    gqe::utility::uuid::generate(), _params, false, gqe::utility::uuid::generate());
+  std::ignore = build(_identity);
+  cache()->end_execution(true);
+  EXPECT_TRUE(take_evidence_marks().empty());
+
+  // With the cache off, nothing.
+  auto off                    = _params;
+  off.use_device_column_cache = false;
+  cache()->begin_execution(_scope, off, false, gqe::utility::uuid::generate());
+  std::ignore = build(_identity);
+  std::ignore = build(_identity);
+  cache()->end_execution(true);
+  EXPECT_TRUE(take_evidence_marks().empty());
+  gqe::utility::detail::set_evidence_sink(nullptr);
 }
 
 INSTANTIATE_TEST_SUITE_P(OverlapMutex,

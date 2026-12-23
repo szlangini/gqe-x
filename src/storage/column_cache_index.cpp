@@ -278,10 +278,11 @@ void column_cache_index::unpin(std::uint64_t entry_id) noexcept
   --_pins;
 }
 
-void column_cache_index::record_hits(std::uint64_t copies) noexcept
+void column_cache_index::record_hits(std::uint64_t copies, std::uint64_t string_copies) noexcept
 {
   std::lock_guard guard(_mutex);
   _hits += copies;
+  _string_hits += string_copies;
 }
 
 bool column_cache_index::publish(std::uint64_t entry_id,
@@ -383,6 +384,7 @@ column_cache_statistics column_cache_index::statistics() const
           .pins           = _pins,
           .hit_lookups    = _hit_lookups,
           .hits           = _hits,
+          .string_hits    = _string_hits,
           .fills          = _fills,
           .counted_reads  = _counted_reads,
           .counted_keys   = _reads.size(),

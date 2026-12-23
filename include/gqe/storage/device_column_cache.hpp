@@ -100,25 +100,29 @@ class device_column_payload final : public detail::column_cache_payload {
  * again. The cache keeps a device copy of each such column for the duration of the client
  * request, so later reads copy it device to device instead.
  *
- * # Memory guarantee
+ * # Memory requirement
  *
- * Cache buffers never live in the query pool. They come from a separate arena, a CUDA stream
- * ordered memory pool (`cudaMallocAsync`) outside the query pool, and a fill takes arena memory
- * only while the device keeps at least `device_column_cache_min_free_bytes` free outside every
- * pool after it. Hence:
+ * The requirement is: no cache byte lives in the query pool; the arena only takes device memory
+ * that is free beyond a reserve; and a query that passes without the cache must not run out of
+ * memory because of it. Unchanged physical peak device memory is not a goal: a fill adds its
+ * entry's bytes to the device's use, outside the query pool, up to the budget.
  *
+ * - Cache buffers come from a separate arena, a CUDA stream ordered memory pool
+ *   (`cudaMallocAsync`) outside the query pool. A fill takes arena memory only while
+ *   `cudaMemGetInfo` reports at least the fill, in 2 MiB pages, plus
+ *   `device_column_cache_min_free_bytes` (2 GiB by default) free. Otherwise the fill is skipped
+ *   and the read keeps the host path's result.
  * - A read that misses or fills issues the same query-pool allocations as without the cache, in
  *   the same order: the fill's copy goes to the arena.
  * - A hit allocates from the query pool exactly the read's output buffers, of the sizes the host
  *   path's outputs have, and skips the host path's transient allocations. The query pool's live
- *   bytes therefore never exceed those without the cache, at any point.
- * - The query pool's capacity is fixed (task managers preallocate it), so no cache byte can take
- *   memory a query allocation could have used, and evicting is never needed to let a query
- *   allocation succeed. A query allocation that fails would fail without the cache too, up to
- *   the placement differences of the skipped transients, which are of the same kind as those
- *   between two runs of a multi-worker execution.
- * - Allocations outside the pools (CUDA driver, kernels' local memory, libraries) keep at least
- *   the reserve. A fill that would cut into it is skipped.
+ *   bytes therefore never exceed those without the cache.
+ * - The query pool's capacity is fixed (task managers preallocate it), so no cache byte takes
+ *   memory a query allocation could have used, and no eviction is needed to let a query
+ *   allocation succeed. Allocations outside the pools (CUDA driver, kernels' local memory,
+ *   libraries) keep at least the reserve.
+ * - At the end of every request, also an aborted one (`end_scope`), the arena returns its memory
+ *   to the device.
  *
  * With several ranks per device (MPG mode) free memory is shared, so the task manager disables
  * the cache (see `task_manager_context`).
@@ -149,10 +153,12 @@ class device_column_payload final : public detail::column_cache_payload {
  *   receive a column they own alone, exactly as from the host path.
  * - **Fill.** A fill builds the column from the host table as without the cache. The cache then
  *   copies it, device to device on the cache stream, into arena buffers of its own.
- * - **Budget.** Entries and fill reservations never exceed `device_column_cache_bytes`, and one
- *   entry never exceeds `device_column_cache_max_entry_bytes`. Both count every buffer rounded up
- *   to the arena's 256-byte allocation granularity. The arena's physical footprint, in 2 MiB
- *   pages, is bounded separately by the reserve check.
+ * - **Budget.** Entries and fill reservations never exceed `device_column_cache_bytes` (24 GiB
+ *   by default), and one entry never exceeds `device_column_cache_max_entry_bytes` (8 GiB). Both
+ *   count every buffer rounded up to the arena's 256-byte allocation granularity; evidence marks
+ *   carry exact bytes instead. The earlier cap of half the query pool is gone: it bounded the
+ *   cache's share of the pool, and the cache no longer lives in the pool. The arena's physical
+ *   footprint, in 2 MiB pages, is bounded separately by the reserve check.
  *
  * # Stream ordering
  *
@@ -167,12 +173,47 @@ class device_column_payload final : public detail::column_cache_payload {
  *
  * # Evidence
  *
- * With `GQE_EVIDENCE=1`, the read path emits `cache_hit` and `cache_fill` marks and declares the
- * copies as `copy dir=d2d` sites (see `output_table_builder::build`). The first of them in an
- * execution is preceded by one `cache_scope` mark (`mark_execution`). `cache_evict` marks are
- * emitted only in an execution that already has its `cache_scope` mark. An execution without a
- * fill or hit, in particular every execution with the cache off, emits no cache mark at all.
- * Cache decisions never depend on the evidence setting.
+ * With `GQE_EVIDENCE=1`, the read path emits the marks below and declares the hit and fill copies
+ * as `copy dir=d2d` sites (see `output_table_builder::build`). Every mark is one NVTX mark whose
+ * fields are joined by `:`, in exactly this order:
+ *
+ * - `gqe_evidence:cache_scope:<scope>:<execution>`. `<scope>` is the client request's scope id,
+ *   a hyphenated UUID that the node manager generates per request (not a query id). `<execution>`
+ *   is the query id of this `ExecutePlan`, as in its `gqe_evidence:query:<execution>` and
+ *   `gqe_evidence:query_end:<execution>:...` marks. Emitted once per execution, before its first
+ *   `cache_hit` or `cache_fill` mark (`mark_execution`), and only if it has one.
+ * - `cache_hit` and `cache_fill`, with the fields
+ *   @code
+ *   gqe_evidence:cache_hit:<task>:<entry>:<position>:t=<table>:r=<revision>:c=<column>:
+ *     g=<digest>:bytes=<bytes>
+ *   gqe_evidence:cache_fill:<task>:<entry>:<position>:t=<table>:r=<revision>:c=<column>:
+ *     g=<digest>:bytes=<bytes>:src=<source>
+ *   @endcode
+ * - `gqe_evidence:cache_evict:<entry>:<reason>`, `<reason>` one of `budget`, `invalidate`,
+ *   `scope_end`, `bypass`. Emitted only in an execution that already has its `cache_scope` mark;
+ *   entries removed in other executions go silently.
+ *
+ * Each is one mark, without line break or spaces. `<task>` is the read task's evidence label
+ * (`evidence_current_task_label`). `<entry>` is the process-unique decimal entry id: a hit names
+ * the entry of an earlier fill, possibly of an earlier execution of the same scope. `<position>` is
+ * the decimal output position of the column in the read, `<table>` the table's catalog UUID,
+ * `<revision>` its decimal storage revision, `<column>` the decimal column index in the table,
+ * `<digest>` 16 lowercase hex digits naming the row groups read. `<bytes>` is the exact number of
+ * bytes the copy moves, the sum of the column's data (values or characters), offsets and null mask
+ * buffers: the payload of the matching `copy dir=d2d` site, not the budget's rounded bytes.
+ * `<source>` is `copy` or `concatenate`: how the read uploaded the filled column from the host
+ * table. `copy` is the read's batched host-to-device copy site; `concatenate` is the concatenation
+ * of contiguous row groups by the column builder, which reads pinned host memory directly and has
+ * no separate host-to-device copy site. `cache_hit` has no source field.
+ *
+ * Every execution brackets its own marks: the task manager emits `query:<execution>` first and
+ * `query_end:<execution>:...` last for each `ExecutePlan`, including every child execution of a
+ * recursive CTE (one `ExecutePlan` per static term, iteration and append, each with its own query
+ * id and the request's scope). Each child execution with a hit or fill therefore emits its own
+ * `cache_scope` mark and its cache marks between its own `query` and `query_end` marks, whether
+ * or not the parent execution has any. A task manager runs one `ExecutePlan` at a time. An
+ * execution without a fill or hit, in particular every execution with the cache off, emits no
+ * cache mark at all. Cache decisions never depend on the evidence setting.
  *
  * # Thread Safety
  *
@@ -198,10 +239,14 @@ class device_column_cache {
    * @param[in] params The execution's parameters, which enable the cache and bound it.
    * @param[in] is_repeating_plan Whether the node manager runs this plan repeatedly within the
    * request (a recursive CTE's recursive term), so that its reads fill on their first read.
+   * @param[in] execution The execution's query id (the `ExecutePlan` query id, which the
+   * execution's `query` and `query_end` evidence marks carry), for its `cache_scope` mark. Empty
+   * emits the nil UUID.
    */
   void begin_execution(std::optional<utility::uuid> scope,
                        optimization_parameters const& params,
-                       bool is_repeating_plan = false);
+                       bool is_repeating_plan                 = false,
+                       std::optional<utility::uuid> execution = std::nullopt);
 
   /**
    * @brief End one execution, successful or not.
@@ -272,12 +317,22 @@ class device_column_cache {
   /** @brief The device bytes the arena holds, including freed but not yet trimmed memory. */
   [[nodiscard]] std::uint64_t arena_reserved_bytes() const noexcept;
 
-  /** @brief The most device bytes the arena held since the last call, which resets it. */
+  /**
+   * @brief The most device bytes the arena held since the current request began, or since the
+   * last call, which resets it.
+   *
+   * The high-water mark is also reset at every request boundary: when an execution of another
+   * request (or of none) begins, and when `end_scope` ends a request, so that no request reports
+   * an earlier request's arena peak, also after an aborted one.
+   */
   [[nodiscard]] std::uint64_t take_arena_peak_bytes() noexcept;
 
  private:
   /** @brief Return the arena's freed memory to the device, after the cache stream's frees. */
   void trim_arena() noexcept;
+
+  /** @brief Reset the arena's high-water mark to its current reservation. */
+  void reset_arena_peak() noexcept;
 
   rmm::cuda_stream _stream;
   detail::column_cache_index _index;
@@ -290,6 +345,9 @@ class device_column_cache {
   std::mutex _mark_mutex;  ///< Orders the lazy `cache_scope` mark before every cache mark.
   std::atomic<bool> _is_marked{false};  ///< Whether this execution emitted `cache_scope`.
   std::string _scope_text;              ///< The current scope id, for the mark.
+  std::string _execution_text;          ///< The current execution's query id, for the mark.
+
+  std::optional<utility::uuid> _peak_scope;  ///< The request the arena peak belongs to.
 };
 
 namespace detail {

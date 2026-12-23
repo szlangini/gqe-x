@@ -183,14 +183,17 @@ struct optimization_parameters_data {
            ///< device: the second read of the same table range (the first where the plan proves
            ///< the repeat) keeps its columns on the device, and later reads copy them device to
            ///< device instead of uploading them again (`gqe::storage::device_column_cache`). A
-           ///< column read once costs nothing. Cache buffers live outside the query pool, in
-           ///< device memory that is free beyond `device_column_cache_min_free_bytes`, and never
-           ///< outlive the client query, including all executions of its recursive CTEs.
+           ///< column read once costs nothing. No cache byte lives in the query pool: buffers
+           ///< take device memory that is free beyond `device_column_cache_min_free_bytes`, so a
+           ///< query that passes without the cache does not run out of memory because of it. They
+           ///< add to the device's physical memory use, up to `device_column_cache_bytes`, and
+           ///< never outlive the client query, including all executions of its recursive CTEs.
            ///< Overridable via GQE_USE_DEVICE_COLUMN_CACHE, which exists to turn the cache off for
            ///< tests.
   std::size_t device_column_cache_bytes =
     std::size_t{24} << 30;  ///< Hard bound on the device bytes the column cache holds, each
-                            ///< buffer rounded up to 256 bytes. Overridable via
+                            ///< buffer rounded up to 256 bytes. Not capped at half the query pool
+                            ///< any more: the cache no longer lives in the pool. Overridable via
                             ///< GQE_DEVICE_COLUMN_CACHE_BYTES.
   std::size_t device_column_cache_max_entry_bytes =
     std::size_t{8} << 30;  ///< Bound on the device bytes of one cached column. Overridable via

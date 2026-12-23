@@ -185,6 +185,7 @@ struct column_cache_statistics {
   std::uint64_t pins           = 0;  ///< Pins held on published entries.
   std::uint64_t hit_lookups    = 0;  ///< Lookups that found a published entry, since construction.
   std::uint64_t hits           = 0;  ///< Hits whose copy was enqueued, since construction.
+  std::uint64_t string_hits    = 0;  ///< Those of `hits` that copied a STRING column.
   std::uint64_t fills          = 0;  ///< Entries published since construction.
   std::uint64_t counted_reads  = 0;  ///< Misses that only counted a read, since construction.
   std::uint64_t counted_keys   = 0;  ///< Keys with a read count in the current scope.
@@ -325,8 +326,11 @@ class column_cache_index {
    */
   void unpin(std::uint64_t entry_id) noexcept;
 
-  /** @brief Count `copies` hits whose device-to-device copy was enqueued. */
-  void record_hits(std::uint64_t copies) noexcept;
+  /**
+   * @brief Count `copies` hits whose device-to-device copy was enqueued, `string_copies` of which
+   * copied a STRING column.
+   */
+  void record_hits(std::uint64_t copies, std::uint64_t string_copies = 0) noexcept;
 
   /**
    * @brief Publish a claimed fill.
@@ -424,6 +428,7 @@ class column_cache_index {
   std::uint64_t _claims         = 0;
   std::uint64_t _hit_lookups    = 0;
   std::uint64_t _hits           = 0;
+  std::uint64_t _string_hits    = 0;
   std::uint64_t _fills          = 0;
   std::uint64_t _counted_reads  = 0;
   std::uint64_t _evictions      = 0;
