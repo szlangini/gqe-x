@@ -1384,11 +1384,12 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
  * P-STRING fixture (perf phase H4 #8, pstring_in_list_duckdb.py): long IN lists (17 to 20 options,
  * a Substrait SingularOrList) equal DuckDB 1.5.6: a substring as the value in a filter (Prod-DS
  * query_63's shape) and under COUNT(*), a VARCHAR column in a projection, and SQL's three-valued
- * result (a NULL value, no match against a list with a NULL option, NOT IN).
+ * result (a NULL value, no match against a list with a NULL option, NOT IN). Codex CP1 r1: two
+ * CASE values that differ only in a NULL against a '' branch are not one IN list.
  */
 TEST_F(QepFlightSqlTpchTest, ExecutesLongInLists)
 {
-  constexpr std::array<exact_case, 4> cases{{
+  constexpr std::array<exact_case, 5> cases{{
     // in_substr_filter
     {"SELECT n_nationkey AS k, n_name AS n FROM nation WHERE substr(n_name, 1, 3) IN ('ALG', "
      "'ARG', 'BRA', 'CAN', 'EGY', 'ETH', 'FRA', 'GER', 'IND', 'IDN', 'IRA', 'IRQ', 'JAP', "
@@ -1488,6 +1489,42 @@ TEST_F(QepFlightSqlTpchTest, ExecutesLongInLists)
      "| 10 | true | false | true  |\n"
      "| 11 |      |       | false |\n"
      "+----+------+-------+-------+\n"
+    },
+    // in_null_vs_empty_case
+    {"SELECT n_nationkey AS k, CASE WHEN n_regionkey = 1 THEN NULL ELSE substr(n_name, 1, 1) "
+     "END IN ('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O') OR "
+     "CASE WHEN n_regionkey = 1 THEN '' ELSE substr(n_name, 1, 1) END = '' AS m FROM nation "
+     "ORDER BY k",
+     "Results (25 rows):\n"
+     "+----+-------+\n"
+     "| k  | m     |\n"
+     "+----+-------+\n"
+     "| 0  | true  |\n"
+     "| 1  | true  |\n"
+     "| 2  | true  |\n"
+     "| 3  | true  |\n"
+     "| 4  | true  |\n"
+     "| 5  | true  |\n"
+     "| 6  | true  |\n"
+     "| 7  | true  |\n"
+     "| 8  | true  |\n"
+     "| 9  | true  |\n"
+     "| 10 | true  |\n"
+     "| 11 | true  |\n"
+     "| 12 | true  |\n"
+     "| 13 | true  |\n"
+     "| 14 | true  |\n"
+     "| 15 | true  |\n"
+     "| 16 | true  |\n"
+     "| 17 | true  |\n"
+     "| 18 | true  |\n"
+     "| 19 | false |\n"
+     "| 20 | false |\n"
+     "| 21 | false |\n"
+     "| 22 | false |\n"
+     "| 23 | false |\n"
+     "| 24 | true  |\n"
+     "+----+-------+\n"
     },
   }};
   expect_exact_results(cases);

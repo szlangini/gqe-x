@@ -11,7 +11,8 @@ does.
 Long IN lists (17 to 20 options; DataFusion sends them as a Substrait SingularOrList): a substring
 of a column as the value in a filter (Prod-DS query_63's shape) and under COUNT(*), a VARCHAR column
 in a projection, and SQL's three-valued result: a NULL value gives NULL, no match against a list
-with a NULL option gives NULL (FALSE without it), a match gives TRUE, and NOT IN negates it. The script asserts these
+with a NULL option gives NULL (FALSE without it), a match gives TRUE, and NOT IN negates it; two
+CASE values that differ only in a NULL against a '' branch stay two values. The script asserts these
 properties on DuckDB's rows before printing them.
 """
 
@@ -29,6 +30,7 @@ NAMES = ", ".join(f"'{n}'" for n in ("ALGERIA", "BRAZIL", "EGYPT", "FRANCE", "IN
                                     "GERMANY", "ATLANTIS", "MOZAMBIQUE"))
 WITH_NULL = "1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, NULL, 21, 22, 23"
 NO_NULL = "1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23"
+LETTERS = ", ".join(f"'{c}'" for c in "ABCDEFGHIJKLMNO")
 PHONES = ", ".join(f"'{v}'" for v in range(10, 30))
 
 # (name, SQL)
@@ -43,6 +45,11 @@ CASES = [
      f"n_nationkey END IN ({WITH_NULL}) AS m, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE "
      f"n_nationkey END NOT IN ({WITH_NULL}) AS o, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE "
      f"n_nationkey END IN ({NO_NULL}) AS p FROM nation WHERE n_nationkey < 12 ORDER BY k"),
+    # Codex CP1 r1: values that differ only in a NULL against a '' CASE branch are not one IN
+    # list (16 equalities; collapsed, region 1 would give NULL instead of TRUE)
+    ("in_null_vs_empty_case", "SELECT n_nationkey AS k, CASE WHEN n_regionkey = 1 THEN NULL ELSE "
+     f"substr(n_name, 1, 1) END IN ({LETTERS}) OR CASE WHEN n_regionkey = 1 THEN '' ELSE "
+     "substr(n_name, 1, 1) END = '' AS m FROM nation ORDER BY k"),
 ]
 
 
@@ -88,6 +95,8 @@ def main():
         assert o == (None if m is None else not m), (k, o)
         assert q == (None if k % 4 == 0 else matched), (k, q)
     assert {k for k, m, _, q in results["in_three_valued"][1] if m is None and q is False} == {6, 11}
+    m = dict(results["in_null_vs_empty_case"][1])
+    assert all(m[k] is True for k in (1, 2, 3, 17, 24)) and m[19] is False, m
     for name, sql in CASES:
         print(f"    // {name}")
         print("    {\"" + sql.replace('"', '\\"') + "\",")
