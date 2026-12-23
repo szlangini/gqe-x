@@ -924,7 +924,7 @@ set_tests_properties(eval_expressions PROPERTIES ENVIRONMENT_MODIFICATION GQE_EV
 # Opt-in evidence: the expr_fill mark of a literal fill (SNB bi-8 NULL columns).
 add_test(NAME eval_expressions_evidence
          COMMAND eval_expressions_test
-                 --gtest_filter=EvalExpressionsEvidenceTest.LiteralFillMarksNullFlagAndRowCount:EvalExpressionsEvidenceTest.StringLengthsDispatchCountAndCast:EvalExpressionsEvidenceTest.CastToStringDispatchesFromIntegersOrCopy:EvalExpressionsEvidenceTest.NestedCastToStringIsDeclaredAsCastToStringAny:EvalExpressionsEvidenceTest.RegexpReplaceAndStringCastsDispatchTheirKernels:EvalExpressionsEvidenceTest.DateAddDaysOfAllNullInputDispatchesNothing)
+                 --gtest_filter=EvalExpressionsEvidenceTest.LiteralFillMarksNullFlagAndRowCount:EvalExpressionsEvidenceTest.StringLengthsDispatchCountAndCast:EvalExpressionsEvidenceTest.CastToStringDispatchesFromIntegersOrCopy:EvalExpressionsEvidenceTest.NestedCastToStringIsDeclaredAsCastToStringAny:EvalExpressionsEvidenceTest.RegexpReplaceAndStringCastsDispatchTheirKernels:EvalExpressionsEvidenceTest.WholeMatchRegexpAndLongInListsDispatchTheirKernels:EvalExpressionsEvidenceTest.DateAddDaysOfAllNullInputDispatchesNothing)
 set_tests_properties(eval_expressions_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                          GQE_EVIDENCE=set:1)
 

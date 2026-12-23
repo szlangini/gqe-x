@@ -4527,7 +4527,9 @@ TEST(EvalExpressionsEvidenceTest, StringLengthsDispatchCountAndCast)
 }
 
 /**
- * F21a: regexp_replace dispatches `replace_re` or, for a back-reference, `replace_with_backrefs`;
+ * F21a: regexp_replace dispatches `replace_re` or, for a back-reference, `replace_with_backrefs`
+ * (P-STRING: `extract_single`, then `replace_nulls` for the unmatched "12", for a pattern anchored
+ * at both ends);
  * CAST(VARCHAR AS BIGINT) dispatches its range check (`is_integer`, two `strip`, `count_bytes`,
  * `starts_with`, two `binary_operation`, `compute_column`, `reduce`) and `to_integers`, of a
  * column and of an intermediate regexp_replace result. The plan declares them in that order. Run
@@ -4575,7 +4577,7 @@ TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernel
   using gqe::utility::detail::evidence_event;
   auto const& events = recorded_evidence();
   for (auto const& [ordinal, planned] : std::vector<std::pair<std::string, std::string>>{
-         {"0", "1:replace_with_backrefs:cast?"},
+         {"0", "1:extract_single:replace_nulls?:cast?"},
          {"1", "1:replace_re:cast?"},
          {"2",
           "10:is_integer:strip:strip:count_bytes:starts_with:binary_operation:binary_operation:"
@@ -4598,7 +4600,113 @@ TEST(EvalExpressionsEvidenceTest, RegexpReplaceAndStringCastsDispatchTheirKernel
         dispatched += rest.substr(rest.find(':') + 1) + ":";
       }
     }
-    EXPECT_EQ(dispatched + "cast?", planned.substr(planned.find(':') + 1)) << site;
+    // `replace_nulls?` ran (the "12" did not match).
+    auto expected = planned.substr(planned.find(':') + 1);
+    if (auto const at = expected.find("replace_nulls?"); at != std::string::npos) {
+      expected.erase(at + std::string_view{"replace_nulls"}.size(), 1);
+    }
+    EXPECT_EQ(dispatched + "cast?", expected) << site;
+  }
+}
+
+/**
+ * P-STRING: a regexp_replace anchored at both ends with a back-reference dispatches only
+ * `extract_single` when every non-NULL input matches (one regex pass, no `replace_with_backrefs`);
+ * one anchored at the start only keeps `replace_with_backrefs`. A long IN list (16 options)
+ * dispatches its value once and one `contains` (plus `binary_operation` for a NULL option); a
+ * substring value is sliced once, not once per option. A 15-option list stays the OR of
+ * equalities (one AST `compute_column`). The plans declare these kinds and the dispatch marks
+ * follow them. Run with GQE_EVIDENCE unset (no events) and set (ctest eval_expressions_evidence).
+ */
+TEST(EvalExpressionsEvidenceTest, WholeMatchRegexpAndLongInListsDispatchTheirKernels)
+{
+  cudf::test::strings_column_wrapper const urls({"http://a/", "https://www.b/c", ""}, {1, 1, 0});
+  cudf::test::strings_column_wrapper const words({"ab-12", "x", "c-"});
+  column_wrapper<std::int64_t> const ints({3, 16, 0}, {1, 1, 0});
+  cudf::table_view const table{{urls, words, ints}};
+  auto const params = gqe::make_optimization_parameters(true);
+  gqe::regexp_replace_expression const whole(
+    std::make_shared<gqe::column_reference_expression>(0),
+    R"(^https?://(?:www\.)?([^/]+)/.*\Z)",
+    R"(\1)",
+    -1);
+  gqe::regexp_replace_expression const prefix(
+    std::make_shared<gqe::column_reference_expression>(1), "^([a-z]+)-", R"(\1)", -1);
+  auto const options = [](std::int64_t count, bool with_null) {
+    std::vector<std::shared_ptr<gqe::expression>> result;
+    for (std::int64_t v = 0; v < count; ++v) {
+      result.push_back(std::make_shared<gqe::literal_expression<std::int64_t>>(v));
+    }
+    if (with_null) {
+      result.back() = std::make_shared<gqe::literal_expression<std::int64_t>>(0, true);
+    }
+    return result;
+  };
+  gqe::column_reference_expression const ints_ref(2);
+  auto const in_list   = make_in_list(ints_ref, options(16, false));
+  auto const in_null   = make_in_list(ints_ref, options(16, true));
+  auto const short_one = make_in_list(ints_ref, options(15, false));
+  std::vector<std::shared_ptr<gqe::expression>> letters;
+  for (char c = 'a'; c < 'q'; ++c) {
+    letters.push_back(std::make_shared<gqe::literal_expression<std::string>>(std::string(1, c)));
+  }
+  gqe::substr_expression const first_letter(
+    std::make_shared<gqe::column_reference_expression>(1), 0, 1);
+  auto const in_letters = make_in_list(first_letter, letters);
+  std::vector<gqe::expression const*> const expressions{
+    &whole, &prefix, in_list.get(), in_null.get(), in_letters.get(), short_one.get()};
+
+  scoped_evidence_sink const sink;
+  gqe::evaluated_expressions evaluated;
+  {
+    gqe::utility::evidence_task_call const call{"r9.project#0", "next", "gqe::qep::project_task"};
+    evaluated = gqe::evaluate_expressions(params, gqe::expression_input(table), expressions);
+  }
+  ASSERT_EQ(evaluated.evaluated_result.size(), 6u);
+  using bools = column_wrapper<bool>;
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    cudf::test::strings_column_wrapper({"a", "b", ""}, {1, 1, 0}), evaluated.evaluated_result[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(cudf::test::strings_column_wrapper({"ab12", "x", "c"}),
+                                      evaluated.evaluated_result[1]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools({true, false, false}, {1, 1, 0}),
+                                      evaluated.evaluated_result[2]);
+  // Option 15 is NULL: 16 is none of 0..14 and NULL.
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools({true, false, false}, {1, 0, 0}),
+                                      evaluated.evaluated_result[3]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools({true, false, true}), evaluated.evaluated_result[4]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools({true, false, false}, {1, 1, 0}),
+                                      evaluated.evaluated_result[5]);
+
+  if (!gqe::utility::evidence_enabled()) {
+    EXPECT_TRUE(recorded_evidence().empty());
+    return;
+  }
+  using gqe::utility::detail::evidence_event;
+  auto const& events = recorded_evidence();
+  for (auto const& [ordinal, planned, expected] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+         {"0", "1:extract_single:replace_nulls?:cast?", "extract_single:"},
+         {"1", "1:replace_with_backrefs:cast?", "replace_with_backrefs:"},
+         {"2", "1:contains:cast?", "contains:"},
+         {"3", "2:contains:binary_operation:cast?", "contains:binary_operation:"},
+         {"4", "2:slice_strings:contains:cast?", "slice_strings:contains:"},
+         {"5", "1:compute_column:cast?", "compute_column:"}}) {
+    std::string const site        = "r9.project#0:" + ordinal;
+    std::string const plan_prefix = "gqe_evidence:expr_plan:" + site + ":";
+    auto const plan = std::find_if(events.begin(), events.end(), [&](auto const& event) {
+      return event.first == evidence_event::mark && event.second.starts_with(plan_prefix);
+    });
+    ASSERT_NE(plan, events.end()) << site;
+    EXPECT_EQ(plan->second.substr(plan_prefix.size()), planned) << site;
+    std::string const dispatch_prefix = "gqe_evidence:expr_dispatch:" + site + ":";
+    std::string dispatched;
+    for (auto const& event : events) {
+      if (event.first == evidence_event::mark && event.second.starts_with(dispatch_prefix)) {
+        auto const rest = event.second.substr(dispatch_prefix.size());
+        dispatched += rest.substr(rest.find(':') + 1) + ":";
+      }
+    }
+    EXPECT_EQ(dispatched, expected) << site;
   }
 }
 

@@ -415,6 +415,10 @@ class expression_evaluator : public expression_visitor {
                    ///< `column_reference_expression` or is evaluated as a sub-task.
     cudf::data_type result_data_type;  ///< Cached output type.
     bool literal_is_null = false;  ///< Whether a `literal_expression` is NULL (opt-in evidence).
+    /// P-STRING: the non-NULL options of a long IN list (`try_in_list`), a column of the value's
+    /// type; the value is the only child context. Null when this is no IN list.
+    std::unique_ptr<cudf::column> in_list_options;
+    bool in_list_has_null = false;  ///< Whether an option of the IN list is NULL.
   };
 
  private:
@@ -424,6 +428,19 @@ class expression_evaluator : public expression_visitor {
   /** @brief Share eligibility checks and dispatch between the two masked operations. */
   [[nodiscard]] std::unique_ptr<cudf::column> try_evaluate_masked(
     cudf::column_view selection, masked_evaluation_mode mode) const;
+
+  /**
+   * @brief P-STRING (PERF-HOTSPOTS H4 #8): evaluate an OR of at least `in_list_min_options`
+   * equalities of one value with a literal each (`value IN (options)` as gqe::substrait_parser
+   * builds it, the value cloned per option) as one evaluation of the value and a set membership
+   * test, with SQL's three-valued result.
+   *
+   * @param[in] expression An OR (`NULL_LOGICAL_OR`) not visited yet
+   * @param[in,out] context Its new context; set up as an IN list task on success
+   *
+   * @returns Whether the OR is such an IN list; otherwise `context` is unchanged.
+   */
+  bool try_in_list(binary_op_expression const* expression, evaluation_context& context);
 
   /**
    * @brief Flag an expression context to be evaluated as a (sub-)task. If the expression is already
