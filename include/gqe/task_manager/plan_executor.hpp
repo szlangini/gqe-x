@@ -133,12 +133,15 @@ struct compacted_result_view {
  * @brief Copies every STRING column of @p view that is a slice of a larger column into a column
  * of the slice's rows only, so that a host copy of @p view holds only the slice's characters.
  *
- * `cudf::to_arrow_host` copies a STRING column's characters up to the last offset of the whole
- * column, also for a slice. Each slice of a result would then copy (and hold on the host) all
- * characters of the result's STRING columns. The copy here (`cudf::column` from the view, which
- * cuts the offsets, characters and null mask to the slice) has the same values, the same NULLs,
- * the same null-mask presence and the same offset type. Its Arrow schema and values are therefore
- * the same as the slice's.
+ * For a sliced STRING column, `cudf::to_arrow_host` copies the characters from the start of the
+ * underlying column, not from the slice's first row. The host copy then holds at least the
+ * characters [0, last offset of the slice), which is all that Arrow's import exposes. The cuDF
+ * 26.10.02 source copies `chars_size`, the last offset of the unsliced offsets child, so the
+ * allocation can be the whole column's characters. Either way, slice i of k equal slices copies
+ * the characters of the slices before it as well, which is quadratic in k. The copy here
+ * (`cudf::column` from the view, which cuts the offsets, characters and null mask to the slice) has
+ * the same values, the same NULLs, the same null-mask presence and the same offset type. Its Arrow
+ * schema and values are therefore the same as the slice's.
  *
  * A column counts as sliced if its offset is not zero or its offsets child has more entries than
  * its rows plus one. Columns of other types and unsliced STRING columns are not copied.
