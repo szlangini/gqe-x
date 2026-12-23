@@ -2826,9 +2826,9 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
                                 : utility::evidence_copy_direction::h2d,
                               evidence_copy_payload);
     }
+    // `copy_batch::execute` returns only after it has synchronized `copy_stream`.
     c_batch.execute(copy_stream,
                     _ctx_ref._query_context->parameters.in_memory_dummy_copy_multiplier);
-    copy_stream.sync();
     evidence_copy.close();
   }
 
@@ -2848,11 +2848,9 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   std::vector<std::unique_ptr<cudf::column>> cudf_columns(cudf_column_view.begin(),
                                                           cudf_column_view.end());
 
-  cudaEvent_t columns_ready_evt{};
-  GQE_CUDA_TRY(cudaEventCreateWithFlags(&columns_ready_evt, cudaEventDisableTiming));
-  GQE_CUDA_TRY(cudaEventRecord(columns_ready_evt, column_build_stream.get()));
-  GQE_CUDA_TRY(cudaStreamWaitEvent(stream.get(), columns_ready_evt));
-
+  // The columns are ready on `stream` without an event. Either they were built on `stream` itself,
+  // or `column_build_stream` is the shared stream, which only happens with `use_overlap_mtx`, and
+  // that branch synchronizes the shared stream before anything else is enqueued on `stream`.
   if (_ctx_ref._query_context->parameters.use_overlap_mtx) {
     shared_stream.stream.synchronize();
     if (column_build_stream.get() != stream.get()) {
@@ -2863,7 +2861,6 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
     }
     overlap_mtx_lock.unlock();
   }
-  GQE_CUDA_TRY(cudaEventDestroy(columns_ready_evt));
 
   return std::make_unique<cudf::table>(std::move(cudf_columns));
 }

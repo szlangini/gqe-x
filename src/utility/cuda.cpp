@@ -20,18 +20,21 @@
 #include <gqe/device_properties.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/logger.hpp>
+#include <gqe/utility/pinned_batch_arrays.hpp>
 
-#include <cudf/utilities/pinned_memory.hpp>
 #include <rmm/cuda_device.hpp>
-#include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <mutex>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -46,8 +49,8 @@ struct extra_dummy_copy_config {
 };
 
 // Compute how many extra dummy memcpy operations are needed to match the configured multiplier.
-extra_dummy_copy_config compute_extra_dummy_copy_config(
-  const rmm::device_uvector<size_t>& sizes_buffer, double total_copy_multiplier)
+extra_dummy_copy_config compute_extra_dummy_copy_config(std::span<size_t const> sizes_buffer,
+                                                        double total_copy_multiplier)
 {
   extra_dummy_copy_config config{};
   if (total_copy_multiplier < 1.0) {
@@ -55,7 +58,7 @@ extra_dummy_copy_config compute_extra_dummy_copy_config(
   }
   if (total_copy_multiplier == 1.0 || sizes_buffer.size() == 0) { return config; }
 
-  config.base_copied_bytes = std::reduce(sizes_buffer.cbegin(), sizes_buffer.cend(), size_t{0});
+  config.base_copied_bytes = std::reduce(sizes_buffer.begin(), sizes_buffer.end(), size_t{0});
   if (config.base_copied_bytes == 0) { return config; }
 
   config.target_dummy_bytes = static_cast<size_t>(
@@ -126,6 +129,58 @@ int detect_launch_grid_size(void const* const kernel,
 
   return max_active_blocks * num_sms;
 }
+
+static_assert(sizeof(void*) == sizeof(size_t), "The batch arrays share one allocation");
+
+pinned_batch_array_pool& pinned_batch_array_pool::instance()
+{
+  static auto* pool = new pinned_batch_array_pool();
+  return *pool;
+}
+
+pinned_batch_arrays pinned_batch_array_pool::acquire(size_t num_requests)
+{
+  {
+    std::scoped_lock guard(_mutex);
+    // The smallest buffer that fits keeps the larger ones for larger batches.
+    auto best = _free.end();
+    for (auto it = _free.begin(); it != _free.end(); ++it) {
+      if (it->capacity >= num_requests && (best == _free.end() || it->capacity < best->capacity)) {
+        best = it;
+      }
+    }
+    if (best != _free.end()) {
+      auto const arrays = *best;
+      _free.erase(best);
+      return arrays;
+    }
+  }
+  auto const capacity = std::bit_ceil(std::max(num_requests, min_capacity));
+  void* storage{};
+  GQE_CUDA_TRY(cudaHostAlloc(&storage, 3 * capacity * sizeof(void*), cudaHostAllocPortable));
+  auto** entries = static_cast<void**>(storage);
+  return {.dst_ptrs = entries,
+          .src_ptrs = entries + capacity,
+          .sizes    = reinterpret_cast<size_t*>(entries + 2 * capacity),
+          .capacity = capacity};
+}
+
+void pinned_batch_array_pool::release(pinned_batch_arrays arrays) noexcept
+{
+  std::scoped_lock guard(_mutex);
+  try {
+    _free.push_back(arrays);
+  } catch (...) {
+    // Out of host memory for the free list: leak the buffer rather than free it.
+  }
+}
+
+size_t pinned_batch_array_pool::free_count() const
+{
+  std::scoped_lock guard(_mutex);
+  return _free.size();
+}
+
 }  // namespace detail
 
 int get_device_count()
@@ -157,11 +212,12 @@ void do_batched_memcpy(
   void** dst_ptrs, void** src_ptrs, size_t* sizes, size_t num_buffers, cudaStream_t stream)
 {
   assert(num_buffers > 0 && "Must at least copy a single buffer");
-  std::vector<cudaMemcpyAttributes> attrs(1);
-  attrs[0].srcAccessOrder       = cudaMemcpySrcAccessOrderStream;
-  attrs[0].flags                = 0;
-  std::vector<size_t> attrsIdxs = {0};
-  size_t numAttrs               = attrs.size();
+  // Fixed-size local arrays: nothing before the API call allocates or throws.
+  std::array<cudaMemcpyAttributes, 1> attrs{};
+  attrs[0].srcAccessOrder         = cudaMemcpySrcAccessOrderStream;
+  attrs[0].flags                  = 0;
+  std::array<size_t, 1> attrsIdxs = {0};
+  size_t numAttrs                 = attrs.size();
 #ifndef NDEBUG
   for (size_t i = 0; i < num_buffers; ++i) {
     GQE_LOG_DEBUG("i = {}, dst_ptrs[i] = {}, src_ptrs[i] = {}, sizes[i] = {}",
@@ -244,19 +300,24 @@ void copy_batch::execute(cuda::stream_ref stream, double total_copy_multiplier) 
 {
   if (empty()) { return; }
 
+  // Reject a bad multiplier before taking arrays that a later throw would not return.
+  if (total_copy_multiplier < 1.0) {
+    throw std::invalid_argument("in_memory_dummy_copy_multiplier must be >= 1.0");
+  }
+
   nvtx_scoped_range nvtx_range("Filling cudaMemcpyBatchAsync arrays");
 
-  auto cudf_pinned_resource = cudf::get_pinned_memory_resource();
-  rmm::device_uvector<size_t> sizes_buffer(size(), stream, cudf_pinned_resource);
-  auto* sizes = sizes_buffer.data();
-  rmm::device_uvector<std::byte*> dst_ptrs_buffer(size(), stream, cudf_pinned_resource);
-  auto** dst_ptrs = dst_ptrs_buffer.data();
-  rmm::device_uvector<std::byte const*> src_ptrs_buffer(size(), stream, cudf_pinned_resource);
-  auto** src_ptrs = src_ptrs_buffer.data();
-  stream.sync();
+  // The arrays have no pending reader (see `detail::pinned_batch_array_pool`), so the host writes
+  // them without synchronizing the stream first. The lease returns them if this call fails before
+  // it submits a copy.
+  detail::pinned_batch_arrays_lease lease(detail::pinned_batch_array_pool::instance(), size());
+  auto const& arrays = lease.arrays();
+  auto** dst_ptrs    = arrays.dst_ptrs;
+  auto** src_ptrs    = arrays.src_ptrs;
+  auto* sizes        = arrays.sizes;
 
   GQE_LOG_DEBUG(
-    "Created pointer arrays for batched memcpy; src_ptrs = {}, dst_ptrs = {}, sizes = {}",
+    "Acquired pointer arrays for batched memcpy; src_ptrs = {}, dst_ptrs = {}, sizes = {}",
     static_cast<void*>(src_ptrs),
     static_cast<void*>(dst_ptrs),
     static_cast<void*>(sizes));
@@ -265,19 +326,20 @@ void copy_batch::execute(cuda::stream_ref stream, double total_copy_multiplier) 
   for (size_t copy_idx = 0; copy_idx < _requests.size(); ++copy_idx) {
     const auto& request = _requests[copy_idx];
     dst_ptrs[copy_idx]  = request.dst_ptr;
-    src_ptrs[copy_idx]  = request.src_ptr;
-    sizes[copy_idx]     = request.size_in_bytes;
+    // cudaMemcpyBatchAsync takes `void**` sources, it only reads them.
+    src_ptrs[copy_idx] = const_cast<std::byte*>(request.src_ptr);
+    sizes[copy_idx]    = request.size_in_bytes;
 #ifndef NDEBUG
     GQE_LOG_DEBUG("copy_idx = {}, dst_ptrs[copy_idx] = {}, src_ptrs[copy_idx] = {}, size = {}",
                   copy_idx,
-                  static_cast<void*>(dst_ptrs[copy_idx]),
-                  static_cast<void const*>(src_ptrs[copy_idx]),
+                  dst_ptrs[copy_idx],
+                  src_ptrs[copy_idx],
                   sizes[copy_idx]);
 #endif
   }
 
   const auto dummy_copy_config =
-    compute_extra_dummy_copy_config(sizes_buffer, total_copy_multiplier);
+    compute_extra_dummy_copy_config(std::span<size_t const>(sizes, size()), total_copy_multiplier);
   if (dummy_copy_config.target_dummy_bytes > 0) {
     GQE_LOG_DEBUG(
       "Extra dummy memcpy enabled; multiplier = {}, base_copied_bytes = {}, dummy_bytes = {}",
@@ -286,18 +348,17 @@ void copy_batch::execute(cuda::stream_ref stream, double total_copy_multiplier) 
       dummy_copy_config.target_dummy_bytes);
   }
 
-  auto** dst_void_ptrs = reinterpret_cast<void**>(dst_ptrs);
-  auto** src_void_ptrs = reinterpret_cast<void**>(const_cast<std::byte**>(src_ptrs));
-
   GQE_LOG_DEBUG("Batched memcpy");
-  do_batched_memcpy(dst_void_ptrs, src_void_ptrs, sizes, size(), stream.get());
+  // From here a failure may leave a copy reading the arrays, so the lease no longer returns them.
+  lease.mark_submitted();
+  do_batched_memcpy(dst_ptrs, src_ptrs, sizes, size(), stream.get());
   if (total_copy_multiplier > 1.0) {
-    execute_extra_dummy_copy(
-      dst_void_ptrs, src_void_ptrs, sizes, size(), stream, dummy_copy_config);
+    execute_extra_dummy_copy(dst_ptrs, src_ptrs, sizes, size(), stream, dummy_copy_config);
   }
   // Keep this sync in this function because cudaMemcpyBatchAsync consumes the pointer/size arrays
-  // asynchronously, and those arrays are backed by local buffers destroyed when we return.
+  // asynchronously, and the arrays go back to the pool when we return.
   stream.sync();
+  lease.release_after_sync();
 }
 
 }  // namespace utility
