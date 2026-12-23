@@ -180,9 +180,10 @@ struct optimization_parameters_data {
   bool use_partition_pruning = true;  ///< Enable partition pruning for in-memory tables.
   bool use_device_column_cache =
     true;  ///< Let in-memory reads within one client query share their projected columns on the
-           ///< device: a later read of the same table range copies the column device to device
-           ///< instead of uploading it again (`gqe::storage::device_column_cache`). Entries never
-           ///< outlive the client query, including all executions of its recursive CTEs, and
+           ///< device: the second read of the same table range keeps its columns on the device,
+           ///< and later reads copy them device to device instead of uploading them again
+           ///< (`gqe::storage::device_column_cache`). A column read once costs nothing. Entries
+           ///< never outlive the client query, including all executions of its recursive CTEs, and
            ///< yield to query allocations. Overridable via GQE_USE_DEVICE_COLUMN_CACHE, which
            ///< exists to turn the cache off for tests.
   std::size_t device_column_cache_bytes =

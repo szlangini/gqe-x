@@ -3049,10 +3049,13 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
       column->position = i;
       cache_session->columns.push_back(std::move(*column));
     }
-    if (cache_session->columns.empty()) {
+    if (!cache_session->columns.empty()) { cache_session->acquire(); }
+    // A read whose columns all miss, such as the first read of a column in its request (the cache
+    // fills on the second, see `column_cache_limits::fill_on_read`), takes the uncached path.
+    if (std::ranges::none_of(cache_session->columns, [](cache_read_column const& column) {
+          return column.lookup.kind != detail::column_cache_lookup_kind::miss;
+        })) {
       cache_session.reset();
-    } else {
-      cache_session->acquire();
     }
   }
 

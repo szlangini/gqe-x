@@ -106,7 +106,9 @@ void device_column_cache::begin_execution(std::optional<utility::uuid> scope,
   detail::column_cache_limits const limits{
     .is_enabled      = params.use_device_column_cache,
     .budget_bytes    = budget,
-    .max_entry_bytes = std::min<std::uint64_t>(params.device_column_cache_max_entry_bytes, budget)};
+    .max_entry_bytes = std::min<std::uint64_t>(params.device_column_cache_max_entry_bytes, budget),
+    // Fill a column on its second read in the request: a scan that runs once pays nothing.
+    .fill_on_read = 2};
   release(_index.begin_execution(scope_bytes, limits));
 }
 

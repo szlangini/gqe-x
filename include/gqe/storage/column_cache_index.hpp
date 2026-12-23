@@ -121,6 +121,11 @@ struct column_cache_limits {
   std::uint64_t budget_bytes = 0;  ///< Hard bound on the bytes of all entries and reservations.
 
   std::uint64_t max_entry_bytes = 0;  ///< Bound on the bytes of one entry.
+
+  /// The read of a key, counted within the scope, that may fill it. A key's earlier reads miss and
+  /// only count, so a column read once per request is never copied into the cache. 1 fills on the
+  /// first read. 0 behaves as 1.
+  std::uint32_t fill_on_read = 2;
 };
 
 /** @brief One column of a read call, as presented to `column_cache_index::acquire`. */
@@ -164,6 +169,8 @@ struct column_cache_statistics {
   std::uint64_t pins           = 0;  ///< Pins held on published entries.
   std::uint64_t hits           = 0;  ///< Hits returned since construction.
   std::uint64_t fills          = 0;  ///< Entries published since construction.
+  std::uint64_t counted_reads  = 0;  ///< Misses that only counted a read, since construction.
+  std::uint64_t counted_keys   = 0;  ///< Keys with a read count in the current scope.
   std::uint64_t evictions      = 0;  ///< Entries removed since construction.
 };
 
@@ -172,11 +179,16 @@ struct column_cache_statistics {
  *
  * # Design
  *
- * An entry is first *claimed* by the read call that misses it. The claim reserves an upper bound
- * of its bytes and makes the key *in flight*. The claimant builds the column from the host table
- * as without the cache, then copies it into cache-owned buffers and *publishes* the entry, or
- * *abandons* the claim. A published entry is evictable unless it is *pinned*. A hit pins its
- * entry only while it enqueues its device-to-device copy.
+ * A key is filled only once it is known to repeat. The index counts the reads of absent keys within
+ * the scope, and a miss below `column_cache_limits::fill_on_read` only counts. A column read once
+ * per request therefore costs one hash-map insertion and no device work or memory. A count
+ * survives evictions and abandoned fills, and ends with the scope or the table's invalidation.
+ *
+ * An entry is first *claimed* by the read call that misses it on its `fill_on_read`-th read. The
+ * claim reserves an upper bound of its bytes and makes the key *in flight*. The claimant builds the
+ * column from the host table as without the cache, then copies it into cache-owned buffers and
+ * *publishes* the entry, or *abandons* the claim. A published entry is evictable unless it is
+ * *pinned*. A hit pins its entry only while it enqueues its device-to-device copy.
  *
  * The byte budget covers published entries and reservations. Admission evicts unpinned entries
  * in LRU order until the reservation fits, and skips the fill if it cannot.
@@ -249,8 +261,10 @@ class column_cache_index {
    * @brief Decide hit, fill or miss for every column of one read call.
    *
    * Waits while another call has a requested key in flight. Then, atomically for all columns, a
-   * published key is a hit, and an absent fillable key whose estimate fits the bounds is claimed
-   * as a fill. Evictions made to fit a reservation are appended to `evictions`.
+   * published key is a hit. An absent fillable key whose estimate fits the bounds counts one read,
+   * once per call however often the call requests it, and is claimed as a fill when this read is
+   * at least its `fill_on_read`-th. Evictions made to fit a reservation are appended to
+   * `evictions`.
    *
    * @param[in] requests The call's columns in output order.
    * @param[in,out] evictions Receives entries evicted for the budget.
@@ -316,10 +330,10 @@ class column_cache_index {
   [[nodiscard]] std::optional<column_cache_eviction> evict(std::uint64_t entry_id,
                                                            column_cache_evict_reason reason);
 
-  /** @brief Remove every unpinned entry of one table. */
+  /** @brief Remove every unpinned entry and every read count of one table. */
   [[nodiscard]] column_cache_evictions invalidate_table(column_cache_uuid const& table_id);
 
-  /** @brief Remove every unpinned entry. */
+  /** @brief Remove every unpinned entry and every read count. */
   [[nodiscard]] column_cache_evictions clear(column_cache_evict_reason reason);
 
   /** @brief The current counters. */
@@ -351,7 +365,7 @@ class column_cache_index {
    */
   bool make_room(std::uint64_t bytes, column_cache_evictions& evictions);
 
-  /** @brief Remove every unpinned slot. Requires the mutex. */
+  /** @brief Remove every unpinned slot and every read count. Requires the mutex. */
   column_cache_evictions clear_locked(column_cache_evict_reason reason);
 
   mutable std::mutex _mutex;
@@ -359,6 +373,8 @@ class column_cache_index {
   std::unordered_map<std::uint64_t, slot> _slots;
   std::unordered_map<column_cache_key, std::uint64_t, column_cache_key_hash> _ids;
   std::list<std::uint64_t> _lru;  ///< Published entry ids, least recently used first.
+  /// Reads counted per absent key within the scope (see `column_cache_limits::fill_on_read`).
+  std::unordered_map<column_cache_key, std::uint32_t, column_cache_key_hash> _reads;
   std::optional<column_cache_uuid> _scope;
   column_cache_limits _limits;
   bool _is_active               = false;
@@ -369,6 +385,7 @@ class column_cache_index {
   std::uint64_t _claims         = 0;
   std::uint64_t _hits           = 0;
   std::uint64_t _fills          = 0;
+  std::uint64_t _counted_reads  = 0;
   std::uint64_t _evictions      = 0;
 };
 

@@ -111,7 +111,17 @@ class device_column_payload final : public detail::column_cache_payload {
  *   receive a column they own alone, exactly as from the host path. Borrowed views were rejected
  *   because they would tie cache lifetime to QEP state lifetime and leave the hit without
  *   observable device work.
- * - **Fill.** A miss builds the column from the host table as without the cache. The cache then
+ * - **Coverage.** A column is keyed only if every row group of its read is read whole, i.e. has one
+ *   consolidated partition [0, size()). Zone-map pruning that drops part of a row group makes the
+ *   column uncacheable. Pruning that drops whole row groups leaves them out of the key, which
+ *   then names exactly the rows read.
+ * - **Fill on repeat.** The first read of a key in the request only counts it, and the second
+ *   read fills it (`detail::column_cache_limits::fill_on_read`). A column read once per request
+ *   thus costs no device memory and no copy. Counting at run time rather than from the plan sees
+ *   the actual keys, which depend on pruning and work-range splitting, and spans the separate
+ *   executions of materialized CTEs and recursive iterations. Its price is one more host read
+ *   per repeated key.
+ * - **Fill.** A fill builds the column from the host table as without the cache. The cache then
  *   copies it, device to device on the cache stream, into buffers of its own. Moving the built
  *   column into the cache was rejected for the same reasons as borrowed views.
  * - **Memory.** Cache buffers come from the query pool, because the pool is fixed and is all the

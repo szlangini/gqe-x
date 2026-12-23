@@ -78,18 +78,38 @@ column_cache_key make_key(std::uint8_t table,
 }
 
 constexpr column_cache_limits default_limits{
-  .is_enabled = true, .budget_bytes = 1000, .max_entry_bytes = 400};
+  .is_enabled = true, .budget_bytes = 1000, .max_entry_bytes = 400, .fill_on_read = 2};
 
 class ColumnCacheIndexTest : public ::testing::Test {
  protected:
   void SetUp() override { std::ignore = index.begin_execution(scope_a, default_limits); }
 
-  /** Claim and publish `key` with `bytes`, as a read call that fills it does. */
+  /** Count one read of each key, as a first read call of the keys does: every key misses. */
+  void count_read(std::vector<column_cache_key> const& keys, std::uint64_t bytes = 100)
+  {
+    std::vector<column_cache_request> requests;
+    for (auto const& key : keys) {
+      requests.push_back({.key = &key, .is_fillable = true, .estimated_bytes = bytes});
+    }
+    column_cache_evictions evictions;
+    for (auto const& lookup : index.acquire(requests, evictions)) {
+      EXPECT_EQ(lookup.kind, column_cache_lookup_kind::miss);
+    }
+    EXPECT_TRUE(evictions.empty());
+  }
+
+  /**
+   * Claim and publish `key` with `bytes`, as a read call that fills it does. A key not read before
+   * in the scope is read twice: the first read counts, the second fills.
+   */
   std::uint64_t fill(column_cache_key const& key, std::uint64_t bytes)
   {
     column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = bytes};
     column_cache_evictions evictions;
     auto lookups = index.acquire({&request, 1}, evictions);
+    if (lookups.at(0).kind == column_cache_lookup_kind::miss) {
+      lookups = index.acquire({&request, 1}, evictions);
+    }
     EXPECT_EQ(lookups.at(0).kind, column_cache_lookup_kind::fill);
     index.begin_fill_window(lookups[0].entry_id);
     std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
@@ -228,6 +248,7 @@ TEST_F(ColumnCacheIndexTest, BudgetEvictsLeastRecentlyUsed)
   // Touch the first entry, so the second is the LRU one.
   EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::hit);
   auto const third_key = make_key(1, 2);
+  count_read({third_key}, 400);
   column_cache_request const request{
     .key = &third_key, .is_fillable = true, .estimated_bytes = 400};
   column_cache_evictions evictions;
@@ -253,6 +274,7 @@ TEST_F(ColumnCacheIndexTest, OversizedOrUnfittableColumnsAreNotClaimed)
   auto const b = fill(make_key(2, 1), 400);
   ASSERT_NE(index.pin(a), nullptr);
   ASSERT_NE(index.pin(b), nullptr);
+  count_read({key}, 300);
   column_cache_request const fits_alone{.key = &key, .is_fillable = true, .estimated_bytes = 300};
   EXPECT_EQ(index.acquire({&fits_alone, 1}, evictions).at(0).kind, column_cache_lookup_kind::miss);
   EXPECT_TRUE(evictions.empty());
@@ -269,6 +291,7 @@ TEST_F(ColumnCacheIndexTest, ReservationsCountAgainstTheBudget)
     {.key = &k0, .is_fillable = true, .estimated_bytes = 400},
     {.key = &k1, .is_fillable = true, .estimated_bytes = 400},
     {.key = &k2, .is_fillable = true, .estimated_bytes = 400}};
+  count_read({k0, k1, k2}, 400);
   column_cache_evictions evictions;
   auto const lookups = index.acquire(requests, evictions);
   EXPECT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
@@ -280,14 +303,20 @@ TEST_F(ColumnCacheIndexTest, ReservationsCountAgainstTheBudget)
   EXPECT_EQ(index.statistics().reserved_bytes, 0U);
 }
 
-TEST_F(ColumnCacheIndexTest, DuplicateKeyInOneCallFillsOnce)
+TEST_F(ColumnCacheIndexTest, DuplicateKeyInOneCallCountsAndFillsOnce)
 {
   auto const key = make_key(1, 0);
   std::vector<column_cache_request> const requests{
     {.key = &key, .is_fillable = true, .estimated_bytes = 100},
     {.key = &key, .is_fillable = true, .estimated_bytes = 100}};
   column_cache_evictions evictions;
-  auto const lookups = index.acquire(requests, evictions);
+  // One call is one read: requesting a key twice does not reach the second read.
+  auto lookups = index.acquire(requests, evictions);
+  EXPECT_EQ(lookups[0].kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookups[1].kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(index.statistics().counted_reads, 1U);
+  EXPECT_EQ(index.statistics().claims, 0U);
+  lookups = index.acquire(requests, evictions);
   EXPECT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
   EXPECT_EQ(lookups[1].kind, column_cache_lookup_kind::miss);
   index.abandon(lookups[0].entry_id);
@@ -298,7 +327,9 @@ TEST_F(ColumnCacheIndexTest, PublishTooLargeAbandonsAndKeepsThePayload)
   auto const key = make_key(1, 0);
   column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = 100};
   column_cache_evictions evictions;
-  auto const lookups                            = index.acquire({&request, 1}, evictions);
+  count_read({key});
+  auto const lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
   std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
   EXPECT_FALSE(index.publish(lookups[0].entry_id, payload, 401, evictions));
   EXPECT_NE(payload, nullptr);
@@ -355,7 +386,9 @@ TEST_F(ColumnCacheIndexTest, YieldWaitsForAFillWindowToEnd)
   auto const key = make_key(1, 0);
   column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = 100};
   column_cache_evictions evictions;
+  count_read({key});
   auto const lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
   index.begin_fill_window(lookups[0].entry_id);
   std::thread filler([&] {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -377,6 +410,7 @@ TEST_F(ColumnCacheIndexTest, ConcurrentReadsOfOneKeyFillOnce)
     std::ignore =
       index.begin_execution(make_uuid(static_cast<std::uint8_t>(round)), default_limits);
     auto const key = make_key(7, round % 3);
+    std::atomic<int> misses{0};
     std::atomic<int> fills{0};
     std::atomic<int> hits{0};
     std::barrier start(num_threads);
@@ -398,15 +432,19 @@ TEST_F(ColumnCacheIndexTest, ConcurrentReadsOfOneKeyFillOnce)
             ++hits;
             index.unpin(lookups[0].entry_id);
           }
+        } else {
+          ++misses;
         }
       });
     }
     for (auto& thread : threads) {
       thread.join();
     }
-    // Single flight: one call fills, and every other call waits for it and hits.
+    // The first call counts the key's first read and misses, the next one fills it, and every
+    // other call waits for the fill (single flight) and hits.
+    EXPECT_EQ(misses.load(), 1);
     EXPECT_EQ(fills.load(), 1);
-    EXPECT_EQ(hits.load(), num_threads - 1);
+    EXPECT_EQ(hits.load(), num_threads - 2);
     std::ignore = index.end_execution(true);
   }
   EXPECT_EQ(live.load(), 0);
@@ -460,4 +498,107 @@ TEST_F(ColumnCacheIndexTest, ConcurrentFillsHitsAndYieldsStayConsistent)
   EXPECT_EQ(stats.used_bytes, stats.entries * 120);
   std::ignore = index.end_execution(true);
   EXPECT_EQ(live.load(), 0);
+}
+
+TEST_F(ColumnCacheIndexTest, ASingleReadNeverFills)
+{
+  // A scan that runs once in its request: it misses, reserves nothing and claims nothing.
+  auto const key = make_key(1, 0);
+  count_read({key});
+  auto stats = index.statistics();
+  EXPECT_EQ(stats.claims, 0U);
+  EXPECT_EQ(stats.reserved_bytes, 0U);
+  EXPECT_EQ(stats.entries, 0U);
+  EXPECT_EQ(stats.fills, 0U);
+  EXPECT_EQ(stats.counted_reads, 1U);
+  EXPECT_EQ(stats.counted_keys, 1U);
+  std::ignore = index.end_execution(true);
+  stats       = index.statistics();
+  EXPECT_EQ(stats.counted_keys, 0U);
+  EXPECT_EQ(stats.claims, 0U);
+}
+
+TEST_F(ColumnCacheIndexTest, SecondReadFillsAndLaterReadsHit)
+{
+  auto const key = make_key(1, 0);
+  count_read({key});
+  auto const id = fill(key, 100);
+  for (int read = 3; read <= 5; ++read) {
+    auto const hit = lookup(key, true);
+    EXPECT_EQ(hit.kind, column_cache_lookup_kind::hit) << "read " << read;
+    EXPECT_EQ(hit.entry_id, id);
+  }
+  auto const stats = index.statistics();
+  EXPECT_EQ(stats.counted_reads, 1U);
+  EXPECT_EQ(stats.fills, 1U);
+  EXPECT_EQ(stats.hits, 3U);
+}
+
+TEST_F(ColumnCacheIndexTest, ReadCountsAreExactPerKey)
+{
+  // Reads of different row-group sets (e.g. a read with whole row groups pruned) or different
+  // columns count separately: none of them is a second read of another.
+  count_read({make_key(1, 0, 0, {16, 32}), make_key(1, 0, 0, {16}), make_key(1, 1, 0, {16, 32})});
+  count_read({make_key(1, 0, 1, {16, 32}), make_key(2, 0, 0, {16, 32})});
+  EXPECT_EQ(index.statistics().counted_keys, 5U);
+  EXPECT_EQ(index.statistics().claims, 0U);
+}
+
+TEST_F(ColumnCacheIndexTest, ReadCountsSurviveEvictionsAndAbandonedFills)
+{
+  auto const key     = make_key(1, 0);
+  auto const id      = fill(key, 100);
+  auto const evicted = index.evict_for_allocation(false);
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->entry_id, id);
+  // The key is known to repeat, so its next read fills again at once.
+  column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = 100};
+  column_cache_evictions evictions;
+  auto lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  index.abandon(lookups[0].entry_id);
+  lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  index.abandon(lookups[0].entry_id);
+}
+
+TEST_F(ColumnCacheIndexTest, ReadCountsEndWithTheScopeAndTheTable)
+{
+  count_read({make_key(1, 0), make_key(2, 0)});
+  std::ignore = index.invalidate_table(make_uuid(1));
+  EXPECT_EQ(index.statistics().counted_keys, 1U);
+  // Table 1 starts over, table 2 is on its second read.
+  count_read({make_key(1, 0)});
+  column_cache_evictions evictions;
+  auto const k2 = make_key(2, 0);
+  column_cache_request const request{.key = &k2, .is_fillable = true, .estimated_bytes = 100};
+  auto const lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  index.abandon(lookups[0].entry_id);
+
+  // Another request starts over.
+  std::ignore = index.begin_execution(scope_b, default_limits);
+  EXPECT_EQ(index.statistics().counted_keys, 0U);
+  count_read({make_key(1, 0), make_key(2, 0)});
+}
+
+TEST_F(ColumnCacheIndexTest, FillOnReadIsConfigurable)
+{
+  auto limits         = default_limits;
+  limits.fill_on_read = 1;
+  std::ignore         = index.begin_execution(scope_b, limits);
+  auto const key      = make_key(1, 0);
+  column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = 100};
+  column_cache_evictions evictions;
+  auto lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  index.abandon(lookups[0].entry_id);
+
+  limits.fill_on_read = 3;
+  std::ignore         = index.begin_execution(scope_a, limits);
+  count_read({key});
+  count_read({key});
+  lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  index.abandon(lookups[0].entry_id);
 }

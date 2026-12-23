@@ -17,10 +17,13 @@
 
 #include <gqe/storage/column_cache_index.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <iterator>
+#include <limits>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace gqe::storage::detail {
 
@@ -144,6 +147,9 @@ std::vector<column_cache_lookup> column_cache_index::acquire(
   });
   if (!_is_active) { return lookups; }
 
+  // Keys whose read this call has counted: a call counts one read per key, however often it
+  // requests the key, so that one scan never fills its own columns.
+  std::vector<column_cache_key const*> counted;
   for (std::size_t i = 0; i < requests.size(); ++i) {
     auto const& request = requests[i];
     if (request.key == nullptr) { continue; }
@@ -166,6 +172,21 @@ std::vector<column_cache_lookup> column_cache_index::acquire(
     auto const estimate = request.estimated_bytes;
     if (!request.is_fillable || estimate == 0 || estimate > _limits.max_entry_bytes ||
         estimate > _limits.budget_bytes) {
+      continue;
+    }
+
+    // Fill only a key that repeats: the reads before `fill_on_read` only count.
+    // A duplicate in this call after its first occurrence reads the host table: had that
+    // occurrence claimed the key, the lookup above would have found it.
+    if (std::ranges::any_of(
+          counted, [&](column_cache_key const* other) { return *other == *request.key; })) {
+      continue;
+    }
+    counted.push_back(request.key);
+    auto& reads = _reads.try_emplace(*request.key, 0).first->second;
+    if (reads < std::numeric_limits<std::uint32_t>::max()) { ++reads; }
+    if (reads < std::max<std::uint32_t>(_limits.fill_on_read, 1)) {
+      ++_counted_reads;
       continue;
     }
     if (!make_room(estimate, evictions)) { continue; }
@@ -294,6 +315,7 @@ std::optional<column_cache_eviction> column_cache_index::evict(std::uint64_t ent
 column_cache_evictions column_cache_index::invalidate_table(column_cache_uuid const& table_id)
 {
   std::lock_guard guard(_mutex);
+  std::erase_if(_reads, [&](auto const& read) { return read.first.table_id == table_id; });
   column_cache_evictions evictions;
   for (auto it = _slots.begin(); it != _slots.end();) {
     auto const next = std::next(it);
@@ -321,6 +343,8 @@ column_cache_statistics column_cache_index::statistics() const
           .pins           = _pins,
           .hits           = _hits,
           .fills          = _fills,
+          .counted_reads  = _counted_reads,
+          .counted_keys   = _reads.size(),
           .evictions      = _evictions};
 }
 
@@ -360,6 +384,7 @@ bool column_cache_index::make_room(std::uint64_t bytes, column_cache_evictions& 
 
 column_cache_evictions column_cache_index::clear_locked(column_cache_evict_reason reason)
 {
+  _reads.clear();
   column_cache_evictions evictions;
   for (auto it = _slots.begin(); it != _slots.end();) {
     auto const next = std::next(it);

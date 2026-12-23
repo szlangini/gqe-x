@@ -327,40 +327,53 @@ class DeviceColumnCacheTest : public gqe::test::BaseFixtureWithParam<bool> {
   std::vector<std::unique_ptr<gqe::storage::row_group>> _row_groups;
 };
 
-// The first read of a request fills one entry per column. The second copies them device to device
-// and returns the same bytes as the host path, in columns that own their buffers alone and free
-// them on the caller's stream.
-TEST_P(DeviceColumnCacheTest, FillThenHitReturnsTheSameBytes)
+// The first read of a request only counts its columns and leaves the device untouched. The second
+// fills one entry per column. The third copies them device to device and returns the same bytes as
+// the host path, in columns that own their buffers alone and free them on the caller's stream.
+TEST_P(DeviceColumnCacheTest, FillOnTheSecondReadThenHitReturnsTheSameBytes)
 {
   auto const uncached = build(std::nullopt);
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
   auto const first = build(_identity);
   auto stats       = cache()->statistics();
+  EXPECT_EQ(stats.counted_reads, 2U);
+  EXPECT_EQ(stats.fills, 0U);
+  EXPECT_EQ(stats.entries, 0U);
+  EXPECT_EQ(stats.claims, 0U);
+  EXPECT_EQ(stats.reserved_bytes, 0U);
+  EXPECT_EQ(stats.used_bytes, 0U);
+
+  auto const second = build(_identity);
+  stats             = cache()->statistics();
   EXPECT_EQ(stats.fills, 2U);
   EXPECT_EQ(stats.entries, 2U);
   EXPECT_EQ(stats.hits, 0U);
   EXPECT_EQ(stats.claims, 0U);
 
-  auto second = build(_identity);
-  stats       = cache()->statistics();
+  auto third = build(_identity);
+  stats      = cache()->statistics();
   EXPECT_EQ(stats.hits, 2U);
   EXPECT_EQ(stats.fills, 2U);
+  EXPECT_EQ(stats.counted_reads, 2U);
   EXPECT_EQ(stats.pins, 0U);
 
   auto const want = expected();
   CUDF_TEST_EXPECT_TABLES_EQUAL(uncached->view(), want->view());
   CUDF_TEST_EXPECT_TABLES_EQUAL(first->view(), want->view());
   CUDF_TEST_EXPECT_TABLES_EQUAL(second->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(third->view(), want->view());
   for (cudf::size_type i = 0; i < want->num_columns(); ++i) {
     expect_same_bytes(second->get_column(i).view(), uncached->get_column(i).view());
+    expect_same_bytes(third->get_column(i).view(), uncached->get_column(i).view());
   }
 
   // The hit owns its buffers: dropping every entry leaves it intact.
   cache()->end_execution(true);
   EXPECT_EQ(cache()->statistics().entries, 0U);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(second->view(), want->view());
+  EXPECT_EQ(cache()->statistics().counted_keys, 0U);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(third->view(), want->view());
 
-  auto columns = second->release();
+  auto columns = third->release();
   for (auto& column : columns) {
     std::vector<cuda::stream_ref> streams;
     collect_buffer_streams(std::move(column), streams);
@@ -372,20 +385,23 @@ TEST_P(DeviceColumnCacheTest, FillThenHitReturnsTheSameBytes)
 }
 
 // Every change of the table identity is another key: an append or replacement (revision) and a
-// DROP and CREATE (table id) read the host table again.
+// DROP and CREATE (table id) read the host table again, as a first read of their own.
 TEST_P(DeviceColumnCacheTest, ChangedIdentityMisses)
 {
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
   std::ignore = build(_identity);
   EXPECT_EQ(cache()->statistics().fills, 2U);
 
   auto const new_revision = build(device_cache_table_identity{_identity.table_id, 4});
   EXPECT_EQ(cache()->statistics().hits, 0U);
-  EXPECT_EQ(cache()->statistics().fills, 4U);
+  EXPECT_EQ(cache()->statistics().fills, 2U);
+  EXPECT_EQ(cache()->statistics().counted_reads, 4U);
 
   auto const recreated = build(device_cache_table_identity{gqe::utility::uuid::generate(), 3});
   EXPECT_EQ(cache()->statistics().hits, 0U);
-  EXPECT_EQ(cache()->statistics().fills, 6U);
+  EXPECT_EQ(cache()->statistics().fills, 2U);
+  EXPECT_EQ(cache()->statistics().counted_reads, 6U);
 
   auto const again = build(_identity);
   EXPECT_EQ(cache()->statistics().hits, 2U);
@@ -396,28 +412,80 @@ TEST_P(DeviceColumnCacheTest, ChangedIdentityMisses)
   CUDF_TEST_EXPECT_TABLES_EQUAL(again->view(), want->view());
 }
 
-// A read that does not cover every row of its row groups is not cached: its key would not name
-// its rows.
+// A read that does not cover every row of its row groups (a zone-map partition pruned) is not
+// cached: its key would not name its rows. It is not even counted, so repeating it never fills.
 TEST_P(DeviceColumnCacheTest, PartialReadsAreNotCached)
 {
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
-  std::vector<cudf::size_type> const column_indexes{0};
-  auto pruning = std::make_unique<gqe::storage::pruning_results_t>();
-  gqe::zone_map::partition partition{.pruned = false, .start = 1, .end = 3, .null_counts = {0, 0}};
-  pruning->emplace_back(_row_groups.front().get(), gqe::storage::pruning_result_t({partition}, 0));
-  gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
-  gqe::storage::output_table_builder builder{
-    ctx_ref, column_indexes, {cudf::data_type{cudf::type_id::INT32}}, std::move(pruning)};
-  builder.set_device_cache_identity(_identity);
-  auto const table =
-    builder.build(cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref());
-  _stream.synchronize();
+  // Make the full column 0 a cache entry, so that a partial read would hit it if it were keyed.
+  std::ignore = build(
+    _identity, cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref(), {0});
+  std::ignore = build(
+    _identity, cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref(), {0});
+  ASSERT_EQ(cache()->statistics().entries, 1U);
 
+  std::vector<cudf::size_type> const column_indexes{0};
   cudf::test::fixed_width_column_wrapper<int32_t> want({2, 3});
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->get_column(0).view(), want);
+  for (int read = 0; read < 3; ++read) {
+    auto pruning = std::make_unique<gqe::storage::pruning_results_t>();
+    gqe::zone_map::partition partition{
+      .pruned = false, .start = 1, .end = 3, .null_counts = {0, 0}};
+    pruning->emplace_back(_row_groups.front().get(),
+                          gqe::storage::pruning_result_t({partition}, 0));
+    gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
+    gqe::storage::output_table_builder builder{
+      ctx_ref, column_indexes, {cudf::data_type{cudf::type_id::INT32}}, std::move(pruning)};
+    builder.set_device_cache_identity(_identity);
+    auto const table =
+      builder.build(cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref());
+    _stream.synchronize();
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->get_column(0).view(), want);
+  }
   auto const stats = cache()->statistics();
-  EXPECT_EQ(stats.fills, 0U);
-  EXPECT_EQ(stats.entries, 0U);
+  EXPECT_EQ(stats.fills, 1U);
+  EXPECT_EQ(stats.hits, 0U);
+  EXPECT_EQ(stats.counted_reads, 1U);
+  EXPECT_EQ(stats.entries, 1U);
+}
+
+// A read whose pruning dropped whole row groups reads every row of the others. Its key names
+// exactly those row groups: it neither hits the full read's entry nor shares its read count.
+TEST_P(DeviceColumnCacheTest, ReadsOfFewerRowGroupsHaveTheirOwnKey)
+{
+  ASSERT_GE(_row_groups.size(), 2U);
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(
+    _identity, cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref(), {0});
+  std::ignore = build(
+    _identity, cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref(), {0});
+  ASSERT_EQ(cache()->statistics().entries, 1U);
+
+  std::vector<cudf::size_type> const column_indexes{0};
+  auto const read_last = [&] {
+    std::vector<gqe::storage::row_group_interface const*> const row_groups{
+      _row_groups.back().get()};
+    gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
+    gqe::storage::output_table_builder builder{
+      ctx_ref,
+      column_indexes,
+      {cudf::data_type{cudf::type_id::INT32}},
+      gqe::storage::detail::evaluate_in_memory_pruning(
+        row_groups, column_indexes, std::nullopt, false, 0)};
+    builder.set_device_cache_identity(_identity);
+    auto table =
+      builder.build(cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref());
+    _stream.synchronize();
+    return table;
+  };
+  auto const first = read_last();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(first->get_column(0).view(), _expected_ints.back()->view());
+  EXPECT_EQ(cache()->statistics().hits, 0U);
+  EXPECT_EQ(cache()->statistics().fills, 1U);
+  std::ignore = read_last();
+  EXPECT_EQ(cache()->statistics().fills, 2U);
+  auto const third = read_last();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(third->get_column(0).view(), _expected_ints.back()->view());
+  EXPECT_EQ(cache()->statistics().hits, 1U);
 }
 
 // Without the parameter, an identity or an execution, reads never touch the cache.
@@ -442,16 +510,26 @@ TEST_P(DeviceColumnCacheTest, DisabledCacheIsNeutral)
   // The cache is active, but the read has no identity, or its query turned the cache off.
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
   CUDF_TEST_EXPECT_TABLES_EQUAL(build(std::nullopt)->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(std::nullopt)->view(), want->view());
   get_query_ctx()->parameters.use_device_column_cache = false;
   CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), want->view());
   EXPECT_EQ(cache()->statistics().fills, 0U);
+  EXPECT_EQ(cache()->statistics().counted_reads, 0U);
   get_query_ctx()->parameters.use_device_column_cache = true;
 }
 
-// Entries live within their request: the executions of one scope share them, the final execution
-// drops them, and an execution of another scope starts empty.
+// Entries and read counts live within their request: the executions of one scope share them, the
+// final execution drops them, and an execution of another scope starts empty.
 TEST_P(DeviceColumnCacheTest, ScopeTeardown)
 {
+  // A read in one execution and its repeat in the next, as of a recursive CTE's iterations: the
+  // count carries over, so the repeat fills.
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  cache()->end_execution(false);
+  EXPECT_EQ(cache()->statistics().entries, 0U);
+  EXPECT_EQ(cache()->statistics().counted_keys, 2U);
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
   std::ignore = build(_identity);
   cache()->end_execution(false);
@@ -465,17 +543,24 @@ TEST_P(DeviceColumnCacheTest, ScopeTeardown)
   EXPECT_EQ(cache()->statistics().entries, 0U);
   EXPECT_EQ(cache()->statistics().used_bytes, 0U);
 
-  // The next request fills anew; an execution of yet another request drops its entries.
+  EXPECT_EQ(cache()->statistics().counted_keys, 0U);
+
+  // The next request counts and fills anew; an execution of yet another request drops its entries.
   ASSERT_NO_FATAL_FAILURE(begin(gqe::utility::uuid::generate()));
+  std::ignore = build(_identity);
+  EXPECT_EQ(cache()->statistics().entries, 0U);
   std::ignore = build(_identity);
   EXPECT_EQ(cache()->statistics().hits, 2U);
   EXPECT_EQ(cache()->statistics().entries, 2U);
   ASSERT_NO_FATAL_FAILURE(begin(gqe::utility::uuid::generate()));
   EXPECT_EQ(cache()->statistics().entries, 0U);
+  EXPECT_EQ(cache()->statistics().counted_keys, 0U);
 
   // An execution outside any request drops every entry and leaves the cache unused.
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
   std::ignore = build(_identity);
+  std::ignore = build(_identity);
+  EXPECT_EQ(cache()->statistics().entries, 2U);
   cache()->begin_execution(std::nullopt, _params, std::nullopt);
   EXPECT_EQ(cache()->statistics().entries, 0U);
   EXPECT_FALSE(cache()->is_active());
@@ -493,14 +578,17 @@ TEST_P(DeviceColumnCacheTest, BudgetEvictsTheLeastRecentlyUsed)
   auto const mr     = rmm::mr::get_current_device_resource_ref();
 
   std::ignore = build(_identity, stream, mr, {0});
+  std::ignore = build(_identity, stream, mr, {0});
   EXPECT_EQ(cache()->statistics().entries, 1U);
   EXPECT_EQ(cache()->statistics().used_bytes, 28U);
+  std::ignore = build(other, stream, mr, {0});
   std::ignore = build(other, stream, mr, {0});
   EXPECT_EQ(cache()->statistics().entries, 1U);
   EXPECT_EQ(cache()->statistics().evictions, 1U);
   EXPECT_LE(cache()->statistics().used_bytes, 40U);
 
-  // The first table's column was evicted, the second one's is still there.
+  // The first table's column was evicted, the second one's is still there. The first column is
+  // known to repeat, so its next read fills again at once.
   std::ignore = build(other, stream, mr, {0});
   EXPECT_EQ(cache()->statistics().hits, 1U);
   auto const reread = build(_identity, stream, mr, {0});
@@ -515,6 +603,7 @@ TEST_P(DeviceColumnCacheTest, FailedAllocationsYieldCacheEntries)
 {
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
   std::ignore = build(_identity);
+  std::ignore = build(_identity);
   ASSERT_EQ(cache()->statistics().entries, 2U);
 
   // Larger than any device: the pool fails after the cache yielded every entry.
@@ -526,8 +615,10 @@ TEST_P(DeviceColumnCacheTest, FailedAllocationsYieldCacheEntries)
   EXPECT_EQ(cache()->statistics().entries, 0U);
   EXPECT_EQ(cache()->statistics().used_bytes, 0U);
 
-  // The yield callback frees one entry per call and reports whether the caller should retry.
+  // The yield callback frees one entry per call and reports whether the caller should retry. The
+  // read counts survive the yield, so the next read fills again.
   std::ignore = build(_identity);
+  ASSERT_EQ(cache()->statistics().entries, 2U);
   EXPECT_TRUE(cache()->yield_for_allocation(1));
   EXPECT_TRUE(cache()->yield_for_allocation(1));
   EXPECT_FALSE(cache()->yield_for_allocation(1));
@@ -538,6 +629,7 @@ TEST_P(DeviceColumnCacheTest, FailedAllocationsYieldCacheEntries)
 TEST_P(DeviceColumnCacheTest, HitThatCannotAllocateReadsTheHostTable)
 {
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
   std::ignore = build(_identity);
   ASSERT_EQ(cache()->statistics().entries, 2U);
 
@@ -559,8 +651,8 @@ TEST_P(DeviceColumnCacheTest, HitThatCannotAllocateReadsTheHostTable)
   EXPECT_EQ(cache()->statistics().fills, 4U);
 }
 
-// Concurrent reads of the same columns within one request fill each column once; the others wait
-// for the fill and copy it.
+// Concurrent reads of the same columns within one request: the first counts them, the next fills
+// each column once, and the others wait for the fill and copy it.
 TEST_P(DeviceColumnCacheTest, ConcurrentReadsFillOnce)
 {
   ASSERT_NO_FATAL_FAILURE(begin(_scope));
@@ -588,8 +680,9 @@ TEST_P(DeviceColumnCacheTest, ConcurrentReadsFillOnce)
     CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), want->view());
   }
   auto const stats = cache()->statistics();
+  EXPECT_EQ(stats.counted_reads, 2U);
   EXPECT_EQ(stats.fills, 2U);
-  EXPECT_EQ(stats.hits, 2U * (num_threads - 1));
+  EXPECT_EQ(stats.hits, 2U * (num_threads - 2));
   EXPECT_EQ(stats.claims, 0U);
   EXPECT_EQ(stats.pins, 0U);
   EXPECT_EQ(stats.reserved_bytes, 0U);
@@ -702,11 +795,12 @@ TEST_F(DeviceColumnCacheSharedTableTest, RemoteTableCacheIdentityAndInvalidation
     cudf::test::fixed_width_column_wrapper<int32_t> want_first({1, 2, 3});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_first);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_first);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_first);
     EXPECT_EQ(cache->statistics().fills, 1U);
     EXPECT_EQ(cache->statistics().hits, 1U);
 
     // An append publishes a new revision. Its descriptor replaces the old one and drops the
-    // table's entries; the read sees the new rows.
+    // table's entries and read counts; the read sees the new rows and counts its first read.
     ASSERT_NO_FATAL_FAILURE(append(catalog, {4, 5}));
     auto const second = std::get<gqe::storage::shared_memory_descriptor>(descriptor(catalog, true));
     ASSERT_NE(second.storage_revision, first.storage_revision);
@@ -714,6 +808,9 @@ TEST_F(DeviceColumnCacheSharedTableTest, RemoteTableCacheIdentityAndInvalidation
     EXPECT_EQ(cache->statistics().entries, 0U);
     EXPECT_EQ(tables.device_cache_identity("t")->storage_revision, second.storage_revision);
     cudf::test::fixed_width_column_wrapper<int32_t> want_second({1, 2, 3, 4, 5});
+    EXPECT_EQ(cache->statistics().counted_keys, 0U);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_second);
+    EXPECT_EQ(cache->statistics().fills, 1U);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_second);
     EXPECT_EQ(cache->statistics().hits, 1U);
     EXPECT_EQ(cache->statistics().fills, 2U);
