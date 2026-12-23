@@ -1466,12 +1466,12 @@ TEST_F(QepFlightSqlTpchTest, ExecutesLongInLists)
      "+----+-------+\n"
     },
     // in_three_valued
-    {"SELECT n_nationkey AS k, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE n_nationkey END "
-     "IN (1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, NULL, 21, 22, 23) AS m, CASE WHEN "
-     "n_nationkey % 4 = 0 THEN NULL ELSE n_nationkey END NOT IN (1, 2, 3, 5, 7, 9, 10, 13, "
-     "14, 15, 17, 18, 19, NULL, 21, 22, 23) AS o, CASE WHEN n_nationkey % 4 = 0 THEN NULL "
-     "ELSE n_nationkey END IN (1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23) "
-     "AS p FROM nation WHERE n_nationkey < 12 ORDER BY k",
+    {"SELECT n_nationkey AS k, CASE WHEN n_nationkey IN (0, 4, 8) THEN NULL ELSE n_nationkey "
+     "END IN (1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, NULL, 21, 22, 23) AS m, CASE WHEN "
+     "n_nationkey IN (0, 4, 8) THEN NULL ELSE n_nationkey END NOT IN (1, 2, 3, 5, 7, 9, 10, "
+     "13, 14, 15, 17, 18, 19, NULL, 21, 22, 23) AS o, CASE WHEN n_nationkey IN (0, 4, 8) THEN "
+     "NULL ELSE n_nationkey END IN (1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, 20, 21, 22, "
+     "23) AS p FROM nation WHERE n_nationkey < 12 ORDER BY k",
      "Results (12 rows):\n"
      "+----+------+-------+-------+\n"
      "| k  | m    | o     | p     |\n"

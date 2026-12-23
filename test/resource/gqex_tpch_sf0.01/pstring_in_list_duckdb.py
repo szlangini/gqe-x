@@ -31,6 +31,8 @@ NAMES = ", ".join(f"'{n}'" for n in ("ALGERIA", "BRAZIL", "EGYPT", "FRANCE", "IN
 WITH_NULL = "1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, NULL, 21, 22, 23"
 NO_NULL = "1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23"
 LETTERS = ", ".join(f"'{c}'" for c in "ABCDEFGHIJKLMNO")
+# A NULL value for nations 0, 4 and 8 (a short IN list, the OR of equalities).
+NULLED = "CASE WHEN n_nationkey IN (0, 4, 8) THEN NULL ELSE n_nationkey END"
 PHONES = ", ".join(f"'{v}'" for v in range(10, 30))
 
 # (name, SQL)
@@ -41,10 +43,9 @@ CASES = [
      f"WHERE substr(c_phone, 1, 2) IN ({PHONES})"),
     ("in_column_projection", f"SELECT n_nationkey AS k, n_name IN ({NAMES}) AS m FROM nation "
      "ORDER BY k"),
-    ("in_three_valued", "SELECT n_nationkey AS k, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE "
-     f"n_nationkey END IN ({WITH_NULL}) AS m, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE "
-     f"n_nationkey END NOT IN ({WITH_NULL}) AS o, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE "
-     f"n_nationkey END IN ({NO_NULL}) AS p FROM nation WHERE n_nationkey < 12 ORDER BY k"),
+    ("in_three_valued", f"SELECT n_nationkey AS k, {NULLED} IN ({WITH_NULL}) AS m, {NULLED} NOT IN "
+     f"({WITH_NULL}) AS o, {NULLED} IN ({NO_NULL}) AS p FROM nation WHERE n_nationkey < 12 "
+     "ORDER BY k"),
     # Codex CP1 r1: values that differ only in a NULL against a '' CASE branch are not one IN
     # list (16 equalities; collapsed, region 1 would give NULL instead of TRUE)
     ("in_null_vs_empty_case", "SELECT n_nationkey AS k, CASE WHEN n_regionkey = 1 THEN NULL ELSE "
@@ -91,9 +92,9 @@ def main():
     assert m[0] and m[2] and m[24] and not m[1] and not m[23], m  # ALGERIA, BRAZIL, UNITED STATES; ARGENTINA, UNITED KINGDOM
     for k, m, o, q in results["in_three_valued"][1]:
         matched = k in (1, 2, 3, 5, 7, 9, 10)
-        assert m == (None if k % 4 == 0 else (True if matched else None)), (k, m)
+        assert m == (None if k in (0, 4, 8) else (True if matched else None)), (k, m)
         assert o == (None if m is None else not m), (k, o)
-        assert q == (None if k % 4 == 0 else matched), (k, q)
+        assert q == (None if k in (0, 4, 8) else matched), (k, q)
     assert {k for k, m, _, q in results["in_three_valued"][1] if m is None and q is False} == {6, 11}
     m = dict(results["in_null_vs_empty_case"][1])
     assert all(m[k] is True for k in (1, 2, 3, 17, 24)) and m[19] is False, m
