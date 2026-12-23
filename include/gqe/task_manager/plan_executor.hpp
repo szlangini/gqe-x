@@ -29,6 +29,7 @@
 #include <cuda/stream_ref>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -153,15 +154,27 @@ struct compacted_result_view {
                                                            rmm::device_async_resource_ref mr);
 
 /**
+ * @brief The fewest ranges of a result that @ref send_result_views sends through an
+ * `rpc::pipelined_slice_sender`.
+ *
+ * Pipelining keeps one more serialized slice in host memory while the previous one is sent. The
+ * node manager no longer combines the result into a second copy, which saves the result's size at
+ * its end. A result of at least this many ranges is at least seven slices, so the saving exceeds
+ * the extra slice with a margin for the difference between device and host bytes. Smaller results
+ * are sent on the calling thread, as before, so no result raises the peak host memory.
+ */
+inline constexpr std::size_t min_pipelined_ranges = 8;
+
+/**
  * @brief UC08 E2: sends the result views as slices (gqe/rpc/result_stream.hpp), in order: each
  * view's rows in ranges of about @p slice_bytes device bytes, each range copied to the host
  * (`cudf::slice`, @ref compact_sliced_strings, `cudf_table_to_arrow`) and serialized only when it
  * is sent. A serialized slice over @p max_message_bytes is halved. Views without rows send
  * nothing, unless every view is empty: then one slice without rows carries the schema.
  *
- * If the views make more than one range, the slices are sent by an `rpc::pipelined_slice_sender`.
- * The host copy and serialization of range i+1 then overlap the send of slice i, and the host
- * holds one range's copy and at most two serialized slices. @p send_slice then runs on the
+ * If the views make at least @ref min_pipelined_ranges ranges, the slices are sent by an
+ * `rpc::pipelined_slice_sender`. The host copy and serialization of range i+1 then overlap the
+ * send of slice i, and the host holds one range's copy and at most two serialized slices. @p send_slice then runs on the
  * sender's thread, one slice at a time and in order. The device-to-host copies stay on the calling
  * thread.
  *

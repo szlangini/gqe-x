@@ -480,9 +480,8 @@ TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
   }
 }
 
-// A result of several ranges is sent on the pipelined sender's thread, in order. A failed send
-// fails the call, and no slice is sent after it. A result of one range is sent on the calling
-// thread.
+// A result of many ranges is sent on the pipelined sender's thread, in order. A failed send fails
+// the call, and no slice is sent after it. A result of few ranges is sent on the calling thread.
 TEST_F(PlanExecutorTest, SendsSeveralSlicesOnAnotherThreadAndPropagatesAFailedSend)
 {
   std::vector<std::int64_t> keys(1000);
@@ -504,7 +503,7 @@ TEST_F(PlanExecutorTest, SendsSeveralSlicesOnAnotherThreadAndPropagatesAFailedSe
       slices.push_back(std::move(ipc));
     });
   EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
-  EXPECT_GT(slices.size(), 2U);
+  EXPECT_GE(slices.size(), gqe::task_manager::min_pipelined_ranges);
   for (auto const& thread : threads) {
     EXPECT_NE(thread, caller);
   }
@@ -523,15 +522,26 @@ TEST_F(PlanExecutorTest, SendsSeveralSlicesOnAnotherThreadAndPropagatesAFailedSe
                std::runtime_error);
   EXPECT_EQ(calls, 2);
 
-  std::vector<std::thread::id> one_range;
-  EXPECT_EQ(gqe::task_manager::send_result_views(
-              views,
-              std::int64_t{1} << 30,
-              gqe::rpc::max_result_message_bytes,
-              stream,
-              mr,
-              [&](std::string) { one_range.push_back(std::this_thread::get_id()); }),
-            1);
-  ASSERT_EQ(one_range.size(), 1U);
-  EXPECT_EQ(one_range[0], caller);
+  // 8000 bytes: one range, and four ranges (fewer than `min_pipelined_ranges`).
+  for (auto const& [slice_bytes, ranges] :
+       {std::pair{std::int64_t{1} << 30, 1}, std::pair{std::int64_t{2000}, 4}}) {
+    std::vector<std::thread::id> few_ranges;
+    std::vector<std::string> few_slices;
+    EXPECT_EQ(
+      gqe::task_manager::send_result_views(views,
+                                           slice_bytes,
+                                           gqe::rpc::max_result_message_bytes,
+                                           stream,
+                                           mr,
+                                           [&](std::string ipc) {
+                                             few_ranges.push_back(std::this_thread::get_id());
+                                             few_slices.push_back(std::move(ipc));
+                                           }),
+      ranges);
+    ASSERT_EQ(few_ranges.size(), static_cast<std::size_t>(ranges));
+    for (auto const& thread : few_ranges) {
+      EXPECT_EQ(thread, caller);
+    }
+    EXPECT_TRUE(rows_of(few_slices)->Equals(*rows_at_once(whole)));
+  }
 }

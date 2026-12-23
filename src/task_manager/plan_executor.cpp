@@ -351,10 +351,10 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
       rpc::result_row_ranges(views[i].num_rows(), estimated_bytes[i], slice_bytes).size();
   }
 
-  // Several ranges: the send of one slice overlaps the host copy of the next. One range: the slice
-  // is sent on this thread, as there is nothing to overlap.
+  // Many ranges: the send of one slice overlaps the host copy of the next. Fewer ranges: the slices
+  // are sent on this thread, as before (see `min_pipelined_ranges`).
   std::optional<rpc::pipelined_slice_sender> pipeline;
-  if (num_ranges > 1) { pipeline.emplace(send_slice); }
+  if (num_ranges >= min_pipelined_ranges) { pipeline.emplace(send_slice); }
   auto const send = [&](std::string ipc) {
     if (pipeline.has_value()) {
       (*pipeline)(std::move(ipc));
