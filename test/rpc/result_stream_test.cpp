@@ -41,6 +41,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace gqe::rpc {
@@ -406,6 +407,58 @@ TEST(PipelinedSliceSender, NothingHandedOverFinishesAtOnce)
   pipelined_slice_sender sender([](std::string) { FAIL() << "nothing was handed over"; });
   EXPECT_EQ(sender.finish(), 0);
   EXPECT_THROW(pipelined_slice_sender{nullptr}, std::invalid_argument);
+}
+
+// ----- result_slice_pipeline -----
+
+// Slices go to the sender only after `start_after_bytes` were handed over, and never one over
+// `max_pipelined_bytes` (sent on the calling thread after the sender is idle). Order is kept.
+TEST(ResultSlicePipeline, PipelinesOnlyAfterEnoughBytesAndOnlySmallSlices)
+{
+  auto const caller = std::this_thread::get_id();
+  std::mutex mutex;
+  std::vector<std::pair<std::string, bool>> received;  // (slice, on the calling thread)
+  result_slice_pipeline pipeline(
+    [&](std::string slice) {
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+      std::lock_guard guard(mutex);
+      received.emplace_back(std::move(slice), std::this_thread::get_id() == caller);
+    },
+    /*start_after_bytes=*/10,
+    /*max_pipelined_bytes=*/8);
+  std::vector<std::string> const sent{
+    "a000", "b000", "c000", "d000", "e000", std::string(9, 'f'), "g000", "h000"};
+  for (auto const& slice : sent) {
+    pipeline(slice);
+  }
+  EXPECT_EQ(pipeline.finish(), static_cast<std::int64_t>(sent.size()));
+  std::lock_guard guard(mutex);
+  ASSERT_EQ(received.size(), sent.size());
+  for (std::size_t i = 0; i < sent.size(); ++i) {
+    EXPECT_EQ(received[i].first, sent[i]);
+    // 0..2 before 10 bytes were handed over; 5 is over the bound.
+    bool const on_caller = i < 3 || i == 5;
+    EXPECT_EQ(received[i].second, on_caller) << "slice " << i;
+  }
+}
+
+TEST(ResultSlicePipeline, RethrowsAFailedPipelinedSend)
+{
+  std::atomic<int> calls{0};
+  result_slice_pipeline pipeline(
+    [&](std::string) {
+      if (++calls == 3) { throw std::runtime_error("cancelled"); }
+    },
+    0,
+    100);
+  pipeline("0");
+  pipeline("1");
+  pipeline("2");  // Fails on the sender thread.
+  EXPECT_THROW(pipeline("3"), std::runtime_error);
+  EXPECT_THROW(std::ignore = pipeline.finish(), std::runtime_error);
+  EXPECT_EQ(calls.load(), 3);
+  EXPECT_THROW((result_slice_pipeline{nullptr, 0, 1}), std::invalid_argument);
+  EXPECT_THROW((result_slice_pipeline{[](std::string) {}, -1, 1}), std::invalid_argument);
 }
 
 TEST(TaskResultSliceBytes, DefaultsTo64MiB)

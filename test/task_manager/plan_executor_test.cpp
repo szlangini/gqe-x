@@ -480,11 +480,12 @@ TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
   }
 }
 
-// A result of many ranges is sent on the pipelined sender's thread, in order. A failed send fails
-// the call, and no slice is sent after it. A result of few ranges is sent on the calling thread.
-TEST_F(PlanExecutorTest, SendsSeveralSlicesOnAnotherThreadAndPropagatesAFailedSend)
+// The first `pipeline_start_slices` slices' worth of bytes are sent on the calling thread, the rest
+// on the pipelined sender's thread, in order. A failed send fails the call, on either thread, and
+// no slice is sent after it. A result below the threshold is sent on the calling thread only.
+TEST_F(PlanExecutorTest, SendsSlicesOnAnotherThreadOnlyAfterEnoughBytes)
 {
-  std::vector<std::int64_t> keys(1000);
+  std::vector<std::int64_t> keys(100'000);
   for (std::size_t i = 0; i < keys.size(); ++i) {
     keys[i] = static_cast<std::int64_t>(i);
   }
@@ -494,52 +495,68 @@ TEST_F(PlanExecutorTest, SendsSeveralSlicesOnAnotherThreadAndPropagatesAFailedSe
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
   auto const caller = std::this_thread::get_id();
+  std::int64_t const slice_bytes = 16384;  // 800,000 bytes: 49 ranges
 
   std::vector<std::string> slices;
   std::vector<std::thread::id> threads;
   auto const sent = gqe::task_manager::send_result_views(
-    views, 512, gqe::rpc::max_result_message_bytes, stream, mr, [&](std::string ipc) {
+    views, slice_bytes, gqe::rpc::max_result_message_bytes, stream, mr, [&](std::string ipc) {
       threads.push_back(std::this_thread::get_id());
       slices.push_back(std::move(ipc));
     });
-  EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
-  EXPECT_GE(slices.size(), gqe::task_manager::min_pipelined_ranges);
-  for (auto const& thread : threads) {
-    EXPECT_NE(thread, caller);
+  ASSERT_EQ(sent, static_cast<std::int64_t>(slices.size()));
+  ASSERT_GT(slices.size(), 20U);
+  std::size_t first_pipelined = 0;
+  std::int64_t bytes_before   = 0;
+  while (first_pipelined < threads.size() && threads[first_pipelined] == caller) {
+    bytes_before += static_cast<std::int64_t>(slices[first_pipelined].size());
+    ++first_pipelined;
+  }
+  ASSERT_LT(first_pipelined, threads.size()) << "no slice was pipelined";
+  auto const start = gqe::task_manager::pipeline_start_slices * slice_bytes;
+  EXPECT_GE(bytes_before, start);
+  EXPECT_LT(bytes_before - static_cast<std::int64_t>(slices[first_pipelined - 1].size()), start);
+  for (std::size_t i = first_pipelined; i < threads.size(); ++i) {
+    EXPECT_NE(threads[i], caller) << "slice " << i;
+    EXPECT_LE(static_cast<std::int64_t>(slices[i].size()),
+              gqe::task_manager::pipeline_max_message_slices * slice_bytes);
   }
   EXPECT_TRUE(rows_of(slices)->Equals(*rows_at_once(whole)));
 
-  int calls = 0;
-  EXPECT_THROW(std::ignore = gqe::task_manager::send_result_views(
-                 views,
-                 512,
-                 gqe::rpc::max_result_message_bytes,
-                 stream,
-                 mr,
-                 [&](std::string) {
-                   if (++calls == 2) { throw std::runtime_error("the node manager left"); }
-                 }),
-               std::runtime_error);
-  EXPECT_EQ(calls, 2);
+  // A failure on the calling thread (slice 2) and on the sender thread (slice 30).
+  for (int const failing : {2, 30}) {
+    int calls = 0;
+    EXPECT_THROW(std::ignore = gqe::task_manager::send_result_views(
+                   views,
+                   slice_bytes,
+                   gqe::rpc::max_result_message_bytes,
+                   stream,
+                   mr,
+                   [&](std::string) {
+                     if (++calls == failing) { throw std::runtime_error("the node manager left"); }
+                   }),
+                 std::runtime_error);
+    EXPECT_EQ(calls, failing);
+  }
 
-  // 8000 bytes: one range, and four ranges (fewer than `min_pipelined_ranges`).
-  for (auto const& [slice_bytes, ranges] :
-       {std::pair{std::int64_t{1} << 30, 1}, std::pair{std::int64_t{2000}, 4}}) {
-    std::vector<std::thread::id> few_ranges;
+  // One range, and four ranges (below the threshold of 8 slices' worth of bytes).
+  for (auto const& [few_slice_bytes, ranges] :
+       {std::pair{std::int64_t{1} << 30, 1}, std::pair{std::int64_t{200'000}, 4}}) {
+    std::vector<std::thread::id> few_threads;
     std::vector<std::string> few_slices;
     EXPECT_EQ(
       gqe::task_manager::send_result_views(views,
-                                           slice_bytes,
+                                           few_slice_bytes,
                                            gqe::rpc::max_result_message_bytes,
                                            stream,
                                            mr,
                                            [&](std::string ipc) {
-                                             few_ranges.push_back(std::this_thread::get_id());
+                                             few_threads.push_back(std::this_thread::get_id());
                                              few_slices.push_back(std::move(ipc));
                                            }),
       ranges);
-    ASSERT_EQ(few_ranges.size(), static_cast<std::size_t>(ranges));
-    for (auto const& thread : few_ranges) {
+    ASSERT_EQ(few_threads.size(), static_cast<std::size_t>(ranges));
+    for (auto const& thread : few_threads) {
       EXPECT_EQ(thread, caller);
     }
     EXPECT_TRUE(rows_of(few_slices)->Equals(*rows_at_once(whole)));

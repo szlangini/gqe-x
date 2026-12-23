@@ -156,14 +156,17 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> merge_partial_results(
     if (batch->schema() != schema) {
       batch = arrow::RecordBatch::Make(schema, length, batch->columns());
     }
-    kept += length;
     if (max_batch_rows <= 0 || length <= max_batch_rows) {
       batches.push_back(std::move(batch));
-      continue;
+    } else {
+      for (std::int64_t offset = 0; offset < length; offset += max_batch_rows) {
+        batches.push_back(batch->Slice(offset, std::min(max_batch_rows, length - offset)));
+      }
     }
-    for (std::int64_t offset = 0; offset < length; offset += max_batch_rows) {
-      batches.push_back(batch->Slice(offset, std::min(max_batch_rows, length - offset)));
-    }
+  }
+  // The rows of the returned batches themselves.
+  for (auto const& batch : batches) {
+    kept += batch->num_rows();
   }
   if (kept != rows) {
     throw std::runtime_error(

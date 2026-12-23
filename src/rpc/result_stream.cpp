@@ -31,6 +31,7 @@
 #include <exception>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -199,8 +200,9 @@ std::int64_t send_range(row_range range,
   ipc.clear();
   ipc.shrink_to_fit();
   auto const middle = range.begin + rows / 2;
-  return send_range({range.begin, middle}, max_message_bytes, to_host, send) +
-         send_range({middle, range.end}, max_message_bytes, to_host, send);
+  // Two statements: the first half must be sent before the second (operands of `+` are unordered).
+  auto const first = send_range({range.begin, middle}, max_message_bytes, to_host, send);
+  return first + send_range({middle, range.end}, max_message_bytes, to_host, send);
 }
 
 }  // namespace
@@ -291,6 +293,40 @@ void pipelined_slice_sender::run()
     _changed.notify_all();
     if (_error) { return; }  // No slice after a failed one.
   }
+}
+
+result_slice_pipeline::result_slice_pipeline(std::function<void(std::string)> send,
+                                             std::int64_t start_after_bytes,
+                                             std::int64_t max_pipelined_bytes)
+  : _send(std::move(send)),
+    _start_after_bytes(start_after_bytes),
+    _max_pipelined_bytes(max_pipelined_bytes)
+{
+  if (!_send) { throw std::invalid_argument("result_slice_pipeline: no send function"); }
+  if (_start_after_bytes < 0) {
+    throw std::invalid_argument("result_slice_pipeline: start_after_bytes must not be negative");
+  }
+}
+
+void result_slice_pipeline::operator()(std::string slice)
+{
+  auto const bytes = static_cast<std::int64_t>(slice.size());
+  if (_handed_bytes >= _start_after_bytes && bytes <= _max_pipelined_bytes) {
+    if (!_sender.has_value()) { _sender.emplace(_send); }
+    (*_sender)(std::move(slice));
+  } else {
+    // Sent on this thread, after every earlier slice (order), so the sender holds nothing then.
+    if (_sender.has_value()) { _sent_by_sender = _sender->finish(); }
+    _send(std::move(slice));
+    ++_sent_here;
+  }
+  _handed_bytes += bytes;
+}
+
+std::int64_t result_slice_pipeline::finish()
+{
+  if (_sender.has_value()) { _sent_by_sender = _sender->finish(); }
+  return _sent_here + _sent_by_sender;
 }
 
 std::vector<std::shared_ptr<arrow::RecordBatch>> read_result_slice(std::string ipc)
