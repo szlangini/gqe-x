@@ -44,6 +44,7 @@ enum class logical_optimization_rule_type {
   sort_fetch_to_top_k,
   full_join_expansion,
   stddev_decomposition,
+  partial_filter_pushdown,
   num_rules
 };
 

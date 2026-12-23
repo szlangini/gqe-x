@@ -67,6 +67,7 @@
 #include <arrow/type.h>
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <exception>
@@ -934,29 +935,40 @@ void node_manager::refresh_stats_tables_if_stale(
 
 namespace {
 
-gqe::optimizer::optimization_configuration make_default_optimizer_rules()
+/// @param use_partition_pruning P-PRUNE: with zone-map pruning (GQE_USE_PARTITION_PRUNING), a
+/// filter directly above a read also becomes the read's partial filter (partial_filter_pushdown),
+/// so that the in-memory readers can prune partitions. Without it the rules are unchanged.
+gqe::optimizer::optimization_configuration make_default_optimizer_rules(bool use_partition_pruning)
 {
-  return gqe::optimizer::optimization_configuration(
-    {gqe::optimizer::logical_optimization_rule_type::constant_folding,
-     gqe::optimizer::logical_optimization_rule_type::projection_pushdown,
-     gqe::optimizer::logical_optimization_rule_type::normalize_decimal_widths,
-     gqe::optimizer::logical_optimization_rule_type::identity_project_elimination,
-     gqe::optimizer::logical_optimization_rule_type::complex_expression_extraction_into_project,
-     gqe::optimizer::logical_optimization_rule_type::join_predicate_extraction_into_project,
-     gqe::optimizer::logical_optimization_rule_type::sort_fetch_to_top_k,
-     gqe::optimizer::logical_optimization_rule_type::mean_decomposition,
-     gqe::optimizer::logical_optimization_rule_type::string_to_int_literal,
-     gqe::optimizer::logical_optimization_rule_type::uniqueness_propagation,
-     gqe::optimizer::logical_optimization_rule_type::join_unique_keys,
-     gqe::optimizer::logical_optimization_rule_type::aggregate_perfect_hash,
-     gqe::optimizer::logical_optimization_rule_type::join_perfect_hash,
-     gqe::optimizer::logical_optimization_rule_type::fix_partial_filter_column_references,
-     // F19a: after every rule that rewrites relations in place; it shares a project between the
-     // join of the group means and their aggregate (see the rule).
-     gqe::optimizer::logical_optimization_rule_type::stddev_decomposition,
-     // Last: it shares the inputs of each FULL join between two joins (see the rule).
-     gqe::optimizer::logical_optimization_rule_type::full_join_expansion},
-    {});
+  using rule = gqe::optimizer::logical_optimization_rule_type;
+  std::vector<rule> rules{
+    rule::constant_folding,
+    rule::projection_pushdown,
+    rule::normalize_decimal_widths,
+    rule::identity_project_elimination,
+    rule::complex_expression_extraction_into_project,
+    rule::join_predicate_extraction_into_project,
+    rule::sort_fetch_to_top_k,
+    rule::mean_decomposition,
+    rule::string_to_int_literal,
+    rule::uniqueness_propagation,
+    rule::join_unique_keys,
+    rule::aggregate_perfect_hash,
+    rule::join_perfect_hash,
+    rule::fix_partial_filter_column_references,
+    // F19a: after every rule that rewrites relations in place; it shares a project between the
+    // join of the group means and their aggregate (see the rule).
+    rule::stddev_decomposition,
+    // Last: it shares the inputs of each FULL join between two joins (see the rule).
+    rule::full_join_expansion};
+  if (use_partition_pruning) {
+    // Right before fix_partial_filter_column_references, which maps the copied condition to
+    // base-table column positions.
+    auto const fix =
+      std::find(rules.begin(), rules.end(), rule::fix_partial_filter_column_references);
+    rules.insert(fix, rule::partial_filter_pushdown);
+  }
+  return gqe::optimizer::optimization_configuration(std::move(rules), {});
 }
 
 /// F27: the most iterations of one recursive CTE; more fail the query, never truncate it (gqe-cli's
@@ -1142,7 +1154,7 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
                            char const* kind) -> int64_t {
       std::shared_ptr<gqe::logical::relation> plan = std::make_shared<gqe::logical::write_relation>(
         std::move(input), table.column_names, table.column_types, table.table_name);
-      auto rule_config = make_default_optimizer_rules();
+      auto rule_config = make_default_optimizer_rules(_config.opt_params.use_partition_pruning);
       gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
       auto optimized = optimizer.optimize(plan);
       gqe::physical_plan_builder plan_builder(_catalog.get(), &_config.opt_params);
@@ -1257,7 +1269,7 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
     throw std::logic_error("execute_substrait_query called with a write plan");
   }
 
-  auto rule_config = make_default_optimizer_rules();
+  auto rule_config = make_default_optimizer_rules(_config.opt_params.use_partition_pruning);
   gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
 
   GQE_LOG_TRACE("Catalog statistics before optimization:\n{}", _catalog->to_string());
@@ -1317,7 +1329,7 @@ std::optional<gqe::table_statistics> node_manager::execute_substrait_statement(v
     throw std::logic_error("execute_substrait_statement called with a non-write plan");
   }
 
-  auto rule_config = make_default_optimizer_rules();
+  auto rule_config = make_default_optimizer_rules(_config.opt_params.use_partition_pruning);
   gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
   auto optimized = optimizer.optimize(query.relation);
 

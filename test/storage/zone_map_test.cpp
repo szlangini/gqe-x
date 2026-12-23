@@ -163,7 +163,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .input = std::make_shared<gqe::equal_expression>(
                       std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
                       std::make_shared<gqe::literal_expression<double>>(1.0)),
-                    .expected = ac::call("and",
+                    .expected = ac::call("and_kleene",
                                          {ac::call("less_equal", {min_ref(), lit_dbl(1.0)}),
                                           ac::call("greater_equal", {max_ref(), lit_dbl(1.0)})})},
     // value == column → value <= MAX AND value >= MIN
@@ -171,7 +171,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .input = std::make_shared<gqe::equal_expression>(
                       std::make_shared<gqe::literal_expression<double>>(1.0),
                       std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN)),
-                    .expected = ac::call("and",
+                    .expected = ac::call("and_kleene",
                                          {ac::call("less_equal", {lit_dbl(1.0), max_ref()}),
                                           ac::call("greater_equal", {lit_dbl(1.0), min_ref()})})},
     // lhs AND rhs
@@ -185,7 +185,7 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_shared<gqe::less_expression>(
                         std::make_shared<gqe::literal_expression<double>>(2.0),
                         std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN))),
-                    .expected = ac::call("and",
+                    .expected = ac::call("and_kleene",
                                          {ac::call("less", {min_ref(), lit_dbl(1.0)}),
                                           ac::call("less", {lit_dbl(2.0), max_ref()})})},
     // lhs OR rhs
@@ -199,7 +199,7 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_shared<gqe::less_expression>(
                         std::make_shared<gqe::literal_expression<double>>(2.0),
                         std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN))),
-                    .expected = ac::call("or",
+                    .expected = ac::call("or_kleene",
                                          {ac::call("less", {min_ref(), lit_dbl(1.0)}),
                                           ac::call("less", {lit_dbl(2.0), max_ref()})})},
     // NOT (child) → NOT (transformed child with negation)
@@ -282,11 +282,11 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_shared<gqe::equal_expression>(
           std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
           std::make_shared<gqe::literal_expression<std::string>>("SHIP"))),
-      .expected = ac::call("or",
-                           {ac::call("and",
+      .expected = ac::call("or_kleene",
+                           {ac::call("and_kleene",
                                      {ac::call("less_equal", {min_ref(), lit_str("MAIL")}),
                                       ac::call("greater_equal", {max_ref(), lit_str("MAIL")})}),
-                            ac::call("and",
+                            ac::call("and_kleene",
                                      {ac::call("less_equal", {min_ref(), lit_str("SHIP")}),
                                       ac::call("greater_equal", {max_ref(), lit_str("SHIP")})})})}),
   test_parameters::to_string);
@@ -321,16 +321,16 @@ INSTANTIATE_TEST_SUITE_P(
     // NOT (unsupported AND supported) → ignored. For a partition with only 'ba',
     // NOT (SUBSTR(s, 2, 1) > 'y' AND s > 'a') is true; keeping only the supported child would
     // give NOT (MIN > 'a'), which is false and would prune the partition.
-    test_parameters{.name  = "notAndChildUnsupported",
-                    .input = std::make_shared<gqe::not_expression>(
-                      std::make_shared<gqe::logical_and_expression>(
-                        std::make_shared<gqe::greater_expression>(
-                          std::make_shared<gqe::substr_expression>(
-                            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
-                          std::make_shared<gqe::literal_expression<std::string>>("y")),
-                        std::make_shared<gqe::greater_expression>(
-                          std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
-                          std::make_shared<gqe::literal_expression<std::string>>("a"))))},
+    test_parameters{
+      .name  = "notAndChildUnsupported",
+      .input = std::make_shared<gqe::not_expression>(std::make_shared<gqe::logical_and_expression>(
+        std::make_shared<gqe::greater_expression>(
+          std::make_shared<gqe::substr_expression>(
+            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
+          std::make_shared<gqe::literal_expression<std::string>>("y")),
+        std::make_shared<gqe::greater_expression>(
+          std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+          std::make_shared<gqe::literal_expression<std::string>>("a"))))},
     // column LIKE pattern
     test_parameters{.name  = "like",
                     .input = std::make_shared<gqe::like_expression>(

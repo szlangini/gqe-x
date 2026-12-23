@@ -133,6 +133,17 @@ class optimization_rule {
   static void clear_partial_filter(logical::read_relation* read);
 
   /**
+   * @brief Set the `partial_filter` expression on a `read_relation`.
+   *
+   * Counterpart of `clear_partial_filter` for derived rules (see there).
+   *
+   * @param read Read relation whose partial filter to set
+   * @param partial_filter New partial filter (may be null)
+   */
+  static void set_partial_filter(logical::read_relation* read,
+                                 std::unique_ptr<expression> partial_filter);
+
+  /**
    * @brief Clear the subquery relations attached to `relation`.
    *
    * @param relation Relation whose subqueries to clear
