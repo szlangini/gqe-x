@@ -18,8 +18,9 @@
 /**
  * @file F15: DoGet serves the merged result batch as zero-copy slices of at most a given size,
  * whose rows together are the batch's rows in order (`gqe::node_manager::slice_result`). The
- * ranks' partial results are merged into every batch of the combined table
- * (`merge_partial_results`, Codex F15 r3), and DoGet slices each (`slice_results`).
+ * ranks' partial results are merged, without a combined copy, into their batches with rows in
+ * order and with one common schema (`merge_partial_results`), and DoGet slices each
+ * (`slice_results`).
  */
 
 #include <gqe/node_manager/result_slices.hpp>
@@ -34,6 +35,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace gqe::node_manager {
@@ -207,13 +209,70 @@ TEST(ResultSlicesTest, MergeReturnsEveryBatchInOrder)
   EXPECT_EQ(keys_of(merged), (std::vector<std::int64_t>{0, 1, 2, 3, 4}));
 }
 
-TEST(ResultSlicesTest, MergeWithoutLimitIsOneBatch)
+// The merge keeps the partial results as they are: no combined copy of the result (the batches'
+// buffers are the partial results' own), the rows in order, one schema object for every batch, and
+// no batch without rows.
+TEST(ResultSlicesTest, MergeKeepsThePartialResultsWithoutACopy)
 {
-  std::vector<std::shared_ptr<arrow::RecordBatch>> partials{make_wide_batch(0, 3, 4),
-                                                            make_wide_batch(3, 2, 4)};
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials{
+    make_wide_batch(0, 3, 4), make_wide_batch(3, 0, 4), make_wide_batch(3, 2, 4)};
   auto const merged = merge_partial_results(partials);
-  ASSERT_EQ(merged.size(), 1u);
+  ASSERT_EQ(merged.size(), 2u);
   EXPECT_EQ(keys_of(merged), (std::vector<std::int64_t>{0, 1, 2, 3, 4}));
+  for (std::size_t i = 0; i < merged.size(); ++i) {
+    auto const& partial = partials[i == 0 ? 0 : 2];
+    for (int c = 0; c < partial->num_columns(); ++c) {
+      auto const& want = partial->column(c)->data()->buffers;
+      auto const& got  = merged[i]->column(c)->data()->buffers;
+      ASSERT_EQ(got.size(), want.size());
+      for (std::size_t b = 0; b < want.size(); ++b) {
+        EXPECT_EQ(got[b] == nullptr ? nullptr : got[b]->data(),
+                  want[b] == nullptr ? nullptr : want[b]->data())
+          << "batch " << i << " column " << c << " buffer " << b;
+      }
+    }
+    EXPECT_EQ(merged[i]->schema(), merged.front()->schema());
+  }
+}
+
+/// @p batch with every field's nullability set to @p is_nullable.
+std::shared_ptr<arrow::RecordBatch> with_nullability(
+  std::shared_ptr<arrow::RecordBatch> const& batch, bool is_nullable)
+{
+  arrow::FieldVector fields;
+  for (auto const& field : batch->schema()->fields()) {
+    fields.push_back(field->WithNullable(is_nullable));
+  }
+  return arrow::RecordBatch::Make(arrow::schema(fields), batch->num_rows(), batch->columns());
+}
+
+// Partial results that differ only in nullability (a slice without NULLs says NOT NULL) all get
+// the common nullability, as the combined table had.
+TEST(ResultSlicesTest, MergeGivesEveryBatchTheCommonNullability)
+{
+  std::vector<std::shared_ptr<arrow::RecordBatch>> partials{
+    with_nullability(make_wide_batch(0, 2, 4), false),
+    with_nullability(make_wide_batch(2, 2, 4), true),
+    with_nullability(make_wide_batch(4, 2, 4), false)};
+  auto const merged = merge_partial_results(partials);
+  ASSERT_FALSE(merged.empty());
+  EXPECT_EQ(keys_of(merged), (std::vector<std::int64_t>{0, 1, 2, 3, 4, 5}));
+  for (auto const& batch : merged) {
+    for (auto const& field : batch->schema()->fields()) {
+      EXPECT_TRUE(field->nullable()) << field->ToString();
+    }
+  }
+}
+
+// Partial results of other types cannot be one result.
+TEST(ResultSlicesTest, MergeRejectsPartialResultsOfOtherTypes)
+{
+  auto const keys  = make_wide_batch(0, 2, 4);
+  auto const other = arrow::RecordBatch::Make(
+    arrow::schema({arrow::field("k", arrow::int32()), arrow::field("s", arrow::utf8())}),
+    2,
+    {arrow::MakeArrayOfNull(arrow::int32(), 2).ValueOrDie(), keys->column(1)});
+  EXPECT_THROW(std::ignore = merge_partial_results({keys, other}), std::runtime_error);
 }
 
 // An empty result stays without a batch (B-34: the service supplies the schema-less batch).
@@ -224,7 +283,7 @@ TEST(ResultSlicesTest, EmptyMergeHasNoBatch)
 }
 
 // Two partial results of 1.2 GiB of characters each: one STRING column cannot hold both (32-bit
-// offsets), so CombineChunks keeps two chunks; all 6 rows must come back.
+// offsets), so they stay two batches; all 6 rows must come back.
 TEST(ResultSlicesTest, MergeOfStringsOver2GiBKeepsEveryRow)
 {
   constexpr std::int32_t width = 400 << 20;
