@@ -135,6 +135,11 @@ add_executable(fault_injection_test utility/fault_injection_test.cpp)
 target_link_libraries(fault_injection_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME fault_injection_test COMMAND fault_injection_test)
 
+# copy_batch::execute reuses pinned pointer arrays across calls and threads (needs a GPU).
+add_executable(copy_batch_test utility/copy_batch_test.cpp)
+target_link_libraries(copy_batch_test PRIVATE gqe GTest::gtest_main)
+add_test(NAME copy_batch_test COMMAND copy_batch_test)
+
 add_executable(evidence_test utility/evidence_test.cpp)
 target_link_libraries(evidence_test PRIVATE gqe GTest::gtest_main)
 # Run the binary with evidence explicitly disabled and enabled. The flag is cached at its first
