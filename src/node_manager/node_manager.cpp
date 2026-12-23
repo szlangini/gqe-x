@@ -1177,9 +1177,17 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   _teardown.throw_if_begun();
 
   gqe::substrait_parser parser(_catalog.get(), &_config.opt_params);
-  // P-CACHE: every execution of this query, the writes of its recursive CTEs and the final plan,
-  // shares one device column cache scope on the task managers. The final plan ends it.
+  // P-CACHE: the final plan of a non-recursive query carries its device column cache scope to the
+  // task managers, and ends it.
   storage::device_cache_scope cache_scope{.id = utility::uuid::generate(), .is_final = false};
+  // P-CACHE (CP2): a recursive request bypasses the device column cache entirely. None of its
+  // executions, neither the recursive steps (static term, iterations, appends) nor the final plan,
+  // carries the scope, so the task managers neither fill nor hit, apply no plan hint, and emit no
+  // cache mark for it. The decision is made once, before the request's first execution: a request
+  // runs executions before its final plan only to compute recursive CTEs (`materialize`, called
+  // while the plan is parsed), and `materialize` sets this before it dispatches anything. A request
+  // whose final plan is dispatched with it still false has no recursive CTE.
+  bool is_recursive = false;
   // A request that dispatched an execution of its scope and then fails before its final execution
   // succeeds, by an error of any execution, the recursion limit or planning, ends the scope on
   // every task manager. A successful final execution ends it there itself.
@@ -1205,6 +1213,7 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   // term, then the recursive term over the last iteration's rows until an iteration is empty.
   std::function<gqe::work_table_binding(gqe::recursive_query_command const&)> materialize =
     [&](gqe::recursive_query_command const& command) -> gqe::work_table_binding {
+    is_recursive = true;
     auto& tables = recursive_tables;
     auto& steps  = recursive_steps;
     // The static term first: a recursive CTE that it reads is materialized while it is parsed.
@@ -1230,15 +1239,9 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       refresh_stats_tables_if_stale(collector.table_names);
       std::optional<utility::uuid> step_id;
       execution_result result;
-      // P-CACHE: the recursive term's executions (iteration 0 is the static term) fill the cache
-      // on a column's first read. From iteration 2 on, the read counts of earlier iterations fill
-      // anyway; at iteration 1 this is a speculation on a further iteration, which costs one
-      // device-to-device copy into the cache's arena (outside the query pool) if none follows.
-      auto step_scope              = cache_scope;
-      step_scope.is_repeating_plan = iteration > 0 && std::string_view{kind} == "term";
-      scope_guard.is_dispatched    = true;
+      // P-CACHE: no cache scope, the request is recursive (see `is_recursive`).
       try {
-        result = execute_on_task_managers(physical_plan, nullptr, &step_id, &step_scope);
+        result = execute_on_task_managers(physical_plan, nullptr, &step_id, nullptr);
       } catch (unconfirmed_completion_error const&) {
         tables.keep_unusable();
         throw;
@@ -1365,12 +1368,18 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   refresh_stats_tables_if_stale(collector.table_names);
 
   std::optional<utility::uuid> own_id;
-  auto* const id_out        = query_id != nullptr ? query_id : &own_id;
-  cache_scope.is_final      = true;
-  scope_guard.is_dispatched = true;
-  auto batches = execute_on_task_managers(physical_plan, nullptr, id_out, &cache_scope).batches;
+  auto* const id_out   = query_id != nullptr ? query_id : &own_id;
+  cache_scope.is_final = true;
+  // P-CACHE: a recursive request's final plan carries no scope either (see `is_recursive`).
+  auto* const final_scope   = is_recursive ? nullptr : &cache_scope;
+  scope_guard.is_dispatched = final_scope != nullptr;
+  auto batches = execute_on_task_managers(physical_plan, nullptr, id_out, final_scope).batches;
   scope_guard.is_ended = true;
   auto const final_id  = *id_out;
+  if (is_recursive) {
+    GQE_LOG_INFO("GQE_DEVICE_COLUMN_CACHE bypassed recursive query={}",
+                 final_id ? final_id->to_string() : std::string("none"));
+  }
   // F27: every iteration of a recursive CTE ran as its own plan; each is linked to the query.
   for (auto const& step : recursive_steps) {
     auto const parent = final_id ? final_id->to_string() : std::string("none");

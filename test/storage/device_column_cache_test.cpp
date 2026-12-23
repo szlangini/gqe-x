@@ -892,6 +892,58 @@ TEST_P(DeviceColumnCacheTest, EvidenceMarksAreLazyPerExecutionAndExact)
   gqe::utility::detail::set_evidence_sink(nullptr);
 }
 
+// CP2: a recursive request bypasses the cache. The node manager sends no scope with any of its
+// executions (recursive steps and final plan), and an execution without a scope neither counts,
+// fills nor hits, ignores plan hints, emits no cache mark (checked with GQE_EVIDENCE=1, ctest
+// `device_column_cache_evidence`), and returns exactly the cache-off result. The control, the same
+// reads within a request's scope, still fills and hits.
+TEST_P(DeviceColumnCacheTest, ExecutionsWithoutAScopeBypassTheCache)
+{
+  bool const is_evidence = gqe::utility::evidence_enabled();
+  if (is_evidence) { gqe::utility::detail::set_evidence_sink(&collect_evidence); }
+  std::ignore = take_evidence_marks();
+  ASSERT_NE(cache(), nullptr);
+  auto const uncached       = build(std::nullopt);
+  auto hinted               = _identity;
+  hinted.repeated_positions = {0, 1};
+
+  // Recursive steps and the final plan of a recursive request: no scope.
+  auto const start = cache()->statistics();
+  for (int execution = 0; execution < 3; ++execution) {
+    cache()->begin_execution(std::nullopt, _params, false, gqe::utility::uuid::generate());
+    EXPECT_FALSE(cache()->is_active());
+    for (int read = 0; read < 3; ++read) {
+      auto const table = build(read == 0 ? hinted : _identity);
+      CUDF_TEST_EXPECT_TABLES_EQUAL(table->view(), uncached->view());
+      for (cudf::size_type i = 0; i < table->num_columns(); ++i) {
+        expect_same_bytes(table->get_column(i).view(), uncached->get_column(i).view());
+      }
+    }
+    cache()->end_execution(execution == 2);
+  }
+  auto const bypassed = cache()->statistics();
+  EXPECT_EQ(bypassed.fills, start.fills);
+  EXPECT_EQ(bypassed.hits, start.hits);
+  EXPECT_EQ(bypassed.hit_lookups, start.hit_lookups);
+  EXPECT_EQ(bypassed.counted_reads, start.counted_reads);
+  EXPECT_EQ(bypassed.entries, 0U);
+  EXPECT_EQ(cache()->arena_reserved_bytes(), 0U);
+  EXPECT_TRUE(take_evidence_marks().empty()) << "A bypassed request emits no cache mark";
+
+  // Control: a non-recursive request's scope. The second read fills, the third hits.
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  for (int read = 0; read < 3; ++read) {
+    CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), uncached->view());
+  }
+  EXPECT_EQ(cache()->statistics().fills - bypassed.fills, 2U);
+  EXPECT_EQ(cache()->statistics().hits - bypassed.hits, 2U);
+  cache()->end_execution(true);
+  if (is_evidence) {
+    EXPECT_FALSE(take_evidence_marks().empty()) << "The control emits cache marks";
+    gqe::utility::detail::set_evidence_sink(nullptr);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(OverlapMutex,
                          DeviceColumnCacheTest,
                          ::testing::Bool(),

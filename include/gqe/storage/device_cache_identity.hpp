@@ -51,17 +51,18 @@ struct device_cache_table_identity {
 /**
  * @brief The client request one execution belongs to, as the device column cache scopes entries.
  *
- * The node manager sends the same `id` with every execution of one client query, including the
- * executions that materialize its recursive CTEs, and sets `is_final` on the last one.
+ * The node manager sends the same `id` with every execution of one client query and sets
+ * `is_final` on the last one. A query with a recursive CTE sends no scope with any execution: it
+ * bypasses the cache (see `device_column_cache`).
  */
 struct device_cache_scope {
   utility::uuid id;  ///< The request's scope id.
 
   bool is_final = false;  ///< Whether this is the request's last execution.
 
-  /// Whether the node manager runs this execution's plan repeatedly within the request (the
-  /// recursive term of a recursive CTE, once per iteration), so that its reads may fill on their
-  /// first read.
+  /// Whether the node manager runs this execution's plan repeatedly within the request, so that
+  /// its reads may fill on their first read. Currently never set: recursive requests bypass the
+  /// cache.
   bool is_repeating_plan = false;
 
   bool operator==(device_cache_scope const&) const = default;

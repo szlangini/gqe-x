@@ -95,10 +95,9 @@ class device_column_payload final : public detail::column_cache_payload {
  * # Purpose
  *
  * In-memory reads upload their projected columns from host memory in every execution. A client
- * query that reads the same base-table columns several times, in one plan or in the separate
- * executions of a recursive CTE's iterations, therefore moves the same bytes over PCIe again and
- * again. The cache keeps a device copy of each such column for the duration of the client
- * request, so later reads copy it device to device instead.
+ * query that reads the same base-table columns several times in one plan therefore moves the
+ * same bytes over PCIe again and again. The cache keeps a device copy of each such column for the
+ * duration of the client request, so later reads copy it device to device instead.
  *
  * # Memory requirement
  *
@@ -130,7 +129,9 @@ class device_column_payload final : public detail::column_cache_payload {
  * # Design
  *
  * - **Scope.** Entries live within one request. The node manager sends one scope id with every
- *   execution of a client query and marks its last execution as final. `begin_execution` drops
+ *   execution of a client query and marks its last execution as final. A recursive request (one
+ *   with a recursive CTE) bypasses the cache: none of its executions carries a scope (see
+ *   Evidence). `begin_execution` drops
  *   every entry when the scope changes, `end_execution` drops every entry after the final
  *   execution, and `end_scope` drops them when the request ended without its final execution
  *   (the node manager's scope guard, also on errors). No entry is ever shared across client
@@ -146,8 +147,9 @@ class device_column_payload final : public detail::column_cache_payload {
  * - **Fill on repeat.** The first read of a key in the request only counts it, and the second
  *   read fills it (`detail::column_cache_limits::fill_on_read`). A column read once per request
  *   thus costs no device memory and no copy. Where the plan proves the repeat, the first read
- *   fills: a column that several read nodes of one plan project, and every read of a recursive
- *   CTE's recursive term, whose plan runs once per iteration (`is_repeating_plan`).
+ *   fills: a column that several read nodes of one plan project. (`is_repeating_plan`, fill on
+ *   the first read in a plan the node manager runs repeatedly, is kept in the interface, but the
+ *   node manager no longer sets it: recursive requests bypass the cache.)
  * - **Hit.** A hit allocates a fresh column of the cached geometry from the query's memory
  *   resource and copies every buffer with one `cudaMemcpyAsync` device to device. Consumers
  *   receive a column they own alone, exactly as from the host path.
@@ -207,13 +209,18 @@ class device_column_payload final : public detail::column_cache_payload {
  * no separate host-to-device copy site. `cache_hit` has no source field.
  *
  * Every execution brackets its own marks: the task manager emits `query:<execution>` first and
- * `query_end:<execution>:...` last for each `ExecutePlan`, including every child execution of a
- * recursive CTE (one `ExecutePlan` per static term, iteration and append, each with its own query
- * id and the request's scope). Each child execution with a hit or fill therefore emits its own
- * `cache_scope` mark and its cache marks between its own `query` and `query_end` marks, whether
- * or not the parent execution has any. A task manager runs one `ExecutePlan` at a time. An
- * execution without a fill or hit, in particular every execution with the cache off, emits no
- * cache mark at all. Cache decisions never depend on the evidence setting.
+ * `query_end:<execution>:...` last for each `ExecutePlan`, and an execution's cache marks lie
+ * between them. A task manager runs one `ExecutePlan` at a time. An execution without a fill or
+ * hit, in particular every execution with the cache off, emits no cache mark at all. Cache
+ * decisions never depend on the evidence setting.
+ *
+ * Recursive requests: cache bypassed, no marks. The node manager decides once per client
+ * request, before its first execution, whether the request is recursive: it has a recursive CTE,
+ * so it runs recursive-step executions (static term, iterations, appends) before its final plan.
+ * Then no execution of the request, neither a recursive step nor the final plan, carries the
+ * request's scope. The task managers run them with the cache inactive: no fill, no hit, no plan
+ * hint, and no `cache_scope`, `cache_hit`, `cache_fill` or `cache_evict` mark in any of them. Its
+ * results are those of the cache off. Non-recursive requests are unaffected.
  *
  * # Thread Safety
  *

@@ -1086,14 +1086,16 @@ target_link_libraries(device_column_cache_test PUBLIC cudf::cudftestutil
                                                       cudf::cudftestutil_impl)
 add_test(NAME device_column_cache COMMAND device_column_cache_test)
 set_tests_properties(device_column_cache PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=unset:)
-# The evidence marks of the cache, with evidence on. The flag is cached at its first use.
+# The evidence marks of the cache, with evidence on, and the marks-free bypass of recursive
+# requests. The flag is cached at its first use.
 add_test(NAME device_column_cache_evidence
-         COMMAND device_column_cache_test --gtest_filter=*EvidenceMarksAreLazyPerExecutionAndExact*)
+         COMMAND device_column_cache_test
+                 --gtest_filter=*EvidenceMarksAreLazyPerExecutionAndExact*:*ExecutionsWithoutAScopeBypassTheCache*)
 set_tests_properties(
   device_column_cache_evidence
   PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=set:1 FAIL_REGULAR_EXPRESSION
              "\\[  SKIPPED \\]|\\[  FAILED  \\]" PASS_REGULAR_EXPRESSION
-             "\\[  PASSED  \\] 2 tests")
+             "\\[  PASSED  \\] 4 tests")
 
 add_executable(chunked_parquet_reader_test
                storage/chunked_parquet_reader_test.cpp)

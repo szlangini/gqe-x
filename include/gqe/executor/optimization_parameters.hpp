@@ -187,7 +187,7 @@ struct optimization_parameters_data {
            ///< take device memory that is free beyond `device_column_cache_min_free_bytes`, so a
            ///< query that passes without the cache does not run out of memory because of it. They
            ///< add to the device's physical memory use, up to `device_column_cache_bytes`, and
-           ///< never outlive the client query, including all executions of its recursive CTEs.
+           ///< never outlive the client query. A query with a recursive CTE bypasses the cache.
            ///< Overridable via GQE_USE_DEVICE_COLUMN_CACHE, which exists to turn the cache off for
            ///< tests.
   std::size_t device_column_cache_bytes =
