@@ -201,6 +201,22 @@ TEST(ZoneMapPruningTest, DoublePartitionWithNanIsKept)
   EXPECT_TRUE(result[1]) << "p1 holds 200.0";
 }
 
+// The floating-point statistics are unknown, not missing: a conjunction with a comparison on an
+// integer column still prunes on that comparison. `(d > 100) AND (i > 10)` keeps only p1.
+TEST(ZoneMapPruningTest, DoubleConjunctDoesNotBlockIntegerPruning)
+{
+  std::vector<double> const d{1.0, 200.0, 3.0, 200.0};
+  std::vector<int32_t> const i{1, 5, 20, 30};
+  cudf::test::fixed_width_column_wrapper<double> d_col(d.begin(), d.end());
+  cudf::test::fixed_width_column_wrapper<int32_t> i_col(i.begin(), i.end());
+  gqe::local_zone_map zone_map{cudf::table_view{std::vector<cudf::column_view>{d_col, i_col}}, 2};
+
+  auto const filter = std::make_shared<gqe::logical_and_expression>(
+    std::make_shared<gqe::greater_expression>(col(0), lit<double>(100.0)),
+    std::make_shared<gqe::greater_expression>(col(1), lit<int32_t>(10)));
+  EXPECT_EQ(evaluate_kept(zone_map, *filter, 2), (std::vector<bool>{false, true}));
+}
+
 // The same column-reference node shared by two comparisons of opposite direction: each comparison
 // needs its own MIN / MAX choice. `(c > 20) OR (c < 10)` matches p0 (c = 5).
 TEST(ZoneMapPruningTest, SharedColumnNodeKeepsItsBoundPerComparison)

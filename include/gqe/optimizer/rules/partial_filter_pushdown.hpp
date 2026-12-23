@@ -39,12 +39,14 @@ namespace optimizer {
  * - whose condition contains no subquery expression (a partial filter with a subquery means
  *   partition-column pruning, which in-memory reads reject).
  *
- * The copied condition references the read's projected columns.
- * `fix_partial_filter_column_references`, which must run right after this rule, rewrites it to
- * base-table column positions, as for a producer's `ReadRel.filter`.
+ * The copied condition is rewritten from the read's projected columns to base-table column
+ * positions, the positions of a producer's `ReadRel.filter`; a read whose projected column is not
+ * in the catalog's schema of the table gets none. `fix_partial_filter_column_references` must not
+ * run after it: it would replace a producer's `ReadRel.filter` by the parent filter's condition.
  *
- * The node manager enables the rule only with `use_partition_pruning` (GQE_USE_PARTITION_PRUNING),
- * so that without pruning the logical plan is unchanged.
+ * `default_optimizer_rules` (optimization_configuration.hpp) runs the rule in the place of
+ * `fix_partial_filter_column_references` when `use_partition_pruning` (GQE_USE_PARTITION_PRUNING)
+ * is on, the default.
  */
 class partial_filter_pushdown : public optimization_rule {
  public:
