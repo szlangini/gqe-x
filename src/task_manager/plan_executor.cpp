@@ -38,6 +38,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/interop.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -53,9 +54,14 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace gqe::task_manager {
 
@@ -125,8 +131,10 @@ std::int64_t device_bytes(cudf::column_view const& column, cuda::stream_ref stre
     return bytes + static_cast<std::int64_t>(cudf::size_of(column.type())) * column.size();
   }
   if (column.type().id() == cudf::type_id::STRING) {
-    return bytes + cudf::strings_column_view(column).chars_size(stream) +
-           std::int64_t{8} * (column.size() + 1);
+    // The characters of the rows only: `chars_size` would count the whole column's for a slice.
+    auto const [first, last] =
+      cudf::strings::detail::get_first_and_last_offset(cudf::strings_column_view(column), stream);
+    return bytes + (last - first) + std::int64_t{8} * (column.size() + 1);
   }
   for (auto child = column.child_begin(); child != column.child_end(); ++child) {
     bytes += device_bytes(*child, stream);
@@ -283,6 +291,29 @@ plan_executor::plan_executor(task_manager_context* ctx, int rank, bool multi_pro
 {
 }
 
+compacted_result_view compact_sliced_strings(cudf::table_view view,
+                                             cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr)
+{
+  compacted_result_view result;
+  std::vector<cudf::column_view> columns;
+  columns.reserve(static_cast<std::size_t>(view.num_columns()));
+  for (auto const& column : view) {
+    bool const is_sliced_string =
+      column.type().id() == cudf::type_id::STRING && column.size() > 0 &&
+      (column.offset() != 0 ||
+       column.child(cudf::strings_column_view::offsets_column_index).size() != column.size() + 1);
+    if (!is_sliced_string) {
+      columns.push_back(column);
+      continue;
+    }
+    result.owned.push_back(std::make_unique<cudf::column>(column, stream, mr));
+    columns.push_back(result.owned.back()->view());
+  }
+  result.view = cudf::table_view(columns);
+  return result;
+}
+
 std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                std::int64_t slice_bytes,
                                std::int64_t max_message_bytes,
@@ -298,8 +329,10 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     column_names.push_back(std::format("column_{}", i));
   }
   auto const to_host = [&](cudf::table_view const& view) {
+    // The copies of sliced STRING columns live until the host copy is complete.
+    auto const compacted = compact_sliced_strings(view, stream, mr);
     return gqe::utility::cudf_table_to_arrow(
-      std::span<cudf::table_view const>(&view, 1), column_names, stream, mr);
+      std::span<cudf::table_view const>(&compacted.view, 1), column_names, stream, mr);
   };
   bool const all_empty =
     std::ranges::all_of(views, [](auto const& view) { return view.num_rows() == 0; });
@@ -308,6 +341,19 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     send_slice(rpc::to_arrow_ipc(*to_host(views[0])));
     return 1;
   }
+
+  // The slices go through the pipeline once `pipeline_start_slices` slices' worth of bytes were
+  // sent, and the sender takes none over `pipeline_max_message_slices` slices (see there).
+  auto const slices_of = [&](std::int64_t count) {
+    // Saturating: a test hook may set a huge slice size.
+    return slice_bytes > std::numeric_limits<std::int64_t>::max() / count
+             ? std::numeric_limits<std::int64_t>::max()
+             : count * slice_bytes;
+  };
+  rpc::result_slice_pipeline pipeline(
+    send_slice, slices_of(pipeline_start_slices), slices_of(pipeline_max_message_slices));
+  auto const send = [&](std::string ipc) { pipeline(std::move(ipc)); };
+
   std::int64_t sent = 0;
   for (auto const& view : views) {
     if (view.num_rows() == 0) { continue; }
@@ -322,8 +368,9 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
         auto const slice = cudf::slice(view, bounds, stream).front();
         return to_host(slice);
       },
-      send_slice);
+      send);
   }
+  std::ignore = pipeline.finish();
   return sent;
 }
 
@@ -489,6 +536,21 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
                       slices);
       }
     }
+  }
+
+  if (memory_frame.is_tracking()) {
+    // The peak through result collection, which allocates, e.g., the device copies of sliced
+    // STRING columns (`compact_sliced_strings`). `query_memory_peak_bytes` above stays the peak of
+    // task-graph construction and execution only.
+    auto const peak_bytes = memory_frame.peak_bytes();
+    utility::nvtx_mark(
+      nvtx3::event_attributes{"query_memory_peak_with_results_bytes", nvtx3::payload{peak_bytes}});
+    GQE_LOG_DEBUG(
+      "Task manager rank {} query {} peak query memory through result collection {} bytes above "
+      "its start",
+      _rank,
+      query_id,
+      peak_bytes);
   }
 
   evidence_guard.mark_succeeded();
