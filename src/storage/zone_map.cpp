@@ -51,9 +51,11 @@
 #include <arrow/scalar.h>
 #include <arrow/table.h>
 #include <arrow/type.h>
+#include <arrow/type_traits.h>
 #include <arrow/util/decimal.h>
 
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -92,9 +94,25 @@ arrow::compute::Expression make_zone_map_decimal_literal(
 std::optional<arrow::compute::Expression> gqe::zone_map_expression_transformer::transform(
   const gqe::expression& input_expression)
 {
-  zone_map_expression_transformer transformer;
-  input_expression.accept(transformer);
-  return transformer._transformation_map[&input_expression];
+  // P-PRUNE: the partial filter is only a pruning hint (the filter relation above the read still
+  // filters every row), so an expression the transformer cannot map is not pruned rather than
+  // failing the query. The base visitor throws for expression kinds without an overload (e.g. a
+  // TIMESTAMP literal, a unary operator other than NOT / ABS / LOG / SQRT), a column reference
+  // outside a comparison (a BOOLEAN column used as a predicate) throws "Comparison operator not
+  // set", and a nested comparison throws "Current comparison operator already set".
+  //
+  // The map below is keyed by node address and its entries are never overwritten, so a node that
+  // the expression DAG shares between two comparisons would keep the MIN/MAX choice of the first
+  // one. The deep copy makes every node of the visited tree unique.
+  try {
+    auto const tree = input_expression.clone();
+    zone_map_expression_transformer transformer;
+    tree->accept(transformer);
+    return transformer._transformation_map[tree.get()];
+  } catch (std::exception const& e) {
+    GQE_LOG_DEBUG("Zone map filter transformation not possible, not pruning: {}", e.what());
+    return std::nullopt;
+  }
 }
 
 void gqe::zone_map_expression_transformer::visitEqualExpression(
@@ -164,6 +182,12 @@ void gqe::zone_map_expression_transformer::visitComparisonExpression(
 // but no false positives (incorrectly pruned partitions). Under an odd number of negations the AND
 // is an OR of the negated children (NOT (a AND b) = NOT a OR NOT b), so the unsupported child could
 // qualify partitions that the other child prunes, and the entire expression is ignored.
+//
+// P-PRUNE: AND and OR use Kleene logic. A NULL MIN / MAX (a partition without a valid value, or a
+// floating-point column, see basic_zone_map) makes its comparison NULL, which means "unknown";
+// evaluate() keeps a partition whose result is NULL. Kleene logic still decides `unknown AND
+// false` (pruned by the other conjunct) and `unknown OR true`, which hold whatever the unknown
+// value is; the plain kernels would return NULL for both.
 void gqe::zone_map_expression_transformer::visitAndExpression(
   const binary_op_expression* expression, const gqe::expression* lhs, const gqe::expression* rhs)
 {
@@ -177,8 +201,8 @@ void gqe::zone_map_expression_transformer::visitAndExpression(
       "ignored child");
     _transformation_map.emplace(expression, std::nullopt);
   } else if (transformed_lhs && transformed_rhs) {
-    _transformation_map.emplace(expression,
-                                arrow::compute::call("and", {*transformed_lhs, *transformed_rhs}));
+    _transformation_map.emplace(
+      expression, arrow::compute::call("and_kleene", {*transformed_lhs, *transformed_rhs}));
   } else if (transformed_lhs) {
     _transformation_map.emplace(expression, transformed_lhs);
   } else if (transformed_rhs) {
@@ -203,8 +227,8 @@ void gqe::zone_map_expression_transformer::visitOrExpression(const binary_op_exp
   auto& transformed_lhs = _transformation_map[lhs];
   auto& transformed_rhs = _transformation_map[rhs];
   if (transformed_lhs && transformed_rhs) {
-    _transformation_map.emplace(expression,
-                                arrow::compute::call("or", {*transformed_lhs, *transformed_rhs}));
+    _transformation_map.emplace(
+      expression, arrow::compute::call("or_kleene", {*transformed_lhs, *transformed_rhs}));
   } else {
     GQE_LOG_DEBUG(
       "Ignoring OR expression during zone map filter transformation because it has an ignored "
@@ -465,10 +489,33 @@ void gqe::zone_map_expression_transformer::visit(const literal_expression<bool>*
   _transformation_map.emplace(expression, std::nullopt);
 }
 
+// P-PRUNE: BIGINT literals. The loader stores TIMESTAMP and TIMESTAMPTZ columns as BIGINT UTC
+// microseconds (rule L2) and the client lowers their literals, time zone offset applied, to BIGINT
+// microseconds, so TSBS / Trading / ClickBench time ranges reach the zone map as BIGINT
+// comparisons. Like INTEGER literals, the value is downcast to the smallest integer type that holds
+// it (Arrow's binder casts integer literals for a DECIMAL column through a precision derived from
+// the literal type).
 void gqe::zone_map_expression_transformer::visit(const literal_expression<int64_t>* expression)
 {
-  GQE_LOG_DEBUG("Ignoring literal_expression<int64_t> during zone map filter transformation");
-  _transformation_map.emplace(expression, std::nullopt);
+  // A NULL literal's value is a placeholder, so the comparison is not used for pruning.
+  if (expression->is_null()) {
+    _transformation_map.emplace(expression, std::nullopt);
+    return;
+  }
+  auto const value = expression->value();
+  std::shared_ptr<arrow::Scalar> scalar;
+  if (value >= std::numeric_limits<int8_t>::min() && value <= std::numeric_limits<int8_t>::max()) {
+    scalar = arrow::MakeScalar(static_cast<int8_t>(value));
+  } else if (value >= std::numeric_limits<int16_t>::min() &&
+             value <= std::numeric_limits<int16_t>::max()) {
+    scalar = arrow::MakeScalar(static_cast<int16_t>(value));
+  } else if (value >= std::numeric_limits<int32_t>::min() &&
+             value <= std::numeric_limits<int32_t>::max()) {
+    scalar = arrow::MakeScalar(static_cast<int32_t>(value));
+  } else {
+    scalar = arrow::MakeScalar(value);
+  }
+  _transformation_map.emplace(expression, arrow::compute::literal(scalar));
 }
 
 void gqe::zone_map_expression_transformer::visit(const literal_expression<float>* expression)
@@ -788,6 +835,27 @@ gqe::basic_zone_map<StorageHandle>::basic_zone_map(Args&&... args)
   auto reader       = std::make_shared<arrow::io::BufferReader>(buffer);
   auto batch_reader = arrow::ipc::RecordBatchStreamReader::Open(reader).ValueOrDie();
   _zone_map_cache   = batch_reader->Next().ValueOrDie();
+
+  // P-PRUNE: no pruning on floating-point columns. cuDF's MIN / MAX reductions select with
+  // `lhs < rhs ? lhs : rhs`, so a NaN in a partition may or may not become its MIN or MAX,
+  // depending on the reduction order. A NaN bound makes every comparison false and would prune a
+  // partition whose other values match; a bound that skipped the NaN can exclude NaN rows that the
+  // filter keeps under a NaN-is-greatest order. A NULL bound makes the comparison unknown, and
+  // evaluate() keeps such partitions. The persisted zone map is unchanged.
+  if (_zone_map_cache) {
+    auto columns  = _zone_map_cache->columns();
+    bool replaced = false;
+    for (auto& column : columns) {
+      if (arrow::is_floating(column->type_id())) {
+        column   = arrow::MakeArrayOfNull(column->type(), column->length()).ValueOrDie();
+        replaced = true;
+      }
+    }
+    if (replaced) {
+      _zone_map_cache = arrow::RecordBatch::Make(
+        _zone_map_cache->schema(), _zone_map_cache->num_rows(), std::move(columns));
+    }
+  }
 }
 
 template <class StorageHandle>
@@ -798,19 +866,43 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
   // Opt-in evidence: partition pruning evaluates a predicate over zone-map statistics on the host.
   gqe::utility::evidence_mark("host_partition_filter", "zone_map");
 
-  auto const& storage = _storage_handle.get();
-  auto bound_expr     = partial_filter.Bind(*_zone_map_cache->schema()).ValueOrDie();
-  arrow::compute::ExecBatch exec_batch(*_zone_map_cache);
-  auto mask_datum = arrow::compute::ExecuteScalarExpression(bound_expr, exec_batch).ValueOrDie();
-  arrow::BooleanArray mask_array(mask_datum.array());
+  auto const& storage       = _storage_handle.get();
+  auto const& null_counts   = storage.null_counts();
+  auto const num_partitions = static_cast<cudf::size_type>(_zone_map_cache->num_rows());
+
+  // P-PRUNE: a partition is pruned only if the zone-map filter is FALSE for it. A NULL result
+  // (unknown: a MIN / MAX without value, see the constructor) keeps the partition; so does a filter
+  // that Arrow cannot bind to the zone-map schema (e.g. a type pair without a common type) or
+  // evaluate, or whose result is not one BOOLEAN per partition. These keep every partition instead
+  // of aborting the process in ValueOrDie(): the filter relation above the read still filters.
+  std::shared_ptr<arrow::BooleanArray> mask_array;
+  {
+    auto bound_expr = partial_filter.Bind(*_zone_map_cache->schema());
+    if (bound_expr.ok()) {
+      arrow::compute::ExecBatch exec_batch(*_zone_map_cache);
+      auto mask_datum = arrow::compute::ExecuteScalarExpression(*bound_expr, exec_batch);
+      if (mask_datum.ok() && mask_datum->is_array() &&
+          mask_datum->type()->id() == arrow::Type::BOOL &&
+          mask_datum->length() == static_cast<int64_t>(num_partitions)) {
+        mask_array = std::make_shared<arrow::BooleanArray>(mask_datum->array());
+      } else {
+        GQE_LOG_DEBUG("Zone map filter evaluation not usable, not pruning: {}",
+                      mask_datum.ok() ? std::string{"not one BOOLEAN per partition"}
+                                      : mask_datum.status().ToString());
+      }
+    } else {
+      GQE_LOG_DEBUG("Zone map filter does not bind, not pruning: {}",
+                    bound_expr.status().ToString());
+    }
+  }
 
   std::vector<partition> result{};
-  size_t count            = 0;
-  auto const& null_counts = storage.null_counts();
-  for (cudf::size_type i = 0; i < mask_array.length(); ++i) {
-    cudf::size_type start  = i * storage.partition_size();
-    cudf::size_type end    = std::min(start + storage.partition_size(), storage.num_rows());
-    bool partition_matches = mask_array.Value(i);
+  result.reserve(static_cast<std::size_t>(num_partitions));
+  size_t count = 0;
+  for (cudf::size_type i = 0; i < num_partitions; ++i) {
+    cudf::size_type start        = i * storage.partition_size();
+    cudf::size_type end          = std::min(start + storage.partition_size(), storage.num_rows());
+    bool const partition_matches = !mask_array || mask_array->IsNull(i) || mask_array->Value(i);
     result.emplace_back(partition{
       .pruned      = !partition_matches,
       .start       = start,

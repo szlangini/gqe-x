@@ -106,16 +106,43 @@ std::unique_ptr<pruning_results_t> evaluate_in_memory_pruning(
   GQE_EXPECTS(partition_size >= 0, "partition_size must be non-negative");
 
   auto pruning_results = std::make_unique<pruning_results_t>();
+  pruning_results->reserve(row_groups.size());
+
+  // The whole row group as one unpruned partition.
+  auto const unpruned = [column_indexes, partition_size](auto const* rg) {
+    std::vector<cudf::size_type> null_counts(rg->num_columns(), 0);
+    std::for_each(column_indexes.begin(), column_indexes.end(), [&null_counts, &rg](auto i) {
+      null_counts[i] = rg->get_column(i).null_count();
+    });
+    const zone_map::partition partition{.pruned      = false,
+                                        .start       = 0,
+                                        .end         = static_cast<cudf::size_type>(rg->size()),
+                                        .null_counts = null_counts};
+    // When zone map partition size is disabled
+    // (<= 0), compressed_sliced columns use one slice of row-group size. Avoid _partition_size
+    // == 0 in pruning_result_t
+    const auto const_row_group_rows = static_cast<cudf::size_type>(rg->size());
+    const cudf::size_type effective_partition_size =
+      partition_size > 0 ? partition_size
+                         : std::max(static_cast<cudf::size_type>(1), const_row_group_rows);
+    return row_group_with_pruning_result_t{rg,
+                                           pruning_result_t{{partition}, effective_partition_size}};
+  };
+
   // TODO Check for partition_size and use_partition_pruning should be dropped
   // If partial_filter has a value, these are implicit
   // Need to update the oneshot_iterate_task
   if (partial_filter && partition_size != 0 && use_partition_pruning) {
-    pruning_results->reserve(row_groups.size());
     std::for_each(row_groups.begin(),
                   row_groups.end(),
-                  [&pruning_results, &partial_filter, partition_size](auto const* rg) {
+                  [&pruning_results, &partial_filter, &unpruned, partition_size](auto const* rg) {
                     if (!rg->zone_map()) {
-                      throw std::logic_error("Row group should have a zone map but none exists");
+                      // P-PRUNE: a row group without a zone map (statistics tables, a table written
+                      // with zone_map_partition_size 0) is read whole: pruning is a hint, the
+                      // filter relation above the read still filters its rows.
+                      GQE_LOG_DEBUG("Row group has no zone map; not pruning it");
+                      pruning_results->push_back(unpruned(rg));
+                      return;
                     }
                     auto const partitions = rg->zone_map()->evaluate(*partial_filter);
                     const auto has_unpruned_partitions =
@@ -132,30 +159,8 @@ std::unique_ptr<pruning_results_t> evaluate_in_memory_pruning(
     return pruning_results;
   } else {
     GQE_LOG_DEBUG("No partial filter; processing all row groups");
-    pruning_results->reserve(row_groups.size());
     std::transform(
-      row_groups.begin(),
-      row_groups.end(),
-      std::back_inserter(*pruning_results),
-      [column_indexes, partition_size](auto const* rg) {
-        std::vector<cudf::size_type> null_counts(rg->num_columns(), 0);
-        std::for_each(column_indexes.begin(), column_indexes.end(), [&null_counts, &rg](auto i) {
-          null_counts[i] = rg->get_column(i).null_count();
-        });
-        const zone_map::partition partition{.pruned      = false,
-                                            .start       = 0,
-                                            .end         = static_cast<cudf::size_type>(rg->size()),
-                                            .null_counts = null_counts};
-        // When zone map partition size is disabled
-        // (<= 0), compressed_sliced columns use one slice of row-group size. Avoid _partition_size
-        // == 0 in pruning_result_t
-        const auto const_row_group_rows = static_cast<cudf::size_type>(rg->size());
-        const cudf::size_type effective_partition_size =
-          partition_size > 0 ? partition_size
-                             : std::max(static_cast<cudf::size_type>(1), const_row_group_rows);
-        return row_group_with_pruning_result_t{
-          rg, pruning_result_t{{partition}, effective_partition_size}};
-      });
+      row_groups.begin(), row_groups.end(), std::back_inserter(*pruning_results), unpruned);
     return pruning_results;
   }
 }

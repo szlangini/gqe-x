@@ -2257,12 +2257,13 @@ TEST_F(InMemoryReadTaskTest, concatenatePartitionsInMultipleRowGroups)
 TEST_F(InMemoryReadTaskTest, concatenateDiscontiguousPartitionsInSingleRowGroup)
 {
   SetUp();
-  // Create a zone map filter 118 <= col0 < 127 OR 168.0 <= col2 <= 177.0 (the different columns
-  // don't really matter). This should return six partitions: three from 115 (inclusive) to 130
-  // (exclusive) and three from 165 (inclusive) to 180 (exclusive). Both are contained in the second
-  // row group.
+  // Create a zone map filter 118 <= col0 < 127 OR 165 <= col1 < 180. This should return six
+  // partitions: three from 115 (inclusive) to 130 (exclusive) and three from 165 (inclusive) to 180
+  // (exclusive). Both are contained in the second row group. (P-PRUNE: the second range was on the
+  // FLOAT32 column col2; floating-point columns are not pruned any more, because a NaN can become a
+  // partition's MIN or MAX. col1 holds the same values as an INT32 column.)
   std::unique_ptr<gqe::expression> partial_filter = std::make_unique<gqe::logical_or_expression>(
-    create_range_filter<int32_t>(0, 118, 127), create_range_filter<double>(2, 165, 180));
+    create_range_filter<int32_t>(0, 118, 127), create_range_filter<int32_t>(1, 165, 180));
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
   // Create a task with multiple row groups, and pass the filter. The filter will prune all but
   // one row group.

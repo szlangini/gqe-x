@@ -71,7 +71,12 @@ namespace gqe {
  * - supported_expr OR unsupported_expr is entirely ignored
  *
  * Expressions that are not encountered in TPC-H queries call the visitor of the base class
- * gqe::expression_visitor, which throws an exception.
+ * gqe::expression_visitor, which throws an exception; transform() catches it and returns
+ * std::nullopt (no pruning), as for any other expression it cannot map.
+ *
+ * AND and OR map to Arrow's Kleene kernels: a NULL MIN / MAX (no valid value in the partition, or a
+ * floating-point column) is unknown, and basic_zone_map::evaluate keeps partitions whose result is
+ * unknown.
  */
 class zone_map_expression_transformer : public gqe::expression_visitor {
  public:
@@ -90,6 +95,7 @@ class zone_map_expression_transformer : public gqe::expression_visitor {
   void visit(const column_reference_expression* expression) override;
   void visit(const literal_expression<int8_t>* expression) override;
   void visit(const literal_expression<int32_t>* expression) override;
+  void visit(const literal_expression<int64_t>* expression) override;
   void visit(const literal_expression<double>* expression) override;
   void visit(const literal_expression<cudf::timestamp_D>* expression) override;
   void visit(const literal_expression<std::string>* expression) override;
@@ -99,7 +105,6 @@ class zone_map_expression_transformer : public gqe::expression_visitor {
   // The following visit methods are not tested. They are not needed for TPC-H and are therefore
   // ignored.
   void visit(const literal_expression<bool>* expression) override;
-  void visit(const literal_expression<int64_t>* expression) override;
   void visit(const literal_expression<float>* expression) override;
   void visit(const literal_expression<numeric::decimal32>* expression) override;
   void visit(const literal_expression<numeric::decimal64>* expression) override;

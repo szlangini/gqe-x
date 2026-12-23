@@ -1397,6 +1397,13 @@ target_link_libraries(fix_partial_filter_column_references_test
 add_test(NAME fix_partial_filter_column_references_test
          COMMAND fix_partial_filter_column_references_test)
 
+add_executable(partial_filter_pushdown_test optimizer/partial_filter_pushdown_test.cpp)
+target_include_directories(partial_filter_pushdown_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(partial_filter_pushdown_test PUBLIC gqe)
+target_link_libraries(partial_filter_pushdown_test PUBLIC GTest::gtest_main GTest::gmock)
+add_test(NAME partial_filter_pushdown_test COMMAND partial_filter_pushdown_test)
+
 add_executable(uniqueness_prop_test optimizer/uniqueness_propagation_test.cpp)
 target_include_directories(uniqueness_prop_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
