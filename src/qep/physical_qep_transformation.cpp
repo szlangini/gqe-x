@@ -309,8 +309,10 @@ class qep_lowering_visitor : public physical::relation_visitor {
                        task_output_data_types* output_data_types,
                        task_physical_relations* physical_relations,
                        task_stable_keys* stable_keys,
-                       physical::plan_node_ids const& relation_node_ids)
-    : _table_provider(provider),
+                       physical::plan_node_ids const& relation_node_ids,
+                       bool has_device_cache_scope)
+    : _has_device_cache_scope(has_device_cache_scope),
+      _table_provider(provider),
       _parameters(parameters),
       _qep_builder(qep_builder),
       _output_data_types(output_data_types),
@@ -354,7 +356,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
    */
   void lower_root(physical::relation* root)
   {
-    count_column_reads(root);
+    // P-CACHE: repeat hints only serve an execution with a cache scope.
+    if (_has_device_cache_scope) { count_column_reads(root); }
     auto const result = lower(root);
     if (dynamic_cast<top_k_task*>(result.terminal) == nullptr) { return; }
 
@@ -420,7 +423,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
     if (auto* cacheable = dynamic_cast<storage::device_cacheable_source*>(reader.source.get());
         cacheable != nullptr) {
       auto identity = _table_provider->device_cache_identity(table_name);
-      if (identity.has_value()) { identity->repeated_positions = repeated_read_positions(*rel); }
+      if (identity.has_value() && _has_device_cache_scope) {
+        identity->repeated_positions = repeated_read_positions(*rel);
+      }
       cacheable->set_device_cache_identity(std::move(identity));
     }
     // References are opaque source coordinates. The resolver is the first task to emit columns.
@@ -1811,6 +1816,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
     return positions;
   }
 
+  bool _has_device_cache_scope;  ///< P-CACHE: whether to count reads and attach repeat hints.
   /// P-CACHE: read relations per table and projected column (see `count_column_reads`).
   std::unordered_map<std::string, std::unordered_map<std::string, int>> _column_reads;
   storage::table_provider const* _table_provider;  ///< Non-owning. Resolves table names to
@@ -1839,7 +1845,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
 physical_qep_transformation_result physical_qep_transformation(
   physical::identified_plan const& physical_plan,
   storage::table_provider const* table_provider,
-  optimization_parameters const& parameters)
+  optimization_parameters const& parameters,
+  bool has_device_cache_scope)
 {
   auto root = physical_plan.root().get();
   GQE_EXPECTS(
@@ -1859,7 +1866,8 @@ physical_qep_transformation_result physical_qep_transformation(
                                &output_data_types,
                                &physical_relations,
                                &stable_keys,
-                               physical_plan.node_ids());
+                               physical_plan.node_ids(),
+                               has_device_cache_scope);
   visitor.lower_root(root);
 
   auto plan = qep_bld.build();

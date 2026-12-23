@@ -481,6 +481,12 @@ service::execution_result plan_executor::operator()(
     _cache_request       = cache_scope->id;
     _cache_request_start = cache->statistics();
   }
+  // P-CACHE: this execution's own counters start here (the per-execution log line below).
+  std::optional<storage::detail::column_cache_statistics> cache_execution_start;
+  if (auto* const cache = _ctx->device_column_cache();
+      cache != nullptr && cache_scope.has_value()) {
+    cache_execution_start = cache->statistics();
+  }
 
   if (_multi_process) {
     // FIXME: Multi-GPU task migration doesn't work with zero-copy enabled.
@@ -522,8 +528,8 @@ service::execution_result plan_executor::operator()(
         break;
       }
       case execution_backend_type::qep_task_graph: {
-        auto lowered =
-          qep::physical_qep_transformation(physical_plan, &_cache, query_ctx.parameters);
+        auto lowered = qep::physical_qep_transformation(
+          physical_plan, &_cache, query_ctx.parameters, cache_scope.has_value());
         auto normalized = qep::pipeline_normalization(
           lowered.plan, lowered.output_data_types, lowered.stable_keys, lowered.physical_relations);
         task_graph = qep_task_graph_transform(ctx_ref, normalized);
@@ -652,6 +658,20 @@ service::execution_result plan_executor::operator()(
     }
   }
 
+  if (auto* const cache = _ctx->device_column_cache();
+      cache != nullptr && cache_execution_start.has_value()) {
+    // P-CACHE: one line per execution that carries a cache scope, final or not, so that tests can
+    // check which executions of a request had a scope (none of a recursive request's).
+    auto const now = cache->statistics();
+    GQE_LOG_INFO(
+      "GQE_DEVICE_COLUMN_CACHE_EXECUTION query={} scope={} rank={} final={} fills={} hits={}",
+      query_id,
+      cache_scope->id,
+      _rank,
+      cache_scope->is_final,
+      now.fills - cache_execution_start->fills,
+      now.hits - cache_execution_start->hits);
+  }
   if (auto* const cache = _ctx->device_column_cache();
       cache != nullptr && cache_scope.has_value() && cache_scope->is_final &&
       _cache_request == cache_scope->id) {

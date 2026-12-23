@@ -97,6 +97,10 @@ struct physical_qep_transformation_result {
  *   execution does not change the selected tasks. Backend compatibility is enforced when
  *   configuring execution rather than during this lowering pass.
  *
+ * @param[in] has_device_cache_scope Whether the execution belongs to a client request's device
+ *   column cache scope. Only then does lowering count the plan's repeated column reads and attach
+ *   the repeat hints (`device_cache_table_identity::repeated_positions`); an execution without a
+ *   scope, such as every execution of a recursive request, cannot use them.
  * @throws std::invalid_argument If relation metadata is invalid.
  * @throws std::logic_error If the plan contains an unsupported relation, violates an optimizer
  *         precondition, lacks a required node ID, or produces inconsistent stable task metadata.
@@ -108,7 +112,8 @@ struct physical_qep_transformation_result {
 [[nodiscard]] physical_qep_transformation_result physical_qep_transformation(
   physical::identified_plan const& physical_plan,
   storage::table_provider const* table_provider,
-  optimization_parameters const& parameters);
+  optimization_parameters const& parameters,
+  bool has_device_cache_scope = false);
 
 }  // namespace qep
 }  // namespace gqe
