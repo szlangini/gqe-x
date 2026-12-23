@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -9177,17 +9179,95 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRecursiveCtes)
   expect_exact_results(cases);
 }
 
+/** @brief P-CACHE: the cache counters of one client request, summed over the task managers. */
+struct device_column_cache_counters {
+  std::uint64_t lines = 0;  ///< `GQE_DEVICE_COLUMN_CACHE` lines, one per task manager.
+  std::uint64_t fills = 0;
+  std::uint64_t hits  = 0;
+};
+
+/** @brief The text of `GQE_LOG_FILE` from byte `offset` on; empty without the file. */
+std::string cache_log_from(std::size_t offset)
+{
+  auto const* path = std::getenv("GQE_LOG_FILE");
+  if (path == nullptr) { return {}; }
+  std::ifstream file(path, std::ios::binary);
+  if (!file) { return {}; }
+  file.seekg(static_cast<std::streamoff>(offset));
+  std::ostringstream text;
+  text << file.rdbuf();
+  return text.str();
+}
+
+/** @brief The unsigned value after `name=` in `line`, or 0. */
+std::uint64_t log_field(std::string_view line, std::string_view name)
+{
+  auto const key = std::string(name) + "=";
+  auto const at  = line.find(key);
+  if (at == std::string_view::npos) { return 0; }
+  std::uint64_t value = 0;
+  auto const* first   = line.data() + at + key.size();
+  std::from_chars(first, line.data() + line.size(), value);
+  return value;
+}
+
+/**
+ * @brief The cache counters of the requests logged after byte `offset`. The task managers' lines
+ * arrive asynchronously: waits until a line arrived and none followed for 2 s, at most 60 s.
+ */
+device_column_cache_counters cache_counters_after(std::size_t offset)
+{
+  constexpr std::string_view marker = "GQE_DEVICE_COLUMN_CACHE request=";
+  auto const parse                  = [&] {
+    device_column_cache_counters counters;
+    std::istringstream text(cache_log_from(offset));
+    for (std::string line; std::getline(text, line);) {
+      auto const at = line.find(marker);
+      if (at == std::string::npos) { continue; }
+      auto const fields = std::string_view(line).substr(at);
+      ++counters.lines;
+      counters.fills += log_field(fields, "fills");
+      counters.hits += log_field(fields, "hits");
+    }
+    return counters;
+  };
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  auto last           = parse();
+  auto quiet_since    = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto const now = parse();
+    if (now.lines != last.lines) {
+      last        = now;
+      quiet_since = std::chrono::steady_clock::now();
+      continue;
+    }
+    if (last.lines > 0 &&
+        std::chrono::steady_clock::now() - quiet_since > std::chrono::seconds(2)) {
+      break;
+    }
+  }
+  return last;
+}
+
 /**
  * @brief P-CACHE: reads within one client query share device columns (the task managers'
  * request-scoped device column cache, on by default), and the results stay exact. One plan scans
- * orders three times, string columns are scanned twice, and a recursive CTE reads orders in its
- * static term and in each of its eight iterations, each of which is its own execution on the task
- * managers within the same request. The second run is a new request, which drops and refills every
- * cached column. Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
- * (test/resource/gqex_tpch_sf0.01/p_cache_device_columns_duckdb.py).
+ * orders three times, string columns are scanned three times, and a recursive CTE reads orders in
+ * its static term and in each of its eight iterations, each of which is its own execution on the
+ * task managers within the same request. Several read nodes of one plan, and the recursive term,
+ * prove their repeat, so their first read fills and the later ones hit.
+ *
+ * Each request must fill and hit, as the task managers' per-request `GQE_DEVICE_COLUMN_CACHE` log
+ * lines report (the ctest entry sets `GQE_LOG_FILE`). The second run is a new set of requests,
+ * which must start cold: they fill exactly as many columns as the first run did, which they could
+ * not if an entry of an earlier request had survived it. Expected rows from DuckDB 1.5.6 over
+ * gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/p_cache_device_columns_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
 {
+  ASSERT_NE(std::getenv("GQE_LOG_FILE"), nullptr)
+    << "GQE_LOG_FILE is required: the test reads the task managers' cache counters from it";
   constexpr std::array<exact_case, 3> cases{{
     // pcache_three_scans
     {"SELECT count(*) AS n, sum(o1.o_orderkey) AS sk, sum(o2.o_custkey) AS sc, min(o3.o_orderdate) "
@@ -9199,16 +9279,16 @@ TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
      "+-------+-----------+---------+------------+\n"
      "| 12050 | 361479635 | 9082653 | 1992-01-01 |\n"
      "+-------+-----------+---------+------------+\n"},
-    // pcache_strings_twice
-    {"SELECT count(*) AS n, min(c1.c_name) AS lo, max(c2.c_name) AS hi, sum(c2.c_nationkey) AS sn "
-     "FROM customer AS c1 JOIN customer AS c2 ON c1.c_custkey = c2.c_custkey WHERE c1.c_name <> "
-     "c2.c_address",
+    // pcache_strings_thrice
+    {"SELECT count(*) AS n, min(c1.c_name) AS lo, max(c2.c_name) AS hi, sum(c2.c_nationkey) AS sn, "
+     "min(c3.c_name) AS l3 FROM customer AS c1 JOIN customer AS c2 ON c1.c_custkey = c2.c_custkey "
+     "JOIN customer AS c3 ON c3.c_custkey = c2.c_custkey WHERE c1.c_name <> c2.c_address",
      "Results (1 rows):\n"
-     "+------+--------------------+--------------------+-------+\n"
-     "| n    | lo                 | hi                 | sn    |\n"
-     "+------+--------------------+--------------------+-------+\n"
-     "| 1500 | Customer#000000001 | Customer#000001500 | 17784 |\n"
-     "+------+--------------------+--------------------+-------+\n"},
+     "+------+--------------------+--------------------+-------+--------------------+\n"
+     "| n    | lo                 | hi                 | sn    | l3                 |\n"
+     "+------+--------------------+--------------------+-------+--------------------+\n"
+     "| 1500 | Customer#000000001 | Customer#000001500 | 17784 | Customer#000000001 |\n"
+     "+------+--------------------+--------------------+-------+--------------------+\n"},
     // pcache_recursive_iterations
     {"WITH RECURSIVE t(k, d) AS (SELECT o_orderkey, 0 FROM orders WHERE o_orderkey < 10 UNION ALL "
      "SELECT o.o_orderkey, t.d + 1 FROM t JOIN orders AS o ON o.o_orderkey = t.k + 32 WHERE t.d < "
@@ -9220,9 +9300,31 @@ TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
      "| 56 | 6496 | 196 | 7  |\n"
      "+----+------+-----+----+\n"},
   }};
-  expect_exact_results(cases);
-  // A new request: the cache of the first runs is gone, and every column is read anew.
-  expect_exact_results(cases);
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  std::array<device_column_cache_counters, cases.size()> first_run{};
+  for (int run = 0; run < 2; ++run) {
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+      auto const& query        = cases[i];
+      auto const offset        = cache_log_from(0).size();
+      auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+      EXPECT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+      if (exit_code != 0) { continue; }
+      EXPECT_NE(output.find(query.expected), std::string::npos)
+        << "Expected:\n"
+        << query.expected << "for: " << query.sql << "\nOutput:\n"
+        << output;
+      auto const counters = cache_counters_after(offset);
+      EXPECT_GT(counters.lines, 0U) << "No cache counters logged for: " << query.sql;
+      EXPECT_GT(counters.fills, 0U) << "run " << run << ": " << query.sql;
+      EXPECT_GT(counters.hits, 0U) << "run " << run << ": " << query.sql;
+      if (run == 0) {
+        first_run[i] = counters;
+      } else {
+        // A cold start: a surviving entry would turn a fill into a hit.
+        EXPECT_EQ(counters.fills, first_run[i].fills) << query.sql;
+      }
+    }
+  }
 }
 
 /**

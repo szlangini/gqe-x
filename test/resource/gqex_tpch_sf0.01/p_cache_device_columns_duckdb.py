@@ -7,11 +7,14 @@ Run: python -I p_cache_device_columns_duckdb.py [FIXTURE_DIR] (default: this dir
 `exact_case` entry (gqe-cli's arrow pretty table) of every case, as f27_recursive_cte_duckdb.py
 does.
 
-Each case reads the same base-table columns several times within one client query, so the task
-managers' request-scoped device column cache fills a column on the first read and copies it on the
-later ones: a table scanned three times in one plan, string columns scanned twice, and a recursive
-CTE whose eight iterations (each its own execution on the task managers) read the same base table.
-Every case aggregates on unique keys so that the comparison does not depend on row order.
+Each case reads the same base-table columns several times within one client query. The task
+managers' request-scoped device column cache only counts a column's first read and fills it on the
+second, except where the plan proves the repeat: a column that several read nodes of one plan
+project, and every read of a recursive CTE's recursive term, fill on their first read. Later reads
+copy the column device to device. The cases are a table scanned three times in one plan, string
+columns scanned three times in one plan, and a recursive CTE whose eight iterations (each its own
+execution on the task managers) read the same base table. Every case aggregates on unique keys so
+that the comparison does not depend on row order.
 """
 
 import os
@@ -25,11 +28,11 @@ CASES = [
      "SELECT count(*) AS n, sum(o1.o_orderkey) AS sk, sum(o2.o_custkey) AS sc, min(o3.o_orderdate) "
      "AS md FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderkey = o2.o_orderkey JOIN orders AS o3 "
      "ON o3.o_orderkey = o2.o_orderkey WHERE o3.o_orderpriority <> '5-LOW'"),
-    # String columns (characters and offsets) scanned twice in one plan.
-    ("pcache_strings_twice",
-     "SELECT count(*) AS n, min(c1.c_name) AS lo, max(c2.c_name) AS hi, sum(c2.c_nationkey) AS sn "
-     "FROM customer AS c1 JOIN customer AS c2 ON c1.c_custkey = c2.c_custkey WHERE c1.c_name <> "
-     "c2.c_address"),
+    # String columns (characters and offsets) scanned three times in one plan.
+    ("pcache_strings_thrice",
+     "SELECT count(*) AS n, min(c1.c_name) AS lo, max(c2.c_name) AS hi, sum(c2.c_nationkey) AS sn, "
+     "min(c3.c_name) AS l3 FROM customer AS c1 JOIN customer AS c2 ON c1.c_custkey = c2.c_custkey "
+     "JOIN customer AS c3 ON c3.c_custkey = c2.c_custkey WHERE c1.c_name <> c2.c_address"),
     # A recursive CTE whose static term and eight iterations each read orders in their own
     # execution, all within one request.
     ("pcache_recursive_iterations",
