@@ -22,6 +22,7 @@
 #include <gqe/executor/decimal_avg.hpp>
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/if_then_else.hpp>
 #include <gqe/expression/literal.hpp>
@@ -3114,6 +3115,202 @@ TEST_P(EvalExpressionsTest, ScalarFunctionRegexpReplace)
     EXPECT_EQ(expression.data_type({cudf::data_type(cudf::type_id::STRING)}).id(),
               cudf::type_id::STRING);
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, evaluated.evaluated_result[0]);
+  }
+}
+
+/**
+ * P-STRING fixture (perf phase H4 #4): regexp_replace with a pattern anchored at both ends and a
+ * back-reference as the whole replacement, ClickBench q28's shape. The result is the group of the
+ * whole-string match, or the input unchanged when there is none; NULL stays NULL. Expected columns
+ * are DuckDB 1.5.6's (RE2, `$` as cuDF `\Z`): the optional group taken, skipped by backtracking
+ * (`www.`), taken once of two; no match before a final newline, over a `\n` for `.`, for an empty
+ * `[^/]+` and without a `/`; non-ASCII; the second of two groups; an input without NULLs where
+ * every row matches, an all-NULL input, a sliced input, and a pattern anchored at the start only
+ * (the rest of the string is kept).
+ */
+TEST_P(EvalExpressionsTest, ScalarFunctionRegexpReplaceWholeMatch)
+{
+  using strings     = cudf::test::strings_column_wrapper;
+  auto const column = std::make_shared<gqe::column_reference_expression>(0);
+  std::string const q28 = R"(^https?://(?:www\.)?([^/]+)/.*\Z)";
+  struct regexp_case {
+    strings input;
+    gqe::regexp_replace_expression expression;
+    strings expected;
+  };
+  std::vector<regexp_case> cases;
+  cases.push_back({strings({"http://www.a.com/x",
+                            "https://b.org/",
+                            "http://www./FRANCE",
+                            "https://www.www.c/p",
+                            "http://d/p\n",
+                            "",
+                            "",
+                            "ftp://e/x",
+                            "http://www.f.com",
+                            "https://\xc3\xa9.fr/\xc3\xbc",
+                            "http://x.y/a\nb",
+                            "http:///p"},
+                           {1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1}),
+                   gqe::regexp_replace_expression(column, q28, R"(\1)", -1),
+                   strings({"a.com",
+                            "b.org",
+                            "www.",
+                            "www.c",
+                            "http://d/p\n",
+                            "",
+                            "",
+                            "ftp://e/x",
+                            "http://www.f.com",
+                            "\xc3\xa9.fr",
+                            "http://x.y/a\nb",
+                            "http:///p"},
+                           {1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1})});
+  cases.push_back(
+    {strings({"ab-12", "ab-", "-12", "x-1y", "", "zz-007", "q-9\n"}, {1, 1, 1, 1, 0, 1, 1}),
+     gqe::regexp_replace_expression(column, R"(^([a-z]+)-([0-9]+)\Z)", R"(\2)", -1),
+     strings({"12", "ab-", "-12", "x-1y", "", "007", "q-9\n"}, {1, 1, 1, 1, 0, 1, 1})});
+  cases.push_back({strings({"http://a/", "https://www.b/c"}),
+                   gqe::regexp_replace_expression(column, q28, R"(\1)", -1),
+                   strings({"a", "b"})});
+  cases.push_back({strings({"", ""}, {0, 0}),
+                   gqe::regexp_replace_expression(column, q28, R"(\1)", -1),
+                   strings({"", ""}, {0, 0})});
+  cases.push_back({strings({"ab-12", "AB-1", "", "c-"}, {1, 1, 0, 1}),
+                   gqe::regexp_replace_expression(column, "^([a-z]+)-", R"(\1)", -1),
+                   strings({"ab12", "AB-1", "", "c"}, {1, 1, 0, 1})});
+  for (auto const& [input, expression, expected] : cases) {
+    auto const table = cudf::table_view{{input}};
+    std::vector<gqe::expression const*> const expressions{&expression};
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, evaluated.evaluated_result[0]);
+  }
+  // A sliced input (column offset 2): rows 2..7 of the first case.
+  auto const& first = cases[0];
+  auto const sliced = cudf::slice(first.input, {2, 8})[0];
+  std::vector<gqe::expression const*> const expressions{&first.expression};
+  auto evaluated = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(cudf::table_view{{sliced}}), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    strings({"www.", "www.c", "http://d/p\n", "", "", "ftp://e/x"}, {1, 1, 1, 1, 0, 1}),
+    evaluated.evaluated_result[0]);
+}
+
+namespace {
+
+/**
+ * @brief `value IN (options)` as gqe::substrait_parser builds it (`construct_or_eq_list_expression`):
+ * a right-deep OR of `value = option` from the last option to the first, each with its own clone of
+ * `value`. With `reversed`, every second comparison is `option = value`.
+ */
+std::shared_ptr<gqe::expression> make_in_list(gqe::expression const& value,
+                                              std::vector<std::shared_ptr<gqe::expression>> options,
+                                              bool reversed = false)
+{
+  std::shared_ptr<gqe::expression> result;
+  for (std::size_t i = 0; i < options.size(); ++i) {
+    std::shared_ptr<gqe::expression> lhs = value.clone();
+    std::shared_ptr<gqe::expression> rhs = options[options.size() - 1 - i];
+    if (reversed && i % 2 == 1) { std::swap(lhs, rhs); }
+    auto equal = std::make_shared<gqe::equal_expression>(std::move(lhs), std::move(rhs));
+    result     = result ? std::make_shared<gqe::logical_or_expression>(std::move(equal), result)
+                        : std::shared_ptr<gqe::expression>(std::move(equal));
+  }
+  return result;
+}
+
+}  // namespace
+
+/**
+ * P-STRING fixture (perf phase H4 #8): a long IN list (20 options, gqe::substrait_parser's OR of
+ * equalities) has SQL's three-valued result, DuckDB 1.5.6's: TRUE on a match, NULL for a NULL
+ * value, and for no match NULL if an option is NULL, else FALSE; NOT IN negates it (NULL stays
+ * NULL). Values: an INT64 column, a substring (an expression evaluated per row, cloned per option
+ * as the parser does), DECIMAL64, comparisons written either way round, and a list whose value
+ * differs in one option (not one value, the plain OR).
+ */
+TEST_P(EvalExpressionsTest, LongInListMembership)
+{
+  std::vector<std::shared_ptr<gqe::expression>> numbers;
+  for (std::int64_t v = 100; v < 120; ++v) {
+    numbers.push_back(std::make_shared<gqe::literal_expression<std::int64_t>>(v));
+  }
+  auto with_null = numbers;
+  with_null.insert(with_null.begin() + 7,
+                   std::make_shared<gqe::literal_expression<std::int64_t>>(0, true));
+  column_wrapper<std::int64_t> const ints({100, 119, 105, 120, 0, -1, 0}, {1, 1, 1, 1, 0, 1, 1});
+  gqe::column_reference_expression const column0(0);
+  using bools = column_wrapper<bool>;
+  {
+    auto const in_list   = make_in_list(column0, numbers);
+    auto const in_null   = make_in_list(column0, with_null, true);
+    auto const not_in    = gqe::not_expression(make_in_list(column0, with_null));
+    auto const table     = cudf::table_view{{ints}};
+    std::vector<gqe::expression const*> const expressions{in_list.get(), in_null.get(), &not_in};
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      bools({true, true, true, false, false, false, false}, {1, 1, 1, 1, 0, 1, 1}),
+      evaluated.evaluated_result[0]);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      bools({true, true, true, false, false, false, false}, {1, 1, 1, 0, 0, 0, 0}),
+      evaluated.evaluated_result[1]);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      bools({false, false, false, false, false, false, false}, {1, 1, 1, 0, 0, 0, 0}),
+      evaluated.evaluated_result[2]);
+  }
+  {
+    // substr(s, 0, 3) IN ('a00', ..., 'a19'): DuckDB substr(s, 1, 3).
+    std::vector<std::shared_ptr<gqe::expression>> prefixes;
+    for (int v = 0; v < 20; ++v) {
+      prefixes.push_back(std::make_shared<gqe::literal_expression<std::string>>(
+        std::string{"a"} + static_cast<char>('0' + v / 10) + static_cast<char>('0' + v % 10)));
+    }
+    cudf::test::strings_column_wrapper const words(
+      {"a00x", "a19", "a2", "", "b05", "a07\xc3\xa4", "a20"}, {1, 1, 1, 1, 0, 1, 1});
+    gqe::substr_expression const prefix(std::make_shared<gqe::column_reference_expression>(0), 0, 3);
+    auto const in_list = make_in_list(prefix, prefixes, true);
+    auto const table   = cudf::table_view{{words}};
+    std::vector<gqe::expression const*> const expressions{in_list.get()};
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      bools({true, true, false, false, false, true, false}, {1, 1, 1, 1, 0, 1, 1}),
+      evaluated.evaluated_result[0]);
+  }
+  {
+    // DECIMAL(15, 2): 1.00, 1.01, ..., 1.19.
+    std::vector<std::shared_ptr<gqe::expression>> amounts;
+    for (std::int64_t v = 100; v < 120; ++v) {
+      amounts.push_back(std::make_shared<gqe::literal_expression<numeric::decimal64>>(
+        numeric::decimal64{numeric::scaled_integer<std::int64_t>{v, numeric::scale_type{-2}}}));
+    }
+    cudf::test::fixed_point_column_wrapper<std::int64_t> const decimals(
+      {100, 119, 120, 10, 0}, {1, 1, 1, 1, 0}, numeric::scale_type{-2});
+    auto const in_list = make_in_list(column0, amounts);
+    auto const table   = cudf::table_view{{decimals}};
+    std::vector<gqe::expression const*> const expressions{in_list.get()};
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools({true, true, false, false, false}, {1, 1, 1, 1, 0}),
+                                        evaluated.evaluated_result[0]);
+  }
+  {
+    // One option compares another column: x = 100 OR ... OR y = 119 OR ... (not one value).
+    column_wrapper<std::int64_t> const other({119, 0, 119, 0, 119, 0, 0});
+    auto mixed = make_in_list(column0, numbers);
+    auto const tail =
+      std::make_shared<gqe::equal_expression>(std::make_shared<gqe::column_reference_expression>(1),
+                                              std::make_shared<gqe::literal_expression<std::int64_t>>(119));
+    auto const either = gqe::logical_or_expression(mixed, tail);
+    auto const table  = cudf::table_view{{ints, other}};
+    std::vector<gqe::expression const*> const expressions{&either};
+    auto evaluated = gqe::evaluate_expressions(
+      this->optimization_params, gqe::expression_input(table), expressions);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      bools({true, true, true, false, true, false, false}, {1, 1, 1, 1, 1, 1, 1}),
+      evaluated.evaluated_result[0]);
   }
 }
 
