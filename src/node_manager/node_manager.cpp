@@ -934,31 +934,6 @@ void node_manager::refresh_stats_tables_if_stale(
 
 namespace {
 
-gqe::optimizer::optimization_configuration make_default_optimizer_rules()
-{
-  return gqe::optimizer::optimization_configuration(
-    {gqe::optimizer::logical_optimization_rule_type::constant_folding,
-     gqe::optimizer::logical_optimization_rule_type::projection_pushdown,
-     gqe::optimizer::logical_optimization_rule_type::normalize_decimal_widths,
-     gqe::optimizer::logical_optimization_rule_type::identity_project_elimination,
-     gqe::optimizer::logical_optimization_rule_type::complex_expression_extraction_into_project,
-     gqe::optimizer::logical_optimization_rule_type::join_predicate_extraction_into_project,
-     gqe::optimizer::logical_optimization_rule_type::sort_fetch_to_top_k,
-     gqe::optimizer::logical_optimization_rule_type::mean_decomposition,
-     gqe::optimizer::logical_optimization_rule_type::string_to_int_literal,
-     gqe::optimizer::logical_optimization_rule_type::uniqueness_propagation,
-     gqe::optimizer::logical_optimization_rule_type::join_unique_keys,
-     gqe::optimizer::logical_optimization_rule_type::aggregate_perfect_hash,
-     gqe::optimizer::logical_optimization_rule_type::join_perfect_hash,
-     gqe::optimizer::logical_optimization_rule_type::fix_partial_filter_column_references,
-     // F19a: after every rule that rewrites relations in place; it shares a project between the
-     // join of the group means and their aggregate (see the rule).
-     gqe::optimizer::logical_optimization_rule_type::stddev_decomposition,
-     // Last: it shares the inputs of each FULL join between two joins (see the rule).
-     gqe::optimizer::logical_optimization_rule_type::full_join_expansion},
-    {});
-}
-
 /// F27: the most iterations of one recursive CTE; more fail the query, never truncate it (gqe-cli's
 /// `recursive::MAX_ITERATIONS`).
 constexpr std::size_t max_recursive_iterations = 10'000;
@@ -1142,7 +1117,8 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
                            char const* kind) -> int64_t {
       std::shared_ptr<gqe::logical::relation> plan = std::make_shared<gqe::logical::write_relation>(
         std::move(input), table.column_names, table.column_types, table.table_name);
-      auto rule_config = make_default_optimizer_rules();
+      auto rule_config =
+        gqe::optimizer::default_optimizer_rules(_config.opt_params.use_partition_pruning);
       gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
       auto optimized = optimizer.optimize(plan);
       gqe::physical_plan_builder plan_builder(_catalog.get(), &_config.opt_params);
@@ -1257,7 +1233,8 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
     throw std::logic_error("execute_substrait_query called with a write plan");
   }
 
-  auto rule_config = make_default_optimizer_rules();
+  auto rule_config =
+    gqe::optimizer::default_optimizer_rules(_config.opt_params.use_partition_pruning);
   gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
 
   GQE_LOG_TRACE("Catalog statistics before optimization:\n{}", _catalog->to_string());
@@ -1317,7 +1294,8 @@ std::optional<gqe::table_statistics> node_manager::execute_substrait_statement(v
     throw std::logic_error("execute_substrait_statement called with a non-write plan");
   }
 
-  auto rule_config = make_default_optimizer_rules();
+  auto rule_config =
+    gqe::optimizer::default_optimizer_rules(_config.opt_params.use_partition_pruning);
   gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
   auto optimized = optimizer.optimize(query.relation);
 

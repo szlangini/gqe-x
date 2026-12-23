@@ -218,7 +218,7 @@ export GQE_CLI=./rust/target/release/gqe-cli
 | GQE_USE_OPT_TYPE_FOR_SINGLE_CHAR_COL | true | Use optimized char type instead of string for single-char columns (currently only for TPC-H). |
 | GQE_DECIMAL_TYPE | double | Representation for DECIMAL values. Values: `double` (FLOAT64), `decimal` (native fixed-point). |
 | GQE_IN_MEMORY_TABLE_USE_SHARED_MEMORY | false | Use inter-process shared memory for the in-memory table. |
-| GQE_USE_PARTITION_PRUNING | false | Enable partition pruning for in-memory tables. |
+| GQE_USE_PARTITION_PRUNING | true | Enable zone-map partition pruning for in-memory tables: a filter directly above a read also becomes the read's partial filter, and partitions whose zone map proves no row can match are not read (the filter still runs). Row groups without a zone map are read whole. |
 | GQE_ZONE_MAP_PARTITION_SIZE | 100000 | Rows per zone-map partition. Setting this to 0 disables zone maps (and therefore partition pruning). |
 | GQE_NUM_SHUFFLE_PARTITIONS | 2 | Number of shuffle partitions for shuffle join. |
 | GQE_COMPRESSION_FORMAT | none | Primary nvCOMP format for in-memory table compression. Values: `none`, `ans`, `lz4`, `snappy`, `cascaded`, `bitpacking` (Cascaded with RLE=0, Delta=0, and Bitpacking enabled; distinct from `bitcomp`), `gdeflate`, `deflate`, `zstd`, `gzip`, `bitcomp`. |

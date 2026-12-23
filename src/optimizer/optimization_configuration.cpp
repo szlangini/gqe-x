@@ -17,6 +17,8 @@
 
 #include <gqe/optimizer/optimization_configuration.hpp>
 
+#include <algorithm>
+#include <iterator>
 #include <vector>
 
 namespace gqe {
@@ -46,6 +48,39 @@ optimization_configuration::optimization_configuration(
         _on_rules.push_back(on_rule);
     }
   }
+}
+
+optimization_configuration default_optimizer_rules(bool use_partition_pruning)
+{
+  using rule = logical_optimization_rule_type;
+  std::vector<rule> rules{
+    rule::constant_folding,
+    rule::projection_pushdown,
+    rule::normalize_decimal_widths,
+    rule::identity_project_elimination,
+    rule::complex_expression_extraction_into_project,
+    rule::join_predicate_extraction_into_project,
+    rule::sort_fetch_to_top_k,
+    rule::mean_decomposition,
+    rule::string_to_int_literal,
+    rule::uniqueness_propagation,
+    rule::join_unique_keys,
+    rule::aggregate_perfect_hash,
+    rule::join_perfect_hash,
+    rule::fix_partial_filter_column_references,
+    // F19a: after every rule that rewrites relations in place; it shares a project between the
+    // join of the group means and their aggregate (see the rule).
+    rule::stddev_decomposition,
+    // Last: it shares the inputs of each FULL join between two joins (see the rule).
+    rule::full_join_expansion};
+  if (use_partition_pruning) {
+    // In the place of fix_partial_filter_column_references: after every rule that rewrites a
+    // filter condition or a read's columns, before the rules that share relations (which share
+    // whole filters, so a read keeps its one parent).
+    *std::find(rules.begin(), rules.end(), rule::fix_partial_filter_column_references) =
+      rule::partial_filter_pushdown;
+  }
+  return optimization_configuration(std::move(rules), {});
 }
 }  // namespace optimizer
 }  // namespace gqe

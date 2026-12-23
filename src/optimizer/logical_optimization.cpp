@@ -44,6 +44,7 @@
 #include <gqe/optimizer/rules/mean_decomposition.hpp>
 #include <gqe/optimizer/rules/normalize_decimal_widths.hpp>
 #include <gqe/optimizer/rules/not_not.hpp>
+#include <gqe/optimizer/rules/partial_filter_pushdown.hpp>
 #include <gqe/optimizer/rules/projection_pushdown.hpp>
 #include <gqe/optimizer/rules/sort_fetch_to_top_k.hpp>
 #include <gqe/optimizer/rules/stddev_decomposition.hpp>
@@ -115,6 +116,8 @@ std::unique_ptr<gqe::optimizer::optimization_rule> gqe::optimizer::logical_optim
       return std::make_unique<full_join_expansion>(cat);
     case logical_optimization_rule_type::stddev_decomposition:
       return std::make_unique<stddev_decomposition>(cat);
+    case logical_optimization_rule_type::partial_filter_pushdown:
+      return std::make_unique<partial_filter_pushdown>(cat);
     default:
       throw std::runtime_error("Logical Optimizer: logical_optimization_rule_type " +
                                std::to_string(static_cast<size_t>(rule_type)) + " not supported");
@@ -312,6 +315,12 @@ void gqe::optimizer::optimization_rule::replace_subquery_at(
 void gqe::optimizer::optimization_rule::clear_partial_filter(logical::read_relation* read)
 {
   read->_partial_filter.reset();
+}
+
+void gqe::optimizer::optimization_rule::set_partial_filter(
+  logical::read_relation* read, std::unique_ptr<expression> partial_filter)
+{
+  read->_partial_filter = std::move(partial_filter);
 }
 
 void gqe::optimizer::optimization_rule::clear_subqueries(logical::relation* relation)

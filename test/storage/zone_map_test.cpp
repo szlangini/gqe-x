@@ -28,6 +28,7 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <gtest/gtest.h>
 
+#include <cudf/copying.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
 #include <absl/strings/str_format.h>
@@ -163,7 +164,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .input = std::make_shared<gqe::equal_expression>(
                       std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
                       std::make_shared<gqe::literal_expression<double>>(1.0)),
-                    .expected = ac::call("and",
+                    .expected = ac::call("and_kleene",
                                          {ac::call("less_equal", {min_ref(), lit_dbl(1.0)}),
                                           ac::call("greater_equal", {max_ref(), lit_dbl(1.0)})})},
     // value == column → value <= MAX AND value >= MIN
@@ -171,7 +172,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .input = std::make_shared<gqe::equal_expression>(
                       std::make_shared<gqe::literal_expression<double>>(1.0),
                       std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN)),
-                    .expected = ac::call("and",
+                    .expected = ac::call("and_kleene",
                                          {ac::call("less_equal", {lit_dbl(1.0), max_ref()}),
                                           ac::call("greater_equal", {lit_dbl(1.0), min_ref()})})},
     // lhs AND rhs
@@ -185,7 +186,7 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_shared<gqe::less_expression>(
                         std::make_shared<gqe::literal_expression<double>>(2.0),
                         std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN))),
-                    .expected = ac::call("and",
+                    .expected = ac::call("and_kleene",
                                          {ac::call("less", {min_ref(), lit_dbl(1.0)}),
                                           ac::call("less", {lit_dbl(2.0), max_ref()})})},
     // lhs OR rhs
@@ -199,7 +200,7 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_shared<gqe::less_expression>(
                         std::make_shared<gqe::literal_expression<double>>(2.0),
                         std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN))),
-                    .expected = ac::call("or",
+                    .expected = ac::call("or_kleene",
                                          {ac::call("less", {min_ref(), lit_dbl(1.0)}),
                                           ac::call("less", {lit_dbl(2.0), max_ref()})})},
     // NOT (child) → NOT (transformed child with negation)
@@ -282,11 +283,11 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_shared<gqe::equal_expression>(
           std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
           std::make_shared<gqe::literal_expression<std::string>>("SHIP"))),
-      .expected = ac::call("or",
-                           {ac::call("and",
+      .expected = ac::call("or_kleene",
+                           {ac::call("and_kleene",
                                      {ac::call("less_equal", {min_ref(), lit_str("MAIL")}),
                                       ac::call("greater_equal", {max_ref(), lit_str("MAIL")})}),
-                            ac::call("and",
+                            ac::call("and_kleene",
                                      {ac::call("less_equal", {min_ref(), lit_str("SHIP")}),
                                       ac::call("greater_equal", {max_ref(), lit_str("SHIP")})})})}),
   test_parameters::to_string);
@@ -321,16 +322,16 @@ INSTANTIATE_TEST_SUITE_P(
     // NOT (unsupported AND supported) → ignored. For a partition with only 'ba',
     // NOT (SUBSTR(s, 2, 1) > 'y' AND s > 'a') is true; keeping only the supported child would
     // give NOT (MIN > 'a'), which is false and would prune the partition.
-    test_parameters{.name  = "notAndChildUnsupported",
-                    .input = std::make_shared<gqe::not_expression>(
-                      std::make_shared<gqe::logical_and_expression>(
-                        std::make_shared<gqe::greater_expression>(
-                          std::make_shared<gqe::substr_expression>(
-                            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
-                          std::make_shared<gqe::literal_expression<std::string>>("y")),
-                        std::make_shared<gqe::greater_expression>(
-                          std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
-                          std::make_shared<gqe::literal_expression<std::string>>("a"))))},
+    test_parameters{
+      .name  = "notAndChildUnsupported",
+      .input = std::make_shared<gqe::not_expression>(std::make_shared<gqe::logical_and_expression>(
+        std::make_shared<gqe::greater_expression>(
+          std::make_shared<gqe::substr_expression>(
+            std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN), 1, 1),
+          std::make_shared<gqe::literal_expression<std::string>>("y")),
+        std::make_shared<gqe::greater_expression>(
+          std::make_shared<gqe::column_reference_expression>(INPUT_COLUMN),
+          std::make_shared<gqe::literal_expression<std::string>>("a"))))},
     // column LIKE pattern
     test_parameters{.name  = "like",
                     .input = std::make_shared<gqe::like_expression>(
@@ -512,6 +513,32 @@ TEST(ZoneMapTest, zoneMapWithTwoColumnsAndNullValues)
     {.pruned = false, .start = 25, .end = 30, .null_counts = {0, 3}},  // not pruned
     {.pruned = true, .start = 30, .end = 35, .null_counts = {0, 2}},
     {.pruned = true, .start = 35, .end = 40, .null_counts = {0, 3}}};
+  EXPECT_EQ(partitions, expected);
+}
+
+// P-PRUNE: a zone map over a sliced view counts the NULLs of the view's rows, not of the parent
+// column's first rows. The view [1, 3) of [7, 8, NULL] is one partition (8, NULL) with one NULL;
+// without the view's offset the count read rows [0, 2) of the parent, i.e. (7, 8), and gave 0.
+TEST(ZoneMapTest, slicedInputCountsTheNullsOfItsOwnRows)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> parent({7, 8, 0}, {true, true, false});
+  auto const view = cudf::slice(cudf::column_view{parent}, {1, 3}).front();
+  ASSERT_EQ(view.offset(), 1);
+  ASSERT_EQ(view.null_count(), 1);
+  cudf::table_view input_table{std::vector<cudf::column_view>{view}};
+
+  constexpr cudf::size_type PARTITION_SIZE = 2;
+  gqe::local_zone_map zone_map{input_table, PARTITION_SIZE};
+
+  expr_ptr partial_filter = std::make_shared<gqe::greater_equal_expression>(
+    std::make_shared<gqe::column_reference_expression>(0),
+    std::make_shared<gqe::literal_expression<int32_t>>(0));
+  auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
+  ASSERT_TRUE(zone_map_filter.has_value());
+
+  auto partitions = zone_map.evaluate(*zone_map_filter);
+  std::vector<gqe::zone_map::partition> expected{
+    {.pruned = false, .start = 0, .end = 2, .null_counts = {1}}};
   EXPECT_EQ(partitions, expected);
 }
 

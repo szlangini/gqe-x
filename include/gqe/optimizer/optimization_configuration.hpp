@@ -44,6 +44,7 @@ enum class logical_optimization_rule_type {
   sort_fetch_to_top_k,
   full_join_expansion,
   stddev_decomposition,
+  partial_filter_pushdown,
   num_rules
 };
 
@@ -68,5 +69,18 @@ class optimization_configuration {
  private:
   std::vector<logical_optimization_rule_type> _on_rules;
 };
+
+/**
+ * @brief The logical optimizer rules of the node manager, in order.
+ *
+ * P-PRUNE: with zone-map pruning (`use_partition_pruning`, GQE_USE_PARTITION_PRUNING, on by
+ * default), `partial_filter_pushdown` copies the condition of a filter directly above a read into
+ * the read's partial filter, already at base-table column positions, so that the in-memory readers
+ * can prune partitions. It takes the place of `fix_partial_filter_column_references`, which would
+ * replace a producer's `ReadRel.filter` (already at base-table positions) by the parent filter's
+ * condition. Without pruning the rules are those of the base engine.
+ */
+[[nodiscard]] optimization_configuration default_optimizer_rules(bool use_partition_pruning);
+
 }  // namespace optimizer
 }  // namespace gqe

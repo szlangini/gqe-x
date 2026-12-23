@@ -1402,6 +1402,13 @@ target_link_libraries(fix_partial_filter_column_references_test
 add_test(NAME fix_partial_filter_column_references_test
          COMMAND fix_partial_filter_column_references_test)
 
+add_executable(partial_filter_pushdown_test optimizer/partial_filter_pushdown_test.cpp)
+target_include_directories(partial_filter_pushdown_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(partial_filter_pushdown_test PUBLIC gqe)
+target_link_libraries(partial_filter_pushdown_test PUBLIC GTest::gtest_main GTest::gmock)
+add_test(NAME partial_filter_pushdown_test COMMAND partial_filter_pushdown_test)
+
 add_executable(uniqueness_prop_test optimizer/uniqueness_propagation_test.cpp)
 target_include_directories(uniqueness_prop_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -1542,6 +1549,17 @@ target_link_libraries(zone_map_test PUBLIC GTest::gtest_main GTest::gmock)
 target_link_libraries(zone_map_test PUBLIC cudf::cudftestutil
                                            cudf::cudftestutil_impl)
 add_test(NAME zone_map_test COMMAND zone_map_test)
+
+# P-PRUNE fixture: conservative zone-map pruning (BIGINT time ranges, NULL / NaN bounds, shared
+# expression nodes, row groups without zone map, unbindable literals).
+add_executable(zone_map_pruning_test storage/zone_map_pruning_test.cpp)
+target_include_directories(zone_map_pruning_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(zone_map_pruning_test PUBLIC gqe)
+target_link_libraries(zone_map_pruning_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(zone_map_pruning_test PUBLIC cudf::cudftestutil
+                                                   cudf::cudftestutil_impl)
+add_test(NAME zone_map_pruning_test COMMAND zone_map_pruning_test)
 
 add_executable(
   executor_next_test
