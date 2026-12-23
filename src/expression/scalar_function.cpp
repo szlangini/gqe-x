@@ -250,6 +250,8 @@ class regexp_grammar {
   }
 
   [[nodiscard]] bool anchored() const noexcept { return !_p.empty() && _p[0] == '^'; }
+  /** @brief Whether the pattern ends with `\Z` (set by `check`). */
+  [[nodiscard]] bool end_anchored() const noexcept { return _end_anchored; }
   [[nodiscard]] std::vector<bool> const& groups() const noexcept { return _groups; }
 
  private:
@@ -459,6 +461,7 @@ gqe::regexp_replace_expression::regexp_replace_expression(std::shared_ptr<expres
                      : std::size_t{0};
     valid        = n >= 1 && n <= groups.size() && !groups[n - 1];
   }
+  _whole_match = valid && grammar.anchored() && grammar.end_anchored();
   if (!valid) {
     throw std::invalid_argument(
       "GQE supports regexp_replace only for the patterns of its closed grammar (F21a), not '" +

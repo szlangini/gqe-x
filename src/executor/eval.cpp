@@ -36,13 +36,16 @@
 #include <cudf/datetime.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/round.hpp>
+#include <cudf/search.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/attributes.hpp>
 #include <cudf/strings/case.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
+#include <cudf/strings/extract.hpp>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/replace_re.hpp>
@@ -51,6 +54,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_checks.hpp>
+#include <rmm/device_buffer.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1724,6 +1728,7 @@ std::unique_ptr<cudf::column> strings_to_bigint(cudf::column_view const& input,
 
 /**
  * @brief F21a: regexp_replace of the closed grammar (`regexp_replace_expression`): cuDF's
+ * `extract_single` for a back-reference in a pattern anchored at both ends (P-STRING), else
  * `replace_with_backrefs` for a back-reference, else `replace_re` with every match (-1) or the
  * first (1). The program has cuDF's default flags (`.` without `\n`, `^` at the start only, `\Z`
  * at the end only).
@@ -1736,6 +1741,24 @@ std::unique_ptr<cudf::column> regexp_replace(cudf::column_view const& input,
 {
   auto const program = cudf::strings::regex_program::create(expression.pattern());
   cudf::strings_column_view const strings{input};
+  if (expression.whole_match_backreference()) {
+    // P-STRING (PERF-HOTSPOTS H4 #4, ClickBench q28): the pattern matches the whole string or
+    // nothing and the replacement is one group, which every match sets (grammar: capture groups
+    // are unquantified and outside any group). So the result is the group of the match, or the
+    // input unchanged without one: one regex pass (`extract_single`: cuDF's find, then extract
+    // of that match, the calls of `backrefs_fn`) instead of `replace_with_backrefs`'s two (the
+    // sizes, then the chars). `extract_single` gives NULL for a NULL input and for no match; the
+    // input then fills in the latter (a NULL input stays NULL).
+    utility::evidence_expr_dispatch("extract_single");
+    auto extracted = cudf::strings::extract_single(
+      strings, *program, expression.backreference_group(), stream, mr);
+    if (extracted->null_count() == input.null_count()) {
+      // Every non-NULL input matched: the NULLs are the input's (no copy needed).
+      return extracted;
+    }
+    utility::evidence_expr_dispatch("replace_nulls");
+    return cudf::replace_nulls(extracted->view(), input, stream, mr);
+  }
   if (expression.uses_backreference()) {
     utility::evidence_expr_dispatch("replace_with_backrefs");
     return cudf::strings::replace_with_backrefs(
@@ -1746,6 +1769,212 @@ std::unique_ptr<cudf::column> regexp_replace(cudf::column_view const& input,
                                                      : std::optional<cudf::size_type>{};
   utility::evidence_expr_dispatch("replace_re");
   return cudf::strings::replace_re(strings, *program, replacement, max_count, stream, mr);
+}
+
+/**
+ * @brief P-STRING: the fewest options of an IN list that `try_in_list` evaluates as a set
+ * membership test. Below it the OR of equalities stays: for a fixed-width value it is one AST
+ * kernel, and a hash set's build and probe do not pay off for a few options.
+ */
+constexpr std::size_t in_list_min_options = 16;
+
+/**
+ * @brief Whether `node` is a NULL literal; nullopt if it is a literal of no known C++ type.
+ */
+[[nodiscard]] std::optional<bool> literal_null(gqe::expression const& node)
+{
+  std::optional<bool> result;
+  auto const probe = [&]<typename T>(std::type_identity<T>) {
+    if (auto const* literal = dynamic_cast<gqe::literal_expression<T> const*>(&node)) {
+      result = literal->is_null();
+    }
+  };
+  probe(std::type_identity<std::int8_t>{});
+  probe(std::type_identity<bool>{});
+  probe(std::type_identity<std::int32_t>{});
+  probe(std::type_identity<std::int64_t>{});
+  probe(std::type_identity<float>{});
+  probe(std::type_identity<double>{});
+  probe(std::type_identity<numeric::decimal32>{});
+  probe(std::type_identity<numeric::decimal64>{});
+  probe(std::type_identity<numeric::decimal128>{});
+  probe(std::type_identity<std::string>{});
+  probe(std::type_identity<cudf::timestamp_D>{});
+  return result;
+}
+
+/**
+ * @brief P-STRING r2 (Codex CP1 r1 major): whether two expressions compute the same value in every
+ * row, exactly. `operator==` compares a literal's type and stored value but not whether it is
+ * NULL (a typed NULL string holds the empty string), and a CASE compares its children with it.
+ * So every node must be `operator==`-equal, a literal must also agree on NULL-ness (a NULL
+ * literal equals only a NULL literal of the same type), and the children must be exactly equal,
+ * recursively. Unknown literal types are never equal.
+ */
+[[nodiscard]] bool same_row_value(gqe::expression const& a, gqe::expression const& b)
+{
+  if (&a == &b) { return true; }
+  if (a.type() != b.type() || !(a == b)) { return false; }
+  if (a.type() == gqe::expression::expression_type::literal) {
+    auto const a_null = literal_null(a);
+    auto const b_null = literal_null(b);
+    return a_null.has_value() && b_null.has_value() && *a_null == *b_null;
+  }
+  auto const a_children = a.children();
+  auto const b_children = b.children();
+  if (a_children.size() != b_children.size()) { return false; }
+  for (std::size_t i = 0; i < a_children.size(); ++i) {
+    if (a_children[i] == nullptr || b_children[i] == nullptr ||
+        !same_row_value(*a_children[i], *b_children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief P-STRING: the value types of an IN list that `try_in_list` takes. Equality is exact on
+ * their storage in both evaluations (cuDF's EQUAL of one type and `cudf::contains`); floating
+ * point is excluded (NaN and -0.0 compare differently there), as are types without a GQE literal.
+ */
+[[nodiscard]] bool is_in_list_value_type(cudf::data_type type) noexcept
+{
+  switch (type.id()) {
+    case cudf::type_id::INT8:
+    case cudf::type_id::INT32:
+    case cudf::type_id::INT64:
+    case cudf::type_id::DECIMAL32:
+    case cudf::type_id::DECIMAL64:
+    case cudf::type_id::DECIMAL128:
+    case cudf::type_id::TIMESTAMP_DAYS:
+    case cudf::type_id::STRING: return true;
+    default: return false;
+  }
+}
+
+/**
+ * @brief The values of `options`, each a `literal_expression<Literal>`, through `convert`; a NULL
+ * option sets `has_null` instead.
+ *
+ * @returns False if an option is another expression.
+ */
+template <typename Literal, typename Value, typename Convert>
+[[nodiscard]] bool in_list_values(std::vector<gqe::expression const*> const& options,
+                                  std::vector<Value>& values,
+                                  bool& has_null,
+                                  Convert convert)
+{
+  values.reserve(options.size());
+  for (auto const* option : options) {
+    auto const* literal = dynamic_cast<gqe::literal_expression<Literal> const*>(option);
+    if (literal == nullptr) { return false; }
+    if (literal->is_null()) {
+      has_null = true;
+    } else {
+      values.push_back(convert(literal->value()));
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief A column of `type` holding `values` (its storage), copied from the host.
+ */
+template <typename Rep>
+[[nodiscard]] std::unique_ptr<cudf::column> fixed_width_options(cudf::data_type type,
+                                                                std::vector<Rep> const& values,
+                                                                cuda::stream_ref stream,
+                                                                rmm::device_async_resource_ref mr)
+{
+  rmm::device_buffer data(values.data(), values.size() * sizeof(Rep), stream, mr);
+  // The source is pageable host memory owned by the caller.
+  stream.sync();
+  return std::make_unique<cudf::column>(
+    type, static_cast<cudf::size_type>(values.size()), std::move(data), rmm::device_buffer{}, 0);
+}
+
+/**
+ * @brief P-STRING: the non-NULL options of an IN list as a column of `type` (the value's type,
+ * which every option has), copied from the host without a kernel; `has_null` is set for a NULL
+ * option.
+ *
+ * @returns Null if an option is not a literal of `type`'s C++ type.
+ */
+[[nodiscard]] std::unique_ptr<cudf::column> make_in_list_options(
+  std::vector<gqe::expression const*> const& options,
+  cudf::data_type type,
+  bool& has_null,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  auto const identity = [](auto value) { return value; };
+  auto const rep      = [](auto value) { return value.value(); };
+  switch (type.id()) {
+    case cudf::type_id::INT8: {
+      std::vector<std::int8_t> values;
+      if (!in_list_values<std::int8_t>(options, values, has_null, identity)) { return nullptr; }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::INT32: {
+      std::vector<std::int32_t> values;
+      if (!in_list_values<std::int32_t>(options, values, has_null, identity)) { return nullptr; }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::INT64: {
+      std::vector<std::int64_t> values;
+      if (!in_list_values<std::int64_t>(options, values, has_null, identity)) { return nullptr; }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::DECIMAL32: {
+      std::vector<std::int32_t> values;
+      if (!in_list_values<numeric::decimal32>(options, values, has_null, rep)) { return nullptr; }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::DECIMAL64: {
+      std::vector<std::int64_t> values;
+      if (!in_list_values<numeric::decimal64>(options, values, has_null, rep)) { return nullptr; }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::DECIMAL128: {
+      std::vector<__int128_t> values;
+      if (!in_list_values<numeric::decimal128>(options, values, has_null, rep)) { return nullptr; }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::TIMESTAMP_DAYS: {
+      std::vector<cudf::timestamp_D::rep> values;
+      if (!in_list_values<cudf::timestamp_D>(
+            options, values, has_null, [](cudf::timestamp_D value) {
+              return value.time_since_epoch().count();
+            })) {
+        return nullptr;
+      }
+      return fixed_width_options(type, values, stream, mr);
+    }
+    case cudf::type_id::STRING: {
+      std::vector<std::string> values;
+      if (!in_list_values<std::string>(options, values, has_null, identity)) { return nullptr; }
+      std::vector<cudf::size_type> offsets{0};
+      std::string chars;
+      for (auto const& value : values) {
+        if (chars.size() + value.size() >
+            static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
+          return nullptr;
+        }
+        chars += value;
+        offsets.push_back(static_cast<cudf::size_type>(chars.size()));
+      }
+      auto offsets_column =
+        fixed_width_options(cudf::data_type(cudf::type_id::INT32), offsets, stream, mr);
+      rmm::device_buffer chars_buffer(chars.data(), chars.size(), stream, mr);
+      stream.sync();
+      return cudf::make_strings_column(static_cast<cudf::size_type>(values.size()),
+                                       std::move(offsets_column),
+                                       std::move(chars_buffer),
+                                       0,
+                                       rmm::device_buffer{});
+    }
+    default: return nullptr;
+  }
 }
 
 }  // namespace
@@ -1958,6 +2187,31 @@ expression_evaluator::evaluate(bool use_like_shift_and,
       // fallback evaluation method
       auto const expression = context->gqe_expression.get();
       auto const children   = expression->children();
+
+      if (context->in_list_options != nullptr) {
+        // P-STRING (`try_in_list`): TRUE where the value is an option, FALSE where it is none,
+        // NULL for a NULL value (`cudf::contains` keeps the value's NULLs). With a NULL option, a
+        // value that is none of the others is NULL, not FALSE: SQL's OR of the equalities, here
+        // as `found OR NULL`.
+        auto const value = table.column(context->child_contexts[0]->column_idx.value());
+        utility::evidence_expr_dispatch("contains");
+        auto found = cudf::contains(context->in_list_options->view(),
+                                    value,
+                                    _stream,
+                                    context->in_list_has_null ? _temporary_mr : output_mr);
+        if (context->in_list_has_null) {
+          cudf::numeric_scalar<bool> const null_option(false, false, _stream, _temporary_mr);
+          utility::evidence_expr_dispatch("binary_operation");
+          found = cudf::binary_operation(found->view(),
+                                         null_option,
+                                         cudf::binary_operator::NULL_LOGICAL_OR,
+                                         cudf::data_type(cudf::type_id::BOOL8),
+                                         _stream,
+                                         output_mr);
+        }
+        append_result(std::move(found));
+        continue;
+      }
 
       switch (expression->type()) {
         case gqe::expression::expression_type::column_reference: {
@@ -2591,6 +2845,12 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
         plan.push_back(_use_ast_jit ? "compute_column_jit" : "compute_column");
         continue;
       }
+      if (context->in_list_options != nullptr) {
+        // P-STRING: an IN list's membership test, then its NULL option.
+        plan.push_back("contains");
+        if (context->in_list_has_null) { plan.push_back("binary_operation"); }
+        continue;
+      }
       auto const expression = context->gqe_expression.get();
       auto const children   = expression->children();
       switch (expression->type()) {
@@ -2762,9 +3022,15 @@ void expression_evaluator::emit_evidence_plan(cudf::table_view const& table,
             case gqe::scalar_function_expression::function_kind::regexp_replace: {
               auto const* regexp_expr =
                 dynamic_cast<gqe::regexp_replace_expression const*>(scalar_func);
-              plan.push_back(regexp_expr != nullptr && regexp_expr->uses_backreference()
-                               ? "replace_with_backrefs"
-                               : "replace_re");
+              if (regexp_expr != nullptr && regexp_expr->whole_match_backreference()) {
+                // P-STRING: the extract, then the unmatched inputs unless every row matched.
+                plan.push_back("extract_single");
+                plan.push_back("replace_nulls?");
+              } else {
+                plan.push_back(regexp_expr != nullptr && regexp_expr->uses_backreference()
+                                 ? "replace_with_backrefs"
+                                 : "replace_re");
+              }
               break;
             }
             case gqe::scalar_function_expression::function_kind::st_geomfromwkb:
@@ -3053,11 +3319,77 @@ void expression_evaluator::visit(is_null_expression const* expression)
   }
 }
 
+bool expression_evaluator::try_in_list(binary_op_expression const* expression,
+                                       evaluation_context& context)
+{
+  // The leaves of the OR tree, iteratively: gqe::substrait_parser nests one OR per option.
+  std::vector<binary_op_expression const*> leaves;
+  std::vector<gqe::expression const*> pending{expression};
+  while (!pending.empty()) {
+    auto const* node = dynamic_cast<binary_op_expression const*>(pending.back());
+    pending.pop_back();
+    if (node == nullptr) { return false; }
+    if (node->binary_operator() == cudf::binary_operator::NULL_LOGICAL_OR) {
+      pending.push_back(node->_children[1].get());
+      pending.push_back(node->_children[0].get());
+    } else if (node->binary_operator() == cudf::binary_operator::EQUAL) {
+      leaves.push_back(node);
+    } else {
+      return false;
+    }
+  }
+  if (leaves.size() < in_list_min_options) { return false; }
+  // Each leaf compares one value, exactly the same in every leaf (`same_row_value`), with a
+  // literal.
+  std::shared_ptr<gqe::expression> value;
+  std::vector<gqe::expression const*> options;
+  options.reserve(leaves.size());
+  for (auto const* leaf : leaves) {
+    auto const& lhs        = leaf->_children[0];
+    auto const& rhs        = leaf->_children[1];
+    bool const lhs_literal = lhs->type() == gqe::expression::expression_type::literal;
+    bool const rhs_literal = rhs->type() == gqe::expression::expression_type::literal;
+    if (lhs_literal == rhs_literal) { return false; }
+    auto const& operand = lhs_literal ? rhs : lhs;
+    if (value == nullptr) {
+      value = operand;
+    } else if (!same_row_value(*value, *operand)) {
+      return false;
+    }
+    options.push_back(lhs_literal ? lhs.get() : rhs.get());
+  }
+  // The value once; the normal path would visit this same node first, so a refusal below leaves
+  // nothing it would not have done.
+  value->accept(*this);
+  auto& value_context = this->find_context(value.get());
+  auto const type     = value_context.data_type();
+  if (!is_in_list_value_type(type) || value_context.cudf_scalar.has_value()) { return false; }
+  for (auto const* option : options) {
+    if (option->data_type({}) != type) { return false; }
+  }
+  bool has_null = false;
+  auto values   = make_in_list_options(options, type, has_null, _stream, _temporary_mr);
+  // At least one non-NULL option (`cudf::contains` gets a non-empty haystack).
+  if (values == nullptr || values->size() == 0) { return false; }
+  context.child_contexts.push_back(&value_context);
+  context.result_data_type = cudf::data_type(cudf::type_id::BOOL8);
+  context.in_list_options  = std::move(values);
+  context.in_list_has_null = has_null;
+  this->dispatch_task(value_context);
+  this->dispatch_task(context);
+  return true;
+}
+
 void expression_evaluator::visit(binary_op_expression const* expression)
 {
   auto [context, is_new] = this->emplace_context(expression, expression->clone());
 
   if (is_new) {
+    // P-STRING: a long IN list evaluates its value once and tests set membership.
+    if (expression->binary_operator() == cudf::binary_operator::NULL_LOGICAL_OR &&
+        this->try_in_list(expression, context)) {
+      return;
+    }
     auto const lhs = expression->_children[0];
     auto const rhs = expression->_children[1];
     // compute AST for the child expressions

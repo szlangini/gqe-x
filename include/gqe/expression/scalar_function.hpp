@@ -890,6 +890,21 @@ class regexp_replace_expression : public scalar_function_expression {
   {
     return _replacement.size() == 2 && _replacement[0] == '\\';
   }
+  /**
+   * @brief P-STRING: whether the pattern is anchored at both ends (`^` first, `\Z` last) and the
+   * replacement is a back-reference. The pattern then matches the whole string or nothing, and its
+   * capture groups are unquantified and outside any group (the grammar), so every match sets them:
+   * the result is the referenced group of the match, or the input unchanged without one.
+   */
+  [[nodiscard]] bool whole_match_backreference() const noexcept
+  {
+    return _whole_match && uses_backreference();
+  }
+  /** @brief The 0-based capture group of a back-reference replacement `\n` (n - 1). */
+  [[nodiscard]] int backreference_group() const noexcept
+  {
+    return uses_backreference() ? _replacement[1] - '1' : -1;
+  }
 
   /**
    * @copydoc gqe::expression::data_type(std::vector<cudf::data_type> const&)
@@ -919,6 +934,7 @@ class regexp_replace_expression : public scalar_function_expression {
   std::string _pattern;
   std::string _replacement;
   std::int64_t _max_count;
+  bool _whole_match = false;  ///< Anchored at both ends (P-STRING), set from the grammar.
 };
 
 /**
