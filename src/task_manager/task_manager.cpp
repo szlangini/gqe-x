@@ -28,7 +28,6 @@
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/thread_entry.hpp>
 
-#include <cudf/context.hpp>
 #include <grpcpp/grpcpp.h>
 #include <nvshmemx.h>
 
@@ -38,7 +37,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -98,37 +96,6 @@ void inject_init_nvshmem_failure_for_tests(int rank)
   throw std::runtime_error(std::format("Injected InitNvshmem failure for rank {}", rank));
 }
 #endif
-
-/**
- * @brief Initialize the cuDF runtime context of this process before it serves a query.
- *
- * cuDF creates its process-wide context lazily on first use, for example in the first
- * `cudf::compute_column`. Creating it resolves the kernel cache directory, loads NVRTC and
- * nvJitLink, and installs cuDF's embedded JIT headers into the cache (decompressing them when the
- * installed copy is missing), which takes about a second. Without this call that cost lands inside
- * the first query that filters or projects.
- *
- * The call launches no kernel, allocates no device memory and uses no stream. It reads the same
- * `LIBCUDF_*` environment variables as the lazy initialization, so the context is identical.
- * A failure is only logged: the lazy initialization then retries at first use and reports the
- * error in that query, as without this call.
- *
- * @pre The calling thread has entered the task manager's device.
- */
-void initialize_cudf_runtime()
-{
-  try {
-    auto const start = std::chrono::steady_clock::now();
-    cudf::detail::initialize();
-    auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - start);
-    GQE_LOG_INFO("cuDF runtime context initialized in {} ms", elapsed.count());
-  } catch (std::exception const& error) {
-    GQE_LOG_WARN("cuDF runtime context initialization failed, deferring it: {}", error.what());
-  } catch (...) {
-    GQE_LOG_WARN("cuDF runtime context initialization failed, deferring it");
-  }
-}
 
 }  // namespace
 
@@ -198,10 +165,6 @@ void task_manager::run()
 
       // Eagerly initialise the shared memory resource.
       std::ignore = _ctx->get_table_memory_resource(memory_kind::shared_segment{});
-
-      // Pay cuDF's one-time context initialization here, before the node manager marks the group
-      // ready, instead of in the first query.
-      initialize_cudf_runtime();
 
       auto* mp_ctx = static_cast<multi_process_task_manager_context*>(_ctx.get());
       return {mp_ctx->pgas_base_ptr(), mp_ctx->migration_grpc_address()};
