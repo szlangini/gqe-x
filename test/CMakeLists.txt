@@ -1076,7 +1076,11 @@ target_link_libraries(column_cache_index_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME column_cache_index COMMAND column_cache_index_test)
 
 # P-CACHE: the request-scoped device column cache on the in-memory read path.
-add_executable(device_column_cache_test storage/device_column_cache_test.cpp)
+# remote_table_cache.cpp is built only into the gqe_task_manager executable, not into libgqe;
+# compile it into the test, as remote_table_cache_test and plan_executor_test do.
+add_executable(
+  device_column_cache_test storage/device_column_cache_test.cpp
+                           ${CMAKE_SOURCE_DIR}/src/task_manager/remote_table_cache.cpp)
 target_include_directories(device_column_cache_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(device_column_cache_test PUBLIC gqe)
