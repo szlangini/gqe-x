@@ -32,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -181,4 +182,56 @@ TEST_F(PartialFilterPushdownTest, UnknownProjectedColumnGetsNoPartialFilter)
   auto r = read({"z"});
   optimize(filter(r, less(0, 10)), {rule::partial_filter_pushdown});
   EXPECT_EQ(r->partial_filter_unsafe(), nullptr);
+}
+
+// query_63-sized condition: a right-deep OR of 400 equalities over the read's column 1 (`a`). The
+// hint is the same OR over table column 0, built by one deep copy plus one new column reference per
+// equality (linear; re-cloning every subtree on the way down was quadratic, 80,199 extra equality
+// copies for this shape: Codex review cp1-r2). The filter's condition stays as it was, and the hint
+// shares no node with it.
+TEST_F(PartialFilterPushdownTest, LongOrIsRemappedAndIsolated)
+{
+  constexpr int32_t num_options = 400;
+  auto const equal              = [](cudf::size_type column, int32_t value) {
+    return std::make_shared<gqe::equal_expression>(
+      std::make_shared<gqe::column_reference_expression>(column),
+      std::make_shared<gqe::literal_expression<int32_t>>(value));
+  };
+  auto const right_deep_or = [&](cudf::size_type column) {
+    std::shared_ptr<gqe::expression> tree = equal(column, num_options - 1);
+    for (int32_t value = num_options - 2; value >= 0; --value) {
+      tree = std::make_shared<gqe::logical_or_expression>(equal(column, value), tree);
+    }
+    return tree;
+  };
+
+  auto r         = read({"c", "a"});
+  auto condition = right_deep_or(1);
+  auto plan      = filter(r, condition->clone());
+  optimize(plan, {rule::partial_filter_pushdown});
+
+  auto const* hint = r->partial_filter_unsafe();
+  ASSERT_NE(hint, nullptr);
+  EXPECT_TRUE(*hint == *right_deep_or(0));
+  EXPECT_TRUE(*plan->condition() == *condition) << "the filter itself is unchanged";
+
+  // No node of the hint is a node of the filter's condition.
+  std::vector<gqe::expression const*> hint_nodes{hint};
+  std::vector<gqe::expression const*> filter_nodes{plan->condition()};
+  for (std::size_t i = 0; i < hint_nodes.size(); ++i) {
+    for (auto const* child : hint_nodes[i]->children()) {
+      hint_nodes.push_back(child);
+    }
+  }
+  for (std::size_t i = 0; i < filter_nodes.size(); ++i) {
+    for (auto const* child : filter_nodes[i]->children()) {
+      filter_nodes.push_back(child);
+    }
+  }
+  ASSERT_EQ(hint_nodes.size(), filter_nodes.size());
+  EXPECT_EQ(hint_nodes.size(), static_cast<std::size_t>(4 * num_options - 1));
+  std::sort(filter_nodes.begin(), filter_nodes.end());
+  for (auto const* node : hint_nodes) {
+    EXPECT_FALSE(std::binary_search(filter_nodes.begin(), filter_nodes.end(), node));
+  }
 }
