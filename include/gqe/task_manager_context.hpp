@@ -23,6 +23,7 @@
 #include <gqe/memory_resource/pgas_memory_resource.hpp>
 #include <gqe/rpc/task_migration.hpp>
 #include <gqe/scheduler.hpp>
+#include <gqe/storage/device_column_cache.hpp>
 #include <gqe/storage/shared_memory.hpp>
 #include <gqe/types.hpp>
 #include <gqe/utility/error.hpp>
@@ -155,6 +156,20 @@ struct task_manager_context {
     return _query_memory_statistics ? &*_query_memory_statistics : nullptr;
   }
 
+  /**
+   * @brief Get the request-scoped device column cache of this context.
+   *
+   * The cache allocates from the query memory resource underneath the yield wrapper that
+   * `set_query_memory_resource` installs, so a failed query allocation first frees cache entries
+   * and retries.
+   *
+   * @return The cache. Null only for a moved-from context.
+   */
+  [[nodiscard]] storage::device_column_cache* device_column_cache() noexcept
+  {
+    return _device_column_cache.get();
+  }
+
  private:
   /**
    * @brief Create a table memory resource.
@@ -183,6 +198,16 @@ struct task_manager_context {
    */
   void set_query_memory_resource(cuda::mr::any_resource<cuda::mr::device_accessible> mr);
 
+  /**
+   * @brief Drop every device column cache entry, so no cache buffer outlives the query pool.
+   *
+   * Called by `finalize` before the pool's upstream is torn down, and by the destructor.
+   */
+  void clear_device_column_cache() noexcept;
+
+  /// The device column cache. Declared before `_mr`, so it is destroyed after the yield wrapper
+  /// that points to it.
+  std::unique_ptr<storage::device_column_cache> _device_column_cache;
   optimization_parameters _optimization_parameters;
   cuda::mr::any_resource<cuda::mr::device_accessible> _mr;
   std::optional<rmm::mr::statistics_resource_adaptor>

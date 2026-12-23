@@ -1070,6 +1070,22 @@ target_link_libraries(output_table_builder_test PUBLIC cudf::cudftestutil
                                                        cudf::cudftestutil_impl)
 add_test(NAME output_table_builder COMMAND output_table_builder_test)
 
+# P-CACHE: the host-side bookkeeping of the device column cache (no GPU work).
+add_executable(column_cache_index_test storage/column_cache_index_test.cpp)
+target_link_libraries(column_cache_index_test PUBLIC gqe GTest::gtest_main)
+add_test(NAME column_cache_index COMMAND column_cache_index_test)
+
+# P-CACHE: the request-scoped device column cache on the in-memory read path.
+add_executable(device_column_cache_test storage/device_column_cache_test.cpp)
+target_include_directories(device_column_cache_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(device_column_cache_test PUBLIC gqe)
+target_link_libraries(device_column_cache_test PUBLIC GTest::gtest_main
+                                                      GTest::gmock)
+target_link_libraries(device_column_cache_test PUBLIC cudf::cudftestutil
+                                                      cudf::cudftestutil_impl)
+add_test(NAME device_column_cache COMMAND device_column_cache_test)
+
 add_executable(chunked_parquet_reader_test
                storage/chunked_parquet_reader_test.cpp)
 target_include_directories(chunked_parquet_reader_test

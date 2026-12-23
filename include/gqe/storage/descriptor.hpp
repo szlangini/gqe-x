@@ -43,6 +43,7 @@ struct shared_memory_descriptor {
   std::vector<std::string> column_names;    ///< Column names for reconstructing the table schema.
   std::vector<cudf::data_type> data_types;  ///< Column types for reconstructing the table schema.
   shared_memory_handle_t table_handle{};    ///< Handle to table metadata in the IPC segment.
+  bool device_cacheable = false;  ///< Whether reads may share device columns within a request.
 
   /** @brief Compute a hash over all fields. */
   [[nodiscard]] std::size_t hash() const;

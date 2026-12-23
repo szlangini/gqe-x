@@ -1,0 +1,463 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file
+ * @brief Host-side tests of the device column cache's bookkeeping (no GPU needed).
+ *
+ * The device layer is covered by `device_column_cache_test.cpp`. These tests check scope
+ * teardown, invalidation, the budget, the yield under memory pressure and single-flight fills
+ * under concurrency. They also run under ThreadSanitizer.
+ */
+
+#include <gqe/storage/column_cache_index.hpp>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using gqe::storage::detail::column_cache_evict_reason;
+using gqe::storage::detail::column_cache_evictions;
+using gqe::storage::detail::column_cache_index;
+using gqe::storage::detail::column_cache_key;
+using gqe::storage::detail::column_cache_limits;
+using gqe::storage::detail::column_cache_lookup;
+using gqe::storage::detail::column_cache_lookup_kind;
+using gqe::storage::detail::column_cache_payload;
+using gqe::storage::detail::column_cache_request;
+using gqe::storage::detail::column_cache_uuid;
+
+namespace {
+
+/** Counts live payloads so that tests see when device data would be released. */
+struct counted_payload : column_cache_payload {
+  explicit counted_payload(std::atomic<int>& live) : live(live) { ++live; }
+  ~counted_payload() override { --live; }
+  std::atomic<int>& live;
+};
+
+column_cache_uuid make_uuid(std::uint8_t tag)
+{
+  column_cache_uuid id{};
+  id[0] = std::byte{tag};
+  return id;
+}
+
+column_cache_key make_key(std::uint8_t table,
+                          std::int32_t column,
+                          std::uint64_t revision          = 0,
+                          std::vector<std::uint64_t> rows = {16, 32})
+{
+  column_cache_key key;
+  key.table_id         = make_uuid(table);
+  key.storage_revision = revision;
+  key.column_index     = column;
+  key.type_id          = 3;
+  key.row_groups       = std::move(rows);
+  return key;
+}
+
+constexpr column_cache_limits default_limits{
+  .is_enabled = true, .budget_bytes = 1000, .max_entry_bytes = 400};
+
+class ColumnCacheIndexTest : public ::testing::Test {
+ protected:
+  void SetUp() override { std::ignore = index.begin_execution(scope_a, default_limits); }
+
+  /** Claim and publish `key` with `bytes`, as a read call that fills it does. */
+  std::uint64_t fill(column_cache_key const& key, std::uint64_t bytes)
+  {
+    column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = bytes};
+    column_cache_evictions evictions;
+    auto lookups = index.acquire({&request, 1}, evictions);
+    EXPECT_EQ(lookups.at(0).kind, column_cache_lookup_kind::fill);
+    index.begin_fill_window(lookups[0].entry_id);
+    std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
+    EXPECT_TRUE(index.publish(lookups[0].entry_id, payload, bytes, evictions));
+    EXPECT_EQ(payload, nullptr);
+    released += evictions.size();
+    return lookups[0].entry_id;
+  }
+
+  column_cache_lookup lookup(column_cache_key const& key, bool is_fillable = false)
+  {
+    column_cache_request const request{
+      .key = &key, .is_fillable = is_fillable, .estimated_bytes = 100};
+    column_cache_evictions evictions;
+    auto lookups = index.acquire({&request, 1}, evictions);
+    released += evictions.size();
+    return lookups.at(0);
+  }
+
+  column_cache_uuid const scope_a = make_uuid(0xa);
+  column_cache_uuid const scope_b = make_uuid(0xb);
+  std::atomic<int> live{0};
+  std::size_t released = 0;
+  column_cache_index index;
+};
+
+}  // namespace
+
+TEST_F(ColumnCacheIndexTest, MissThenFillThenHit)
+{
+  auto const key = make_key(1, 0);
+  EXPECT_EQ(lookup(key).kind, column_cache_lookup_kind::miss);
+  auto const id  = fill(key, 100);
+  auto const hit = lookup(key);
+  ASSERT_EQ(hit.kind, column_cache_lookup_kind::hit);
+  EXPECT_EQ(hit.entry_id, id);
+  EXPECT_EQ(hit.bytes, 100U);
+  // The lookup does not own the payload, so an eviction before the pin frees it.
+  EXPECT_EQ(hit.payload.use_count(), 1);
+  auto const stats = index.statistics();
+  EXPECT_EQ(stats.entries, 1U);
+  EXPECT_EQ(stats.used_bytes, 100U);
+  EXPECT_EQ(stats.hits, 1U);
+  EXPECT_EQ(stats.fills, 1U);
+}
+
+TEST_F(ColumnCacheIndexTest, KeysDifferInEveryField)
+{
+  std::ignore = fill(make_key(1, 0), 10);
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::hit);
+  // Another revision (append, replace, clear), table id (DROP and CREATE), column or row-group
+  // list misses.
+  EXPECT_EQ(lookup(make_key(1, 0, 1)).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(make_key(2, 0)).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(make_key(1, 1)).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(make_key(1, 0, 0, {16})).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(make_key(1, 0, 0, {32, 16})).kind, column_cache_lookup_kind::miss);
+  auto typed        = make_key(1, 0);
+  typed.type_id     = 4;
+  auto scaled       = make_key(1, 0);
+  scaled.type_scale = -2;
+  auto nulls        = make_key(1, 0);
+  nulls.null_count  = 3;
+  EXPECT_EQ(lookup(typed).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(scaled).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(nulls).kind, column_cache_lookup_kind::miss);
+}
+
+TEST_F(ColumnCacheIndexTest, ChildExecutionsShareAndTheFinalExecutionDrops)
+{
+  std::ignore = fill(make_key(1, 0), 100);
+  // A child execution of the same request keeps the entry.
+  EXPECT_TRUE(index.end_execution(false).empty());
+  EXPECT_TRUE(index.begin_execution(scope_a, default_limits).empty());
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::hit);
+  // The final execution drops it, also when it failed: the caller ends it either way.
+  auto dropped = index.end_execution(true);
+  ASSERT_EQ(dropped.size(), 1U);
+  EXPECT_EQ(dropped[0].reason, column_cache_evict_reason::scope_end);
+  // The caller releases the device data, outside the index's mutex.
+  EXPECT_EQ(live.load(), 1);
+  dropped.clear();
+  EXPECT_EQ(live.load(), 0);
+  EXPECT_FALSE(index.is_active());
+  // The next request misses.
+  std::ignore = index.begin_execution(scope_b, default_limits);
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(index.statistics().entries, 0U);
+}
+
+TEST_F(ColumnCacheIndexTest, ScopeMismatchAtStartDrops)
+{
+  std::ignore        = fill(make_key(1, 0), 100);
+  auto const dropped = index.begin_execution(scope_b, default_limits);
+  ASSERT_EQ(dropped.size(), 1U);
+  EXPECT_EQ(dropped[0].reason, column_cache_evict_reason::scope_end);
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::miss);
+}
+
+TEST_F(ColumnCacheIndexTest, ExecutionWithoutScopeDropsAndDisables)
+{
+  std::ignore        = fill(make_key(1, 0), 100);
+  auto const dropped = index.begin_execution(std::nullopt, default_limits);
+  EXPECT_EQ(dropped.size(), 1U);
+  EXPECT_FALSE(index.is_active());
+  EXPECT_EQ(lookup(make_key(1, 0), true).kind, column_cache_lookup_kind::miss);
+}
+
+TEST_F(ColumnCacheIndexTest, DisabledCacheNeverClaims)
+{
+  std::ignore = index.begin_execution(
+    scope_a, {.is_enabled = false, .budget_bytes = 1000, .max_entry_bytes = 400});
+  EXPECT_FALSE(index.is_active());
+  EXPECT_EQ(lookup(make_key(1, 0), true).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(index.statistics().claims, 0U);
+}
+
+TEST_F(ColumnCacheIndexTest, InvalidateTableRemovesOnlyThatTable)
+{
+  std::ignore        = fill(make_key(1, 0), 100);
+  std::ignore        = fill(make_key(1, 1), 100);
+  std::ignore        = fill(make_key(2, 0), 100);
+  auto const dropped = index.invalidate_table(make_uuid(1));
+  EXPECT_EQ(dropped.size(), 2U);
+  for (auto const& eviction : dropped) {
+    EXPECT_EQ(eviction.reason, column_cache_evict_reason::invalidate);
+  }
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(lookup(make_key(2, 0)).kind, column_cache_lookup_kind::hit);
+}
+
+TEST_F(ColumnCacheIndexTest, BudgetEvictsLeastRecentlyUsed)
+{
+  auto const first  = fill(make_key(1, 0), 400);
+  auto const second = fill(make_key(1, 1), 400);
+  // Touch the first entry, so the second is the LRU one.
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::hit);
+  auto const third_key = make_key(1, 2);
+  column_cache_request const request{
+    .key = &third_key, .is_fillable = true, .estimated_bytes = 400};
+  column_cache_evictions evictions;
+  auto const lookups = index.acquire({&request, 1}, evictions);
+  ASSERT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  ASSERT_EQ(evictions.size(), 1U);
+  EXPECT_EQ(evictions[0].entry_id, second);
+  EXPECT_EQ(evictions[0].reason, column_cache_evict_reason::budget);
+  index.abandon(lookups[0].entry_id);
+  EXPECT_EQ(lookup(make_key(1, 0)).kind, column_cache_lookup_kind::hit);
+  EXPECT_NE(first, second);
+}
+
+TEST_F(ColumnCacheIndexTest, OversizedOrUnfittableColumnsAreNotClaimed)
+{
+  auto const key = make_key(1, 0);
+  column_cache_request const oversized{.key = &key, .is_fillable = true, .estimated_bytes = 401};
+  column_cache_evictions evictions;
+  EXPECT_EQ(index.acquire({&oversized, 1}, evictions).at(0).kind, column_cache_lookup_kind::miss);
+
+  // Pinned entries cannot make room.
+  auto const a = fill(make_key(2, 0), 400);
+  auto const b = fill(make_key(2, 1), 400);
+  ASSERT_NE(index.pin(a), nullptr);
+  ASSERT_NE(index.pin(b), nullptr);
+  column_cache_request const fits_alone{.key = &key, .is_fillable = true, .estimated_bytes = 300};
+  EXPECT_EQ(index.acquire({&fits_alone, 1}, evictions).at(0).kind, column_cache_lookup_kind::miss);
+  EXPECT_TRUE(evictions.empty());
+  index.unpin(a);
+  index.unpin(b);
+}
+
+TEST_F(ColumnCacheIndexTest, ReservationsCountAgainstTheBudget)
+{
+  auto const k0 = make_key(1, 0);
+  auto const k1 = make_key(1, 1);
+  auto const k2 = make_key(1, 2);
+  std::vector<column_cache_request> const requests{
+    {.key = &k0, .is_fillable = true, .estimated_bytes = 400},
+    {.key = &k1, .is_fillable = true, .estimated_bytes = 400},
+    {.key = &k2, .is_fillable = true, .estimated_bytes = 400}};
+  column_cache_evictions evictions;
+  auto const lookups = index.acquire(requests, evictions);
+  EXPECT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  EXPECT_EQ(lookups[1].kind, column_cache_lookup_kind::fill);
+  EXPECT_EQ(lookups[2].kind, column_cache_lookup_kind::miss);
+  EXPECT_EQ(index.statistics().reserved_bytes, 800U);
+  index.abandon(lookups[0].entry_id);
+  index.abandon(lookups[1].entry_id);
+  EXPECT_EQ(index.statistics().reserved_bytes, 0U);
+}
+
+TEST_F(ColumnCacheIndexTest, DuplicateKeyInOneCallFillsOnce)
+{
+  auto const key = make_key(1, 0);
+  std::vector<column_cache_request> const requests{
+    {.key = &key, .is_fillable = true, .estimated_bytes = 100},
+    {.key = &key, .is_fillable = true, .estimated_bytes = 100}};
+  column_cache_evictions evictions;
+  auto const lookups = index.acquire(requests, evictions);
+  EXPECT_EQ(lookups[0].kind, column_cache_lookup_kind::fill);
+  EXPECT_EQ(lookups[1].kind, column_cache_lookup_kind::miss);
+  index.abandon(lookups[0].entry_id);
+}
+
+TEST_F(ColumnCacheIndexTest, PublishTooLargeAbandonsAndKeepsThePayload)
+{
+  auto const key = make_key(1, 0);
+  column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = 100};
+  column_cache_evictions evictions;
+  auto const lookups                            = index.acquire({&request, 1}, evictions);
+  std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
+  EXPECT_FALSE(index.publish(lookups[0].entry_id, payload, 401, evictions));
+  EXPECT_NE(payload, nullptr);
+  EXPECT_EQ(index.statistics().claims, 0U);
+  EXPECT_EQ(lookup(key).kind, column_cache_lookup_kind::miss);
+}
+
+TEST_F(ColumnCacheIndexTest, PinnedEntriesAreNotEvicted)
+{
+  auto const id = fill(make_key(1, 0), 100);
+  auto payload  = index.pin(id);
+  ASSERT_NE(payload, nullptr);
+  EXPECT_FALSE(index.evict_for_allocation(false).has_value());
+  EXPECT_FALSE(index.evict(id, column_cache_evict_reason::bypass).has_value());
+  EXPECT_TRUE(index.clear(column_cache_evict_reason::scope_end).empty());
+  index.unpin(id);
+  auto const evicted = index.evict_for_allocation(false);
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->entry_id, id);
+  EXPECT_EQ(evicted->reason, column_cache_evict_reason::oom);
+}
+
+TEST_F(ColumnCacheIndexTest, YieldEvictsInLruOrderUntilEmpty)
+{
+  auto const a = fill(make_key(1, 0), 100);
+  auto const b = fill(make_key(1, 1), 100);
+  EXPECT_EQ(index.evict_for_allocation(true)->entry_id, a);
+  EXPECT_EQ(index.evict_for_allocation(true)->entry_id, b);
+  // Nothing pinned and no fill window: give up at once, so the allocation fails as without the
+  // cache.
+  EXPECT_FALSE(index.evict_for_allocation(true).has_value());
+  EXPECT_EQ(index.statistics().used_bytes, 0U);
+}
+
+TEST_F(ColumnCacheIndexTest, YieldWaitsForAPinToEnd)
+{
+  auto const id = fill(make_key(1, 0), 100);
+  ASSERT_NE(index.pin(id), nullptr);
+  std::atomic<bool> unpinned{false};
+  std::thread holder([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    unpinned = true;
+    index.unpin(id);
+  });
+  auto const evicted = index.evict_for_allocation(true);
+  EXPECT_TRUE(unpinned.load());
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->entry_id, id);
+  holder.join();
+}
+
+TEST_F(ColumnCacheIndexTest, YieldWaitsForAFillWindowToEnd)
+{
+  auto const key = make_key(1, 0);
+  column_cache_request const request{.key = &key, .is_fillable = true, .estimated_bytes = 100};
+  column_cache_evictions evictions;
+  auto const lookups = index.acquire({&request, 1}, evictions);
+  index.begin_fill_window(lookups[0].entry_id);
+  std::thread filler([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
+    column_cache_evictions none;
+    EXPECT_TRUE(index.publish(lookups[0].entry_id, payload, 100, none));
+  });
+  auto const evicted = index.evict_for_allocation(true);
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->entry_id, lookups[0].entry_id);
+  filler.join();
+}
+
+TEST_F(ColumnCacheIndexTest, ConcurrentReadsOfOneKeyFillOnce)
+{
+  constexpr int num_threads = 8;
+  constexpr int rounds      = 50;
+  for (int round = 0; round < rounds; ++round) {
+    std::ignore =
+      index.begin_execution(make_uuid(static_cast<std::uint8_t>(round)), default_limits);
+    auto const key = make_key(7, round % 3);
+    std::atomic<int> fills{0};
+    std::atomic<int> hits{0};
+    std::barrier start(num_threads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < num_threads; ++t) {
+      threads.emplace_back([&] {
+        start.arrive_and_wait();
+        column_cache_request const request{
+          .key = &key, .is_fillable = true, .estimated_bytes = 100};
+        column_cache_evictions evictions;
+        auto const lookups = index.acquire({&request, 1}, evictions);
+        if (lookups[0].kind == column_cache_lookup_kind::fill) {
+          ++fills;
+          index.begin_fill_window(lookups[0].entry_id);
+          std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
+          EXPECT_TRUE(index.publish(lookups[0].entry_id, payload, 100, evictions));
+        } else if (lookups[0].kind == column_cache_lookup_kind::hit) {
+          if (auto pinned = index.pin(lookups[0].entry_id); pinned != nullptr) {
+            ++hits;
+            index.unpin(lookups[0].entry_id);
+          }
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    // Single flight: one call fills, and every other call waits for it and hits.
+    EXPECT_EQ(fills.load(), 1);
+    EXPECT_EQ(hits.load(), num_threads - 1);
+    std::ignore = index.end_execution(true);
+  }
+  EXPECT_EQ(live.load(), 0);
+}
+
+TEST_F(ColumnCacheIndexTest, ConcurrentFillsHitsAndYieldsStayConsistent)
+{
+  // Several read calls over overlapping keys race with allocation failures that yield entries.
+  constexpr int num_threads = 6;
+  constexpr int iterations  = 400;
+  std::atomic<bool> done{false};
+  std::thread yielder([&] {
+    while (!done.load()) {
+      std::ignore = index.evict_for_allocation(true);
+      std::this_thread::yield();
+    }
+  });
+  std::vector<std::thread> readers;
+  for (int t = 0; t < num_threads; ++t) {
+    readers.emplace_back([&, t] {
+      for (int i = 0; i < iterations; ++i) {
+        auto const k0 = make_key(3, (t + i) % 5);
+        auto const k1 = make_key(3, (t + 2 * i) % 5);
+        std::vector<column_cache_request> const requests{
+          {.key = &k0, .is_fillable = true, .estimated_bytes = 150},
+          {.key = &k1, .is_fillable = true, .estimated_bytes = 150}};
+        column_cache_evictions evictions;
+        auto const lookups = index.acquire(requests, evictions);
+        for (auto const& lookup : lookups) {
+          if (lookup.kind == column_cache_lookup_kind::hit) {
+            if (index.pin(lookup.entry_id) != nullptr) { index.unpin(lookup.entry_id); }
+          } else if (lookup.kind == column_cache_lookup_kind::fill) {
+            index.begin_fill_window(lookup.entry_id);
+            std::shared_ptr<column_cache_payload> payload = std::make_shared<counted_payload>(live);
+            std::ignore = index.publish(lookup.entry_id, payload, 120, evictions);
+          }
+        }
+      }
+    });
+  }
+  for (auto& reader : readers) {
+    reader.join();
+  }
+  done = true;
+  yielder.join();
+  auto const stats = index.statistics();
+  EXPECT_EQ(stats.claims, 0U);
+  EXPECT_EQ(stats.pins, 0U);
+  EXPECT_EQ(stats.reserved_bytes, 0U);
+  EXPECT_LE(stats.used_bytes, default_limits.budget_bytes);
+  EXPECT_EQ(stats.used_bytes, stats.entries * 120);
+  std::ignore = index.end_execution(true);
+  EXPECT_EQ(live.load(), 0);
+}

@@ -29,6 +29,7 @@
 #include <gqe/query_context.hpp>
 #include <gqe/storage/chunked_in_memory_writer.hpp>
 #include <gqe/storage/compression.hpp>
+#include <gqe/storage/device_column_cache.hpp>
 #include <gqe/storage/in_memory_readable_view.hpp>
 #include <gqe/storage/oneshot_in_memory_reader.hpp>
 #include <gqe/storage/readable_view.hpp>
@@ -2736,6 +2737,285 @@ output_table_builder::output_table_builder(context_reference ctx_ref,
 {
 }
 
+namespace {
+
+/**
+ * @brief One column of a read call that has a device column cache key.
+ *
+ * A hit holds its entry's pin and its output buffers from the decision until its copy is
+ * enqueued. A fill holds its claim until it publishes or abandons the entry.
+ */
+struct cache_read_column {
+  std::size_t position = 0;                            ///< Output position.
+  detail::column_cache_key key;                        ///< The column's key.
+  std::uint64_t estimated_bytes = 0;                   ///< Upper bound for a fill.
+  detail::column_cache_lookup lookup;                  ///< Hit, fill or miss.
+  std::shared_ptr<device_column_payload> pinned;       ///< A hit's pinned entry.
+  detail::device_column_hit_buffers buffers;           ///< A hit's output buffers.
+  std::shared_ptr<detail::column_cache_payload> fill;  ///< A fill's entry, once allocated.
+  bool is_settled = false;                             ///< A fill published or abandoned.
+};
+
+/**
+ * @brief The device column cache work of one `output_table_builder::build` call.
+ *
+ * Releases pins and claims when destroyed, also when the build throws.
+ */
+class cache_read_session {
+ public:
+  explicit cache_read_session(device_column_cache& cache) noexcept : _cache(cache) {}
+  ~cache_read_session() { release(); }
+
+  cache_read_session(cache_read_session const&)            = delete;
+  cache_read_session& operator=(cache_read_session const&) = delete;
+  cache_read_session(cache_read_session&&)                 = delete;
+  cache_read_session& operator=(cache_read_session&&)      = delete;
+
+  [[nodiscard]] device_column_cache& cache() noexcept { return _cache; }
+
+  /** @brief Decide hit, fill or miss for every keyed column. Waits only before it claims. */
+  void acquire()
+  {
+    std::vector<detail::column_cache_request> requests;
+    requests.reserve(columns.size());
+    for (auto const& column : columns) {
+      requests.push_back(
+        {.key = &column.key, .is_fillable = true, .estimated_bytes = column.estimated_bytes});
+    }
+    detail::column_cache_evictions evictions;
+    auto lookups = _cache.index().acquire(requests, evictions);
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+      columns[i].lookup = std::move(lookups[i]);
+    }
+    _cache.release(std::move(evictions));
+  }
+
+  /**
+   * @brief Pin every hit and allocate its output buffers on `stream` from `mr`.
+   *
+   * A hit whose entry was evicted since the lookup becomes a miss. Throws `std::bad_alloc` if an
+   * allocation fails; the caller then calls `bypass_hits`.
+   */
+  void pin_hits(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  {
+    for (auto& column : columns) {
+      if (column.lookup.kind != detail::column_cache_lookup_kind::hit) { continue; }
+      auto pinned =
+        std::static_pointer_cast<device_column_payload>(_cache.index().pin(column.lookup.entry_id));
+      if (pinned == nullptr) {
+        column.lookup = {};
+        continue;
+      }
+      if (!_is_holding) {
+        device_column_cache::begin_thread_hold();
+        _is_holding = true;
+      }
+      column.pinned = std::move(pinned);
+    }
+    for (auto& column : columns) {
+      if (column.pinned != nullptr) {
+        column.buffers = detail::allocate_hit_buffers(*column.pinned, stream, mr);
+      }
+    }
+  }
+
+  /**
+   * @brief Turn every hit into a miss that reads the host table, and evict its entry.
+   *
+   * Frees the hits' output buffers and pins first, so that the host path allocates with no pin
+   * held, as without the cache.
+   */
+  void bypass_hits() noexcept
+  {
+    std::vector<std::uint64_t> bypassed;
+    for (auto& column : columns) {
+      if (column.lookup.kind != detail::column_cache_lookup_kind::hit) { continue; }
+      column.buffers = {};
+      if (column.pinned != nullptr) {
+        bypassed.push_back(column.lookup.entry_id);
+        unpin(column);
+      }
+      column.lookup = {};
+    }
+    end_hold();
+    try {
+      detail::column_cache_evictions evictions;
+      for (auto const entry_id : bypassed) {
+        if (auto eviction =
+              _cache.index().evict(entry_id, detail::column_cache_evict_reason::bypass);
+            eviction.has_value()) {
+          evictions.push_back(std::move(*eviction));
+        }
+      }
+      _cache.release(std::move(evictions));
+    } catch (...) {
+      // The entries stay. A later allocation failure evicts them.
+    }
+  }
+
+  /** @brief Release every pin after the hits' copies were enqueued and ordered. */
+  void unpin_hits() noexcept
+  {
+    for (auto& column : columns) {
+      if (column.pinned != nullptr) { unpin(column); }
+    }
+    end_hold();
+  }
+
+  /** @brief Give up every unsettled fill. */
+  void abandon_fills() noexcept
+  {
+    for (auto& column : columns) {
+      if (column.lookup.kind == detail::column_cache_lookup_kind::fill && !column.is_settled) {
+        abandon(column);
+      }
+    }
+  }
+
+  /** @brief Give up one fill. */
+  void abandon(cache_read_column& column) noexcept
+  {
+    try {
+      _cache.index().abandon(column.lookup.entry_id);
+    } catch (...) {
+      GQE_LOG_ERROR("Failed to abandon a device column cache fill");
+    }
+    column.is_settled = true;
+    // The entry's buffers are freed on the cache stream, after its copies.
+    column.fill.reset();
+  }
+
+  [[nodiscard]] std::size_t count(detail::column_cache_lookup_kind kind) const noexcept
+  {
+    return static_cast<std::size_t>(std::ranges::count_if(
+      columns, [kind](auto const& column) { return column.lookup.kind == kind; }));
+  }
+
+  std::vector<cache_read_column> columns;  ///< The keyed columns, in output order.
+
+ private:
+  void unpin(cache_read_column& column) noexcept
+  {
+    try {
+      _cache.index().unpin(column.lookup.entry_id);
+    } catch (...) {
+      GQE_LOG_ERROR("Failed to unpin a device column cache entry");
+    }
+    column.pinned.reset();
+  }
+
+  void end_hold() noexcept
+  {
+    if (_is_holding) {
+      device_column_cache::end_thread_hold();
+      _is_holding = false;
+    }
+  }
+
+  void release() noexcept
+  {
+    for (auto& column : columns) {
+      column.buffers = {};
+      if (column.pinned != nullptr) { unpin(column); }
+    }
+    end_hold();
+    abandon_fills();
+  }
+
+  device_column_cache& _cache;
+  bool _is_holding = false;
+};
+
+/**
+ * @brief The device column cache key of one projected column, and the upper bound of its bytes.
+ *
+ * Only a read that covers every row of each of its row groups, all of which have a cache id, is
+ * keyed: the key then names the rows without the predicate that pruned them. Fixed-width and
+ * string columns are keyed. Empty reads are not.
+ */
+[[nodiscard]] std::optional<cache_read_column> make_cache_read_column(
+  device_cache_table_identity const& identity,
+  pruning_results_t const& pruning_results,
+  cudf::size_type column_idx,
+  cudf::data_type type)
+{
+  bool const is_string = type.id() == cudf::type_id::STRING;
+  if (!is_string && !cudf::is_fixed_width(type)) { return std::nullopt; }
+
+  cache_read_column column;
+  auto& key            = column.key;
+  key.table_id         = detail::to_column_cache_uuid(identity.table_id);
+  key.storage_revision = identity.storage_revision;
+  key.column_index     = column_idx;
+  key.type_id          = static_cast<std::int32_t>(type.id());
+  key.type_scale       = type.scale();
+  key.row_groups.reserve(pruning_results.size());
+
+  std::int64_t rows          = 0;
+  std::uint64_t string_bytes = 0;
+  for (auto const& [row_group, pruning_result] : pruning_results) {
+    auto const id = row_group->device_cache_id();
+    if (!id.has_value()) { return std::nullopt; }
+    auto const& partitions = pruning_result.consolidated_partitions();
+    if (partitions.size() != 1 || partitions.front().start != 0 ||
+        static_cast<std::int64_t>(partitions.front().end) != row_group->size()) {
+      return std::nullopt;
+    }
+    key.row_groups.push_back(*id);
+    rows += row_group->size();
+    if (is_string) {
+      string_bytes += static_cast<std::uint64_t>(
+        std::max<std::int64_t>(0, row_group->get_column(column_idx).get_uncompressed_size()));
+    }
+  }
+  if (rows <= 0 || rows > std::numeric_limits<cudf::size_type>::max()) { return std::nullopt; }
+  key.null_count = count_nulls(pruning_results, column_idx);
+
+  auto const num_rows    = static_cast<std::uint64_t>(rows);
+  column.estimated_bytes = is_string ? string_bytes + (num_rows + 1) * sizeof(std::int64_t)
+                                     : num_rows * static_cast<std::uint64_t>(cudf::size_of(type));
+  if (key.null_count > 0) {
+    column.estimated_bytes +=
+      cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(rows));
+  }
+  return column;
+}
+
+/** @brief Opt-in evidence: emit `cache_hit` or `cache_fill` for one column. */
+void evidence_cache_mark(char const* category,
+                         cache_read_column const& column,
+                         device_cache_table_identity const& identity,
+                         std::uint64_t bytes) noexcept
+{
+  if (!utility::evidence_enabled()) { return; }
+  try {
+    auto const label = std::string(utility::evidence_current_task_label());
+    utility::evidence_mark(category,
+                           label,
+                           std::to_string(column.lookup.entry_id),
+                           std::to_string(column.position),
+                           "t=" + identity.table_id.to_string(),
+                           "r=" + std::to_string(identity.storage_revision),
+                           "c=" + std::to_string(column.key.column_index),
+                           std::format("g={:016x}", column.key.row_group_digest()),
+                           "bytes=" + std::to_string(bytes));
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
+/** @brief The sum of two evidence payloads. */
+void add_payload(utility::evidence_payload& sum, utility::evidence_payload const& part) noexcept
+{
+  sum.values += part.values;
+  sum.offsets += part.offsets;
+  sum.chars += part.chars;
+  sum.validity += part.validity;
+  sum.counts += part.counts;
+}
+
+}  // namespace
+
 std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream,
                                                          rmm::device_async_resource_ref mr)
 {
@@ -2744,18 +3024,7 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   if (!_evidence_inventory_owner && utility::evidence_op_plan_active()) {
     evidence_suspension.emplace();
   }
-  // Select one builder per projected column. Compressed string row groups may use different offset
-  // widths, so their output layout accounts for all selected row groups.
-  _output_columns.clear();
-  _output_columns.reserve(_column_indexes.size());
-
-  for (size_t i = 0; i < _column_indexes.size(); ++i) {
-    const auto column_idx = _column_indexes[i];
-    const auto cudf_type  = _data_types[i];
-    const auto layout     = select_output_column_layout(cudf_type, *_pruning_results, column_idx);
-    _output_columns.push_back(
-      make_output_column_builder(cudf_type, layout, _pruning_results, column_idx));
-  }
+  auto const& parameters = _ctx_ref._query_context->parameters;
 
   std::unique_lock<std::mutex> overlap_mtx_lock;
   auto copy_stream          = stream;
@@ -2763,43 +3032,157 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   auto column_build_stream  = stream;
 
   auto& shared_stream = _ctx_ref._task_manager_context->copy_engine_stream;
-  if (_ctx_ref._query_context->parameters.use_overlap_mtx) {
+  if (parameters.use_overlap_mtx) {
     overlap_mtx_lock     = std::unique_lock{*shared_stream.mtx};
     decompression_stream = shared_stream.stream;
   }
 
-  // Prepare all materialization work first. Builders allocate their output/staging buffers here
-  // and enqueue copy/decompression requests, but do not create cuDF columns yet.
-  utility::copy_batch c_batch;
-  decompression_batch d_batch;
-  // Opt-in evidence: the queued copy bytes per payload part, summed over the builders.
-  bool const evidence_parts = _evidence_inventory_owner && utility::evidence_enabled();
-  utility::evidence_payload evidence_copy_payload;
-  for (auto& output_column : _output_columns) {
-    auto const evidence_before = evidence_parts ? c_batch.total_bytes() : 0;
-    output_column->submit_materialization_requests(c_batch, d_batch, copy_stream, mr);
-    if (evidence_parts) {
-      auto const part =
-        output_column->evidence_copy_payload(c_batch.total_bytes() - evidence_before);
-      evidence_copy_payload.values += part.values;
-      evidence_copy_payload.offsets += part.offsets;
-      evidence_copy_payload.chars += part.chars;
-      evidence_copy_payload.validity += part.validity;
-      evidence_copy_payload.counts += part.counts;
+  // Device column cache: decide hit, fill or miss for each keyed column. Declared after the lock,
+  // so that pins and claims are released before the lock on every path. Under the lock, a fill
+  // completes before any other read of the same key can look it up.
+  std::optional<cache_read_session> cache_session;
+  auto* const cache = _ctx_ref._task_manager_context->device_column_cache();
+  if (_device_cache_identity.has_value() && parameters.use_device_column_cache &&
+      cache != nullptr && cache->is_active() && !_pruning_results->empty()) {
+    cache_session.emplace(*cache);
+    for (std::size_t i = 0; i < _column_indexes.size(); ++i) {
+      auto column = make_cache_read_column(
+        *_device_cache_identity, *_pruning_results, _column_indexes[i], _data_types[i]);
+      if (!column.has_value()) { continue; }
+      column->position = i;
+      cache_session->columns.push_back(std::move(*column));
+    }
+    if (cache_session->columns.empty()) {
+      cache_session.reset();
+    } else {
+      cache_session->acquire();
     }
   }
 
+  // Output positions that read the host table, and the cache columns of hits by position.
+  std::vector<std::size_t> host_positions;
+  std::vector<cache_read_column*> hit_by_position(_column_indexes.size(), nullptr);
+  auto const collect_positions = [&] {
+    host_positions.clear();
+    std::ranges::fill(hit_by_position, nullptr);
+    if (cache_session.has_value()) {
+      for (auto& column : cache_session->columns) {
+        if (column.lookup.kind == detail::column_cache_lookup_kind::hit) {
+          hit_by_position[column.position] = &column;
+        }
+      }
+    }
+    for (std::size_t i = 0; i < _column_indexes.size(); ++i) {
+      if (hit_by_position[i] == nullptr) { host_positions.push_back(i); }
+    }
+  };
+
+  // Prepare all host-path materialization work first. Builders allocate their output/staging
+  // buffers here and enqueue copy/decompression requests, but do not create cuDF columns yet.
+  std::optional<utility::copy_batch> c_batch_storage;
+  std::optional<decompression_batch> d_batch_storage;
+  std::vector<cudf::size_type> host_column_indexes;
+  // Opt-in evidence: the queued copy bytes per payload part, summed over the builders.
+  bool const evidence_parts = _evidence_inventory_owner && utility::evidence_enabled();
+  utility::evidence_payload evidence_copy_payload;
+  auto const prepare_host_columns = [&] {
+    d_batch_storage.reset();
+    c_batch_storage.reset();
+    _output_columns.clear();
+    evidence_copy_payload = {};
+    c_batch_storage.emplace();
+    d_batch_storage.emplace();
+    host_column_indexes.clear();
+    // Select one builder per host-path column. Compressed string row groups may use different
+    // offset widths, so their output layout accounts for all selected row groups.
+    _output_columns.reserve(host_positions.size());
+    for (auto const i : host_positions) {
+      const auto column_idx = _column_indexes[i];
+      const auto cudf_type  = _data_types[i];
+      const auto layout     = select_output_column_layout(cudf_type, *_pruning_results, column_idx);
+      _output_columns.push_back(
+        make_output_column_builder(cudf_type, layout, _pruning_results, column_idx));
+      host_column_indexes.push_back(column_idx);
+    }
+    for (auto& output_column : _output_columns) {
+      auto const evidence_before = evidence_parts ? c_batch_storage->total_bytes() : 0;
+      output_column->submit_materialization_requests(
+        *c_batch_storage, *d_batch_storage, copy_stream, mr);
+      if (evidence_parts) {
+        add_payload(
+          evidence_copy_payload,
+          output_column->evidence_copy_payload(c_batch_storage->total_bytes() - evidence_before));
+      }
+    }
+  };
+
+  collect_positions();
+  if (cache_session.has_value() &&
+      cache_session->count(detail::column_cache_lookup_kind::hit) > 0) {
+    try {
+      // Pins are held while the host path allocates. Holding them, this thread's allocations
+      // only take unpinned entries, so a failure here falls back to the plain host path below.
+      cache_session->pin_hits(stream, mr);
+      collect_positions();
+      prepare_host_columns();
+    } catch (std::bad_alloc const&) {
+      d_batch_storage.reset();
+      c_batch_storage.reset();
+      _output_columns.clear();
+      cache_session->bypass_hits();
+      collect_positions();
+      prepare_host_columns();
+    }
+  } else {
+    prepare_host_columns();
+  }
+  auto& c_batch = *c_batch_storage;
+  auto& d_batch = *d_batch_storage;
+
+  std::size_t const num_hits =
+    cache_session.has_value() ? cache_session->count(detail::column_cache_lookup_kind::hit) : 0;
+  std::size_t const num_fills =
+    cache_session.has_value() ? cache_session->count(detail::column_cache_lookup_kind::fill) : 0;
+
   const bool has_compressed_buffers = !d_batch.empty();
 
-  // Opt-in evidence: one payload `copy` site for the batched copy, one `decompress` site per
-  // compressed buffer, and the `make_cudf_column` sites of the column builders.
+  // Opt-in evidence: one `copy dir=d2d` site for the cache hits, one payload `copy` site for the
+  // batched copy, one `decompress` site per compressed buffer, the `make_cudf_column` sites of
+  // the column builders, and one `copy dir=d2d` site for the cache fills.
   if (_evidence_inventory_owner && utility::evidence_enabled()) {
     utility::evidence_op_inventory(
-      (c_batch.empty() ? 0 : 1) + d_batch.size() +
-      evidence_column_builder_op_count(_output_columns, *_pruning_results, _column_indexes),
+      (num_hits > 0 ? 1 : 0) + (c_batch.empty() ? 0 : 1) + d_batch.size() +
+        evidence_column_builder_op_count(_output_columns, *_pruning_results, host_column_indexes) +
+        (num_fills > 0 ? 1 : 0),
       "no_columns");
   }
-  if (_ctx_ref._query_context->parameters.use_overlap_mtx && !has_compressed_buffers) {
+
+  // Cache hits: copy each pinned entry device to device into its fresh output buffers on
+  // `stream`, before the host path's device work. Then let the cache stream, which frees entries,
+  // wait for the copies, and release the pins.
+  std::vector<std::unique_ptr<cudf::column>> hit_columns(_column_indexes.size());
+  if (num_hits > 0) {
+    utility::evidence_payload hit_payload;
+    for (auto const& column : cache_session->columns) {
+      if (column.pinned == nullptr) { continue; }
+      evidence_cache_mark("cache_hit", column, *_device_cache_identity, column.pinned->bytes());
+      add_payload(hit_payload, column.pinned->parts());
+    }
+    utility::evidence_op_range evidence_hit;
+    if (utility::evidence_op_plan_active()) {
+      evidence_hit.open_copy(utility::evidence_copy_direction::d2d, hit_payload);
+    }
+    for (auto& column : cache_session->columns) {
+      if (column.pinned == nullptr) { continue; }
+      hit_columns[column.position] =
+        detail::copy_hit(*column.pinned, std::move(column.buffers), stream);
+    }
+    evidence_hit.close();
+    detail::order_after(cache_session->cache().stream(), stream);
+    cache_session->unpin_hits();
+  }
+
+  if (parameters.use_overlap_mtx && !has_compressed_buffers) {
     // For contiguous columns, run cudf::concatenate on the shared stream since we do not have
     // batched memcpy for this case.
     column_build_stream = shared_stream.stream;
@@ -2827,8 +3210,7 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
                               evidence_copy_payload);
     }
     // `copy_batch::execute` returns only after it has synchronized `copy_stream`.
-    c_batch.execute(copy_stream,
-                    _ctx_ref._query_context->parameters.in_memory_dummy_copy_multiplier);
+    c_batch.execute(copy_stream, parameters.in_memory_dummy_copy_multiplier);
     evidence_copy.close();
   }
 
@@ -2845,22 +3227,94 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
       utility::nvtx_scoped_range nvtx_range("Creating cuDF column");
       return output_column->make_cudf_column(column_build_stream, mr);
     });
-  std::vector<std::unique_ptr<cudf::column>> cudf_columns(cudf_column_view.begin(),
+  std::vector<std::unique_ptr<cudf::column>> host_columns(cudf_column_view.begin(),
                                                           cudf_column_view.end());
 
   // The columns are ready on `stream` without an event. Either they were built on `stream` itself,
   // or `column_build_stream` is the shared stream, which only happens with `use_overlap_mtx`, and
   // that branch synchronizes the shared stream before anything else is enqueued on `stream`.
-  if (_ctx_ref._query_context->parameters.use_overlap_mtx) {
+  if (parameters.use_overlap_mtx) {
     shared_stream.stream.synchronize();
     if (column_build_stream.get() != stream.get()) {
       // Columns built on the shared stream are complete; make them free on the producer stream.
-      for (auto& column : cudf_columns) {
+      for (auto& column : host_columns) {
         column = cudf::rebind_stream(std::move(*column), stream);
       }
     }
-    overlap_mtx_lock.unlock();
   }
+
+  // Assemble the output in projection order.
+  std::vector<std::unique_ptr<cudf::column>> cudf_columns(_column_indexes.size());
+  for (std::size_t k = 0; k < host_positions.size(); ++k) {
+    cudf_columns[host_positions[k]] = std::move(host_columns[k]);
+  }
+  for (std::size_t i = 0; i < cudf_columns.size(); ++i) {
+    if (hit_columns[i] != nullptr) { cudf_columns[i] = std::move(hit_columns[i]); }
+  }
+
+  // Cache fills: copy each claimed column device to device into buffers of the cache, on the
+  // cache stream, and publish it. A fill that cannot find memory is abandoned; the read result
+  // is unaffected either way.
+  if (num_fills > 0) {
+    auto& session    = *cache_session;
+    auto& fill_cache = session.cache();
+    device_column_cache::begin_thread_hold();
+    try {
+      utility::evidence_payload fill_payload;
+      std::size_t num_allocated = 0;
+      for (auto& column : session.columns) {
+        if (column.lookup.kind != detail::column_cache_lookup_kind::fill) { continue; }
+        auto& output = cudf_columns[column.position];
+        if (output == nullptr || output->size() == 0 || !detail::is_cacheable_column(*output)) {
+          session.abandon(column);
+          continue;
+        }
+        fill_cache.index().begin_fill_window(column.lookup.entry_id);
+        auto payload = detail::allocate_fill(output, fill_cache);
+        if (payload == nullptr) {
+          session.abandon(column);
+          continue;
+        }
+        add_payload(fill_payload, payload->parts());
+        column.fill = std::move(payload);
+        ++num_allocated;
+      }
+
+      utility::evidence_op_range evidence_fill;
+      if (utility::evidence_op_plan_active()) {
+        evidence_fill.open_copy(
+          utility::evidence_copy_direction::d2d, fill_payload, num_allocated == 0);
+      }
+      for (auto& column : session.columns) {
+        if (column.fill == nullptr) { continue; }
+        detail::copy_fill(*cudf_columns[column.position],
+                          static_cast<device_column_payload&>(*column.fill),
+                          stream,
+                          fill_cache.stream());
+      }
+      evidence_fill.close();
+
+      detail::column_cache_evictions evictions;
+      for (auto& column : session.columns) {
+        if (column.fill == nullptr) { continue; }
+        auto const bytes  = static_cast<device_column_payload const&>(*column.fill).bytes();
+        column.is_settled = true;
+        if (fill_cache.index().publish(column.lookup.entry_id, column.fill, bytes, evictions)) {
+          evidence_cache_mark("cache_fill", column, *_device_cache_identity, bytes);
+        }
+        // An unpublished entry's buffers are freed on the cache stream, after its copies.
+        column.fill.reset();
+      }
+      fill_cache.release(std::move(evictions));
+    } catch (...) {
+      device_column_cache::end_thread_hold();
+      throw;
+    }
+    device_column_cache::end_thread_hold();
+  }
+  cache_session.reset();
+
+  if (overlap_mtx_lock.owns_lock()) { overlap_mtx_lock.unlock(); }
 
   return std::make_unique<cudf::table>(std::move(cudf_columns));
 }

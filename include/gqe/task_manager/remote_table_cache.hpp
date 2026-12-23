@@ -22,6 +22,7 @@
 #include <gqe/storage/table_provider.hpp>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -73,10 +74,21 @@ class remote_table_cache : public storage::table_provider {
   [[nodiscard]] std::shared_ptr<storage::table> get_table(
     std::string_view table_name) const override;
 
+  /**
+   * @brief The identity of a shared-memory table the node manager marked as device cacheable.
+   *
+   * @return `{table_id, storage_revision}` of the table's current descriptor, or empty for other
+   * tables.
+   */
+  [[nodiscard]] std::optional<storage::device_cache_table_identity> device_cache_identity(
+    std::string_view table_name) const override;
+
  private:
   task_manager_context* _ctx;
   std::unordered_set<storage::descriptor> _descriptors;
   std::unordered_map<std::string, std::shared_ptr<storage::table>> _tables;
+  std::unordered_map<std::string, storage::device_cache_table_identity>
+    _device_cache_identities;  ///< Cacheable tables of the current descriptors, by name.
 };
 
 }  // namespace gqe::task_manager

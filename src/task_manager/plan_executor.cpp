@@ -26,6 +26,7 @@
 #include <gqe/query_context.hpp>
 #include <gqe/rpc/result_stream.hpp>
 #include <gqe/rpc/serialization/statistics.hpp>
+#include <gqe/storage/device_column_cache.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/utility/cuda.hpp>
@@ -217,6 +218,49 @@ table_statistics collect_qep_write_statistics(task_graph const& task_graph)
  * locals, so the closing mark follows their teardown. Every member is `noexcept`, so the guard
  * never replaces or adds an exception.
  */
+/**
+ * @brief Brackets one execution in the device column cache (P-CACHE).
+ *
+ * Begins the execution under the request's scope, which drops every entry of another scope, and
+ * ends it on every exit path. After the request's final execution, ending drops every entry, so
+ * no device column outlives its client query. Emits `gqe_evidence:cache_scope:<scope id>` after
+ * the `query` mark when evidence is on and the execution has a scope.
+ */
+class device_column_cache_execution {
+ public:
+  device_column_cache_execution(storage::device_column_cache* cache,
+                                std::optional<storage::device_cache_scope> const& scope,
+                                gqe::optimization_parameters const& params,
+                                std::optional<std::size_t> pool_bytes = std::nullopt)
+    : _cache(cache), _is_final(!scope.has_value() || scope->is_final)
+  {
+    if (_cache == nullptr) { return; }
+    _cache->begin_execution(
+      scope.has_value() ? std::optional{scope->id} : std::nullopt, params, pool_bytes);
+    if (scope.has_value() && utility::evidence_enabled()) {
+      try {
+        utility::evidence_mark("cache_scope", scope->id.to_string());
+      } catch (...) {
+        utility::evidence_record_loss();
+      }
+    }
+  }
+
+  ~device_column_cache_execution()
+  {
+    if (_cache != nullptr) { _cache->end_execution(_is_final); }
+  }
+
+  device_column_cache_execution(device_column_cache_execution const&)            = delete;
+  device_column_cache_execution& operator=(device_column_cache_execution const&) = delete;
+  device_column_cache_execution(device_column_cache_execution&&)                 = delete;
+  device_column_cache_execution& operator=(device_column_cache_execution&&)      = delete;
+
+ private:
+  storage::device_column_cache* _cache;
+  bool _is_final;
+};
+
 class query_evidence_guard {
  public:
   query_evidence_guard(utility::uuid const& query_id, execution_backend_type backend) noexcept
@@ -384,11 +428,13 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
   return sent;
 }
 
-service::execution_result plan_executor::operator()(physical::identified_plan physical_plan,
-                                                    utility::uuid query_id,
-                                                    std::vector<storage::descriptor> descriptors,
-                                                    gqe::optimization_parameters opt_params,
-                                                    service::result_sink const& send_slice)
+service::execution_result plan_executor::operator()(
+  physical::identified_plan physical_plan,
+  utility::uuid query_id,
+  std::vector<storage::descriptor> descriptors,
+  gqe::optimization_parameters opt_params,
+  service::result_sink const& send_slice,
+  std::optional<storage::device_cache_scope> cache_scope)
 {
   GQE_LOG_INFO("Task manager rank {} executing query {}", _rank, query_id);
   // Opt-in evidence (`GQE_EVIDENCE=1`): bracket the query with identity marks. The guard emits the
@@ -418,6 +464,12 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
   }
 
   _cache.update(std::move(descriptors));
+
+  // P-CACHE: reads of this execution may share device columns with the other executions of the
+  // same client request. Declared before the query state, so the final execution's entries are
+  // dropped after every task that read them is gone, also when the execution fails.
+  device_column_cache_execution cache_execution{
+    _ctx->device_column_cache(), cache_scope, opt_params, _ctx->query_memory_pool_bytes()};
 
   if (_multi_process) {
     // FIXME: Multi-GPU task migration doesn't work with zero-copy enabled.

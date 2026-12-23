@@ -24,6 +24,7 @@
 #include <gqe/node_manager/fault_boundary.hpp>
 #include <gqe/node_manager/spawn.hpp>
 #include <gqe/node_manager/task_manager_group.hpp>
+#include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/segment_layout.hpp>
 #include <gqe/storage/shared_memory.hpp>
 #include <gqe/types.hpp>
@@ -404,12 +405,16 @@ class node_manager {
    *        every task manager in `ExecutePlanRequest.query_id`, as soon as it is generated (before
    *        anything else that can fail). The task managers' evidence marks
    *        `gqe_evidence:query:<uuid>` carry the same id.
+   * @param[in] cache_scope If not null, the client request this execution belongs to (P-CACHE).
+   *        The task managers' device column cache shares columns only between executions of one
+   *        scope, and drops them after the execution marked final.
    * @return Combined query results and/or write statistics from all ranks.
    */
   [[nodiscard]] execution_result execute_on_task_managers(
     std::shared_ptr<gqe::physical::relation> physical_plan,
-    bool* is_dispatched                    = nullptr,
-    std::optional<utility::uuid>* query_id = nullptr);
+    bool* is_dispatched                            = nullptr,
+    std::optional<utility::uuid>* query_id         = nullptr,
+    storage::device_cache_scope const* cache_scope = nullptr);
 
   /**
    * @brief Re-materialize the statistics tables on the task managers if they are stale.

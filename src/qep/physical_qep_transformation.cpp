@@ -414,6 +414,12 @@ class qep_lowering_visitor : public physical::relation_visitor {
       output_data_types,
       partition_column_idx,
       partial_filter != nullptr ? partial_filter->clone() : nullptr);
+    // Reads of a table the node manager marked as cacheable may share device columns within the
+    // request.
+    if (auto* cacheable = dynamic_cast<storage::device_cacheable_source*>(reader.source.get());
+        cacheable != nullptr) {
+      cacheable->set_device_cache_identity(_table_provider->device_cache_identity(table_name));
+    }
     // References are opaque source coordinates. The resolver is the first task to emit columns.
     auto const source_types = reader.resolve ? std::span<cudf::data_type const>{}
                                              : std::span<cudf::data_type const>{output_data_types};

@@ -48,6 +48,7 @@
 #include <rmm/aligned.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/logging_resource_adaptor.hpp>
 #include <rmm/mr/managed_memory_resource.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
@@ -72,16 +73,31 @@ task_manager_context::task_manager_context(optimization_parameters params,
 
 void task_manager_context::set_query_memory_resource(any_device_resource mr)
 {
+  any_device_resource base;
   if (_optimization_parameters.track_query_memory) {
     // Copies of the adaptor share one set of counters.
     rmm::mr::statistics_resource_adaptor statistics{std::move(mr)};
     _query_memory_statistics.emplace(statistics);
-    _mr = any_device_resource{std::move(statistics)};
+    base = any_device_resource{std::move(statistics)};
   } else {
     _query_memory_statistics.reset();
-    _mr = std::move(mr);
+    base = std::move(mr);
   }
+  // The device column cache shares the query pool. Its entries come from `base`, and every other
+  // allocation goes through the yield wrapper: a failed allocation frees cache entries in LRU
+  // order and retries, so a query never fails for want of memory the cache holds.
+  clear_device_column_cache();
+  auto cache = std::make_unique<storage::device_column_cache>(base);
+  _mr        = any_device_resource{rmm::mr::failure_callback_resource_adaptor<rmm::out_of_memory>{
+    std::move(base), &storage::device_column_cache::on_allocation_failure, cache.get()}};
+  // The old wrapper, if any, is gone, so the old cache can go too.
+  _device_column_cache = std::move(cache);
   rmm::mr::set_current_device_resource(_mr);
+}
+
+void task_manager_context::clear_device_column_cache() noexcept
+{
+  if (_device_column_cache) { _device_column_cache->clear(); }
 }
 
 rmm::device_async_resource_ref task_manager_context::get_table_memory_resource(
@@ -209,11 +225,16 @@ rmm::device_async_resource_ref task_manager_context::create_table_memory_resourc
 
 task_manager_context::~task_manager_context()
 {
+  clear_device_column_cache();
   rmm::mr::reset_current_device_resource();
   if (_shared_memory_segment) { detach_shared_memory_poison_flag(*_shared_memory_segment); }
 }
 
-void task_manager_context::finalize() { GQE_CUDA_TRY(cudaDeviceSynchronize()); }
+void task_manager_context::finalize()
+{
+  clear_device_column_cache();
+  GQE_CUDA_TRY(cudaDeviceSynchronize());
+}
 
 multi_process_task_manager_context::multi_process_task_manager_context(
   std::unique_ptr<gqe::communicator> comm,
@@ -362,6 +383,8 @@ std::string multi_process_task_manager_context::migration_grpc_address() const
 
 void multi_process_task_manager_context::finalize()
 {
+  // Cache entries live in the PGAS pool, which the PGAS finalization below tears down.
+  clear_device_column_cache();
   GQE_CUDA_TRY(cudaDeviceSynchronize());
   _upstream_pgas_mr->finalize();
   comm->finalize();

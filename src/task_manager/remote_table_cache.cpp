@@ -63,6 +63,21 @@ std::shared_ptr<storage::table> make_table(storage::descriptor const& desc,
     desc);
 }
 
+/**
+ * @brief Drop the device column cache entries of a table whose descriptor is replaced.
+ *
+ * @param[in] desc The replaced descriptor.
+ * @param[in] ctx Task manager context that owns the cache, or null.
+ */
+void invalidate_device_columns(storage::descriptor const& desc, task_manager_context* ctx) noexcept
+{
+  if (ctx == nullptr || ctx->device_column_cache() == nullptr) { return; }
+  if (auto const* shared = std::get_if<storage::shared_memory_descriptor>(&desc);
+      shared != nullptr) {
+    ctx->device_column_cache()->invalidate_table(shared->table_id);
+  }
+}
+
 }  // namespace
 
 remote_table_cache::remote_table_cache(task_manager_context* ctx) : _ctx(ctx) {}
@@ -75,9 +90,20 @@ void remote_table_cache::update(std::vector<storage::descriptor> descriptors)
     // Descriptor is new or changed. Remove the old one for the same table name
     // and eagerly create the new table.
     auto name = storage::table_name_of(desc);
-    std::erase_if(_descriptors,
-                  [&name](auto const& d) { return storage::table_name_of(d) == name; });
+    std::erase_if(_descriptors, [&](auto const& d) {
+      if (storage::table_name_of(d) != name) { return false; }
+      // The old contents are no longer readable under this name: free their device columns.
+      // Entries of an older revision could never hit again anyway, since keys carry it.
+      invalidate_device_columns(d, _ctx);
+      return true;
+    });
+    _device_cache_identities.erase(name);
     _tables[name] = make_table(desc, _ctx);
+    if (auto const* shared = std::get_if<storage::shared_memory_descriptor>(&desc);
+        shared != nullptr && shared->device_cacheable) {
+      _device_cache_identities.insert_or_assign(
+        name, storage::device_cache_table_identity{shared->table_id, shared->storage_revision});
+    }
     _descriptors.insert(std::move(desc));
   }
 }
@@ -88,6 +114,14 @@ std::shared_ptr<storage::table> remote_table_cache::get_table(std::string_view t
   if (it == _tables.end()) {
     throw std::logic_error(std::format("Table '{}' not found in remote table cache", table_name));
   }
+  return it->second;
+}
+
+std::optional<storage::device_cache_table_identity> remote_table_cache::device_cache_identity(
+  std::string_view table_name) const
+{
+  auto const it = _device_cache_identities.find(std::string{table_name});
+  if (it == _device_cache_identities.end()) { return std::nullopt; }
   return it->second;
 }
 

@@ -27,6 +27,9 @@ import "uuid.proto";
 
 message SharedSegmentMemoryStorage {
   uint64 table_handle = 1;
+  // Whether reads of the table may share device columns within one client request (P-CACHE).
+  // The node manager clears it for statistics tables and recursive-CTE work tables.
+  bool device_cacheable = 2;
 }
 message SharedNumaPoolMemoryStorage { int32 numa_node_id = 1; }
 message ParquetFileStorage { repeated string file_paths = 1; }

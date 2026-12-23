@@ -88,6 +88,15 @@ namespace gqe::node_manager {
 
 namespace {
 
+/// F27: the name prefix of the temporary tables of recursive CTEs (see recursive_cte_tables).
+constexpr std::string_view recursive_cte_table_prefix = "__gqe_recursive_";
+
+/// Whether `name` is a temporary table of a recursive CTE, or the F27d empty table.
+[[nodiscard]] bool is_recursive_cte_table(std::string_view name)
+{
+  return name.starts_with(recursive_cte_table_prefix);
+}
+
 /**
  * Collects the table names of the read and write relations of a physical plan, its subqueries
  * included. A plan is a DAG: an expanded FULL join reads each input twice (F9), so the walk
@@ -659,7 +668,8 @@ std::shared_ptr<task_manager_group> node_manager::acquire_ready_group()
 node_manager::execution_result node_manager::execute_on_task_managers(
   std::shared_ptr<gqe::physical::relation> physical_plan,
   bool* is_dispatched,
-  std::optional<utility::uuid>* query_id_out)
+  std::optional<utility::uuid>* query_id_out,
+  storage::device_cache_scope const* cache_scope)
 {
   if (is_dispatched != nullptr) { *is_dispatched = false; }
   auto identified_plan = physical::make_identified_plan(physical_plan);
@@ -695,7 +705,14 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   }
   google::protobuf::RepeatedPtrField<proto::StorageDescriptor> table_catalog;
   for (auto const& name : referenced_tables) {
-    *table_catalog.Add() = rpc::serialize_storage_descriptor(_catalog->storage_descriptor(name));
+    auto descriptor = _catalog->storage_descriptor(name);
+    // P-CACHE: reads of shared in-memory tables may share device columns within a request, except
+    // statistics tables and the work tables of recursive CTEs, which are small or read once.
+    if (auto* shared = std::get_if<storage::shared_memory_descriptor>(&descriptor);
+        shared != nullptr) {
+      shared->device_cacheable = !is_stats_table(name) && !is_recursive_cte_table(name);
+    }
+    *table_catalog.Add() = rpc::serialize_storage_descriptor(descriptor);
   }
 
   // The group stays alive for the whole operation, also if it fails and is replaced meanwhile.
@@ -760,6 +777,10 @@ node_manager::execution_result node_manager::execute_on_task_managers(
         *request.mutable_query_id()                = rpc::serialize_uuid(query_id);
         *request.mutable_table_catalog()           = table_catalog;
         *request.mutable_optimization_parameters() = serialized_opt_params;
+        if (cache_scope != nullptr) {
+          *request.mutable_cache_scope() = rpc::serialize_uuid(cache_scope->id);
+          request.set_cache_scope_final(cache_scope->is_final);
+        }
 
         GQE_LOG_TRACE("Node manager: submitting query {} to rank {}", query_id, i);
         task_manager_client client(channels[i], static_cast<int>(i));
@@ -1006,7 +1027,7 @@ class recursive_cte_tables {
     static std::atomic<std::uint64_t> counter{0};
     gqe::work_table_binding table;
     do {
-      table.table_name = std::format("__gqe_recursive_{}", counter.fetch_add(1));
+      table.table_name = std::format("{}{}", recursive_cte_table_prefix, counter.fetch_add(1));
     } while (_catalog.has_table(table.table_name));
     std::vector<gqe::column_traits> columns;
     for (std::size_t i = 0; i < types.size(); ++i) {
@@ -1128,6 +1149,9 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   _teardown.throw_if_begun();
 
   gqe::substrait_parser parser(_catalog.get(), &_config.opt_params);
+  // P-CACHE: every execution of this query, the writes of its recursive CTEs and the final plan,
+  // shares one device column cache scope on the task managers. The final plan ends it.
+  storage::device_cache_scope cache_scope{.id = utility::uuid::generate(), .is_final = false};
   // F27: recursive CTEs are computed while the plan is parsed, each once per id, into temporary
   // tables that live until this query ends; the plan reads their rows.
   recursive_cte_tables recursive_tables(*_catalog);
@@ -1165,7 +1189,7 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       std::optional<utility::uuid> step_id;
       execution_result result;
       try {
-        result = execute_on_task_managers(physical_plan, nullptr, &step_id);
+        result = execute_on_task_managers(physical_plan, nullptr, &step_id, &cache_scope);
       } catch (unconfirmed_completion_error const&) {
         tables.keep_unusable();
         throw;
@@ -1291,8 +1315,9 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   refresh_stats_tables_if_stale(collector.table_names);
 
   std::optional<utility::uuid> own_id;
-  auto* const id_out  = query_id != nullptr ? query_id : &own_id;
-  auto batches        = execute_on_task_managers(physical_plan, nullptr, id_out).batches;
+  auto* const id_out   = query_id != nullptr ? query_id : &own_id;
+  cache_scope.is_final = true;
+  auto batches = execute_on_task_managers(physical_plan, nullptr, id_out, &cache_scope).batches;
   auto const final_id = *id_out;
   // F27: every iteration of a recursive CTE ran as its own plan; each is linked to the query.
   for (auto const& step : recursive_steps) {

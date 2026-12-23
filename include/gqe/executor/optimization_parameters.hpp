@@ -178,6 +178,20 @@ struct optimization_parameters_data {
   bool use_overlap_mtx =
     true;  ///< Enable better overlap and pipelining by using locks in memory read task
   bool use_partition_pruning = false;  ///< Enable partition pruning for in-memory tables.
+  bool use_device_column_cache =
+    true;  ///< Let in-memory reads within one client query share their projected columns on the
+           ///< device: a later read of the same table range copies the column device to device
+           ///< instead of uploading it again (`gqe::storage::device_column_cache`). Entries never
+           ///< outlive the client query, including all executions of its recursive CTEs, and
+           ///< yield to query allocations. Overridable via GQE_USE_DEVICE_COLUMN_CACHE, which
+           ///< exists to turn the cache off for tests.
+  std::size_t device_column_cache_bytes =
+    std::size_t{24} << 30;  ///< Hard bound on the device bytes the column cache holds. A known
+                            ///< query pool size caps it at half the pool. Overridable via
+                            ///< GQE_DEVICE_COLUMN_CACHE_BYTES.
+  std::size_t device_column_cache_max_entry_bytes =
+    std::size_t{8} << 30;  ///< Bound on the device bytes of one cached column. Overridable via
+                           ///< GQE_DEVICE_COLUMN_CACHE_MAX_ENTRY_BYTES.
   cudf::size_type zone_map_partition_size = 100'000;  ///< Number of rows per zone map partition.
   bool filter_use_like_shift_and =
     true;  ///< Allow like filter to be optimized for using shift_and in the middle patterns.

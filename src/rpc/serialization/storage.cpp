@@ -57,6 +57,7 @@ proto::StorageDescriptor serialize_storage_descriptor(storage::descriptor const&
                [&](storage::shared_memory_descriptor const& d) {
                  auto* msg = out.mutable_shared_segment_memory();
                  msg->set_table_handle(static_cast<uint64_t>(d.table_handle));
+                 msg->set_device_cacheable(d.device_cacheable);
                  serialize_common_metadata(
                    out, d.table_name, d.table_id, d.storage_revision, d.column_names, d.data_types);
                },
@@ -108,7 +109,8 @@ storage::descriptor deserialize_storage_descriptor(proto::StorageDescriptor cons
         storage_revision,
         std::move(column_names),
         std::move(data_types),
-        static_cast<shared_memory_handle_t>(serialized_handle)};
+        static_cast<shared_memory_handle_t>(serialized_handle),
+        proto.shared_segment_memory().device_cacheable()};
     }
     case proto::StorageDescriptor::kSharedNumaPoolMemory:
       return storage::shared_numa_pool_memory_descriptor{

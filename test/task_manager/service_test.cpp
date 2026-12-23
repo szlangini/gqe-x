@@ -533,7 +533,8 @@ class TaskManagerServiceDeepPlanTest : public ::testing::Test {
                  gqe::utility::uuid,
                  std::vector<gqe::storage::descriptor>,
                  gqe::optimization_parameters,
-                 service::result_sink const& send_slice) -> service::execution_result {
+                 service::result_sink const& send_slice,
+                 std::optional<gqe::storage::device_cache_scope>) -> service::execution_result {
             received_union_depth = union_depth(plan.root().get());
             execute_behavior(send_slice);
             return {false, {}};

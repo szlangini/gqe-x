@@ -237,11 +237,20 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
       auto opt_params =
         rpc::deserialize_optimization_parameters(request->optimization_parameters()).ValueOrDie();
 
+      // P-CACHE: the client request this execution belongs to, if any.
+      std::optional<storage::device_cache_scope> cache_scope;
+      if (request->has_cache_scope()) {
+        cache_scope =
+          storage::device_cache_scope{.id       = rpc::deserialize_uuid(request->cache_scope()),
+                                      .is_final = request->cache_scope_final()};
+      }
+
       auto result = _on_execute(std::move(identified_plan),
                                 query_id,
                                 std::move(descriptors),
                                 std::move(opt_params),
-                                send_slice);
+                                send_slice,
+                                cache_scope);
       if (result.has_write_stats) {
         *response.mutable_write_statistics() = std::move(result.write_stats);
       }

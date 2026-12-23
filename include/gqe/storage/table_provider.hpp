@@ -17,9 +17,11 @@
 
 #pragma once
 
+#include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/table.hpp>
 
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace gqe::storage {
@@ -44,6 +46,23 @@ class table_provider {
    * @throws std::logic_error if the table is not found.
    */
   [[nodiscard]] virtual std::shared_ptr<table> get_table(std::string_view table_name) const = 0;
+
+  /**
+   * @brief The identity under which reads of a table may share device columns within a request.
+   *
+   * The default provides none, so reads never use the device column cache. Providers return one
+   * only for tables whose contents the identity names exactly (see
+   * `gqe::storage::device_column_cache`).
+   *
+   * @param[in] table_name Name of the table.
+   * @return The identity, or empty if reads of the table must not be cached.
+   */
+  [[nodiscard]] virtual std::optional<device_cache_table_identity> device_cache_identity(
+    std::string_view table_name) const
+  {
+    static_cast<void>(table_name);
+    return std::nullopt;
+  }
 };
 
 }  // namespace gqe::storage

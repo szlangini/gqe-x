@@ -79,16 +79,21 @@ class plan_executor {
    * @param[in] opt_params  Optimization parameters forwarded from the node manager for this query.
    * @param[in] send_slice  Takes the result slices of a SELECT query, in order (UC08 E2,
    *            @ref send_result_views); a write plan sends none.
+   * @param[in] cache_scope The client request this execution belongs to (P-CACHE). Reads share
+   *            device columns only within one scope, and the final execution drops them. Without a
+   *            scope, the device column cache is dropped and stays unused.
    * @return The execution result: the write statistics of a write plan.
    * @throws std::invalid_argument If `qep_task_graph` is selected for multi-process execution or a
    *         write plan, because QEP state migration and write-statistics propagation are not
    *         supported.
    */
-  service::execution_result operator()(physical::identified_plan plan,
-                                       utility::uuid query_id,
-                                       std::vector<storage::descriptor> descriptors,
-                                       gqe::optimization_parameters opt_params,
-                                       service::result_sink const& send_slice);
+  service::execution_result operator()(
+    physical::identified_plan plan,
+    utility::uuid query_id,
+    std::vector<storage::descriptor> descriptors,
+    gqe::optimization_parameters opt_params,
+    service::result_sink const& send_slice,
+    std::optional<storage::device_cache_scope> cache_scope = std::nullopt);
 
   /**
    * @brief Overwrite the contents of shared_segment_memory statistics tables from projected Arrow

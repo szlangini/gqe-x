@@ -1,0 +1,725 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file
+ * @brief P-CACHE: the request-scoped device column cache in `output_table_builder::build`.
+ *
+ * The tests read local row groups that carry test cache ids, so that the builder keys them like
+ * shared row groups, and one shared in-memory table through `remote_table_cache`. They check that
+ * a hit returns the same bytes as the host path, that every change of the table identity misses,
+ * the budget, the yield to failed allocations, the host-path fallback of a hit that cannot
+ * allocate, concurrent reads within one request, scope teardown, and invalidation.
+ */
+
+#include <gqe/storage/device_column_cache.hpp>
+
+#include <gqe/catalog.hpp>
+#include <gqe/context_reference.hpp>
+#include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/node_manager/context.hpp>
+#include <gqe/query_context.hpp>
+#include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/pruning.hpp>
+#include <gqe/storage/segment_layout.hpp>
+#include <gqe/storage/shared_memory.hpp>
+#include <gqe/storage/zone_map.hpp>
+#include <gqe/task_manager/remote_table_cache.hpp>
+#include <gqe/task_manager_context.hpp>
+#include <gqe/utility/uuid.hpp>
+#include <gqe_test/base_fixture.hpp>
+
+#include <cudf_test/column_utilities.hpp>
+#include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/table_utilities.hpp>
+#include <gtest/gtest.h>
+
+#include <boost/interprocess/shared_memory_object.hpp>
+#include <cuda/memory_resource>
+#include <cuda/stream>
+#include <cudf/column/column.hpp>
+#include <cudf/concatenate.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/default_stream.hpp>
+#include <rmm/aligned.hpp>
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime_api.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using gqe::storage::device_cache_table_identity;
+using gqe::storage::device_column_cache;
+
+/**
+ * @brief A device resource that fails a set number of its next nonempty allocations.
+ *
+ * The failures throw `rmm::out_of_memory`, as an exhausted pool does. Other calls forward to the
+ * upstream resource.
+ */
+class failing_resource {
+ public:
+  failing_resource(rmm::device_async_resource_ref upstream, std::shared_ptr<std::atomic<int>> fail)
+    : _upstream(upstream), _fail(std::move(fail))
+  {
+  }
+
+  void* allocate(cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    if (bytes > 0 && _fail->load() > 0) {
+      _fail->fetch_sub(1);
+      throw rmm::out_of_memory("failing_resource: injected allocation failure");
+    }
+    return _upstream.allocate(stream, bytes, alignment);
+  }
+
+  void deallocate(cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    _upstream.deallocate(stream, ptr, bytes, alignment);
+  }
+
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    return allocate(cuda::stream_ref{cudf::get_default_stream().get()}, bytes, alignment);
+  }
+
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    deallocate(cuda::stream_ref{cudf::get_default_stream().get()}, ptr, bytes, alignment);
+  }
+
+  friend void get_property(failing_resource const&, cuda::mr::device_accessible) noexcept {}
+
+  [[nodiscard]] bool operator==(failing_resource const& other) const noexcept
+  {
+    return _fail == other._fail;
+  }
+  [[nodiscard]] bool operator!=(failing_resource const& other) const noexcept
+  {
+    return !(*this == other);
+  }
+
+ private:
+  rmm::device_async_resource_ref _upstream;
+  std::shared_ptr<std::atomic<int>> _fail;
+};
+
+/** @brief The bytes of a device buffer, copied to the host. */
+std::vector<std::byte> host_bytes(void const* data, std::size_t size)
+{
+  std::vector<std::byte> bytes(size);
+  if (size > 0) {
+    EXPECT_EQ(cudaMemcpy(bytes.data(), data, size, cudaMemcpyDeviceToHost), cudaSuccess);
+  }
+  return bytes;
+}
+
+/**
+ * @brief Expect that two built columns have the same type, sizes and buffer bytes.
+ *
+ * Null masks compare the bits of the column's rows; bits past the last row are undefined.
+ */
+void expect_same_bytes(cudf::column_view const& a, cudf::column_view const& b)
+{
+  ASSERT_EQ(a.type(), b.type());
+  ASSERT_EQ(a.size(), b.size());
+  ASSERT_EQ(a.null_count(), b.null_count());
+  ASSERT_EQ(a.nullable(), b.nullable());
+  ASSERT_EQ(a.num_children(), b.num_children());
+  if (a.type().id() == cudf::type_id::STRING) {
+    auto const offsets_a = a.child(0);
+    auto const offsets_b = b.child(0);
+    ASSERT_EQ(offsets_a.type(), offsets_b.type());
+    auto const offset_bytes =
+      static_cast<std::size_t>(offsets_a.size()) * cudf::size_of(offsets_a.type());
+    EXPECT_EQ(host_bytes(offsets_a.head(), offset_bytes),
+              host_bytes(offsets_b.head(), offset_bytes));
+  } else {
+    auto const value_bytes = static_cast<std::size_t>(a.size()) * cudf::size_of(a.type());
+    EXPECT_EQ(host_bytes(a.head(), value_bytes), host_bytes(b.head(), value_bytes));
+  }
+  if (a.nullable()) {
+    auto mask_a = host_bytes(a.null_mask(), (static_cast<std::size_t>(a.size()) + 7) / 8);
+    auto mask_b = host_bytes(b.null_mask(), (static_cast<std::size_t>(b.size()) + 7) / 8);
+    if (auto const tail = a.size() % 8; tail != 0) {
+      auto const keep = static_cast<std::byte>((1U << tail) - 1U);
+      mask_a.back() &= keep;
+      mask_b.back() &= keep;
+    }
+    EXPECT_EQ(mask_a, mask_b);
+  }
+}
+
+/** @brief The streams that the nonempty buffers of `column` retain, recursively. */
+void collect_buffer_streams(std::unique_ptr<cudf::column> column,
+                            std::vector<cuda::stream_ref>& streams)
+{
+  auto contents = column->release();
+  if (contents.data && contents.data->size() > 0) { streams.push_back(contents.data->stream()); }
+  if (contents.null_mask && contents.null_mask->size() > 0) {
+    streams.push_back(contents.null_mask->stream());
+  }
+  for (auto& child : contents.children) {
+    collect_buffer_streams(std::move(child), streams);
+  }
+}
+
+}  // namespace
+
+/**
+ * @brief Reads of local row groups with test cache ids, with and without the overlap mutex.
+ */
+class DeviceColumnCacheTest : public gqe::test::BaseFixtureWithParam<bool> {
+ public:
+  DeviceColumnCacheTest() : _params(gqe::make_optimization_parameters(false))
+  {
+    _params.compression_format          = gqe::compression_format::none;
+    _params.use_overlap_mtx             = GetParam();
+    _params.read_use_zero_copy          = false;
+    _params.use_partition_pruning       = false;
+    _params.initial_task_manager_memory = std::size_t{256} * 1024 * 1024;
+    _params.max_task_manager_memory     = std::size_t{4} * 1024 * 1024 * 1024;
+    initialize_contexts(_params);
+
+    // Non-ASCII strings and nulls exercise the chars, offsets, and null mask buffers.
+    add_row_group(
+      11, {1, 2, 3, 4}, {"alpha", "b\xC3\xA9ta", "", "delta"}, {true, true, false, true});
+    add_row_group(12, {5, 6, 7}, {"\xCE\xB5psilon", "zeta", "eta"}, {true, true, true});
+  }
+
+  ~DeviceColumnCacheTest() override
+  {
+    if (cache() != nullptr) { cache()->end_execution(true); }
+  }
+
+  [[nodiscard]] device_column_cache* cache()
+  {
+    return get_task_manager_ctx()->device_column_cache();
+  }
+
+  void begin(gqe::utility::uuid const& scope) { begin(scope, _params); }
+
+  void begin(gqe::utility::uuid const& scope, gqe::optimization_parameters const& params)
+  {
+    ASSERT_NE(cache(), nullptr);
+    cache()->begin_execution(scope, params, std::nullopt);
+  }
+
+  /// Append a row group holding one INT32 and one nullable STRING column, with a cache id.
+  void add_row_group(std::uint64_t cache_id,
+                     std::vector<int32_t> const& ints,
+                     std::vector<std::string> const& strings,
+                     std::vector<bool> const& validity)
+  {
+    cudf::test::fixed_width_column_wrapper<int32_t> int_column(ints.begin(), ints.end());
+    cudf::test::strings_column_wrapper string_column(
+      strings.begin(), strings.end(), validity.begin());
+    _expected_ints.push_back(int_column.release());
+    _expected_strings.push_back(string_column.release());
+
+    std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
+    columns.push_back(
+      std::make_unique<gqe::storage::contiguous_column>(cudf::column(*_expected_ints.back())));
+    columns.push_back(
+      std::make_unique<gqe::storage::contiguous_column>(cudf::column(*_expected_strings.back())));
+    auto row_group = std::make_unique<gqe::storage::row_group>(std::move(columns));
+    row_group->set_device_cache_id(cache_id);
+    _row_groups.push_back(std::move(row_group));
+  }
+
+  /// Every row of every row group, as the unpruned read selects them.
+  std::unique_ptr<gqe::storage::pruning_results_t> full_read(
+    std::vector<cudf::size_type> const& column_indexes)
+  {
+    std::vector<gqe::storage::row_group_interface const*> row_groups;
+    for (auto const& row_group : _row_groups) {
+      row_groups.push_back(row_group.get());
+    }
+    return gqe::storage::detail::evaluate_in_memory_pruning(
+      row_groups, column_indexes, std::nullopt, false, 0);
+  }
+
+  /// Build both columns of every row group.
+  std::unique_ptr<cudf::table> build(
+    std::optional<device_cache_table_identity> identity,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr           = rmm::mr::get_current_device_resource_ref(),
+    std::vector<cudf::size_type> column_indexes = {0, 1})
+  {
+    std::vector<cudf::data_type> types;
+    for (auto const index : column_indexes) {
+      types.emplace_back(index == 0 ? cudf::type_id::INT32 : cudf::type_id::STRING);
+    }
+    gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
+    gqe::storage::output_table_builder builder{
+      ctx_ref, column_indexes, std::move(types), full_read(column_indexes)};
+    builder.set_device_cache_identity(std::move(identity));
+    auto table = builder.build(stream, mr);
+    stream.sync();
+    return table;
+  }
+
+  std::unique_ptr<cudf::table> build(std::optional<device_cache_table_identity> identity)
+  {
+    return build(std::move(identity), cuda::stream_ref{_stream.value()});
+  }
+
+  /// The expected table of both columns.
+  std::unique_ptr<cudf::table> expected()
+  {
+    std::vector<cudf::column_view> ints;
+    std::vector<cudf::column_view> strings;
+    for (auto const& column : _expected_ints) {
+      ints.push_back(column->view());
+    }
+    for (auto const& column : _expected_strings) {
+      strings.push_back(column->view());
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(cudf::concatenate(ints));
+    columns.push_back(cudf::concatenate(strings));
+    return std::make_unique<cudf::table>(std::move(columns));
+  }
+
+  gqe::optimization_parameters _params;
+  device_cache_table_identity const _identity{gqe::utility::uuid::generate(), 3};
+  gqe::utility::uuid const _scope = gqe::utility::uuid::generate();
+  rmm::cuda_stream _stream;
+  std::vector<std::unique_ptr<cudf::column>> _expected_ints;
+  std::vector<std::unique_ptr<cudf::column>> _expected_strings;
+  std::vector<std::unique_ptr<gqe::storage::row_group>> _row_groups;
+};
+
+// The first read of a request fills one entry per column. The second copies them device to device
+// and returns the same bytes as the host path, in columns that own their buffers alone and free
+// them on the caller's stream.
+TEST_P(DeviceColumnCacheTest, FillThenHitReturnsTheSameBytes)
+{
+  auto const uncached = build(std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  auto const first = build(_identity);
+  auto stats       = cache()->statistics();
+  EXPECT_EQ(stats.fills, 2U);
+  EXPECT_EQ(stats.entries, 2U);
+  EXPECT_EQ(stats.hits, 0U);
+  EXPECT_EQ(stats.claims, 0U);
+
+  auto second = build(_identity);
+  stats       = cache()->statistics();
+  EXPECT_EQ(stats.hits, 2U);
+  EXPECT_EQ(stats.fills, 2U);
+  EXPECT_EQ(stats.pins, 0U);
+
+  auto const want = expected();
+  CUDF_TEST_EXPECT_TABLES_EQUAL(uncached->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(first->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(second->view(), want->view());
+  for (cudf::size_type i = 0; i < want->num_columns(); ++i) {
+    expect_same_bytes(second->get_column(i).view(), uncached->get_column(i).view());
+  }
+
+  // The hit owns its buffers: dropping every entry leaves it intact.
+  cache()->end_execution(true);
+  EXPECT_EQ(cache()->statistics().entries, 0U);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(second->view(), want->view());
+
+  auto columns = second->release();
+  for (auto& column : columns) {
+    std::vector<cuda::stream_ref> streams;
+    collect_buffer_streams(std::move(column), streams);
+    ASSERT_FALSE(streams.empty());
+    for (auto const stream : streams) {
+      EXPECT_EQ(stream.get(), _stream.value()) << "A hit retains a stream other than the caller's";
+    }
+  }
+}
+
+// Every change of the table identity is another key: an append or replacement (revision) and a
+// DROP and CREATE (table id) read the host table again.
+TEST_P(DeviceColumnCacheTest, ChangedIdentityMisses)
+{
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  EXPECT_EQ(cache()->statistics().fills, 2U);
+
+  auto const new_revision = build(device_cache_table_identity{_identity.table_id, 4});
+  EXPECT_EQ(cache()->statistics().hits, 0U);
+  EXPECT_EQ(cache()->statistics().fills, 4U);
+
+  auto const recreated = build(device_cache_table_identity{gqe::utility::uuid::generate(), 3});
+  EXPECT_EQ(cache()->statistics().hits, 0U);
+  EXPECT_EQ(cache()->statistics().fills, 6U);
+
+  auto const again = build(_identity);
+  EXPECT_EQ(cache()->statistics().hits, 2U);
+
+  auto const want = expected();
+  CUDF_TEST_EXPECT_TABLES_EQUAL(new_revision->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(recreated->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(again->view(), want->view());
+}
+
+// A read that does not cover every row of its row groups is not cached: its key would not name
+// its rows.
+TEST_P(DeviceColumnCacheTest, PartialReadsAreNotCached)
+{
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::vector<cudf::size_type> const column_indexes{0};
+  auto pruning = std::make_unique<gqe::storage::pruning_results_t>();
+  gqe::zone_map::partition partition{.pruned = false, .start = 1, .end = 3, .null_counts = {0, 0}};
+  pruning->emplace_back(_row_groups.front().get(), gqe::storage::pruning_result_t({partition}, 0));
+  gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
+  gqe::storage::output_table_builder builder{
+    ctx_ref, column_indexes, {cudf::data_type{cudf::type_id::INT32}}, std::move(pruning)};
+  builder.set_device_cache_identity(_identity);
+  auto const table =
+    builder.build(cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref());
+  _stream.synchronize();
+
+  cudf::test::fixed_width_column_wrapper<int32_t> want({2, 3});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(table->get_column(0).view(), want);
+  auto const stats = cache()->statistics();
+  EXPECT_EQ(stats.fills, 0U);
+  EXPECT_EQ(stats.entries, 0U);
+}
+
+// Without the parameter, an identity or an execution, reads never touch the cache.
+TEST_P(DeviceColumnCacheTest, DisabledCacheIsNeutral)
+{
+  auto const want = expected();
+
+  // No execution has begun: the cache is inactive.
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), want->view());
+  EXPECT_EQ(cache()->statistics().fills, 0U);
+
+  // The parameter is off.
+  auto off                    = _params;
+  off.use_device_column_cache = false;
+  ASSERT_NO_FATAL_FAILURE(begin(_scope, off));
+  EXPECT_FALSE(cache()->is_active());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), want->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), want->view());
+  EXPECT_EQ(cache()->statistics().fills, 0U);
+  EXPECT_EQ(cache()->statistics().hits, 0U);
+
+  // The cache is active, but the read has no identity, or its query turned the cache off.
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(std::nullopt)->view(), want->view());
+  get_query_ctx()->parameters.use_device_column_cache = false;
+  CUDF_TEST_EXPECT_TABLES_EQUAL(build(_identity)->view(), want->view());
+  EXPECT_EQ(cache()->statistics().fills, 0U);
+  get_query_ctx()->parameters.use_device_column_cache = true;
+}
+
+// Entries live within their request: the executions of one scope share them, the final execution
+// drops them, and an execution of another scope starts empty.
+TEST_P(DeviceColumnCacheTest, ScopeTeardown)
+{
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  cache()->end_execution(false);
+  EXPECT_EQ(cache()->statistics().entries, 2U);
+
+  // A later execution of the same request, such as a recursive CTE's next iteration.
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  EXPECT_EQ(cache()->statistics().hits, 2U);
+  cache()->end_execution(true);
+  EXPECT_EQ(cache()->statistics().entries, 0U);
+  EXPECT_EQ(cache()->statistics().used_bytes, 0U);
+
+  // The next request fills anew; an execution of yet another request drops its entries.
+  ASSERT_NO_FATAL_FAILURE(begin(gqe::utility::uuid::generate()));
+  std::ignore = build(_identity);
+  EXPECT_EQ(cache()->statistics().hits, 2U);
+  EXPECT_EQ(cache()->statistics().entries, 2U);
+  ASSERT_NO_FATAL_FAILURE(begin(gqe::utility::uuid::generate()));
+  EXPECT_EQ(cache()->statistics().entries, 0U);
+
+  // An execution outside any request drops every entry and leaves the cache unused.
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  cache()->begin_execution(std::nullopt, _params, std::nullopt);
+  EXPECT_EQ(cache()->statistics().entries, 0U);
+  EXPECT_FALSE(cache()->is_active());
+}
+
+// The budget bounds the cached bytes; admitting another column evicts the least recently used.
+TEST_P(DeviceColumnCacheTest, BudgetEvictsTheLeastRecentlyUsed)
+{
+  // Seven INT32 values are 28 bytes: one entry fits, two do not.
+  auto small                      = _params;
+  small.device_column_cache_bytes = 40;
+  ASSERT_NO_FATAL_FAILURE(begin(_scope, small));
+  device_cache_table_identity const other{gqe::utility::uuid::generate(), 0};
+  auto const stream = cuda::stream_ref{_stream.value()};
+  auto const mr     = rmm::mr::get_current_device_resource_ref();
+
+  std::ignore = build(_identity, stream, mr, {0});
+  EXPECT_EQ(cache()->statistics().entries, 1U);
+  EXPECT_EQ(cache()->statistics().used_bytes, 28U);
+  std::ignore = build(other, stream, mr, {0});
+  EXPECT_EQ(cache()->statistics().entries, 1U);
+  EXPECT_EQ(cache()->statistics().evictions, 1U);
+  EXPECT_LE(cache()->statistics().used_bytes, 40U);
+
+  // The first table's column was evicted, the second one's is still there.
+  std::ignore = build(other, stream, mr, {0});
+  EXPECT_EQ(cache()->statistics().hits, 1U);
+  auto const reread = build(_identity, stream, mr, {0});
+  EXPECT_EQ(cache()->statistics().hits, 1U);
+  EXPECT_EQ(cache()->statistics().fills, 3U);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(reread->get_column(0).view(), expected()->get_column(0).view());
+}
+
+// A query allocation that fails first frees cache entries and retries, so it fails only if it
+// would fail with an empty cache.
+TEST_P(DeviceColumnCacheTest, FailedAllocationsYieldCacheEntries)
+{
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  ASSERT_EQ(cache()->statistics().entries, 2U);
+
+  // Larger than any device: the pool fails after the cache yielded every entry.
+  auto const huge = std::size_t{1} << 50;
+  EXPECT_THROW(
+    rmm::device_buffer(
+      huge, cuda::stream_ref{_stream.value()}, rmm::mr::get_current_device_resource_ref()),
+    std::bad_alloc);
+  EXPECT_EQ(cache()->statistics().entries, 0U);
+  EXPECT_EQ(cache()->statistics().used_bytes, 0U);
+
+  // The yield callback frees one entry per call and reports whether the caller should retry.
+  std::ignore = build(_identity);
+  EXPECT_TRUE(cache()->yield_for_allocation(1));
+  EXPECT_TRUE(cache()->yield_for_allocation(1));
+  EXPECT_FALSE(cache()->yield_for_allocation(1));
+}
+
+// A hit that cannot allocate its output evicts its entry and reads the host table, as without the
+// cache, with no pin held while the host path allocates.
+TEST_P(DeviceColumnCacheTest, HitThatCannotAllocateReadsTheHostTable)
+{
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  std::ignore = build(_identity);
+  ASSERT_EQ(cache()->statistics().entries, 2U);
+
+  auto fail = std::make_shared<std::atomic<int>>(1);
+  cuda::mr::any_resource<cuda::mr::device_accessible> failing{
+    failing_resource{rmm::mr::get_current_device_resource_ref(), fail}};
+  auto const table = build(_identity, cuda::stream_ref{_stream.value()}, failing);
+  EXPECT_EQ(fail->load(), 0);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(table->view(), expected()->view());
+
+  auto const stats = cache()->statistics();
+  EXPECT_EQ(stats.pins, 0U);
+  EXPECT_EQ(stats.claims, 0U);
+  EXPECT_EQ(stats.entries, 0U) << "The bypassed hits' entries are evicted";
+  EXPECT_EQ(stats.evictions, 2U);
+
+  // The next read fills again.
+  std::ignore = build(_identity);
+  EXPECT_EQ(cache()->statistics().fills, 4U);
+}
+
+// Concurrent reads of the same columns within one request fill each column once; the others wait
+// for the fill and copy it.
+TEST_P(DeviceColumnCacheTest, ConcurrentReadsFillOnce)
+{
+  ASSERT_NO_FATAL_FAILURE(begin(_scope));
+  constexpr int num_threads = 8;
+  std::vector<std::unique_ptr<cudf::table>> results(num_threads);
+  std::vector<rmm::cuda_stream> streams(num_threads);
+  std::vector<std::thread> threads;
+  std::atomic<int> failures{0};
+  for (int t = 0; t < num_threads; ++t) {
+    threads.emplace_back([&, t] {
+      try {
+        results[t] = build(_identity, cuda::stream_ref{streams[t].value()});
+      } catch (...) {
+        ++failures;
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(failures.load(), 0);
+  auto const want = expected();
+  for (auto const& result : results) {
+    ASSERT_NE(result, nullptr);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), want->view());
+  }
+  auto const stats = cache()->statistics();
+  EXPECT_EQ(stats.fills, 2U);
+  EXPECT_EQ(stats.hits, 2U * (num_threads - 1));
+  EXPECT_EQ(stats.claims, 0U);
+  EXPECT_EQ(stats.pins, 0U);
+  EXPECT_EQ(stats.reserved_bytes, 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(OverlapMutex,
+                         DeviceColumnCacheTest,
+                         ::testing::Bool(),
+                         [](::testing::TestParamInfo<bool> const& info) {
+                           return info.param ? "UseOverlapMtx" : "NoOverlapMtx";
+                         });
+
+/**
+ * @brief A shared in-memory table read through `remote_table_cache`, as task managers read it.
+ */
+class DeviceColumnCacheSharedTableTest : public gqe::test::BaseFixture {
+ protected:
+  /// Append one published row group of INT32 values to the shared table `t`.
+  void append(gqe::catalog& catalog, std::vector<int32_t> const& values)
+  {
+    auto shared_table =
+      std::dynamic_pointer_cast<gqe::storage::shared_in_memory_table>(catalog.table_storage("t"));
+    ASSERT_NE(shared_table, nullptr);
+    auto& segment = get_task_manager_ctx()->shared_memory_segment();
+    auto stream   = cudf::get_default_stream();
+    auto shared_mr =
+      get_task_manager_ctx()->get_table_memory_resource(gqe::memory_kind::shared_segment{});
+    gqe::shared_memory_allocator alloc(segment.get_segment_manager());
+    cudf::test::fixed_width_column_wrapper<int32_t> column(values.begin(), values.end());
+    auto source          = cudf::column(column);
+    auto* column_storage = segment.construct<gqe::storage::shared_contiguous_column_storage>(
+      boost::interprocess::anonymous_instance)(source.view(), stream, shared_mr, alloc);
+    gqe::storage::shared_row_group_storage row_group(source.size(), alloc);
+    row_group.columns.push_back(
+      {gqe::storage::column_layout::contiguous, segment.get_handle_from_address(column_storage)});
+    shared_table->get_row_group_appender()(std::move(row_group));
+    stream.sync();
+  }
+
+  /// The table's current descriptor, marked cacheable or not.
+  gqe::storage::descriptor descriptor(gqe::catalog& catalog, bool cacheable)
+  {
+    auto desc = std::get<gqe::storage::shared_memory_descriptor>(catalog.storage_descriptor("t"));
+    desc.device_cacheable = cacheable;
+    return desc;
+  }
+
+  /// Read column 0 of every row group of `t` through `tables`.
+  std::unique_ptr<cudf::table> read(gqe::task_manager::remote_table_cache const& tables)
+  {
+    auto table     = tables.get_table("t");
+    auto in_memory = std::dynamic_pointer_cast<gqe::storage::in_memory_table_interface>(table);
+    EXPECT_NE(in_memory, nullptr);
+    std::vector<gqe::storage::row_group_interface const*> row_groups;
+    for (std::size_t i = 0; i < in_memory->num_row_groups(); ++i) {
+      row_groups.push_back(in_memory->row_group_at(i));
+      EXPECT_TRUE(row_groups.back()->device_cache_id().has_value());
+    }
+    std::vector<cudf::size_type> const column_indexes{0};
+    gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
+    gqe::storage::output_table_builder builder{
+      ctx_ref,
+      column_indexes,
+      {cudf::data_type{cudf::type_id::INT32}},
+      gqe::storage::detail::evaluate_in_memory_pruning(
+        row_groups, column_indexes, std::nullopt, false, 0)};
+    builder.set_device_cache_identity(tables.device_cache_identity("t"));
+    auto result =
+      builder.build(cudf::get_default_stream(), rmm::mr::get_current_device_resource_ref());
+    cudf::get_default_stream().sync();
+    return result;
+  }
+};
+
+// The node manager's cacheable flag gives a table its identity, reads of a shared table hit, and
+// an append, which bumps the revision, drops the table's entries when the new descriptor arrives.
+TEST_F(DeviceColumnCacheSharedTableTest, RemoteTableCacheIdentityAndInvalidation)
+{
+  boost::interprocess::shared_memory_object::remove(gqe::node_manager::shared_memory_name);
+  {
+    [[maybe_unused]] gqe::shared_segment created_segment(
+      gqe::create_only,
+      gqe::node_manager::shared_memory_name,
+      8 << 20,
+      gqe::segment_layout_policy_type::single_arena_unplaced);
+    gqe::catalog catalog{get_task_manager_ctx()};
+    catalog.register_table("t",
+                           {{"a", cudf::data_type{cudf::type_id::INT32}}},
+                           gqe::storage_kind::shared_segment_memory{},
+                           gqe::partitioning_schema_kind::none{});
+    ASSERT_NO_FATAL_FAILURE(append(catalog, {1, 2, 3}));
+
+    auto* cache = get_task_manager_ctx()->device_column_cache();
+    ASSERT_NE(cache, nullptr);
+    gqe::task_manager::remote_table_cache tables(get_task_manager_ctx());
+
+    // Not cacheable: no identity.
+    tables.update({descriptor(catalog, false)});
+    EXPECT_FALSE(tables.device_cache_identity("t").has_value());
+
+    auto const first = std::get<gqe::storage::shared_memory_descriptor>(descriptor(catalog, true));
+    tables.update({first});
+    auto const identity = tables.device_cache_identity("t");
+    ASSERT_TRUE(identity.has_value());
+    EXPECT_EQ(identity->table_id, first.table_id);
+    EXPECT_EQ(identity->storage_revision, first.storage_revision);
+
+    auto const params = gqe::make_optimization_parameters(false);
+    cache->begin_execution(gqe::utility::uuid::generate(), params, std::nullopt);
+    cudf::test::fixed_width_column_wrapper<int32_t> want_first({1, 2, 3});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_first);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_first);
+    EXPECT_EQ(cache->statistics().fills, 1U);
+    EXPECT_EQ(cache->statistics().hits, 1U);
+
+    // An append publishes a new revision. Its descriptor replaces the old one and drops the
+    // table's entries; the read sees the new rows.
+    ASSERT_NO_FATAL_FAILURE(append(catalog, {4, 5}));
+    auto const second = std::get<gqe::storage::shared_memory_descriptor>(descriptor(catalog, true));
+    ASSERT_NE(second.storage_revision, first.storage_revision);
+    tables.update({second});
+    EXPECT_EQ(cache->statistics().entries, 0U);
+    EXPECT_EQ(tables.device_cache_identity("t")->storage_revision, second.storage_revision);
+    cudf::test::fixed_width_column_wrapper<int32_t> want_second({1, 2, 3, 4, 5});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(read(tables)->get_column(0).view(), want_second);
+    EXPECT_EQ(cache->statistics().hits, 1U);
+    EXPECT_EQ(cache->statistics().fills, 2U);
+
+    cache->end_execution(true);
+    catalog.unregister_table("t");
+  }
+  boost::interprocess::shared_memory_object::remove(gqe::node_manager::shared_memory_name);
+}

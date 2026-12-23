@@ -23,6 +23,7 @@
 #include <gqe/storage/buffer.hpp>
 #include <gqe/storage/column.hpp>
 #include <gqe/storage/compression.hpp>
+#include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/pruning.hpp>
 #include <gqe/storage/readable_view.hpp>
 #include <gqe/storage/shared_memory.hpp>
@@ -1557,6 +1558,17 @@ class row_group_interface {
   [[nodiscard]] virtual gqe::zone_map* zone_map() const = 0;
 
   virtual void deallocate(cuda::stream_ref stream, rmm::device_async_resource_ref mr) = 0;
+
+  /**
+   * @brief Return the identity of this row group's storage for the device column cache.
+   *
+   * Two wrappers with the same id within one table revision read the same rows. Row groups without
+   * an id are never cached (see `device_column_cache`).
+   */
+  [[nodiscard]] virtual std::optional<std::uint64_t> device_cache_id() const noexcept
+  {
+    return std::nullopt;
+  }
 };
 
 /**
@@ -1595,8 +1607,26 @@ class row_group : public row_group_interface {
 
   void deallocate(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
+  /**
+   * @brief Return the id set with `set_device_cache_id`, none by default.
+   *
+   * Local row groups are mutable and have no table revision, so production code never sets an id.
+   */
+  [[nodiscard]] std::optional<std::uint64_t> device_cache_id() const noexcept override
+  {
+    return _device_cache_id;
+  }
+
+  /**
+   * @brief Test hook: give this row group a device column cache id.
+   *
+   * The caller guarantees that the rows and columns stay unchanged while the id is set.
+   */
+  void set_device_cache_id(std::optional<std::uint64_t> id) noexcept { _device_cache_id = id; }
+
  private:
   cudf::size_type _num_rows{0};
+  std::optional<std::uint64_t> _device_cache_id;
   std::vector<std::unique_ptr<column_base>> _columns;
   std::unique_ptr<gqe::zone_map> _zone_map;
 };
@@ -1623,6 +1653,17 @@ class shared_row_group : public row_group_interface {
   [[nodiscard]] column_base& get_column(cudf::size_type column_index) const override;
   [[nodiscard]] gqe::zone_map* zone_map() const override;
   void deallocate(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
+
+  /**
+   * @brief Return the shared row-group storage handle.
+   *
+   * Published row-group storage is immutable, and every change of a shared table's row-group list
+   * bumps its storage revision, so the handle and the revision identify the rows.
+   */
+  [[nodiscard]] std::optional<std::uint64_t> device_cache_id() const noexcept override
+  {
+    return static_cast<std::uint64_t>(_shared_row_group_storage_handle);
+  }
 
  private:
   // Reclaiming detached row groups is the only context allowed to resolve retired storage.
@@ -2413,6 +2454,19 @@ class output_table_builder {
    */
   void set_evidence_inventory_owner() noexcept { _evidence_inventory_owner = true; }
 
+  /**
+   * @brief Let `build` use the device column cache for columns of the given table revision.
+   *
+   * Only reads of an unchanged shared table set an identity. Without one, `build` never touches
+   * the cache.
+   *
+   * @param[in] identity The source table's identity, or empty to disable the cache.
+   */
+  void set_device_cache_identity(std::optional<device_cache_table_identity> identity) noexcept
+  {
+    _device_cache_identity = std::move(identity);
+  }
+
  private:
   context_reference _ctx_ref;
   std::vector<cudf::size_type> _column_indexes;
@@ -2420,6 +2474,7 @@ class output_table_builder {
   std::shared_ptr<pruning_results_t> _pruning_results;
   std::vector<std::unique_ptr<output_column_builder>> _output_columns;
   bool _evidence_inventory_owner = false;  ///< Whether `build` emits the operator inventory.
+  std::optional<device_cache_table_identity> _device_cache_identity;  ///< Enables the cache.
 };
 
 /**

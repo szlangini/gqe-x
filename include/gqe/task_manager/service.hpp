@@ -20,6 +20,7 @@
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/physical/plan.hpp>
 #include <gqe/storage/descriptor.hpp>
+#include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/utility/uuid.hpp>
 
 #include <grpcpp/grpcpp.h>
@@ -29,6 +30,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -130,7 +132,8 @@ class service final : public proto::TaskManagerService::Service {
                                    utility::uuid query_id,
                                    std::vector<storage::descriptor> descriptors,
                                    gqe::optimization_parameters opt_params,
-                                   result_sink const& send_slice)>;
+                                   result_sink const& send_slice,
+                                   std::optional<storage::device_cache_scope> cache_scope)>;
 
   /** @brief One statistics table's freshly-projected contents to materialize. */
   struct stats_table_write {

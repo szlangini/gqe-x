@@ -88,6 +88,12 @@ message ExecutePlanRequest {
   // without it ignores field 5 and rejects the request (missing plan). Node and task managers
   // must therefore run binaries of the same build.
   bytes                 physical_plan_bytes     = 5;
+  // P-CACHE: the client request this execution belongs to. All executions of one client query,
+  // including its recursive-CTE iterations, carry the same scope; the device column cache shares
+  // columns only within one scope. Unset for executions outside a client query.
+  Uuid                  cache_scope             = 6;
+  // Whether this is the last execution of its scope. The cache drops every entry after it.
+  bool                  cache_scope_final       = 7;
 }
 
 message ExecutePlanResponse {

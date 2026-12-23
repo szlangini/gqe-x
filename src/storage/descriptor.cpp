@@ -42,6 +42,7 @@ std::size_t shared_memory_descriptor::hash() const
     hash_data_type(seed, dt);
   }
   boost::hash_combine(seed, table_handle);
+  boost::hash_combine(seed, device_cacheable);
   return seed;
 }
 

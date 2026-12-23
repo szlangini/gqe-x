@@ -357,6 +357,13 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.zone_map_partition_size =
       parse_env_variable("GQE_ZONE_MAP_PARTITION_SIZE", p.zone_map_partition_size);
 
+    p.use_device_column_cache =
+      parse_env_variable("GQE_USE_DEVICE_COLUMN_CACHE", p.use_device_column_cache);
+    p.device_column_cache_bytes =
+      parse_env_variable("GQE_DEVICE_COLUMN_CACHE_BYTES", p.device_column_cache_bytes);
+    p.device_column_cache_max_entry_bytes = parse_env_variable(
+      "GQE_DEVICE_COLUMN_CACHE_MAX_ENTRY_BYTES", p.device_column_cache_max_entry_bytes);
+
     p.serialize_tables_to_disk =
       parse_env_variable("GQE_SERIALIZE_TABLES_TO_DISK", p.serialize_tables_to_disk);
     p.deserialize_tables_from_disk =

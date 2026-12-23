@@ -234,8 +234,10 @@ add_library(
   storage/chunked_in_memory_writer.cpp
   storage/chunked_parquet_reader.cpp
   storage/chunked_parquet_writer.cpp
+  storage/column_cache_index.cpp
   storage/compression.cpp
   storage/descriptor.cpp
+  storage/device_column_cache.cpp
   storage/hive_partitioning.cpp
   storage/in_memory.cpp
   storage/in_memory_resolve.cpp

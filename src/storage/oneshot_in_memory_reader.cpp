@@ -234,6 +234,7 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
     ctx_ref, iter_data->column_indexes, _output_data_types, std::move(iter_data->pruning_results)};
   // Opt-in evidence: the build is this call's only device work, so it declares the inventory.
   builder.set_evidence_inventory_owner();
+  builder.set_device_cache_identity(_device_cache_identity);
   auto result = builder.build(stream, mr);
   return qep::state_container_builder().add_state(std::move(*result), stream_handle).build();
 }
@@ -246,11 +247,13 @@ std::size_t oneshot_in_memory_read_task::work_unit_count() const noexcept
 std::unique_ptr<qep::iterate_task> oneshot_in_memory_read_task::split(
   qep::source_work_range range) const
 {
-  return std::make_unique<oneshot_in_memory_read_task>(
+  auto task = std::make_unique<oneshot_in_memory_read_task>(
     detail::select_source_work(_row_groups, range),
     _column_indexes,
     _output_data_types,
     _partial_filter ? _partial_filter->clone() : nullptr);
+  task->set_device_cache_identity(_device_cache_identity);
+  return task;
 }
 
 std::unique_ptr<qep::task> oneshot_in_memory_read_task::clone() const

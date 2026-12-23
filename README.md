@@ -219,6 +219,9 @@ export GQE_CLI=./rust/target/release/gqe-cli
 | GQE_DECIMAL_TYPE | double | Representation for DECIMAL values. Values: `double` (FLOAT64), `decimal` (native fixed-point). |
 | GQE_IN_MEMORY_TABLE_USE_SHARED_MEMORY | false | Use inter-process shared memory for the in-memory table. |
 | GQE_USE_PARTITION_PRUNING | false | Enable partition pruning for in-memory tables. |
+| GQE_USE_DEVICE_COLUMN_CACHE | true | Let the in-memory reads of one client query share their projected columns on the device (QEP backend). A later read of the same table range copies the column device to device instead of uploading it again. Entries live only until the client query ends, including all executions of its recursive CTEs, and are freed whenever a query allocation would otherwise fail. Results are unchanged. Set to `false` to turn the cache off, for example in tests. |
+| GQE_DEVICE_COLUMN_CACHE_BYTES | 24 GiB | Hard bound on the device bytes the column cache holds, capped at half the query memory pool when its size is known. |
+| GQE_DEVICE_COLUMN_CACHE_MAX_ENTRY_BYTES | 8 GiB | Bound on the device bytes of one cached column. |
 | GQE_ZONE_MAP_PARTITION_SIZE | 100000 | Rows per zone-map partition. Setting this to 0 disables zone maps (and therefore partition pruning). |
 | GQE_NUM_SHUFFLE_PARTITIONS | 2 | Number of shuffle partitions for shuffle join. |
 | GQE_COMPRESSION_FORMAT | none | Primary nvCOMP format for in-memory table compression. Values: `none`, `ans`, `lz4`, `snappy`, `cascaded`, `bitpacking` (Cascaded with RLE=0, Delta=0, and Bitpacking enabled; distinct from `bitcomp`), `gdeflate`, `deflate`, `zstd`, `gzip`, `bitcomp`. |
