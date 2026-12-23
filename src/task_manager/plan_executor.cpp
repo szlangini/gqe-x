@@ -55,11 +55,12 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -131,7 +132,8 @@ std::int64_t device_bytes(cudf::column_view const& column, cuda::stream_ref stre
     return bytes + static_cast<std::int64_t>(cudf::size_of(column.type())) * column.size();
   }
   if (column.type().id() == cudf::type_id::STRING) {
-    // The characters of the rows only: `chars_size` would count the whole column's for a slice.
+    // The characters of the rows only: `chars_size` would count up to the end of the unsliced
+    // offsets child for a slice.
     auto const [first, last] =
       cudf::strings::detail::get_first_and_last_offset(cudf::strings_column_view(column), stream);
     return bytes + (last - first) + std::int64_t{8} * (column.size() + 1);
@@ -385,35 +387,24 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     return 1;
   }
 
-  // The estimate of each view and the number of ranges they make.
-  std::vector<std::int64_t> estimated_bytes(views.size(), 0);
-  std::size_t num_ranges = 0;
-  for (std::size_t i = 0; i < views.size(); ++i) {
-    if (views[i].num_rows() == 0) { continue; }
-    estimated_bytes[i] = device_bytes(views[i], stream);
-    num_ranges +=
-      rpc::result_row_ranges(views[i].num_rows(), estimated_bytes[i], slice_bytes).size();
-  }
-
-  // Many ranges: the send of one slice overlaps the host copy of the next. Fewer ranges: the slices
-  // are sent on this thread, as before (see `min_pipelined_ranges`).
-  std::optional<rpc::pipelined_slice_sender> pipeline;
-  if (num_ranges >= min_pipelined_ranges) { pipeline.emplace(send_slice); }
-  auto const send = [&](std::string ipc) {
-    if (pipeline.has_value()) {
-      (*pipeline)(std::move(ipc));
-    } else {
-      send_slice(std::move(ipc));
-    }
+  // The slices go through the pipeline once `pipeline_start_slices` slices' worth of bytes were
+  // sent, and the sender takes none over `pipeline_max_message_slices` slices (see there).
+  auto const slices_of = [&](std::int64_t count) {
+    // Saturating: a test hook may set a huge slice size.
+    return slice_bytes > std::numeric_limits<std::int64_t>::max() / count
+             ? std::numeric_limits<std::int64_t>::max()
+             : count * slice_bytes;
   };
+  rpc::result_slice_pipeline pipeline(
+    send_slice, slices_of(pipeline_start_slices), slices_of(pipeline_max_message_slices));
+  auto const send = [&](std::string ipc) { pipeline(std::move(ipc)); };
 
   std::int64_t sent = 0;
-  for (std::size_t i = 0; i < views.size(); ++i) {
-    auto const& view = views[i];
+  for (auto const& view : views) {
     if (view.num_rows() == 0) { continue; }
     sent += rpc::send_result_slices(
       view.num_rows(),
-      estimated_bytes[i],
+      device_bytes(view, stream),
       slice_bytes,
       max_message_bytes,
       [&](rpc::row_range range) {
@@ -424,7 +415,7 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
       },
       send);
   }
-  if (pipeline.has_value()) { pipeline->finish(); }
+  std::ignore = pipeline.finish();
   return sent;
 }
 
@@ -598,6 +589,21 @@ service::execution_result plan_executor::operator()(
                       slices);
       }
     }
+  }
+
+  if (memory_frame.is_tracking()) {
+    // The peak through result collection, which allocates, e.g., the device copies of sliced
+    // STRING columns (`compact_sliced_strings`). `query_memory_peak_bytes` above stays the peak of
+    // task-graph construction and execution only.
+    auto const peak_bytes = memory_frame.peak_bytes();
+    utility::nvtx_mark(
+      nvtx3::event_attributes{"query_memory_peak_with_results_bytes", nvtx3::payload{peak_bytes}});
+    GQE_LOG_DEBUG(
+      "Task manager rank {} query {} peak query memory through result collection {} bytes above "
+      "its start",
+      _rank,
+      query_id,
+      peak_bytes);
   }
 
   evidence_guard.mark_succeeded();

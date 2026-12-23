@@ -17,6 +17,7 @@
 
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
+#include <gqe/utility/pinned_batch_arrays.hpp>
 
 #include <gtest/gtest.h>
 
@@ -171,6 +172,77 @@ TEST_F(CopyBatchTest, InvalidMultiplierThrowsAndLaterBatchesWork)
   batch_fixture fixture(10, 2, false, stream_);
   fixture.batch().execute(stream_);
   EXPECT_EQ(fixture.destination(stream_), fixture.expected());
+}
+
+/**
+ * A call that fails before it submits a copy returns its arrays: the next acquisition gets the
+ * same buffer and the pool does not grow.
+ */
+TEST_F(CopyBatchTest, LeaseReturnsArraysOnFailureBeforeSubmission)
+{
+  detail::pinned_batch_array_pool pool;
+  void** first{};
+  try {
+    detail::pinned_batch_arrays_lease lease(pool, 10);
+    first = lease.arrays().dst_ptrs;
+    throw std::runtime_error("failure before submission");
+  } catch (std::runtime_error const&) {
+  }
+  EXPECT_EQ(pool.free_count(), 1);
+
+  detail::pinned_batch_arrays_lease again(pool, 10);
+  EXPECT_EQ(again.arrays().dst_ptrs, first);
+  EXPECT_EQ(pool.free_count(), 0);
+}
+
+/**
+ * A call that fails after it submitted a copy cannot show that the copy finished, so its arrays
+ * are never handed out again.
+ */
+TEST_F(CopyBatchTest, LeaseKeepsArraysOnFailureAfterSubmission)
+{
+  detail::pinned_batch_array_pool pool;
+  void** first{};
+  try {
+    detail::pinned_batch_arrays_lease lease(pool, 10);
+    first = lease.arrays().dst_ptrs;
+    lease.mark_submitted();
+    throw std::runtime_error("failure after submission");
+  } catch (std::runtime_error const&) {
+  }
+  EXPECT_EQ(pool.free_count(), 0);
+
+  detail::pinned_batch_arrays_lease next(pool, 10);
+  EXPECT_NE(next.arrays().dst_ptrs, first);
+}
+
+/**
+ * A synchronized call returns its arrays exactly once, and the smallest fitting buffer is reused.
+ */
+TEST_F(CopyBatchTest, LeaseReturnsArraysOnceAfterSync)
+{
+  detail::pinned_batch_array_pool pool;
+  void** small{};
+  void** large{};
+  {
+    detail::pinned_batch_arrays_lease small_lease(pool, 1);
+    detail::pinned_batch_arrays_lease large_lease(pool, 5000);
+    small = small_lease.arrays().dst_ptrs;
+    large = large_lease.arrays().dst_ptrs;
+    EXPECT_EQ(small_lease.arrays().capacity, detail::pinned_batch_array_pool::min_capacity);
+    EXPECT_EQ(large_lease.arrays().capacity, 2 * detail::pinned_batch_array_pool::min_capacity);
+    small_lease.mark_submitted();
+    large_lease.mark_submitted();
+    small_lease.release_after_sync();
+    large_lease.release_after_sync();
+    large_lease.release_after_sync();
+  }
+  EXPECT_EQ(pool.free_count(), 2);
+
+  detail::pinned_batch_arrays_lease reuse(pool, 100);
+  EXPECT_EQ(reuse.arrays().dst_ptrs, small);
+  detail::pinned_batch_arrays_lease reuse_large(pool, 4097);
+  EXPECT_EQ(reuse_large.arrays().dst_ptrs, large);
 }
 
 /**

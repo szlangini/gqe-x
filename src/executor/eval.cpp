@@ -1779,6 +1779,60 @@ std::unique_ptr<cudf::column> regexp_replace(cudf::column_view const& input,
 constexpr std::size_t in_list_min_options = 16;
 
 /**
+ * @brief Whether `node` is a NULL literal; nullopt if it is a literal of no known C++ type.
+ */
+[[nodiscard]] std::optional<bool> literal_null(gqe::expression const& node)
+{
+  std::optional<bool> result;
+  auto const probe = [&]<typename T>(std::type_identity<T>) {
+    if (auto const* literal = dynamic_cast<gqe::literal_expression<T> const*>(&node)) {
+      result = literal->is_null();
+    }
+  };
+  probe(std::type_identity<std::int8_t>{});
+  probe(std::type_identity<bool>{});
+  probe(std::type_identity<std::int32_t>{});
+  probe(std::type_identity<std::int64_t>{});
+  probe(std::type_identity<float>{});
+  probe(std::type_identity<double>{});
+  probe(std::type_identity<numeric::decimal32>{});
+  probe(std::type_identity<numeric::decimal64>{});
+  probe(std::type_identity<numeric::decimal128>{});
+  probe(std::type_identity<std::string>{});
+  probe(std::type_identity<cudf::timestamp_D>{});
+  return result;
+}
+
+/**
+ * @brief P-STRING r2 (Codex CP1 r1 major): whether two expressions compute the same value in every
+ * row, exactly. `operator==` compares a literal's type and stored value but not whether it is
+ * NULL (a typed NULL string holds the empty string), and a CASE compares its children with it.
+ * So every node must be `operator==`-equal, a literal must also agree on NULL-ness (a NULL
+ * literal equals only a NULL literal of the same type), and the children must be exactly equal,
+ * recursively. Unknown literal types are never equal.
+ */
+[[nodiscard]] bool same_row_value(gqe::expression const& a, gqe::expression const& b)
+{
+  if (&a == &b) { return true; }
+  if (a.type() != b.type() || !(a == b)) { return false; }
+  if (a.type() == gqe::expression::expression_type::literal) {
+    auto const a_null = literal_null(a);
+    auto const b_null = literal_null(b);
+    return a_null.has_value() && b_null.has_value() && *a_null == *b_null;
+  }
+  auto const a_children = a.children();
+  auto const b_children = b.children();
+  if (a_children.size() != b_children.size()) { return false; }
+  for (std::size_t i = 0; i < a_children.size(); ++i) {
+    if (a_children[i] == nullptr || b_children[i] == nullptr ||
+        !same_row_value(*a_children[i], *b_children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * @brief P-STRING: the value types of an IN list that `try_in_list` takes. Equality is exact on
  * their storage in both evaluations (cuDF's EQUAL of one type and `cudf::contains`); floating
  * point is excluded (NaN and -0.0 compare differently there), as are types without a GQE literal.
@@ -3285,7 +3339,8 @@ bool expression_evaluator::try_in_list(binary_op_expression const* expression,
     }
   }
   if (leaves.size() < in_list_min_options) { return false; }
-  // Each leaf compares one value, the same in every leaf, with a literal.
+  // Each leaf compares one value, exactly the same in every leaf (`same_row_value`), with a
+  // literal.
   std::shared_ptr<gqe::expression> value;
   std::vector<gqe::expression const*> options;
   options.reserve(leaves.size());
@@ -3298,7 +3353,7 @@ bool expression_evaluator::try_in_list(binary_op_expression const* expression,
     auto const& operand = lhs_literal ? rhs : lhs;
     if (value == nullptr) {
       value = operand;
-    } else if (!(*value == *operand)) {
+    } else if (!same_row_value(*value, *operand)) {
       return false;
     }
     options.push_back(lhs_literal ? lhs.get() : rhs.get());

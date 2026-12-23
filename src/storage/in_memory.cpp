@@ -1280,12 +1280,13 @@ void serialize_zone_maps_to_disk(in_memory_table_interface const& table,
       std::filesystem::path const zm_dir =
         utility::serialized_row_group_zone_maps_root(table_serialized_data_root, row_group_index);
       zone_maps.push_back(gqe::local_zone_map::deserialize_from_disk(zm_dir, stream));
-      // Absence is valid only when partition pruning is off. With pruning on, every row group
-      // must carry a zone map, so a missing file signals an incomplete snapshot.
+      // P-PRUNE: an absent zone map is valid also with partition pruning on (the default): the
+      // reader reads such a row group whole (detail::evaluate_in_memory_pruning), as for a row
+      // group written with zone_map_partition_size 0. Only `require_zone_map` makes it an error.
       if (require_zone_map && !zone_maps.back()) {
         throw std::invalid_argument("deserialize: missing zone map for row group " +
                                     std::to_string(row_group_index) + " under '" + zm_dir.string() +
-                                    "' (partition pruning is enabled)");
+                                    "'");
       }
       GQE_LOG_TRACE("deserialize_zone_maps_from_disk: row group {} table='{}' (zone_map {})",
                     row_group_index,
@@ -1405,7 +1406,7 @@ void in_memory_table::deserialize_table_from_disk(std::string const& table_seria
   try {
     // One zone map per row-group directory (nullptr where none was serialized).
     row_group_zone_maps = deserialize_zone_maps_from_disk(
-      root, rg_dirs, table_name, opt_params.use_partition_pruning, stream, mr);
+      root, rg_dirs, table_name, /*require_zone_map=*/false, stream, mr);
 
     auto const compression_config = make_compression_config(opt_params);
 
@@ -1900,13 +1901,9 @@ void shared_in_memory_table::deserialize_table_from_disk(
       auto const zm_dir = utility::serialized_row_group_zone_maps_root(root, rg_index);
       auto const zone_map_handle =
         deserialize_zone_map_into_segment(segment, alloc, zm_dir, stream, mr);
-      // A row group pruned at read time must have a zone map, so an absent one means the
-      // snapshot is incomplete rather than simply zone-map-free.
-      if (opt_params.use_partition_pruning && !zone_map_handle) {
-        throw std::invalid_argument("deserialize: missing zone map for row group " +
-                                    std::to_string(rg_index) + " under '" + zm_dir.string() +
-                                    "' (partition pruning is enabled)");
-      }
+      // P-PRUNE: a row group without a zone map is read whole by the pruning reader
+      // (detail::evaluate_in_memory_pruning), so an absent zone map is not an error even with
+      // partition pruning on (the default).
       if (zone_map_handle) {
         built_zone_maps.push_back(*zone_map_handle);
         row_group.zone_map = *zone_map_handle;

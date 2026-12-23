@@ -32,9 +32,9 @@
  *   host and serializes it (@ref send_result_slices) into a string of its exact size
  *   (@ref to_arrow_ipc). A slice over @ref max_result_message_bytes is halved until it fits; a
  *   single row over the bound fails the query.
- * - A result of several ranges is sent by a @ref pipelined_slice_sender: range i+1 is copied and
- *   serialized while slice i is sent. The task manager then holds one range's host copy and at
- *   most two serialized slices.
+ * - Once enough of a result was sent, its slices go through a @ref result_slice_pipeline: range
+ *   i+1 is copied and serialized while slice i is sent. The task manager then holds one range's
+ *   host copy and at most two serialized slices, the one in the sender bounded in size.
  * - The node manager decodes each slice as it arrives (@ref read_result_slice, every batch of it,
  *   zero-copy on the message's bytes) and keeps a rank's slices only if the rank's last message
  *   reports success. It answers with these batches as they are (no combined copy). Any failed rank
@@ -57,6 +57,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -205,6 +206,68 @@ class pipelined_slice_sender {
   std::exception_ptr _error;         ///< The send function's exception, if any.
   std::int64_t _sent = 0;            ///< The slices sent.
   std::thread _thread;               ///< Started last, after every field it uses.
+};
+
+/**
+ * @brief Sends result slices in order, through a @ref pipelined_slice_sender once enough bytes were
+ * sent, with a bound on what the sender holds.
+ *
+ * # Design
+ *
+ * A slice goes to the sender thread only if both hold:
+ * - The slices handed over before it have at least `start_after_bytes` bytes. Until then every
+ *   slice is sent on the calling thread, as without a pipeline. The node manager then already
+ *   holds that many bytes of the result, and no longer makes a combined second copy of them at the
+ *   end, so the pipeline's extra memory is paid for by a saving at least that large.
+ * - The slice has at most `max_pipelined_bytes` bytes. A larger slice (a skewed range) is sent on
+ *   the calling thread after the sender has sent everything handed to it, so a blocked sender
+ *   never holds more than one slice of at most `max_pipelined_bytes` bytes.
+ *
+ * The extra host memory over sending on the calling thread is therefore at most one slice of
+ * `max_pipelined_bytes` bytes and its serialized message in the transport. The order of the slices
+ * is the order of the `operator()` calls in every case, since a slice sent on the calling thread
+ * waits for the sender first.
+ *
+ * Errors are those of @ref pipelined_slice_sender, rethrown by the next `operator()` or `finish()`.
+ */
+class result_slice_pipeline {
+ public:
+  /**
+   * @brief A pipeline that has sent nothing yet.
+   *
+   * @param send Takes one serialized slice, on the calling thread or on the sender thread, never
+   * concurrently.
+   * @param start_after_bytes The bytes to send on the calling thread before the sender is used.
+   * @param max_pipelined_bytes The largest slice that the sender takes.
+   * @throws std::invalid_argument if @p send is empty or @p start_after_bytes is negative.
+   */
+  result_slice_pipeline(std::function<void(std::string)> send,
+                        std::int64_t start_after_bytes,
+                        std::int64_t max_pipelined_bytes);
+
+  /**
+   * @brief Sends @p slice after every earlier one, on this thread or on the sender thread.
+   *
+   * @throws Whatever the send function threw for this or an earlier slice.
+   */
+  void operator()(std::string slice);
+
+  /**
+   * @brief Waits until every slice was sent.
+   *
+   * @return The number of slices sent.
+   * @throws Whatever the send function threw.
+   */
+  std::int64_t finish();
+
+ private:
+  std::function<void(std::string)> _send;
+  std::int64_t _start_after_bytes;
+  std::int64_t _max_pipelined_bytes;
+  std::int64_t _handed_bytes   = 0;  ///< The bytes of the slices handed over so far.
+  std::int64_t _sent_here      = 0;  ///< The slices sent on the calling thread.
+  std::int64_t _sent_by_sender = 0;  ///< The slices the sender sent, as of its last `finish`.
+  std::optional<pipelined_slice_sender> _sender;  ///< Started at the first pipelined slice.
 };
 
 /**

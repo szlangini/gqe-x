@@ -3315,6 +3315,66 @@ TEST_P(EvalExpressionsTest, LongInListMembership)
 }
 
 /**
+ * P-STRING r2 (Codex CP1 r1 major): an OR of 16 equalities whose values differ only in a CASE
+ * branch that is NULL in one and '' in the other (a typed NULL string stores the empty string) is
+ * no IN list: A IN (15 options) OR B = '' with A = CASE WHEN c THEN NULL ELSE substr(s, 0, 3) END
+ * and B = CASE WHEN c THEN '' ELSE substr(s, 0, 3) END. Collapsed into A IN (15 options, ''), a row
+ * with c gives NULL instead of TRUE. Expected: DuckDB 1.5.6 (rows 1 and 5 discriminate). The same
+ * with INT64 values that differ in a NULL against a 0 literal.
+ */
+TEST_P(EvalExpressionsTest, LongInListKeepsValuesThatDifferInNullLiterals)
+{
+  using bools = column_wrapper<bool>;
+  cudf::test::strings_column_wrapper const words({"a00x", "zzz", "zzz", "", "", "a01"},
+                                                 {1, 1, 1, 1, 0, 1});
+  column_wrapper<bool> const flags({false, true, false, false, false, true});
+  auto const prefix = std::make_shared<gqe::substr_expression>(
+    std::make_shared<gqe::column_reference_expression>(0), 0, 3);
+  auto const flag = std::make_shared<gqe::column_reference_expression>(1);
+  gqe::if_then_else_expression const a(
+    flag, std::make_shared<gqe::literal_expression<std::string>>("", true), prefix);
+  auto const b = std::make_shared<gqe::if_then_else_expression>(
+    flag, std::make_shared<gqe::literal_expression<std::string>>(""), prefix);
+  std::vector<std::shared_ptr<gqe::expression>> options;
+  // 'a00' .. 'a14'.
+  for (int v = 0; v < 15; ++v) {
+    options.push_back(std::make_shared<gqe::literal_expression<std::string>>(
+      std::string{"a"} + static_cast<char>('0' + v / 10) + static_cast<char>('0' + v % 10)));
+  }
+  auto const strings_or = gqe::logical_or_expression(
+    make_in_list(a, options),
+    std::make_shared<gqe::equal_expression>(
+      b, std::make_shared<gqe::literal_expression<std::string>>("")));
+
+  column_wrapper<std::int64_t> const ints({3, 5, 20, 0, 0, 7}, {1, 1, 1, 1, 0, 1});
+  auto const int_ref = std::make_shared<gqe::column_reference_expression>(2);
+  gqe::if_then_else_expression const x(
+    flag, std::make_shared<gqe::literal_expression<std::int64_t>>(0, true), int_ref);
+  auto const y = std::make_shared<gqe::if_then_else_expression>(
+    flag, std::make_shared<gqe::literal_expression<std::int64_t>>(0), int_ref);
+  std::vector<std::shared_ptr<gqe::expression>> numbers;
+  for (std::int64_t v = 1; v <= 15; ++v) {
+    numbers.push_back(std::make_shared<gqe::literal_expression<std::int64_t>>(v));
+  }
+  auto const ints_or = gqe::logical_or_expression(
+    make_in_list(x, numbers),
+    std::make_shared<gqe::equal_expression>(
+      y, std::make_shared<gqe::literal_expression<std::int64_t>>(0)));
+
+  auto const table = cudf::table_view{{words, flags, ints}};
+  std::vector<gqe::expression const*> const expressions{&strings_or, &ints_or};
+  auto evaluated = gqe::evaluate_expressions(
+    this->optimization_params, gqe::expression_input(table), expressions);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    bools({true, true, false, true, false, true}, {1, 1, 1, 1, 0, 1}),
+    evaluated.evaluated_result[0]);
+  // x IN (1..15) OR y = 0: 3 TRUE; c TRUE (y = 0); 20 FALSE; 0 TRUE (y = 0); NULL; c TRUE.
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    bools({true, true, false, true, false, true}, {1, 1, 1, 1, 0, 1}),
+    evaluated.evaluated_result[1]);
+}
+
+/**
  * F21a: CAST(VARCHAR AS BIGINT) of [+-]digits within the BIGINT range equals DuckDB 1.5.6, also
  * of a regexp_replace result; NULL stays NULL. Every other string fails loudly ("Conversion
  * Error"): those DuckDB refuses ('', '-', '+', overflow, '12a', non-ASCII digits) and those it

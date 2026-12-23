@@ -709,9 +709,15 @@ std::vector<std::vector<cudf::size_type>> compute_null_counts(const cudf::table_
     if (column.has_nulls()) {
       GQE_LOG_DEBUG("Column {} has null values; computing null counts for each zone map partition",
                     i);
+      // P-PRUNE: the partition offsets are row positions of the view, the null mask is the one
+      // of the whole parent column, so a sliced view's offset has to be added to every bound.
+      std::vector<cudf::size_type> mask_offsets(offsets);
+      for (auto& bound : mask_offsets) {
+        bound += column.offset();
+      }
       auto column_null_counts = cudf::segmented_null_count(
         column.null_mask(),
-        cudf::host_span<cudf::size_type>(offsets.data(), offsets.size(), false),
+        cudf::host_span<cudf::size_type>(mask_offsets.data(), mask_offsets.size(), false),
         stream);
       null_counts.push_back(std::move(column_null_counts));
     } else {
@@ -835,27 +841,6 @@ gqe::basic_zone_map<StorageHandle>::basic_zone_map(Args&&... args)
   auto reader       = std::make_shared<arrow::io::BufferReader>(buffer);
   auto batch_reader = arrow::ipc::RecordBatchStreamReader::Open(reader).ValueOrDie();
   _zone_map_cache   = batch_reader->Next().ValueOrDie();
-
-  // P-PRUNE: no pruning on floating-point columns. cuDF's MIN / MAX reductions select with
-  // `lhs < rhs ? lhs : rhs`, so a NaN in a partition may or may not become its MIN or MAX,
-  // depending on the reduction order. A NaN bound makes every comparison false and would prune a
-  // partition whose other values match; a bound that skipped the NaN can exclude NaN rows that the
-  // filter keeps under a NaN-is-greatest order. A NULL bound makes the comparison unknown, and
-  // evaluate() keeps such partitions. The persisted zone map is unchanged.
-  if (_zone_map_cache) {
-    auto columns  = _zone_map_cache->columns();
-    bool replaced = false;
-    for (auto& column : columns) {
-      if (arrow::is_floating(column->type_id())) {
-        column   = arrow::MakeArrayOfNull(column->type(), column->length()).ValueOrDie();
-        replaced = true;
-      }
-    }
-    if (replaced) {
-      _zone_map_cache = arrow::RecordBatch::Make(
-        _zone_map_cache->schema(), _zone_map_cache->num_rows(), std::move(columns));
-    }
-  }
 }
 
 template <class StorageHandle>
@@ -871,15 +856,29 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
   auto const num_partitions = static_cast<cudf::size_type>(_zone_map_cache->num_rows());
 
   // P-PRUNE: a partition is pruned only if the zone-map filter is FALSE for it. A NULL result
-  // (unknown: a MIN / MAX without value, see the constructor) keeps the partition; so does a filter
-  // that Arrow cannot bind to the zone-map schema (e.g. a type pair without a common type) or
-  // evaluate, or whose result is not one BOOLEAN per partition. These keep every partition instead
+  // (unknown: a MIN / MAX without value) keeps the partition; so does a filter that Arrow cannot
+  // bind to the zone-map schema (e.g. a type pair without a common type) or evaluate, or whose
+  // result is not one BOOLEAN per partition, or any exception. These keep every partition instead
   // of aborting the process in ValueOrDie(): the filter relation above the read still filters.
   std::shared_ptr<arrow::BooleanArray> mask_array;
-  {
+  try {
     auto bound_expr = partial_filter.Bind(*_zone_map_cache->schema());
     if (bound_expr.ok()) {
       arrow::compute::ExecBatch exec_batch(*_zone_map_cache);
+      // P-PRUNE: no pruning on floating-point columns. cuDF's MIN / MAX reductions select with
+      // `lhs < rhs ? lhs : rhs`, so a NaN in a partition may or may not become its MIN or MAX,
+      // depending on the reduction order. A NaN bound makes every comparison false and would prune
+      // a partition whose other values match; a bound that skipped the NaN can exclude NaN rows
+      // that the filter keeps under a NaN-is-greatest order. Each floating-point MIN / MAX enters
+      // the evaluation as a NULL scalar of its type, so its comparisons are unknown. This only
+      // swaps the batch's datums (no buffer is allocated), only when a filter is evaluated; the
+      // cached and persisted zone map is unchanged. A filter over floating-point columns only
+      // evaluates to a scalar and keeps every partition (the length check below).
+      for (auto& value : exec_batch.values) {
+        if (value.is_array() && arrow::is_floating(value.type()->id())) {
+          value = arrow::Datum(arrow::MakeNullScalar(value.type()));
+        }
+      }
       auto mask_datum = arrow::compute::ExecuteScalarExpression(*bound_expr, exec_batch);
       if (mask_datum.ok() && mask_datum->is_array() &&
           mask_datum->type()->id() == arrow::Type::BOOL &&
@@ -894,6 +893,9 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
       GQE_LOG_DEBUG("Zone map filter does not bind, not pruning: {}",
                     bound_expr.status().ToString());
     }
+  } catch (std::exception const& error) {
+    GQE_LOG_DEBUG("Zone map filter evaluation failed, not pruning: {}", error.what());
+    mask_array.reset();
   }
 
   std::vector<partition> result{};

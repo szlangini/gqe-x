@@ -20,12 +20,14 @@
 #include <gqe/device_properties.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/logger.hpp>
+#include <gqe/utility/pinned_batch_arrays.hpp>
 
 #include <rmm/cuda_device.hpp>
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -106,125 +108,6 @@ void execute_extra_dummy_copy(void** dst_ptrs,
   }
 }
 
-/**
- * @brief Pinned host storage for the pointer and size arrays of one `cudaMemcpyBatchAsync` call.
- *
- * The three arrays share one pinned allocation of `3 * capacity` eight-byte entries.
- */
-struct pinned_batch_arrays {
-  void** dst_ptrs{};
-
-  void** src_ptrs{};
-
-  size_t* sizes{};
-
-  size_t capacity{};
-};
-
-static_assert(sizeof(void*) == sizeof(size_t), "The batch arrays share one allocation");
-
-/**
- * @brief Process-wide pool of pinned batch arrays, reused by `copy_batch::execute`.
- *
- * # Design
- *
- * `copy_batch::execute` used to allocate its three arrays from the cuDF pinned pool on every call.
- * That pool is stream-ordered and shared with cuDF, so a block can still be read by a copy that a
- * cuDF call enqueued earlier on the same stream. A `stream.sync()` before the host wrote the arrays
- * was therefore required on every call. A buffer of this pool is only ever used by one caller at a
- * time, and the caller returns it only after `stream.sync()` has observed that the batched copy
- * consumed it. A buffer handed out again therefore has no pending reader, and the host may write it
- * without synchronizing first.
- *
- * Buffers are allocated with `cudaHostAlloc(cudaHostAllocPortable)`, so they are valid for every
- * device context of the process. They are never freed: `cudaFreeHost` synchronizes the device,
- * and freeing at static destruction could run after the CUDA runtime is torn down. A caller that
- * fails after enqueueing a copy does not return its buffer (the copy may still read it), so the
- * buffer is leaked instead of reused.
- *
- * Capacities are powers of two of at least `min_capacity` requests. A new buffer is allocated
- * only when every free buffer is too small or all are in use. The pool therefore holds at most
- * `C * (1 + log2(N / min_capacity))` buffers, where `C` is the peak number of concurrent
- * `execute` calls and `N` the largest batch, each of `24 * capacity` bytes.
- *
- * ## Thread Safety
- *
- * `acquire` and `release` are thread-safe. The free list is guarded by a mutex that is never held
- * across a CUDA call.
- */
-class pinned_batch_array_pool {
- public:
-  /// Smallest capacity in requests of a new buffer (96 KiB of arrays).
-  static constexpr size_t min_capacity = 4096;
-
-  /**
-   * @brief Return the process-wide pool.
-   *
-   * The pool is intentionally leaked so that no buffer is freed after the CUDA runtime is torn
-   * down.
-   */
-  static pinned_batch_array_pool& instance()
-  {
-    static auto* pool = new pinned_batch_array_pool();
-    return *pool;
-  }
-
-  /**
-   * @brief Take a free buffer with room for @p num_requests requests, or allocate one.
-   *
-   * @param[in] num_requests Number of copy requests the arrays must hold.
-   * @return Arrays that the caller owns exclusively until it calls `release`.
-   */
-  pinned_batch_arrays acquire(size_t num_requests)
-  {
-    {
-      std::scoped_lock guard(_mutex);
-      // The smallest buffer that fits keeps the larger ones for larger batches.
-      auto best = _free.end();
-      for (auto it = _free.begin(); it != _free.end(); ++it) {
-        if (it->capacity >= num_requests &&
-            (best == _free.end() || it->capacity < best->capacity)) {
-          best = it;
-        }
-      }
-      if (best != _free.end()) {
-        auto const arrays = *best;
-        _free.erase(best);
-        return arrays;
-      }
-    }
-    auto const capacity = std::bit_ceil(std::max(num_requests, min_capacity));
-    void* storage{};
-    GQE_CUDA_TRY(cudaHostAlloc(&storage, 3 * capacity * sizeof(void*), cudaHostAllocPortable));
-    auto** entries = static_cast<void**>(storage);
-    return {.dst_ptrs = entries,
-            .src_ptrs = entries + capacity,
-            .sizes    = reinterpret_cast<size_t*>(entries + 2 * capacity),
-            .capacity = capacity};
-  }
-
-  /**
-   * @brief Return arrays that no pending copy reads any more.
-   *
-   * @param[in] arrays Arrays from `acquire`, whose last batched copy the caller has synchronized.
-   */
-  void release(pinned_batch_arrays arrays) noexcept
-  {
-    std::scoped_lock guard(_mutex);
-    try {
-      _free.push_back(arrays);
-    } catch (...) {
-      // Out of host memory for the free list: leak the buffer rather than free it.
-    }
-  }
-
- private:
-  pinned_batch_array_pool() = default;
-
-  std::mutex _mutex;
-  std::vector<pinned_batch_arrays> _free;  // Guarded by _mutex.
-};
-
 }  // namespace
 
 namespace gqe {
@@ -246,6 +129,58 @@ int detect_launch_grid_size(void const* const kernel,
 
   return max_active_blocks * num_sms;
 }
+
+static_assert(sizeof(void*) == sizeof(size_t), "The batch arrays share one allocation");
+
+pinned_batch_array_pool& pinned_batch_array_pool::instance()
+{
+  static auto* pool = new pinned_batch_array_pool();
+  return *pool;
+}
+
+pinned_batch_arrays pinned_batch_array_pool::acquire(size_t num_requests)
+{
+  {
+    std::scoped_lock guard(_mutex);
+    // The smallest buffer that fits keeps the larger ones for larger batches.
+    auto best = _free.end();
+    for (auto it = _free.begin(); it != _free.end(); ++it) {
+      if (it->capacity >= num_requests && (best == _free.end() || it->capacity < best->capacity)) {
+        best = it;
+      }
+    }
+    if (best != _free.end()) {
+      auto const arrays = *best;
+      _free.erase(best);
+      return arrays;
+    }
+  }
+  auto const capacity = std::bit_ceil(std::max(num_requests, min_capacity));
+  void* storage{};
+  GQE_CUDA_TRY(cudaHostAlloc(&storage, 3 * capacity * sizeof(void*), cudaHostAllocPortable));
+  auto** entries = static_cast<void**>(storage);
+  return {.dst_ptrs = entries,
+          .src_ptrs = entries + capacity,
+          .sizes    = reinterpret_cast<size_t*>(entries + 2 * capacity),
+          .capacity = capacity};
+}
+
+void pinned_batch_array_pool::release(pinned_batch_arrays arrays) noexcept
+{
+  std::scoped_lock guard(_mutex);
+  try {
+    _free.push_back(arrays);
+  } catch (...) {
+    // Out of host memory for the free list: leak the buffer rather than free it.
+  }
+}
+
+size_t pinned_batch_array_pool::free_count() const
+{
+  std::scoped_lock guard(_mutex);
+  return _free.size();
+}
+
 }  // namespace detail
 
 int get_device_count()
@@ -277,11 +212,12 @@ void do_batched_memcpy(
   void** dst_ptrs, void** src_ptrs, size_t* sizes, size_t num_buffers, cudaStream_t stream)
 {
   assert(num_buffers > 0 && "Must at least copy a single buffer");
-  std::vector<cudaMemcpyAttributes> attrs(1);
-  attrs[0].srcAccessOrder       = cudaMemcpySrcAccessOrderStream;
-  attrs[0].flags                = 0;
-  std::vector<size_t> attrsIdxs = {0};
-  size_t numAttrs               = attrs.size();
+  // Fixed-size local arrays: nothing before the API call allocates or throws.
+  std::array<cudaMemcpyAttributes, 1> attrs{};
+  attrs[0].srcAccessOrder         = cudaMemcpySrcAccessOrderStream;
+  attrs[0].flags                  = 0;
+  std::array<size_t, 1> attrsIdxs = {0};
+  size_t numAttrs                 = attrs.size();
 #ifndef NDEBUG
   for (size_t i = 0; i < num_buffers; ++i) {
     GQE_LOG_DEBUG("i = {}, dst_ptrs[i] = {}, src_ptrs[i] = {}, sizes[i] = {}",
@@ -371,13 +307,14 @@ void copy_batch::execute(cuda::stream_ref stream, double total_copy_multiplier) 
 
   nvtx_scoped_range nvtx_range("Filling cudaMemcpyBatchAsync arrays");
 
-  // The arrays have no pending reader (see `pinned_batch_array_pool`), so the host writes them
-  // without synchronizing the stream first.
-  auto& array_pool  = pinned_batch_array_pool::instance();
-  auto const arrays = array_pool.acquire(size());
-  auto** dst_ptrs   = arrays.dst_ptrs;
-  auto** src_ptrs   = arrays.src_ptrs;
-  auto* sizes       = arrays.sizes;
+  // The arrays have no pending reader (see `detail::pinned_batch_array_pool`), so the host writes
+  // them without synchronizing the stream first. The lease returns them if this call fails before
+  // it submits a copy.
+  detail::pinned_batch_arrays_lease lease(detail::pinned_batch_array_pool::instance(), size());
+  auto const& arrays = lease.arrays();
+  auto** dst_ptrs    = arrays.dst_ptrs;
+  auto** src_ptrs    = arrays.src_ptrs;
+  auto* sizes        = arrays.sizes;
 
   GQE_LOG_DEBUG(
     "Acquired pointer arrays for batched memcpy; src_ptrs = {}, dst_ptrs = {}, sizes = {}",
@@ -412,15 +349,16 @@ void copy_batch::execute(cuda::stream_ref stream, double total_copy_multiplier) 
   }
 
   GQE_LOG_DEBUG("Batched memcpy");
+  // From here a failure may leave a copy reading the arrays, so the lease no longer returns them.
+  lease.mark_submitted();
   do_batched_memcpy(dst_ptrs, src_ptrs, sizes, size(), stream.get());
   if (total_copy_multiplier > 1.0) {
     execute_extra_dummy_copy(dst_ptrs, src_ptrs, sizes, size(), stream, dummy_copy_config);
   }
   // Keep this sync in this function because cudaMemcpyBatchAsync consumes the pointer/size arrays
-  // asynchronously, and the arrays go back to the pool when we return. If anything above throws,
-  // the arrays are not returned, because an enqueued copy may still read them.
+  // asynchronously, and the arrays go back to the pool when we return.
   stream.sync();
-  array_pool.release(arrays);
+  lease.release_after_sync();
 }
 
 }  // namespace utility

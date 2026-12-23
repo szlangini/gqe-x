@@ -177,7 +177,7 @@ struct optimization_parameters_data {
                                     ///< customized Parquet reader for io_uring.
   bool use_overlap_mtx =
     true;  ///< Enable better overlap and pipelining by using locks in memory read task
-  bool use_partition_pruning = false;  ///< Enable partition pruning for in-memory tables.
+  bool use_partition_pruning = true;  ///< Enable partition pruning for in-memory tables.
   bool use_device_column_cache =
     true;  ///< Let in-memory reads within one client query share their projected columns on the
            ///< device: a later read of the same table range copies the column device to device
