@@ -9190,6 +9190,21 @@ struct device_column_cache_counters {
   std::uint64_t string_hits = 0;  ///< Hits that copied a STRING column.
   std::uint64_t all_lines   = 0;  ///< Counter lines of any request, also of other queries.
   std::uint64_t bypasses    = 0;  ///< The node manager's `bypassed recursive` lines of the query.
+  std::set<std::string>
+    children;  ///< The query's recursive-step executions (`gqe_recursive_step`).
+  std::uint64_t executions     = 0;   ///< `GQE_DEVICE_COLUMN_CACHE_EXECUTION` lines of the query.
+  std::uint64_t all_executions = 0;   ///< Such lines of any execution: one per scoped execution.
+  std::set<std::string> scoped;       ///< The query ids of all scoped executions.
+  std::uint64_t execution_fills = 0;  ///< Fills of all scoped executions.
+  std::uint64_t execution_hits  = 0;  ///< Hits of all scoped executions.
+
+  /// Whether any count differs from `other`'s.
+  [[nodiscard]] bool differs(device_column_cache_counters const& other) const
+  {
+    return lines != other.lines || all_lines != other.all_lines || bypasses != other.bypasses ||
+           children != other.children || executions != other.executions ||
+           all_executions != other.all_executions;
+  }
 };
 
 /** @brief The text of `GQE_LOG_FILE` from byte `offset` on; empty without the file. */
@@ -9252,9 +9267,29 @@ device_column_cache_counters cache_counters_after(std::size_t offset, std::strin
     device_column_cache_counters counters;
     std::istringstream text(cache_log_from(offset));
     for (std::string line; std::getline(text, line);) {
+      // gqe_recursive_step:<parent>:<child>:<cte>:<iteration>:<kind>:<rows> (node manager).
+      constexpr std::string_view step = "gqe_recursive_step:";
+      if (auto const s = line.find(step); s != std::string::npos) {
+        std::string_view rest = std::string_view(line).substr(s + step.size());
+        auto const colon      = rest.find(':');
+        if (colon != std::string_view::npos && rest.substr(0, colon) == query_id) {
+          auto child = rest.substr(colon + 1);
+          counters.children.emplace(child.substr(0, child.find(':')));
+        }
+        continue;
+      }
       auto const at = line.find(marker);
       if (at == std::string::npos) { continue; }
       auto const fields = std::string_view(line).substr(at);
+      if (fields.starts_with("GQE_DEVICE_COLUMN_CACHE_EXECUTION ")) {
+        ++counters.all_executions;
+        auto const execution = std::string(log_text(fields, "query"));
+        counters.scoped.insert(execution);
+        counters.execution_fills += log_field(fields, "fills");
+        counters.execution_hits += log_field(fields, "hits");
+        if (execution == query_id) { ++counters.executions; }
+        continue;
+      }
       if (fields.find(" bypassed recursive ") != std::string_view::npos) {
         if (log_text(fields, "query") == query_id) { ++counters.bypasses; }
         continue;
@@ -9276,9 +9311,10 @@ device_column_cache_counters cache_counters_after(std::size_t offset, std::strin
   auto quiet_since    = std::chrono::steady_clock::now();
   while (std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    auto now = parse();
-    if (now.lines != last.lines || now.bypasses != last.bypasses) {
-      last        = std::move(now);
+    auto now           = parse();
+    bool const changed = now.differs(last);
+    last               = std::move(now);  // Always the latest parse.
+    if (changed) {
       quiet_since = std::chrono::steady_clock::now();
       continue;
     }
@@ -9367,13 +9403,23 @@ TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
       ASSERT_FALSE(query_id.empty()) << "No reply query id for: " << query.sql << "\n" << output;
       auto const counters = cache_counters_after(offset, query_id);
       if (query.sql.starts_with("WITH RECURSIVE")) {
-        // Bypassed: no execution of the request had a cache scope, so none logged counters.
+        // Bypassed: no execution of the request, neither the final plan nor any of its linked
+        // recursive-step children, had a cache scope, so none logged counters or a scoped
+        // execution, and none filled or hit.
         EXPECT_EQ(counters.bypasses, 1U) << "run " << run << ": " << query.sql;
+        EXPECT_FALSE(counters.children.empty()) << "No linked recursive steps: " << query.sql;
+        for (auto const& child : counters.children) {
+          EXPECT_FALSE(counters.scoped.contains(child)) << "A child had a cache scope: " << child;
+        }
+        EXPECT_EQ(counters.all_executions, 0U) << "run " << run << ": " << query.sql;
+        EXPECT_EQ(counters.execution_fills + counters.execution_hits, 0U) << query.sql;
         EXPECT_EQ(counters.all_lines, 0U) << "run " << run << ": " << query.sql;
         continue;
       }
       EXPECT_EQ(counters.bypasses, 0U) << query.sql;
       EXPECT_GT(counters.lines, 0U) << "No cache counters logged for: " << query.sql;
+      // The per-execution signal works: the scoped final execution logged it on every rank.
+      EXPECT_EQ(counters.executions, counters.lines) << query.sql;
       // One client request, one line per task manager.
       EXPECT_EQ(counters.requests.size(), 1U) << query.sql;
       EXPECT_EQ(counters.ranks.size(), counters.lines) << query.sql;
