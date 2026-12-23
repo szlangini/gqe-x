@@ -1538,6 +1538,17 @@ target_link_libraries(zone_map_test PUBLIC cudf::cudftestutil
                                            cudf::cudftestutil_impl)
 add_test(NAME zone_map_test COMMAND zone_map_test)
 
+# P-PRUNE fixture: conservative zone-map pruning (BIGINT time ranges, NULL / NaN bounds, shared
+# expression nodes, row groups without zone map, unbindable literals).
+add_executable(zone_map_pruning_test storage/zone_map_pruning_test.cpp)
+target_include_directories(zone_map_pruning_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(zone_map_pruning_test PUBLIC gqe)
+target_link_libraries(zone_map_pruning_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(zone_map_pruning_test PUBLIC cudf::cudftestutil
+                                                   cudf::cudftestutil_impl)
+add_test(NAME zone_map_pruning_test COMMAND zone_map_pruning_test)
+
 add_executable(
   executor_next_test
   executor_next/utilities/signal_barrier_test.cpp
