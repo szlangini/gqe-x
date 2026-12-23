@@ -38,6 +38,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/interop.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -53,9 +54,13 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace gqe::task_manager {
 
@@ -125,8 +130,10 @@ std::int64_t device_bytes(cudf::column_view const& column, cuda::stream_ref stre
     return bytes + static_cast<std::int64_t>(cudf::size_of(column.type())) * column.size();
   }
   if (column.type().id() == cudf::type_id::STRING) {
-    return bytes + cudf::strings_column_view(column).chars_size(stream) +
-           std::int64_t{8} * (column.size() + 1);
+    // The characters of the rows only: `chars_size` would count the whole column's for a slice.
+    auto const [first, last] =
+      cudf::strings::detail::get_first_and_last_offset(cudf::strings_column_view(column), stream);
+    return bytes + (last - first) + std::int64_t{8} * (column.size() + 1);
   }
   for (auto child = column.child_begin(); child != column.child_end(); ++child) {
     bytes += device_bytes(*child, stream);
@@ -283,6 +290,29 @@ plan_executor::plan_executor(task_manager_context* ctx, int rank, bool multi_pro
 {
 }
 
+compacted_result_view compact_sliced_strings(cudf::table_view view,
+                                             cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr)
+{
+  compacted_result_view result;
+  std::vector<cudf::column_view> columns;
+  columns.reserve(static_cast<std::size_t>(view.num_columns()));
+  for (auto const& column : view) {
+    bool const is_sliced_string =
+      column.type().id() == cudf::type_id::STRING && column.size() > 0 &&
+      (column.offset() != 0 ||
+       column.child(cudf::strings_column_view::offsets_column_index).size() != column.size() + 1);
+    if (!is_sliced_string) {
+      columns.push_back(column);
+      continue;
+    }
+    result.owned.push_back(std::make_unique<cudf::column>(column, stream, mr));
+    columns.push_back(result.owned.back()->view());
+  }
+  result.view = cudf::table_view(columns);
+  return result;
+}
+
 std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                std::int64_t slice_bytes,
                                std::int64_t max_message_bytes,
@@ -298,8 +328,10 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     column_names.push_back(std::format("column_{}", i));
   }
   auto const to_host = [&](cudf::table_view const& view) {
+    // The copies of sliced STRING columns live until the host copy is complete.
+    auto const compacted = compact_sliced_strings(view, stream, mr);
     return gqe::utility::cudf_table_to_arrow(
-      std::span<cudf::table_view const>(&view, 1), column_names, stream, mr);
+      std::span<cudf::table_view const>(&compacted.view, 1), column_names, stream, mr);
   };
   bool const all_empty =
     std::ranges::all_of(views, [](auto const& view) { return view.num_rows() == 0; });
@@ -308,12 +340,36 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     send_slice(rpc::to_arrow_ipc(*to_host(views[0])));
     return 1;
   }
+
+  // The estimate of each view and the number of ranges they make.
+  std::vector<std::int64_t> estimated_bytes(views.size(), 0);
+  std::size_t num_ranges = 0;
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    if (views[i].num_rows() == 0) { continue; }
+    estimated_bytes[i] = device_bytes(views[i], stream);
+    num_ranges +=
+      rpc::result_row_ranges(views[i].num_rows(), estimated_bytes[i], slice_bytes).size();
+  }
+
+  // Several ranges: the send of one slice overlaps the host copy of the next. One range: the slice
+  // is sent on this thread, as there is nothing to overlap.
+  std::optional<rpc::pipelined_slice_sender> pipeline;
+  if (num_ranges > 1) { pipeline.emplace(send_slice); }
+  auto const send = [&](std::string ipc) {
+    if (pipeline.has_value()) {
+      (*pipeline)(std::move(ipc));
+    } else {
+      send_slice(std::move(ipc));
+    }
+  };
+
   std::int64_t sent = 0;
-  for (auto const& view : views) {
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    auto const& view = views[i];
     if (view.num_rows() == 0) { continue; }
     sent += rpc::send_result_slices(
       view.num_rows(),
-      device_bytes(view, stream),
+      estimated_bytes[i],
       slice_bytes,
       max_message_bytes,
       [&](rpc::row_range range) {
@@ -322,8 +378,9 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
         auto const slice = cudf::slice(view, bounds, stream).front();
         return to_host(slice);
       },
-      send_slice);
+      send);
   }
+  if (pipeline.has_value()) { pipeline->finish(); }
   return sent;
 }
 

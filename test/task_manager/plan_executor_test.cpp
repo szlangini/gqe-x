@@ -40,6 +40,8 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 #include <cudf/io/parquet_metadata.hpp>
+#include <cudf/strings/detail/utilities.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -50,8 +52,10 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 auto const temp_env = static_cast<cudf::test::TempDirTestEnvironment*>(
@@ -406,4 +410,128 @@ TEST_F(PlanExecutorTest, SendsAnEmptyResultAsOneSliceWithItsSchema)
   ASSERT_EQ(batches.size(), 1U);
   EXPECT_EQ(batches[0]->num_rows(), 0);
   EXPECT_EQ(batches[0]->num_columns(), 2);
+}
+
+namespace {
+
+/// The host copy of @p view as one batch (columns `column_0`, `column_1`, ...), unchanged.
+std::shared_ptr<arrow::RecordBatch> host_copy(cudf::table_view const& view)
+{
+  std::vector<std::string> names;
+  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+    names.push_back("column_" + std::to_string(i));
+  }
+  return gqe::utility::cudf_table_to_arrow(std::span<cudf::table_view const>(&view, 1),
+                                           names,
+                                           cudf::get_default_stream(),
+                                           cudf::get_current_device_resource_ref());
+}
+
+}  // namespace
+
+// `cudf::to_arrow_host` copies a sliced STRING column's characters up to the end of the whole
+// column, so every result slice copied all characters of the result. The compacted slice holds only
+// its own characters, with the same values, schema (types, nullability) and NULLs. Slices: inside
+// (with NULLs), at the end without NULLs (the null mask stays), at the start, and the whole column
+// (not copied). The INT64 column is never copied.
+TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
+{
+  constexpr int rows = 100;
+  std::vector<std::string> texts(rows);
+  std::vector<std::int64_t> keys(rows);
+  for (int i = 0; i < rows; ++i) {
+    texts[i] = std::string(static_cast<std::size_t>(10 + i % 7), static_cast<char>('a' + i % 26));
+    keys[i]  = i;
+  }
+  auto const valid = cudf::test::iterators::nulls_at({2, 40, 41, 77});
+  cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end(), valid);
+  cudf::test::fixed_width_column_wrapper<std::int64_t> key_column(keys.begin(), keys.end(), valid);
+  cudf::table_view const whole({key_column, text_column});
+  auto const stream    = cudf::get_default_stream();
+  auto const mr        = cudf::get_current_device_resource_ref();
+  auto const all_chars = cudf::strings_column_view(whole.column(1)).chars_size(stream);
+
+  for (auto const& [begin, end] :
+       {std::pair{30, 60}, std::pair{80, 100}, std::pair{0, 20}, std::pair{0, rows}}) {
+    auto const slice         = cudf::slice(whole, {begin, end}, stream).front();
+    auto const [first, last] = cudf::strings::detail::get_first_and_last_offset(
+      cudf::strings_column_view(slice.column(1)), stream);
+    bool const is_whole = begin == 0 && end == rows;
+
+    auto const before          = host_copy(slice);
+    auto const& before_strings = static_cast<arrow::StringArray const&>(*before->column(1));
+    EXPECT_EQ(before_strings.value_data()->size(), all_chars) << "the cuDF behavior changed";
+
+    auto const compacted = gqe::task_manager::compact_sliced_strings(slice, stream, mr);
+    EXPECT_EQ(compacted.owned.size(), is_whole ? 0U : 1U);
+    EXPECT_EQ(compacted.view.column(0).head(), slice.column(0).head());
+    EXPECT_EQ(compacted.view.column(1).nullable(), slice.column(1).nullable());
+    EXPECT_EQ(compacted.view.column(1).null_count(), slice.column(1).null_count());
+
+    auto const after          = host_copy(compacted.view);
+    auto const& after_strings = static_cast<arrow::StringArray const&>(*after->column(1));
+    EXPECT_EQ(after_strings.value_data()->size(), last - first) << begin << ".." << end;
+    EXPECT_TRUE(after->schema()->Equals(*before->schema()))
+      << after->schema()->ToString() << "\nvs\n"
+      << before->schema()->ToString();
+    EXPECT_TRUE(after->Equals(*before)) << after->ToString() << "\nvs\n" << before->ToString();
+    EXPECT_EQ(gqe::rpc::read_result_slice(gqe::rpc::to_arrow_ipc(*after)).at(0)->ToString(),
+              gqe::rpc::read_result_slice(gqe::rpc::to_arrow_ipc(*before)).at(0)->ToString());
+  }
+}
+
+// A result of several ranges is sent on the pipelined sender's thread, in order. A failed send
+// fails the call, and no slice is sent after it. A result of one range is sent on the calling
+// thread.
+TEST_F(PlanExecutorTest, SendsSeveralSlicesOnAnotherThreadAndPropagatesAFailedSend)
+{
+  std::vector<std::int64_t> keys(1000);
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = static_cast<std::int64_t>(i);
+  }
+  cudf::test::fixed_width_column_wrapper<std::int64_t> key_column(keys.begin(), keys.end());
+  cudf::table_view const whole({key_column});
+  std::vector<cudf::table_view> const views{whole};
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const caller = std::this_thread::get_id();
+
+  std::vector<std::string> slices;
+  std::vector<std::thread::id> threads;
+  auto const sent = gqe::task_manager::send_result_views(
+    views, 512, gqe::rpc::max_result_message_bytes, stream, mr, [&](std::string ipc) {
+      threads.push_back(std::this_thread::get_id());
+      slices.push_back(std::move(ipc));
+    });
+  EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
+  EXPECT_GT(slices.size(), 2U);
+  for (auto const& thread : threads) {
+    EXPECT_NE(thread, caller);
+  }
+  EXPECT_TRUE(rows_of(slices)->Equals(*rows_at_once(whole)));
+
+  int calls = 0;
+  EXPECT_THROW(std::ignore = gqe::task_manager::send_result_views(
+                 views,
+                 512,
+                 gqe::rpc::max_result_message_bytes,
+                 stream,
+                 mr,
+                 [&](std::string) {
+                   if (++calls == 2) { throw std::runtime_error("the node manager left"); }
+                 }),
+               std::runtime_error);
+  EXPECT_EQ(calls, 2);
+
+  std::vector<std::thread::id> one_range;
+  EXPECT_EQ(gqe::task_manager::send_result_views(
+              views,
+              std::int64_t{1} << 30,
+              gqe::rpc::max_result_message_bytes,
+              stream,
+              mr,
+              [&](std::string) { one_range.push_back(std::this_thread::get_id()); }),
+            1);
+  ASSERT_EQ(one_range.size(), 1U);
+  EXPECT_EQ(one_range[0], caller);
 }
