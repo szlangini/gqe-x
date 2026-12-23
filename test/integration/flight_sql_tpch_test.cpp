@@ -9141,6 +9141,54 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRecursiveCtes)
 }
 
 /**
+ * @brief P-CACHE: reads within one client query share device columns (the task managers'
+ * request-scoped device column cache, on by default), and the results stay exact. One plan scans
+ * orders three times, string columns are scanned twice, and a recursive CTE reads orders in its
+ * static term and in each of its eight iterations, each of which is its own execution on the task
+ * managers within the same request. The second run is a new request, which drops and refills every
+ * cached column. Expected rows from DuckDB 1.5.6 over gqex_tpch_sf0.01
+ * (test/resource/gqex_tpch_sf0.01/p_cache_device_columns_duckdb.py).
+ */
+TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
+{
+  constexpr std::array<exact_case, 3> cases{{
+    // pcache_three_scans
+    {"SELECT count(*) AS n, sum(o1.o_orderkey) AS sk, sum(o2.o_custkey) AS sc, min(o3.o_orderdate) "
+     "AS md FROM orders AS o1 JOIN orders AS o2 ON o1.o_orderkey = o2.o_orderkey JOIN orders AS o3 "
+     "ON o3.o_orderkey = o2.o_orderkey WHERE o3.o_orderpriority <> '5-LOW'",
+     "Results (1 rows):\n"
+     "+-------+-----------+---------+------------+\n"
+     "| n     | sk        | sc      | md         |\n"
+     "+-------+-----------+---------+------------+\n"
+     "| 12050 | 361479635 | 9082653 | 1992-01-01 |\n"
+     "+-------+-----------+---------+------------+\n"},
+    // pcache_strings_twice
+    {"SELECT count(*) AS n, min(c1.c_name) AS lo, max(c2.c_name) AS hi, sum(c2.c_nationkey) AS sn "
+     "FROM customer AS c1 JOIN customer AS c2 ON c1.c_custkey = c2.c_custkey WHERE c1.c_name <> "
+     "c2.c_address",
+     "Results (1 rows):\n"
+     "+------+--------------------+--------------------+-------+\n"
+     "| n    | lo                 | hi                 | sn    |\n"
+     "+------+--------------------+--------------------+-------+\n"
+     "| 1500 | Customer#000000001 | Customer#000001500 | 17784 |\n"
+     "+------+--------------------+--------------------+-------+\n"},
+    // pcache_recursive_iterations
+    {"WITH RECURSIVE t(k, d) AS (SELECT o_orderkey, 0 FROM orders WHERE o_orderkey < 10 UNION ALL "
+     "SELECT o.o_orderkey, t.d + 1 FROM t JOIN orders AS o ON o.o_orderkey = t.k + 32 WHERE t.d < "
+     "7) SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
+     "Results (1 rows):\n"
+     "+----+------+-----+----+\n"
+     "| n  | sk   | sd  | md |\n"
+     "+----+------+-----+----+\n"
+     "| 56 | 6496 | 196 | 7  |\n"
+     "+----+------+-----+----+\n"},
+  }};
+  expect_exact_results(cases);
+  // A new request: the cache of the first runs is gone, and every column is read anew.
+  expect_exact_results(cases);
+}
+
+/**
  * @brief F27: a LIMIT without ORDER BY inside a recursive term is refused while planning: gqe-cli
  * may inline a CTE that the recursive term reads several times, and the evaluations could keep
  * different rows.
