@@ -18,7 +18,9 @@
 /**
  * @file UC08 E2: a task manager's result travels as slices (gqe/rpc/result_stream.hpp). The rows
  * of the slices, in order, are exactly the result's rows; a slice over the message bound is halved;
- * one row over it fails loudly; a result without rows is one slice without rows. CPU only.
+ * one row over it fails loudly; a result without rows is one slice without rows. The exact-size IPC
+ * encoding writes the bytes of one writer pass, and the pipelined sender keeps the slice order and
+ * rethrows a failed send. CPU only.
  */
 
 #include <gqe/rpc/result_stream.hpp>
@@ -29,10 +31,15 @@
 #include <arrow/io/memory.h>
 #include <arrow/ipc/writer.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -277,6 +284,128 @@ TEST(ReadResultSlice, RoundTripsOneBatch)
 TEST(ReadResultSlice, RejectsBytesThatAreNotArrowIpc)
 {
   EXPECT_THROW(std::ignore = read_result_slice("not arrow ipc"), std::runtime_error);
+}
+
+// ----- to_arrow_ipc -----
+
+/// @p batch written by one stream-writer pass into a growing buffer (the reference encoding).
+std::string one_pass_ipc(arrow::RecordBatch const& batch)
+{
+  auto sink   = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto writer = arrow::ipc::MakeStreamWriter(sink, batch.schema()).ValueOrDie();
+  EXPECT_TRUE(writer->WriteRecordBatch(batch).ok());
+  EXPECT_TRUE(writer->Close().ok());
+  return sink->Finish().ValueOrDie()->ToString();
+}
+
+// The exact-size encoding writes the bytes of a single pass, for whole and sliced batches (a
+// slice rebases its string offsets and shifts its validity bits) and for a batch without rows.
+TEST(ToArrowIpc, WritesTheBytesOfOnePass)
+{
+  auto const batch = make_batch(1000, 7);
+  for (auto const& part : {batch,
+                           batch->Slice(0, 1),
+                           batch->Slice(3, 500),
+                           batch->Slice(999, 1),
+                           batch->Slice(13, 0),
+                           make_batch(0, 1)}) {
+    auto const ipc = to_arrow_ipc(*part);
+    EXPECT_EQ(ipc, one_pass_ipc(*part)) << part->num_rows() << " rows";
+    auto const decoded = read_result_slice(ipc);
+    ASSERT_EQ(decoded.size(), 1U);
+    EXPECT_TRUE(decoded[0]->Equals(*part));
+  }
+}
+
+// ----- pipelined_slice_sender -----
+
+// Slices arrive in hand-over order, on the sender thread, and each hand-over returns only after the
+// previous slice was sent (so at most two serialized slices exist).
+TEST(PipelinedSliceSender, SendsInOrderOnItsThreadOneAtATime)
+{
+  constexpr int count = 50;
+  std::mutex mutex;
+  std::vector<std::string> received;
+  std::atomic<int> completed{0};
+  std::atomic<bool> on_caller_thread{false};
+  auto const caller = std::this_thread::get_id();
+  pipelined_slice_sender sender([&](std::string slice) {
+    if (std::this_thread::get_id() == caller) { on_caller_thread = true; }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    {
+      std::lock_guard guard(mutex);
+      received.push_back(std::move(slice));
+    }
+    ++completed;
+  });
+  for (int i = 0; i < count; ++i) {
+    sender(std::to_string(i));
+    EXPECT_GE(completed.load(), i)
+      << "slice " << i << " was handed over before slice " << i - 1 << " was sent";
+  }
+  EXPECT_EQ(sender.finish(), count);
+  EXPECT_FALSE(on_caller_thread.load());
+  std::lock_guard guard(mutex);
+  ASSERT_EQ(received.size(), static_cast<std::size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    EXPECT_EQ(received[i], std::to_string(i));
+  }
+}
+
+// A failed send is rethrown to the producer, and no slice is sent after it.
+TEST(PipelinedSliceSender, RethrowsAFailedSendAndSendsNoMore)
+{
+  std::atomic<int> calls{0};
+  pipelined_slice_sender sender([&](std::string) {
+    if (++calls == 2) { throw std::runtime_error("the node manager left"); }
+  });
+  sender("0");
+  sender("1");  // Fails on the sender thread.
+  EXPECT_THROW(sender("2"), std::runtime_error);
+  EXPECT_THROW(std::ignore = sender.finish(), std::runtime_error);
+  EXPECT_EQ(calls.load(), 2);
+}
+
+TEST(PipelinedSliceSender, FinishRethrowsTheLastSendsFailure)
+{
+  pipelined_slice_sender sender([](std::string) { throw std::runtime_error("cancelled"); });
+  sender("0");
+  EXPECT_THROW(std::ignore = sender.finish(), std::runtime_error);
+}
+
+// A producer that fails destroys the sender while a send is in progress: the destructor waits for
+// that send and joins, and no other slice is sent.
+TEST(PipelinedSliceSender, DestructorJoinsAfterAProducerFailure)
+{
+  std::atomic<int> calls{0};
+  std::atomic<bool> release{false};
+  {
+    std::optional<pipelined_slice_sender> sender;
+    sender.emplace([&](std::string) {
+      ++calls;
+      while (!release.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+    (*sender)("0");
+    while (calls.load() == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::thread releaser([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      release = true;
+    });
+    sender.reset();
+    releaser.join();
+  }
+  EXPECT_EQ(calls.load(), 1);
+}
+
+TEST(PipelinedSliceSender, NothingHandedOverFinishesAtOnce)
+{
+  pipelined_slice_sender sender([](std::string) { FAIL() << "nothing was handed over"; });
+  EXPECT_EQ(sender.finish(), 0);
+  EXPECT_THROW(pipelined_slice_sender{nullptr}, std::invalid_argument);
 }
 
 TEST(TaskResultSliceBytes, DefaultsTo64MiB)

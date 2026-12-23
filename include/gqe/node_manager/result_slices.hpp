@@ -71,19 +71,23 @@ inline constexpr std::int64_t default_result_slice_bytes = std::int64_t{64} << 2
   std::vector<std::shared_ptr<arrow::RecordBatch>> const& batches, std::int64_t max_bytes);
 
 /**
- * @brief Joins the ranks' partial results, in rank order, into the batches of one table.
+ * @brief Joins the ranks' partial results, in rank order, into the batches of one result.
  *
- * The batches get a common nullability (`utility::with_common_nullability`), are joined into a
- * table and combined (`CombineChunks`), and every batch of the combined table is returned. A
- * STRING column whose characters exceed 2 GiB cannot be one chunk (32-bit offsets), so the
- * combined table can have several batches; the node manager used to read only the first one
- * (Codex F15 r3). The returned rows are checked against the table's row count.
+ * The batches get a common nullability (`utility::with_common_nullability`) and must then have
+ * one schema (names and types). Every batch with rows is returned in order, zero-copy, with the
+ * first batch's schema. The batches are not combined into one: a combined copy would hold the
+ * result twice in host memory and cost a full copy, and DoGet slices the result into messages
+ * anyway (@ref slice_results). The rows, types, nullability and row order are those of the
+ * partial results concatenated. Batches of a STRING column over 2 GiB of characters stay
+ * separate, so 32-bit offsets never overflow.
  *
  * @param[in] partials The ranks' partial results (non-null batches).
- * @param[in] max_batch_rows Test hook: the most rows of one returned batch; 0 means no limit.
+ * @param[in] max_batch_rows Test hook: the most rows of one returned batch (longer batches are
+ * cut into zero-copy slices); 0 means no limit.
  * @return The batches, or none if the partial results have no rows (the caller then answers with
  * an empty result, KNOWN-GQE-LIMITS B-34).
- * @throws std::runtime_error if the partial results cannot be joined or rows are lost.
+ * @throws std::runtime_error if a partial result is null, the partial results have different
+ * schemas, or rows are lost.
  */
 [[nodiscard]] std::vector<std::shared_ptr<arrow::RecordBatch>> merge_partial_results(
   std::vector<std::shared_ptr<arrow::RecordBatch>> partials, std::int64_t max_batch_rows = 0);

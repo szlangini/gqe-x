@@ -23,11 +23,13 @@
 #include <gqe/task_manager/remote_table_cache.hpp>
 #include <gqe/task_manager/service.hpp>
 
+#include <cudf/column/column.hpp>
 #include <cudf/table/table_view.hpp>
 
 #include <cuda/stream_ref>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -116,11 +118,65 @@ class plan_executor {
 };
 
 /**
+ * @brief A result view whose sliced STRING columns were copied to columns of their own rows.
+ *
+ * `view` refers to `owned` for the copied columns and to the input view for every other column.
+ */
+struct compacted_result_view {
+  /// The copies of the sliced STRING columns.
+  std::vector<std::unique_ptr<cudf::column>> owned;
+
+  /// The input view with each sliced STRING column replaced by its copy.
+  cudf::table_view view;
+};
+
+/**
+ * @brief Copies every STRING column of @p view that is a slice of a larger column into a column
+ * of the slice's rows only, so that a host copy of @p view holds only the slice's characters.
+ *
+ * `cudf::to_arrow_host` copies a STRING column's characters up to the last offset of the whole
+ * column, also for a slice. Each slice of a result would then copy (and hold on the host) all
+ * characters of the result's STRING columns. The copy here (`cudf::column` from the view, which
+ * cuts the offsets, characters and null mask to the slice) has the same values, the same NULLs,
+ * the same null-mask presence and the same offset type. Its Arrow schema and values are therefore
+ * the same as the slice's.
+ *
+ * A column counts as sliced if its offset is not zero or its offsets child has more entries than
+ * its rows plus one. Columns of other types and unsliced STRING columns are not copied.
+ *
+ * @param[in] view The rows to copy to the host.
+ * @param[in] stream The stream of the copies.
+ * @param[in] mr The memory resource of the copies.
+ * @return The view to copy to the host and the columns it refers to.
+ */
+[[nodiscard]] compacted_result_view compact_sliced_strings(cudf::table_view view,
+                                                           cuda::stream_ref stream,
+                                                           rmm::device_async_resource_ref mr);
+
+/**
+ * @brief The fewest ranges of a result that @ref send_result_views sends through an
+ * `rpc::pipelined_slice_sender`.
+ *
+ * Pipelining keeps one more serialized slice in host memory while the previous one is sent. The
+ * node manager no longer combines the result into a second copy, which saves the result's size at
+ * its end. A result of at least this many ranges is at least seven slices, so the saving exceeds
+ * the extra slice with a margin for the difference between device and host bytes. Smaller results
+ * are sent on the calling thread, as before, so no result raises the peak host memory.
+ */
+inline constexpr std::size_t min_pipelined_ranges = 8;
+
+/**
  * @brief UC08 E2: sends the result views as slices (gqe/rpc/result_stream.hpp), in order: each
  * view's rows in ranges of about @p slice_bytes device bytes, each range copied to the host
- * (`cudf::slice`, `cudf_table_to_arrow`) and serialized only when it is sent, so the host holds one
- * slice at a time. A serialized slice over @p max_message_bytes is halved. Views without rows send
+ * (`cudf::slice`, @ref compact_sliced_strings, `cudf_table_to_arrow`) and serialized only when it
+ * is sent. A serialized slice over @p max_message_bytes is halved. Views without rows send
  * nothing, unless every view is empty: then one slice without rows carries the schema.
+ *
+ * If the views make at least @ref min_pipelined_ranges ranges, the slices are sent by an
+ * `rpc::pipelined_slice_sender`. The host copy and serialization of range i+1 then overlap the
+ * send of slice i, and the host holds one range's copy and at most two serialized slices. @p send_slice then runs on the
+ * sender's thread, one slice at a time and in order. The device-to-host copies stay on the calling
+ * thread.
  *
  * @param[in] views The result views of the root tasks, all of one schema. Must not be empty.
  * @param[in] slice_bytes The target device bytes of one slice (`rpc::task_result_slice_bytes()`).
