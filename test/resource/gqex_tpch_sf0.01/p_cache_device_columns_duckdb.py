@@ -10,11 +10,12 @@ does.
 Each case reads the same base-table columns several times within one client query. The task
 managers' request-scoped device column cache only counts a column's first read and fills it on the
 second, except where the plan proves the repeat: a column that several read nodes of one plan
-project, and every read of a recursive CTE's recursive term, fill on their first read. Later reads
-copy the column device to device. The cases are a table scanned three times in one plan, string
-columns scanned three times in one plan, and a recursive CTE whose eight iterations (each its own
-execution on the task managers) read the same base table. Every case aggregates on unique keys so
-that the comparison does not depend on row order.
+project fills on its first read. Later reads copy the column device to device. The cases are a
+table scanned three times in one plan and string columns scanned three times in one plan, which
+use the cache, and a recursive CTE whose eight iterations (each its own execution on the task
+managers) read the same base table, which bypasses the cache: a recursive request uses no cache in
+any of its executions, so its result is the cache-off result. Every case aggregates on unique keys
+so that the comparison does not depend on row order.
 """
 
 import os
@@ -34,7 +35,7 @@ CASES = [
      "min(c3.c_name) AS l3 FROM customer AS c1 JOIN customer AS c2 ON c1.c_custkey = c2.c_custkey "
      "JOIN customer AS c3 ON c3.c_custkey = c2.c_custkey WHERE c1.c_name <> c2.c_address"),
     # A recursive CTE whose static term and eight iterations each read orders in their own
-    # execution, all within one request.
+    # execution, all within one request. Recursive requests bypass the cache.
     ("pcache_recursive_iterations",
      "WITH RECURSIVE t(k, d) AS (SELECT o_orderkey, 0 FROM orders WHERE o_orderkey < 10 UNION ALL "
      "SELECT o.o_orderkey, t.d + 1 FROM t JOIN orders AS o ON o.o_orderkey = t.k + 32 WHERE t.d < "

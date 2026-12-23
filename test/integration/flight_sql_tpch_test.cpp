@@ -9188,6 +9188,8 @@ struct device_column_cache_counters {
   std::uint64_t fills       = 0;
   std::uint64_t hits        = 0;
   std::uint64_t string_hits = 0;  ///< Hits that copied a STRING column.
+  std::uint64_t all_lines   = 0;  ///< Counter lines of any request, also of other queries.
+  std::uint64_t bypasses    = 0;  ///< The node manager's `bypassed recursive` lines of the query.
 };
 
 /** @brief The text of `GQE_LOG_FILE` from byte `offset` on; empty without the file. */
@@ -9251,8 +9253,14 @@ device_column_cache_counters cache_counters_after(std::size_t offset, std::strin
     std::istringstream text(cache_log_from(offset));
     for (std::string line; std::getline(text, line);) {
       auto const at = line.find(marker);
-      if (at == std::string::npos || line.find(" request=", at) == std::string::npos) { continue; }
+      if (at == std::string::npos) { continue; }
       auto const fields = std::string_view(line).substr(at);
+      if (fields.find(" bypassed recursive ") != std::string_view::npos) {
+        if (log_text(fields, "query") == query_id) { ++counters.bypasses; }
+        continue;
+      }
+      if (fields.find(" request=") == std::string_view::npos) { continue; }
+      ++counters.all_lines;
       if (log_text(fields, "query") != query_id) { continue; }
       ++counters.lines;
       counters.requests.emplace(log_text(fields, "request"));
@@ -9269,12 +9277,12 @@ device_column_cache_counters cache_counters_after(std::size_t offset, std::strin
   while (std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     auto now = parse();
-    if (now.lines != last.lines) {
+    if (now.lines != last.lines || now.bypasses != last.bypasses) {
       last        = std::move(now);
       quiet_since = std::chrono::steady_clock::now();
       continue;
     }
-    if (last.lines > 0 &&
+    if (last.lines + last.bypasses > 0 &&
         std::chrono::steady_clock::now() - quiet_since > std::chrono::seconds(2)) {
       break;
     }
@@ -9285,17 +9293,18 @@ device_column_cache_counters cache_counters_after(std::size_t offset, std::strin
 /**
  * @brief P-CACHE: reads within one client query share device columns (the task managers'
  * request-scoped device column cache, on by default), and the results stay exact. One plan scans
- * orders three times, string columns are scanned three times, and a recursive CTE reads orders in
- * its static term and in each of its eight iterations, each of which is its own execution on the
- * task managers within the same request. Several read nodes of one plan, and the recursive term,
- * prove their repeat, so their first read fills and the later ones hit.
+ * orders three times and string columns are scanned three times. Several read nodes of one plan
+ * prove their repeat, so their first read fills and the later ones hit. A recursive CTE reads
+ * orders in its static term and in each of its eight iterations, each its own execution on the
+ * task managers: a recursive request bypasses the cache (CP2), so it must log no cache counters
+ * at all, only the node manager's `bypassed recursive` line, and return the cache-off result.
  *
- * Each request must fill and hit, as the task managers' per-request `GQE_DEVICE_COLUMN_CACHE` log
- * lines report (the ctest entry sets `GQE_LOG_FILE`). The lines are bound to the request by the
- * reply's query id: one line per task manager, all of one request, and the string case must hit a
- * STRING column. The second run is a new set of requests, which must start cold: they fill
- * exactly as many columns as the first run did, which they could not if an entry of an earlier
- * request had survived it. Expected rows from DuckDB 1.5.6 over
+ * Each non-recursive request must fill and hit, as the task managers' per-request
+ * `GQE_DEVICE_COLUMN_CACHE` log lines report (the ctest entry sets `GQE_LOG_FILE`). The lines are
+ * bound to the request by the reply's query id: one line per task manager, all of one request, and
+ * the string case must hit a STRING column. The second run is a new set of requests, which must
+ * start cold: they fill exactly as many columns as the first run did, which they could not if an
+ * entry of an earlier request had survived it. Expected rows from DuckDB 1.5.6 over
  * gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/p_cache_device_columns_duckdb.py).
  */
 TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
@@ -9357,6 +9366,13 @@ TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
       auto const query_id = reply_query_id(output);
       ASSERT_FALSE(query_id.empty()) << "No reply query id for: " << query.sql << "\n" << output;
       auto const counters = cache_counters_after(offset, query_id);
+      if (query.sql.starts_with("WITH RECURSIVE")) {
+        // Bypassed: no execution of the request had a cache scope, so none logged counters.
+        EXPECT_EQ(counters.bypasses, 1U) << "run " << run << ": " << query.sql;
+        EXPECT_EQ(counters.all_lines, 0U) << "run " << run << ": " << query.sql;
+        continue;
+      }
+      EXPECT_EQ(counters.bypasses, 0U) << query.sql;
       EXPECT_GT(counters.lines, 0U) << "No cache counters logged for: " << query.sql;
       // One client request, one line per task manager.
       EXPECT_EQ(counters.requests.size(), 1U) << query.sql;
