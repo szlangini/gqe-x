@@ -1381,6 +1381,119 @@ TEST_F(QepFlightSqlTpchTest, ExecutesRegexpReplace)
 }
 
 /**
+ * P-STRING fixture (perf phase H4 #8, pstring_in_list_duckdb.py): long IN lists (17 to 20 options,
+ * a Substrait SingularOrList) equal DuckDB 1.5.6: a substring as the value in a filter (Prod-DS
+ * query_63's shape) and under COUNT(*), a VARCHAR column in a projection, and SQL's three-valued
+ * result (a NULL value, no match against a list with a NULL option, NOT IN).
+ */
+TEST_F(QepFlightSqlTpchTest, ExecutesLongInLists)
+{
+  constexpr std::array<exact_case, 4> cases{{
+    // in_substr_filter
+    {"SELECT n_nationkey AS k, n_name AS n FROM nation WHERE substr(n_name, 1, 3) IN ('ALG', "
+     "'ARG', 'BRA', 'CAN', 'EGY', 'ETH', 'FRA', 'GER', 'IND', 'IDN', 'IRA', 'IRQ', 'JAP', "
+     "'JOR', 'KEN', 'MOR', 'XYZ', 'ABC', 'PER', 'ROM') ORDER BY k",
+     "Results (18 rows):\n"
+     "+----+-----------+\n"
+     "| k  | n         |\n"
+     "+----+-----------+\n"
+     "| 0  | ALGERIA   |\n"
+     "| 1  | ARGENTINA |\n"
+     "| 2  | BRAZIL    |\n"
+     "| 3  | CANADA    |\n"
+     "| 4  | EGYPT     |\n"
+     "| 5  | ETHIOPIA  |\n"
+     "| 6  | FRANCE    |\n"
+     "| 7  | GERMANY   |\n"
+     "| 8  | INDIA     |\n"
+     "| 9  | INDONESIA |\n"
+     "| 10 | IRAN      |\n"
+     "| 11 | IRAQ      |\n"
+     "| 12 | JAPAN     |\n"
+     "| 13 | JORDAN    |\n"
+     "| 14 | KENYA     |\n"
+     "| 15 | MOROCCO   |\n"
+     "| 17 | PERU      |\n"
+     "| 19 | ROMANIA   |\n"
+     "+----+-----------+\n"
+    },
+    // in_substr_count
+    {"SELECT count(*) AS c, count(DISTINCT c_nationkey) AS d FROM customer WHERE "
+     "substr(c_phone, 1, 2) IN ('10', '11', '12', '13', '14', '15', '16', '17', '18', '19', "
+     "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29')",
+     "Results (1 rows):\n"
+     "+------+----+\n"
+     "| c    | d  |\n"
+     "+------+----+\n"
+     "| 1212 | 20 |\n"
+     "+------+----+\n"
+    },
+    // in_column_projection
+    {"SELECT n_nationkey AS k, n_name IN ('ALGERIA', 'BRAZIL', 'EGYPT', 'FRANCE', 'INDIA', "
+     "'IRAN', 'JAPAN', 'KENYA', 'PERU', 'CHINA', 'ROMANIA', 'RUSSIA', 'VIETNAM', 'algeria', "
+     "'BRAZI', 'BRAZIL ', 'UNITED STATES', 'GERMANY', 'ATLANTIS', 'MOZAMBIQUE') AS m FROM "
+     "nation ORDER BY k",
+     "Results (25 rows):\n"
+     "+----+-------+\n"
+     "| k  | m     |\n"
+     "+----+-------+\n"
+     "| 0  | true  |\n"
+     "| 1  | false |\n"
+     "| 2  | true  |\n"
+     "| 3  | false |\n"
+     "| 4  | true  |\n"
+     "| 5  | false |\n"
+     "| 6  | true  |\n"
+     "| 7  | true  |\n"
+     "| 8  | true  |\n"
+     "| 9  | false |\n"
+     "| 10 | true  |\n"
+     "| 11 | false |\n"
+     "| 12 | true  |\n"
+     "| 13 | false |\n"
+     "| 14 | true  |\n"
+     "| 15 | false |\n"
+     "| 16 | true  |\n"
+     "| 17 | true  |\n"
+     "| 18 | true  |\n"
+     "| 19 | true  |\n"
+     "| 20 | false |\n"
+     "| 21 | true  |\n"
+     "| 22 | true  |\n"
+     "| 23 | false |\n"
+     "| 24 | true  |\n"
+     "+----+-------+\n"
+    },
+    // in_three_valued
+    {"SELECT n_nationkey AS k, CASE WHEN n_nationkey % 4 = 0 THEN NULL ELSE n_nationkey END "
+     "IN (1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, NULL, 21, 22, 23) AS m, CASE WHEN "
+     "n_nationkey % 4 = 0 THEN NULL ELSE n_nationkey END NOT IN (1, 2, 3, 5, 7, 9, 10, 13, "
+     "14, 15, 17, 18, 19, NULL, 21, 22, 23) AS o, CASE WHEN n_nationkey % 4 = 0 THEN NULL "
+     "ELSE n_nationkey END IN (1, 2, 3, 5, 7, 9, 10, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23) "
+     "AS p FROM nation WHERE n_nationkey < 12 ORDER BY k",
+     "Results (12 rows):\n"
+     "+----+------+-------+-------+\n"
+     "| k  | m    | o     | p     |\n"
+     "+----+------+-------+-------+\n"
+     "| 0  |      |       |       |\n"
+     "| 1  | true | false | true  |\n"
+     "| 2  | true | false | true  |\n"
+     "| 3  | true | false | true  |\n"
+     "| 4  |      |       |       |\n"
+     "| 5  | true | false | true  |\n"
+     "| 6  |      |       | false |\n"
+     "| 7  | true | false | true  |\n"
+     "| 8  |      |       |       |\n"
+     "| 9  | true | false | true  |\n"
+     "| 10 | true | false | true  |\n"
+     "| 11 |      |       | false |\n"
+     "+----+------+-------+-------+\n"
+    },
+  }};
+  expect_exact_results(cases);
+}
+
+/**
  * F21a: a regexp_replace outside the grammar keeps the base error (gqe-cli sends it as written);
  * CAST(VARCHAR AS BIGINT) fails loudly on any string other than [+-]digits within the BIGINT
  * range (GQE's own range check, also one digit beyond INT64_MIN). DuckDB 1.5.6 fails on every
