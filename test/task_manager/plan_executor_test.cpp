@@ -46,8 +46,10 @@
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
+#include <malloc.h>
 
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -429,11 +431,13 @@ std::shared_ptr<arrow::RecordBatch> host_copy(cudf::table_view const& view)
 
 }  // namespace
 
-// `cudf::to_arrow_host` copies a sliced STRING column's characters up to the end of the whole
-// column, so every result slice copied all characters of the result. The compacted slice holds only
-// its own characters, with the same values, schema (types, nullability) and NULLs. Slices: inside
-// (with NULLs), at the end without NULLs (the null mask stays), at the start, and the whole column
-// (not copied). The INT64 column is never copied.
+// A host copy of a sliced STRING column refers to characters before the slice: Arrow's import
+// sizes the values buffer up to the slice's last offset (characters [0, last)), and
+// `cudf::to_arrow_host` copies at least those. For a slice that does not start at row 0 that is
+// more than its own characters. The compacted slice's values buffer holds exactly its own
+// characters, with the same values, schema (types, nullability) and NULLs. Slices: inside (with
+// NULLs), at the end without NULLs (the null mask stays), at the start, and the whole column (not
+// copied). The INT64 column is never copied.
 TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
 {
   constexpr int rows = 100;
@@ -447,9 +451,8 @@ TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
   cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end(), valid);
   cudf::test::fixed_width_column_wrapper<std::int64_t> key_column(keys.begin(), keys.end(), valid);
   cudf::table_view const whole({key_column, text_column});
-  auto const stream    = cudf::get_default_stream();
-  auto const mr        = cudf::get_current_device_resource_ref();
-  auto const all_chars = cudf::strings_column_view(whole.column(1)).chars_size(stream);
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
 
   for (auto const& [begin, end] :
        {std::pair{30, 60}, std::pair{80, 100}, std::pair{0, 20}, std::pair{0, rows}}) {
@@ -460,7 +463,8 @@ TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
 
     auto const before          = host_copy(slice);
     auto const& before_strings = static_cast<arrow::StringArray const&>(*before->column(1));
-    EXPECT_EQ(before_strings.value_data()->size(), all_chars) << "the cuDF behavior changed";
+    EXPECT_EQ(before_strings.value_data()->size(), last) << begin << ".." << end;
+    if (begin > 0) { EXPECT_GT(last, last - first) << begin << ".." << end; }
 
     auto const compacted = gqe::task_manager::compact_sliced_strings(slice, stream, mr);
     EXPECT_EQ(compacted.owned.size(), is_whole ? 0U : 1U);
@@ -478,6 +482,51 @@ TEST_F(PlanExecutorTest, CompactsSlicedStringsToTheirCharacters)
     EXPECT_EQ(gqe::rpc::read_result_slice(gqe::rpc::to_arrow_ipc(*after)).at(0)->ToString(),
               gqe::rpc::read_result_slice(gqe::rpc::to_arrow_ipc(*before)).at(0)->ToString());
   }
+}
+
+namespace {
+
+/// The heap bytes in use (glibc: arena plus mmapped blocks).
+std::int64_t heap_bytes_in_use()
+{
+  auto const info = mallinfo2();
+  return static_cast<std::int64_t>(info.uordblks) + static_cast<std::int64_t>(info.hblkhd);
+}
+
+}  // namespace
+
+// The host bytes that a slice's host copy holds, measured on the heap while the copy is alive:
+// 4,000 strings of 500 characters (2,000,000 characters), slice [2000, 2010). Uncompacted, the
+// copy holds at least the 1,000,000 characters before the slice's end; compacted, only the
+// slice's 5,000 and its small buffers. The uncompacted figure is printed, so the log shows
+// whether cuDF copies the prefix [0, last) or the whole column's characters.
+TEST_F(PlanExecutorTest, HostCopyOfACompactedSliceHoldsOnlyItsCharacters)
+{
+  constexpr int rows  = 4000;
+  constexpr int width = 500;
+  std::vector<std::string> texts(rows);
+  for (int i = 0; i < rows; ++i) {
+    texts[i] = std::string(width, static_cast<char>('a' + i % 26));
+  }
+  cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end());
+  cudf::table_view const whole({text_column});
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const slice  = cudf::slice(whole, {2000, 2010}, stream).front();
+
+  auto const held_by = [](cudf::table_view const& view) {
+    auto const start = heap_bytes_in_use();
+    auto const batch = host_copy(view);
+    return heap_bytes_in_use() - start;
+  };
+  auto const uncompacted = held_by(slice);
+  auto const compacted   = gqe::task_manager::compact_sliced_strings(slice, stream, mr);
+  auto const held        = held_by(compacted.view);
+  std::cout << "host bytes of the slice's copy: uncompacted " << uncompacted
+            << " (prefix [0, last) = " << std::int64_t{2010} * width
+            << ", whole column = " << std::int64_t{rows} * width << "), compacted " << held << '\n';
+  EXPECT_GE(uncompacted, std::int64_t{2010} * width);
+  EXPECT_LT(held, std::int64_t{256} << 10);
 }
 
 // The first `pipeline_start_slices` slices' worth of bytes are sent on the calling thread, the rest

@@ -131,7 +131,8 @@ std::int64_t device_bytes(cudf::column_view const& column, cuda::stream_ref stre
     return bytes + static_cast<std::int64_t>(cudf::size_of(column.type())) * column.size();
   }
   if (column.type().id() == cudf::type_id::STRING) {
-    // The characters of the rows only: `chars_size` would count the whole column's for a slice.
+    // The characters of the rows only: `chars_size` would count up to the end of the unsliced
+    // offsets child for a slice.
     auto const [first, last] =
       cudf::strings::detail::get_first_and_last_offset(cudf::strings_column_view(column), stream);
     return bytes + (last - first) + std::int64_t{8} * (column.size() + 1);
