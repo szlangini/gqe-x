@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -73,6 +74,16 @@ struct column_cache_key {
   [[nodiscard]] std::uint64_t row_group_digest() const noexcept;
 };
 
+/**
+ * @brief The budget bytes of one entry buffer: its size rounded up to the arena's 256-byte
+ * allocation granularity. Estimates and published entries use the same rule.
+ */
+[[nodiscard]] constexpr std::uint64_t column_cache_buffer_bytes(std::uint64_t bytes) noexcept
+{
+  constexpr std::uint64_t granularity = 256;
+  return (bytes + granularity - 1) / granularity * granularity;
+}
+
 /** @brief Hash of a `column_cache_key`. */
 struct column_cache_key_hash {
   [[nodiscard]] std::size_t operator()(column_cache_key const& key) const noexcept;
@@ -92,7 +103,6 @@ class column_cache_payload {
 
 /** @brief Why an entry left the cache, as reported in the `cache_evict` evidence mark. */
 enum class column_cache_evict_reason : std::uint8_t {
-  oom,         ///< A query allocation failed and the cache yielded the entry.
   budget,      ///< Admitting another entry needed its bytes.
   invalidate,  ///< The table's descriptor changed.
   scope_end,   ///< The request ended, or another request began.
@@ -108,7 +118,9 @@ struct column_cache_eviction {
 
   column_cache_evict_reason reason = column_cache_evict_reason::scope_end;  ///< Why it left.
 
-  std::shared_ptr<column_cache_payload> payload;  ///< The entry's device data, to be released.
+  /// The index's reference to the entry's device data, to be dropped outside the mutex. A hit
+  /// that pinned the entry holds another reference until its copy is ordered.
+  std::shared_ptr<column_cache_payload> payload;
 };
 
 /** @brief Entries removed by one operation. */
@@ -124,7 +136,7 @@ struct column_cache_limits {
 
   /// The read of a key, counted within the scope, that may fill it. A key's earlier reads miss and
   /// only count, so a column read once per request is never copied into the cache. 1 fills on the
-  /// first read. 0 behaves as 1.
+  /// first read. 0 behaves as 1. A request with `is_repeat_expected` fills on its first read.
   std::uint32_t fill_on_read = 2;
 };
 
@@ -133,6 +145,10 @@ struct column_cache_request {
   column_cache_key const* key = nullptr;  ///< The column's key. Null for an uncacheable column.
 
   bool is_fillable = false;  ///< Whether a miss may fill an entry.
+
+  /// Whether the plan reads this column again in the request (several read nodes of the table
+  /// project it), so that its first read may fill.
+  bool is_repeat_expected = false;
 
   std::uint64_t estimated_bytes = 0;  ///< Upper bound on the entry's bytes, reserved for a fill.
 };
@@ -160,14 +176,15 @@ struct column_cache_lookup {
   std::weak_ptr<column_cache_payload> payload;
 };
 
-/** @brief Counters of the cache, for tests and logs. */
+/** @brief Counters of a `column_cache_index`. */
 struct column_cache_statistics {
   std::uint64_t used_bytes     = 0;  ///< Bytes of published entries.
   std::uint64_t reserved_bytes = 0;  ///< Bytes reserved by claimed fills.
   std::uint64_t entries        = 0;  ///< Published entries.
   std::uint64_t claims         = 0;  ///< Claimed, unpublished fills.
   std::uint64_t pins           = 0;  ///< Pins held on published entries.
-  std::uint64_t hits           = 0;  ///< Hits returned since construction.
+  std::uint64_t hit_lookups    = 0;  ///< Lookups that found a published entry, since construction.
+  std::uint64_t hits           = 0;  ///< Hits whose copy was enqueued, since construction.
   std::uint64_t fills          = 0;  ///< Entries published since construction.
   std::uint64_t counted_reads  = 0;  ///< Misses that only counted a read, since construction.
   std::uint64_t counted_keys   = 0;  ///< Keys with a read count in the current scope.
@@ -182,33 +199,41 @@ struct column_cache_statistics {
  * A key is filled only once it is known to repeat. The index counts the reads of absent keys within
  * the scope, and a miss below `column_cache_limits::fill_on_read` only counts. A column read once
  * per request therefore costs one hash-map insertion and no device work or memory. A count
- * survives evictions and abandoned fills, and ends with the scope or the table's invalidation.
+ * survives evictions and abandoned fills, and ends with the scope or the table's invalidation. A
+ * request the plan marks `is_repeat_expected` fills on its first read.
  *
  * An entry is first *claimed* by the read call that misses it on its `fill_on_read`-th read. The
  * claim reserves an upper bound of its bytes and makes the key *in flight*. The claimant builds the
  * column from the host table as without the cache, then copies it into cache-owned buffers and
- * *publishes* the entry, or *abandons* the claim. A published entry is evictable unless it is
- * *pinned*. A hit pins its entry only while it enqueues its device-to-device copy.
+ * *publishes* the entry, or *abandons* the claim. `publish` runs the caller's `before_visible`
+ * callback, which emits the `cache_fill` mark, under the mutex before the entry becomes visible, so
+ * no hit, budget eviction or removal of the entry can precede it.
+ *
+ * A published entry is evictable for the budget unless it is *pinned*. A hit pins its entry only
+ * while it enqueues its device-to-device copy, and holds its own reference to the device data
+ * meanwhile. Removal at the end of a scope or for an invalidation therefore takes pinned entries
+ * and claims too: a removed entry's memory lives on until its last hit drops its reference, a
+ * removed claim makes the claimant's `publish` fail, and a claim never outlives its scope.
  *
  * The byte budget covers published entries and reservations. Admission evicts unpinned entries
  * in LRU order until the reservation fits, and skips the fill if it cannot.
  *
  * The cache lives within one *scope*, the request of one client query. `begin_execution` drops
- * every entry when the incoming scope differs from the current one, and `end_execution` drops
- * every entry after the scope's final execution. No entry therefore outlives its request.
- *
- * ## Yielding memory
- *
- * The device layer calls `evict_for_allocation` when a query allocation fails. It removes the LRU
- * unpinned entry. If every entry is pinned or a fill is between allocating and publishing its
- * buffers, it waits for that short window to end. Holders of pins and fill windows only enqueue
- * device work and never allocate through the query resource or wait, so the wait is bounded.
+ * every entry when the incoming scope differs from the current one, and `end_execution` or
+ * `end_scope` drop every entry after the scope's final execution or when its request ends
+ * otherwise. No entry therefore outlives its request.
  *
  * ## Single flight
  *
  * `acquire` waits while a requested key is in flight in another call, so concurrent reads of the
  * same column within a request fill it once. A call waits only before it claims anything, and a
- * claimant never waits for another claim, so waits cannot form a cycle.
+ * claimant never waits for another claim, so waits cannot form a cycle. A claim ends by `publish`,
+ * `abandon`, or its removal with the scope or table, all of which wake the waiters.
+ *
+ * ## Exception safety
+ *
+ * `acquire` either returns its decisions or throws with none of its claims left behind. `publish`
+ * either publishes or leaves the entry unpublished and the payload with the caller.
  *
  * ## Thread Safety
  *
@@ -254,6 +279,17 @@ class column_cache_index {
    */
   [[nodiscard]] column_cache_evictions end_execution(bool is_final);
 
+  /**
+   * @brief End a request that did not reach its final execution.
+   *
+   * If `scope` is the current scope, drops every entry, claim and read count and deactivates the
+   * cache. Otherwise does nothing: the scope already ended, or another one began.
+   *
+   * @param[in] scope The request's scope id.
+   * @return The dropped entries.
+   */
+  [[nodiscard]] column_cache_evictions end_scope(column_cache_uuid const& scope);
+
   /** @brief Whether reads of the current execution may use the cache. */
   [[nodiscard]] bool is_active() const;
 
@@ -263,12 +299,13 @@ class column_cache_index {
    * Waits while another call has a requested key in flight. Then, atomically for all columns, a
    * published key is a hit. An absent fillable key whose estimate fits the bounds counts one read,
    * once per call however often the call requests it, and is claimed as a fill when this read is
-   * at least its `fill_on_read`-th. Evictions made to fit a reservation are appended to
-   * `evictions`.
+   * at least its `fill_on_read`-th, or on any read if `is_repeat_expected`. Evictions made to fit a
+   * reservation are appended to `evictions`.
    *
    * @param[in] requests The call's columns in output order.
    * @param[in,out] evictions Receives entries evicted for the budget.
    * @return One decision per request.
+   * @throws std::bad_alloc If host memory runs out. No claim of the call remains.
    */
   [[nodiscard]] std::vector<column_cache_lookup> acquire(
     std::span<column_cache_request const> requests, column_cache_evictions& evictions);
@@ -280,47 +317,42 @@ class column_cache_index {
    */
   [[nodiscard]] std::shared_ptr<column_cache_payload> pin(std::uint64_t entry_id);
 
-  /** @brief Release one pin taken with `pin`. */
-  void unpin(std::uint64_t entry_id);
-
   /**
-   * @brief Mark a claimed fill as holding device buffers that are not yet published.
+   * @brief Release one pin taken with `pin`. No-op if the entry was removed meanwhile.
    *
-   * `evict_for_allocation` waits for such windows to end before it gives up.
+   * The caller drops its reference to the device data before, so that a removed entry's memory is
+   * freed when the last pin ends.
    */
-  void begin_fill_window(std::uint64_t entry_id);
+  void unpin(std::uint64_t entry_id) noexcept;
+
+  /** @brief Count `copies` hits whose device-to-device copy was enqueued. */
+  void record_hits(std::uint64_t copies) noexcept;
 
   /**
    * @brief Publish a claimed fill.
    *
    * Releases the reservation and admits `bytes`, evicting unpinned entries in LRU order if the
-   * actual size needs more room than the reservation left. If the entry does not fit, or the
-   * cache was deactivated meanwhile, the claim is abandoned and `payload` stays with the caller.
+   * actual size needs more room than the reservation left. If the claim was removed, the entry
+   * does not fit, or the cache was deactivated meanwhile, the claim is abandoned and `payload`
+   * stays with the caller. Otherwise `before_visible` runs under the mutex, then the entry becomes
+   * visible to lookups and evictions.
    *
    * @param[in] entry_id The claimed entry.
    * @param[in,out] payload The entry's device data. Moved into the entry on success.
    * @param[in] bytes The entry's actual bytes.
    * @param[in,out] evictions Receives entries evicted to fit `bytes`.
+   * @param[in] before_visible Called once on success, before the entry is visible. Must not
+   * call into the index. Exceptions it throws are ignored.
    * @return Whether the entry was published.
    */
   [[nodiscard]] bool publish(std::uint64_t entry_id,
                              std::shared_ptr<column_cache_payload>& payload,
                              std::uint64_t bytes,
-                             column_cache_evictions& evictions);
+                             column_cache_evictions& evictions,
+                             std::function<void()> const& before_visible = {});
 
-  /** @brief Give up a claimed fill and wake calls waiting for its key. */
-  void abandon(std::uint64_t entry_id);
-
-  /**
-   * @brief Remove the LRU unpinned entry to let a failed allocation retry.
-   *
-   * @param[in] may_wait Whether to wait for pins and fill windows to end when no entry is
-   * evictable. Only callers that hold neither may wait.
-   * @param[in] reason The reason reported for the eviction.
-   * @return The removed entry, or empty if nothing can be removed.
-   */
-  [[nodiscard]] std::optional<column_cache_eviction> evict_for_allocation(
-    bool may_wait, column_cache_evict_reason reason = column_cache_evict_reason::oom);
+  /** @brief Give up a claimed fill and wake calls waiting for its key. No-op if it was removed. */
+  void abandon(std::uint64_t entry_id) noexcept;
 
   /**
    * @brief Remove one unpinned published entry.
@@ -330,10 +362,10 @@ class column_cache_index {
   [[nodiscard]] std::optional<column_cache_eviction> evict(std::uint64_t entry_id,
                                                            column_cache_evict_reason reason);
 
-  /** @brief Remove every unpinned entry and every read count of one table. */
+  /** @brief Remove every entry, claim and read count of one table. */
   [[nodiscard]] column_cache_evictions invalidate_table(column_cache_uuid const& table_id);
 
-  /** @brief Remove every unpinned entry and every read count. */
+  /** @brief Remove every entry, claim and read count. */
   [[nodiscard]] column_cache_evictions clear(column_cache_evict_reason reason);
 
   /** @brief The current counters. */
@@ -344,19 +376,22 @@ class column_cache_index {
   struct slot {
     column_cache_key key;                           ///< The entry's key.
     bool is_published   = false;                    ///< Published, else claimed.
-    bool is_in_window   = false;                    ///< A claimed fill holding buffers.
     std::uint64_t bytes = 0;                        ///< Published bytes, or the reservation.
     std::uint32_t pins  = 0;                        ///< Pins on a published entry.
     std::shared_ptr<column_cache_payload> payload;  ///< Device data of a published entry.
     std::list<std::uint64_t>::iterator lru;         ///< Position in `_lru` when published.
   };
 
-  /** @brief Remove a published, unpinned slot. Requires the mutex. */
-  column_cache_eviction remove_published(std::unordered_map<std::uint64_t, slot>::iterator it,
-                                         column_cache_evict_reason reason);
+  using slot_iterator = std::unordered_map<std::uint64_t, slot>::iterator;
+
+  /** @brief Remove a published slot, pinned or not. Requires the mutex. */
+  column_cache_eviction remove_published(slot_iterator it, column_cache_evict_reason reason);
+
+  /** @brief Remove a claimed slot and its reservation. Requires the mutex. */
+  void remove_claim(slot_iterator it) noexcept;
 
   /** @brief The LRU published slot without pins, or `_slots.end()`. Requires the mutex. */
-  std::unordered_map<std::uint64_t, slot>::iterator lru_unpinned();
+  slot_iterator lru_unpinned();
 
   /**
    * @brief Evict LRU unpinned entries until `bytes` more fit the budget. Requires the mutex.
@@ -365,11 +400,16 @@ class column_cache_index {
    */
   bool make_room(std::uint64_t bytes, column_cache_evictions& evictions);
 
-  /** @brief Remove every unpinned slot and every read count. Requires the mutex. */
-  column_cache_evictions clear_locked(column_cache_evict_reason reason);
+  /**
+   * @brief Remove every slot and read count, or those of one table. Requires the mutex.
+   *
+   * Wakes calls waiting for a removed claim.
+   */
+  column_cache_evictions remove_all_locked(column_cache_evict_reason reason,
+                                           column_cache_uuid const* table_id);
 
   mutable std::mutex _mutex;
-  std::condition_variable _changed;  ///< Signalled when a claim, pin or fill window ends.
+  std::condition_variable _changed;  ///< Signalled when a claim ends.
   std::unordered_map<std::uint64_t, slot> _slots;
   std::unordered_map<column_cache_key, std::uint64_t, column_cache_key_hash> _ids;
   std::list<std::uint64_t> _lru;  ///< Published entry ids, least recently used first.
@@ -381,8 +421,8 @@ class column_cache_index {
   std::uint64_t _used_bytes     = 0;
   std::uint64_t _reserved_bytes = 0;
   std::uint64_t _pins           = 0;
-  std::uint64_t _windows        = 0;
   std::uint64_t _claims         = 0;
+  std::uint64_t _hit_lookups    = 0;
   std::uint64_t _hits           = 0;
   std::uint64_t _fills          = 0;
   std::uint64_t _counted_reads  = 0;

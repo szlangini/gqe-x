@@ -88,7 +88,11 @@ class query_memory_frame {
   explicit query_memory_frame(rmm::mr::statistics_resource_adaptor* statistics)
     : _statistics{statistics}
   {
-    if (_statistics != nullptr) { _statistics->push_counters(); }
+    if (_statistics != nullptr) {
+      // The counters before the push are the pool's absolute ones.
+      auto const outer = _statistics->push_counters().first.value;
+      _start_bytes     = static_cast<std::uint64_t>(std::max<std::int64_t>(outer, 0));
+    }
   }
 
   ~query_memory_frame()
@@ -117,8 +121,20 @@ class query_memory_frame {
       std::max<std::int64_t>(_statistics->get_bytes_counter().peak, 0));
   }
 
+  /**
+   * @brief Return the query pool's absolute peak during the frame: the bytes allocated when it was
+   * pushed, which include what earlier executions left allocated, plus `peak_bytes`.
+   *
+   * @pre `is_tracking()`, which the caller checks.
+   */
+  [[nodiscard]] std::uint64_t absolute_peak_bytes() const noexcept
+  {
+    return _start_bytes + peak_bytes();
+  }
+
  private:
   rmm::mr::statistics_resource_adaptor* _statistics;  ///< Null when peak tracking is off.
+  std::uint64_t _start_bytes = 0;  ///< Absolute pool bytes when the frame was pushed.
 };
 
 /// The device bytes of @p column: its data, null mask, string characters and offsets, children.
@@ -225,27 +241,20 @@ table_statistics collect_qep_write_statistics(task_graph const& task_graph)
  *
  * Begins the execution under the request's scope, which drops every entry of another scope, and
  * ends it on every exit path. After the request's final execution, ending drops every entry, so
- * no device column outlives its client query. Emits `gqe_evidence:cache_scope:<scope id>` after
- * the `query` mark when evidence is on and the execution has a scope.
+ * no device column outlives its client query. The cache emits its evidence marks itself, and
+ * only in an execution that fills or hits (see `storage::device_column_cache`).
  */
 class device_column_cache_execution {
  public:
   device_column_cache_execution(storage::device_column_cache* cache,
                                 std::optional<storage::device_cache_scope> const& scope,
-                                gqe::optimization_parameters const& params,
-                                std::optional<std::size_t> pool_bytes = std::nullopt)
+                                gqe::optimization_parameters const& params)
     : _cache(cache), _is_final(!scope.has_value() || scope->is_final)
   {
     if (_cache == nullptr) { return; }
-    _cache->begin_execution(
-      scope.has_value() ? std::optional{scope->id} : std::nullopt, params, pool_bytes);
-    if (scope.has_value() && utility::evidence_enabled()) {
-      try {
-        utility::evidence_mark("cache_scope", scope->id.to_string());
-      } catch (...) {
-        utility::evidence_record_loss();
-      }
-    }
+    _cache->begin_execution(scope.has_value() ? std::optional{scope->id} : std::nullopt,
+                            params,
+                            scope.has_value() && scope->is_repeating_plan);
   }
 
   ~device_column_cache_execution()
@@ -460,7 +469,13 @@ service::execution_result plan_executor::operator()(
   // same client request. Declared before the query state, so the final execution's entries are
   // dropped after every task that read them is gone, also when the execution fails.
   device_column_cache_execution cache_execution{
-    _ctx->device_column_cache(), cache_scope, opt_params, _ctx->query_memory_pool_bytes()};
+    _ctx->device_column_cache(), cache_scope, opt_params};
+  if (auto* const cache = _ctx->device_column_cache();
+      cache != nullptr && cache_scope.has_value() && _cache_request != cache_scope->id) {
+    // The first execution of a request: its cache counters start here.
+    _cache_request       = cache_scope->id;
+    _cache_request_start = cache->statistics();
+  }
 
   if (_multi_process) {
     // FIXME: Multi-GPU task migration doesn't work with zero-copy enabled.
@@ -604,10 +619,63 @@ service::execution_result plan_executor::operator()(
       _rank,
       query_id,
       peak_bytes);
+    // P-CACHE: the absolute pool peak, and its maximum over the client request's executions, for
+    // the comparison with the cache on and off. Logs only: a mark per distinct payload would grow
+    // CUPTI's intern table (see `track_query_memory`).
+    auto const absolute_peak = memory_frame.absolute_peak_bytes();
+    if (cache_scope.has_value()) {
+      if (_request_scope != cache_scope->id) {
+        _request_scope      = cache_scope->id;
+        _request_peak_bytes = 0;
+      }
+      _request_peak_bytes = std::max(_request_peak_bytes, absolute_peak);
+    }
+    GQE_LOG_DEBUG("Task manager rank {} query {} absolute peak query memory {} bytes",
+                  _rank,
+                  query_id,
+                  absolute_peak);
+    if (cache_scope.has_value() && cache_scope->is_final) {
+      auto* const cache = _ctx->device_column_cache();
+      GQE_LOG_INFO(
+        "Task manager rank {} request {} absolute peak query memory {} bytes; device column cache "
+        "arena peak {} bytes",
+        _rank,
+        cache_scope->id,
+        _request_peak_bytes,
+        cache != nullptr ? cache->take_arena_peak_bytes() : 0);
+      _request_scope.reset();
+    }
   }
 
+  if (auto* const cache = _ctx->device_column_cache();
+      cache != nullptr && cache_scope.has_value() && cache_scope->is_final &&
+      _cache_request == cache_scope->id) {
+    // P-CACHE: what the client request did with the cache, over all its executions on this rank.
+    // A log line, not an evidence mark: tests and A/B runs read it with the cache on and off.
+    auto const now = cache->statistics();
+    GQE_LOG_INFO(
+      "GQE_DEVICE_COLUMN_CACHE request={} query={} rank={} fills={} hits={} counted_reads={} "
+      "evictions={}",
+      cache_scope->id,
+      query_id,
+      _rank,
+      now.fills - _cache_request_start.fills,
+      now.hits - _cache_request_start.hits,
+      now.counted_reads - _cache_request_start.counted_reads,
+      now.evictions - _cache_request_start.evictions);
+    _cache_request.reset();
+  }
   evidence_guard.mark_succeeded();
   return result;
+}
+
+void plan_executor::end_cache_scope(utility::uuid const& scope)
+{
+  if (auto* const cache = _ctx->device_column_cache(); cache != nullptr) {
+    cache->end_scope(scope);
+  }
+  if (_request_scope == scope) { _request_scope.reset(); }
+  if (_cache_request == scope) { _cache_request.reset(); }
 }
 
 void plan_executor::refresh_stats(std::vector<service::stats_table_write> writes,

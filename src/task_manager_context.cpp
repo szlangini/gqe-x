@@ -48,7 +48,6 @@
 #include <rmm/aligned.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/logging_resource_adaptor.hpp>
 #include <rmm/mr/managed_memory_resource.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
@@ -83,15 +82,12 @@ void task_manager_context::set_query_memory_resource(any_device_resource mr)
     _query_memory_statistics.reset();
     base = std::move(mr);
   }
-  // The device column cache shares the query pool. Its entries come from `base`, and every other
-  // allocation goes through the yield wrapper: a failed allocation frees cache entries in LRU
-  // order and retries, so a query never fails for want of memory the cache holds.
-  clear_device_column_cache();
-  auto cache = std::make_unique<storage::device_column_cache>(base);
-  _mr        = any_device_resource{rmm::mr::failure_callback_resource_adaptor<rmm::out_of_memory>{
-    std::move(base), &storage::device_column_cache::on_allocation_failure, cache.get()}};
-  // The old wrapper, if any, is gone, so the old cache can go too.
-  _device_column_cache = std::move(cache);
+  // The device column cache does not use the query pool (see `storage::device_column_cache`), so
+  // the query resource is installed as it is. A context keeps its cache across resources.
+  _mr = std::move(base);
+  if (!_device_column_cache) {
+    _device_column_cache = std::make_unique<storage::device_column_cache>();
+  }
   rmm::mr::set_current_device_resource(_mr);
 }
 
@@ -261,6 +257,14 @@ try
     memory_resource::shared_resource_adaptor{std::move(shared_upstream)}};
   set_query_memory_resource(any_device_resource{
     rmm::mr::pool_memory_resource{std::move(pgas_upstream), pool_bytes, pool_bytes}});
+  // P-CACHE: the device column cache takes device memory that is free outside the query pool.
+  // Ranks that share a device see each other's free memory, so none of them caches.
+  if (comm->num_ranks_per_device() > 1) {
+    clear_device_column_cache();
+    _device_column_cache.reset();
+    GQE_LOG_INFO("Device column cache off: {} task managers share this GPU",
+                 comm->num_ranks_per_device());
+  }
 
   // Taken last, so that the handler below still owns it if anything above throws.
   this->comm = std::move(comm);

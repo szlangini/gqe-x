@@ -363,6 +363,8 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
       parse_env_variable("GQE_DEVICE_COLUMN_CACHE_BYTES", p.device_column_cache_bytes);
     p.device_column_cache_max_entry_bytes = parse_env_variable(
       "GQE_DEVICE_COLUMN_CACHE_MAX_ENTRY_BYTES", p.device_column_cache_max_entry_bytes);
+    p.device_column_cache_min_free_bytes = parse_env_variable(
+      "GQE_DEVICE_COLUMN_CACHE_MIN_FREE_BYTES", p.device_column_cache_min_free_bytes);
 
     p.serialize_tables_to_disk =
       parse_env_variable("GQE_SERIALIZE_TABLES_TO_DISK", p.serialize_tables_to_disk);

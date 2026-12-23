@@ -779,6 +779,7 @@ node_manager::execution_result node_manager::execute_on_task_managers(
         if (cache_scope != nullptr) {
           *request.mutable_cache_scope() = rpc::serialize_uuid(cache_scope->id);
           request.set_cache_scope_final(cache_scope->is_final);
+          request.set_cache_scope_repeating(cache_scope->is_repeating_plan);
         }
 
         GQE_LOG_TRACE("Node manager: submitting query {} to rank {}", query_id, i);
@@ -858,6 +859,70 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   // Every batch of the combined table: a STRING column over 2 GiB stays in several chunks
   // (Codex F15 r3; before, only the first batch was read). Rows are checked; none: empty result.
   return {merge_partial_results(std::move(partial_results)), write_stats};
+}
+
+void node_manager::end_cache_scope_on_task_managers(utility::uuid const& scope) noexcept
+{
+  try {
+    std::shared_ptr<task_manager_group> group;
+    {
+      std::scoped_lock lock(_task_manager_mutex);
+      if (_group && _group->is_ready()) { group = _group; }
+    }
+    if (!group) { return; }
+    auto const& channels = group->channels();
+
+    proto::EndCacheScopeRequest request;
+    *request.mutable_cache_scope() = rpc::serialize_uuid(scope);
+    struct in_flight_rpc {
+      grpc::ClientContext ctx;
+      std::future<rank_result<proto::EndCacheScopeResponse>> future;
+    };
+    std::vector<in_flight_rpc> rpcs(channels.size());
+    // Unregisters the RPCs on every exit before `rpcs` is destroyed (see execute_on_task_managers).
+    struct in_flight_registration {
+      node_manager& self;
+      std::vector<in_flight_rpc>& rpcs;
+      in_flight_registration(node_manager& self, std::vector<in_flight_rpc>& rpcs)
+        : self(self), rpcs(rpcs)
+      {
+      }
+      in_flight_registration(in_flight_registration const&)            = delete;
+      in_flight_registration& operator=(in_flight_registration const&) = delete;
+      ~in_flight_registration()
+      {
+        std::scoped_lock guard(self._in_flight_mutex);
+        for (auto& rpc : rpcs) {
+          std::erase(self._in_flight_rpcs, &rpc.ctx);
+        }
+      }
+    } const registration{*this, rpcs};
+
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+      rpcs[i].ctx.set_deadline(std::chrono::system_clock::now() +
+                               std::min<std::chrono::system_clock::duration>(
+                                 _config.query_timeout, std::chrono::seconds{30}));
+      register_in_flight_rpc(rpcs[i].ctx, static_cast<int>(i));
+      rpcs[i].future = std::async(std::launch::async, [&, i]() {
+        task_manager_client client(channels[i], static_cast<int>(i));
+        return client.end_cache_scope(rpcs[i].ctx, request);
+      });
+    }
+    for (auto& rpc : rpcs) {
+      auto const result = rpc.future.get();
+      if (result.outcome != rank_outcome::success) {
+        GQE_LOG_WARN(
+          "Node manager: the device column cache of request {} stays until the next request: {}",
+          scope,
+          result.message);
+      }
+    }
+  } catch (std::exception const& error) {
+    GQE_LOG_WARN(
+      "Node manager: cannot end the device column cache scope {}: {}", scope, error.what());
+  } catch (...) {
+    GQE_LOG_WARN("Node manager: cannot end the device column cache scope {}", scope);
+  }
 }
 
 void node_manager::refresh_stats_tables_if_stale(
@@ -1115,6 +1180,19 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   // P-CACHE: every execution of this query, the writes of its recursive CTEs and the final plan,
   // shares one device column cache scope on the task managers. The final plan ends it.
   storage::device_cache_scope cache_scope{.id = utility::uuid::generate(), .is_final = false};
+  // A request that dispatched an execution of its scope and then fails before its final execution
+  // succeeds, by an error of any execution, the recursion limit or planning, ends the scope on
+  // every task manager. A successful final execution ends it there itself.
+  struct cache_scope_guard {
+    node_manager& self;
+    utility::uuid const& scope;
+    bool is_dispatched = false;  ///< An execution of the scope may have reached a task manager.
+    bool is_ended      = false;  ///< The final execution succeeded.
+    ~cache_scope_guard()
+    {
+      if (is_dispatched && !is_ended) { self.end_cache_scope_on_task_managers(scope); }
+    }
+  } scope_guard{.self = *this, .scope = cache_scope.id, .is_dispatched = false, .is_ended = false};
   // F27: recursive CTEs are computed while the plan is parsed, each once per id, into temporary
   // tables that live until this query ends; the plan reads their rows.
   recursive_cte_tables recursive_tables(*_catalog);
@@ -1152,8 +1230,15 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       refresh_stats_tables_if_stale(collector.table_names);
       std::optional<utility::uuid> step_id;
       execution_result result;
+      // P-CACHE: the recursive term's executions (iteration 0 is the static term) fill the cache
+      // on a column's first read. From iteration 2 on, the read counts of earlier iterations fill
+      // anyway; at iteration 1 this is a speculation on a further iteration, which costs one
+      // device-to-device copy into the cache's arena (outside the query pool) if none follows.
+      auto step_scope              = cache_scope;
+      step_scope.is_repeating_plan = iteration > 0 && std::string_view{kind} == "term";
+      scope_guard.is_dispatched    = true;
       try {
-        result = execute_on_task_managers(physical_plan, nullptr, &step_id, &cache_scope);
+        result = execute_on_task_managers(physical_plan, nullptr, &step_id, &step_scope);
       } catch (unconfirmed_completion_error const&) {
         tables.keep_unusable();
         throw;
@@ -1280,10 +1365,12 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   refresh_stats_tables_if_stale(collector.table_names);
 
   std::optional<utility::uuid> own_id;
-  auto* const id_out   = query_id != nullptr ? query_id : &own_id;
-  cache_scope.is_final = true;
+  auto* const id_out        = query_id != nullptr ? query_id : &own_id;
+  cache_scope.is_final      = true;
+  scope_guard.is_dispatched = true;
   auto batches = execute_on_task_managers(physical_plan, nullptr, id_out, &cache_scope).batches;
-  auto const final_id = *id_out;
+  scope_guard.is_ended = true;
+  auto const final_id  = *id_out;
   // F27: every iteration of a recursive CTE ran as its own plan; each is linked to the query.
   for (auto const& step : recursive_steps) {
     auto const parent = final_id ? final_id->to_string() : std::string("none");

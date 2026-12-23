@@ -49,6 +49,7 @@ service TaskManagerService {
   rpc GenerateNvshmemUid(GenerateUidRequest) returns (GenerateUidResponse) {}
   rpc InitNvshmem(InitNvshmemRequest) returns (InitNvshmemResponse) {}
   rpc SetPeerInfo(SetPeerInfoRequest) returns (SetPeerInfoResponse) {}
+  rpc EndCacheScope(EndCacheScopeRequest) returns (EndCacheScopeResponse) {}
 }
 
 // One statistics table's freshly-projected contents to materialize into shared memory.
@@ -94,6 +95,24 @@ message ExecutePlanRequest {
   Uuid                  cache_scope             = 6;
   // Whether this is the last execution of its scope. The cache drops every entry after it.
   bool                  cache_scope_final       = 7;
+  // Whether the node manager runs this plan repeatedly within the scope (a recursive CTE's
+  // recursive term, once per iteration). Its reads then fill the cache on their first read.
+  bool                  cache_scope_repeating   = 8;
+}
+
+// P-CACHE: ends a request's device column cache scope on a task manager. The node manager sends
+// it to every task manager when a request ends without reaching its final execution, e.g. after an
+// error, so that no cache entry outlives the request.
+message EndCacheScopeRequest {
+  Uuid cache_scope = 1;
+}
+
+message EndCacheScopeResponse {
+  bool   success       = 1;
+  string error_message = 2;
+  int32  rank          = 3;
+  bool   node_fatal    = 4;  // See ExecutePlanResponse.node_fatal.
+  bool   rank_fatal    = 5;  // See ExecutePlanResponse.rank_fatal.
 }
 
 message ExecutePlanResponse {

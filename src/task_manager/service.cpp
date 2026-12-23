@@ -122,6 +122,11 @@ service::service(owner_thread& owner, execute_callback on_execute)
 
 void service::on_refresh_stats(refresh_stats_callback cb) { _on_refresh_stats = std::move(cb); }
 
+void service::on_end_cache_scope(end_cache_scope_callback cb)
+{
+  _on_end_cache_scope = std::move(cb);
+}
+
 void service::on_init_nvshmem(init_nvshmem_callback cb) { _on_init_nvshmem = std::move(cb); }
 
 void service::on_set_peer_info(set_peer_info_callback cb) { _on_set_peer_info = std::move(cb); }
@@ -242,7 +247,8 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
       if (request->has_cache_scope()) {
         cache_scope =
           storage::device_cache_scope{.id       = rpc::deserialize_uuid(request->cache_scope()),
-                                      .is_final = request->cache_scope_final()};
+                                      .is_final = request->cache_scope_final(),
+                                      .is_repeating_plan = request->cache_scope_repeating()};
       }
 
       auto result = _on_execute(std::move(identified_plan),
@@ -298,6 +304,23 @@ grpc::Status service::RefreshStatsTables(grpc::ServerContext* context,
       }
 
       _on_refresh_stats(std::move(writes), query_id, std::move(descriptors), request->epoch());
+    });
+    return grpc::Status::OK;
+  });
+}
+
+grpc::Status service::EndCacheScope(grpc::ServerContext* context,
+                                    proto::EndCacheScopeRequest const* request,
+                                    proto::EndCacheScopeResponse* response)
+{
+  if (auto status = check_state("EndCacheScope", task_manager_state::ready, state());
+      !status.ok()) {
+    return status;
+  }
+  return run_on_owner("EndCacheScope", task_manager_state::ready, [&] {
+    node_manager::respond_to_operation(*response, _rank, "EndCacheScope", [&] {
+      auto const scope = rpc::deserialize_uuid(request->cache_scope());
+      if (_on_end_cache_scope) { _on_end_cache_scope(scope); }
     });
     return grpc::Status::OK;
   });

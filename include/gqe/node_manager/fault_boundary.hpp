@@ -317,6 +317,10 @@ class task_manager_client {
   [[nodiscard]] rank_result<proto::RefreshStatsResponse> refresh_stats(
     grpc::ClientContext& context, proto::RefreshStatsRequest const& request);
 
+  /** @brief End a request's device column cache scope (P-CACHE). */
+  [[nodiscard]] rank_result<proto::EndCacheScopeResponse> end_cache_scope(
+    grpc::ClientContext& context, proto::EndCacheScopeRequest const& request);
+
  private:
   std::unique_ptr<proto::TaskManagerService::Stub> _stub;
   int _rank;

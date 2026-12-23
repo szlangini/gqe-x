@@ -354,6 +354,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
    */
   void lower_root(physical::relation* root)
   {
+    count_column_reads(root);
     auto const result = lower(root);
     if (dynamic_cast<top_k_task*>(result.terminal) == nullptr) { return; }
 
@@ -418,7 +419,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
     // request.
     if (auto* cacheable = dynamic_cast<storage::device_cacheable_source*>(reader.source.get());
         cacheable != nullptr) {
-      cacheable->set_device_cache_identity(_table_provider->device_cache_identity(table_name));
+      auto identity = _table_provider->device_cache_identity(table_name);
+      if (identity.has_value()) { identity->repeated_positions = repeated_read_positions(*rel); }
+      cacheable->set_device_cache_identity(std::move(identity));
     }
     // References are opaque source coordinates. The resolver is the first task to emit columns.
     auto const source_types = reader.resolve ? std::span<cudf::data_type const>{}
@@ -1761,6 +1764,55 @@ class qep_lowering_visitor : public physical::relation_visitor {
       std::move(upstream), std::move(exprs), std::move(output_data_types), physical_relation);
   }
 
+  /**
+   * @brief P-CACHE: count, per table and column, the distinct read relations of the plan that
+   * project the column. A read node shared by several parents runs once and counts once.
+   */
+  void count_column_reads(physical::relation* root)
+  {
+    std::unordered_set<physical::relation*> seen;
+    std::vector<physical::relation*> pending{root};
+    while (!pending.empty()) {
+      auto* const rel = pending.back();
+      pending.pop_back();
+      if (rel == nullptr || !seen.insert(rel).second) { continue; }
+      if (auto const* read = dynamic_cast<physical::read_relation const*>(rel); read != nullptr) {
+        auto& columns = _column_reads[read->table_name()];
+        for (auto const& column : read->column_names()) {
+          ++columns[column];
+        }
+      }
+      for (auto* child : rel->children_unsafe()) {
+        pending.push_back(child);
+      }
+      for (auto* subquery : rel->subqueries_unsafe()) {
+        pending.push_back(subquery);
+      }
+    }
+  }
+
+  /**
+   * @brief P-CACHE: the output positions of `rel` whose column another read relation of the plan
+   * also projects, so that the device column cache may fill them on their first read.
+   */
+  [[nodiscard]] std::vector<std::size_t> repeated_read_positions(
+    physical::read_relation const& rel) const
+  {
+    std::vector<std::size_t> positions;
+    auto const table = _column_reads.find(rel.table_name());
+    if (table == _column_reads.end()) { return positions; }
+    auto const columns = rel.column_names();
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+      if (auto const reads = table->second.find(columns[i]);
+          reads != table->second.end() && reads->second >= 2) {
+        positions.push_back(i);
+      }
+    }
+    return positions;
+  }
+
+  /// P-CACHE: read relations per table and projected column (see `count_column_reads`).
+  std::unordered_map<std::string, std::unordered_map<std::string, int>> _column_reads;
   storage::table_provider const* _table_provider;  ///< Non-owning. Resolves table names to
                                                    ///< storage tables for `read_relation`.
   optimization_parameters const& _parameters;      ///< Runtime optimization gates.

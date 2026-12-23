@@ -22,6 +22,7 @@
 #include <iterator>
 #include <limits>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -79,7 +80,6 @@ std::size_t column_cache_key_hash::operator()(column_cache_key const& key) const
 char const* to_string(column_cache_evict_reason reason) noexcept
 {
   switch (reason) {
-    case column_cache_evict_reason::oom: return "oom";
     case column_cache_evict_reason::budget: return "budget";
     case column_cache_evict_reason::invalidate: return "invalidate";
     case column_cache_evict_reason::scope_end: return "scope_end";
@@ -94,13 +94,15 @@ column_cache_evictions column_cache_index::begin_execution(std::optional<column_
   std::lock_guard guard(_mutex);
   column_cache_evictions evictions;
   bool const is_same_scope = scope.has_value() && _scope.has_value() && *scope == *_scope;
-  if (!is_same_scope) { evictions = clear_locked(column_cache_evict_reason::scope_end); }
+  if (!is_same_scope) {
+    evictions = remove_all_locked(column_cache_evict_reason::scope_end, nullptr);
+  }
   _scope  = scope;
   _limits = limits;
   _is_active =
     scope.has_value() && limits.is_enabled && limits.budget_bytes > 0 && limits.max_entry_bytes > 0;
   if (!_is_active) {
-    auto dropped = clear_locked(column_cache_evict_reason::scope_end);
+    auto dropped = remove_all_locked(column_cache_evict_reason::scope_end, nullptr);
     evictions.insert(evictions.end(),
                      std::make_move_iterator(dropped.begin()),
                      std::make_move_iterator(dropped.end()));
@@ -115,7 +117,18 @@ column_cache_evictions column_cache_index::end_execution(bool is_final)
 {
   std::lock_guard guard(_mutex);
   if (!is_final) { return {}; }
-  auto evictions = clear_locked(column_cache_evict_reason::scope_end);
+  auto evictions = remove_all_locked(column_cache_evict_reason::scope_end, nullptr);
+  _scope.reset();
+  _is_active = false;
+  _changed.notify_all();
+  return evictions;
+}
+
+column_cache_evictions column_cache_index::end_scope(column_cache_uuid const& scope)
+{
+  std::lock_guard guard(_mutex);
+  if (!_scope.has_value() || *_scope != scope) { return {}; }
+  auto evictions = remove_all_locked(column_cache_evict_reason::scope_end, nullptr);
   _scope.reset();
   _is_active = false;
   _changed.notify_all();
@@ -128,12 +141,38 @@ bool column_cache_index::is_active() const
   return _is_active;
 }
 
+namespace {
+
+/** @brief Hash and equality of keys by pointer target, for the keys of one call. */
+struct key_pointer_hash {
+  std::size_t operator()(column_cache_key const* key) const noexcept
+  {
+    return column_cache_key_hash{}(*key);
+  }
+};
+
+struct key_pointer_equal {
+  bool operator()(column_cache_key const* lhs, column_cache_key const* rhs) const noexcept
+  {
+    return *lhs == *rhs;
+  }
+};
+
+}  // namespace
+
 std::vector<column_cache_lookup> column_cache_index::acquire(
   std::span<column_cache_request const> requests, column_cache_evictions& evictions)
 {
-  std::unique_lock guard(_mutex);
+  // Host allocations that do not depend on the state come first.
   std::vector<column_cache_lookup> lookups(requests.size());
+  std::vector<std::uint64_t> claimed;
+  claimed.reserve(requests.size());
+  // Keys whose read this call has counted: a call counts one read per key, however often it
+  // requests the key, so that one scan never fills its own columns.
+  std::unordered_set<column_cache_key const*, key_pointer_hash, key_pointer_equal> counted;
+  counted.reserve(requests.size());
 
+  std::unique_lock guard(_mutex);
   // Single flight: wait until no requested key is claimed by another call. This call has claimed
   // nothing yet, so it cannot be part of a wait cycle.
   _changed.wait(guard, [&] {
@@ -147,62 +186,75 @@ std::vector<column_cache_lookup> column_cache_index::acquire(
   });
   if (!_is_active) { return lookups; }
 
-  // Keys whose read this call has counted: a call counts one read per key, however often it
-  // requests the key, so that one scan never fills its own columns.
-  std::vector<column_cache_key const*> counted;
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    auto const& request = requests[i];
-    if (request.key == nullptr) { continue; }
+  try {
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto const& request = requests[i];
+      if (request.key == nullptr) { continue; }
 
-    if (auto const id = _ids.find(*request.key); id != _ids.end()) {
-      auto& entry = _slots.at(id->second);
-      // An unpublished slot here was claimed by an earlier column of this call with the same key.
-      // That column fills it, and this one reads the host table.
-      if (entry.is_published) {
-        _lru.splice(_lru.end(), _lru, entry.lru);
-        ++_hits;
-        lookups[i] = {.kind     = column_cache_lookup_kind::hit,
-                      .entry_id = id->second,
-                      .bytes    = entry.bytes,
-                      .payload  = entry.payload};
+      if (auto const id = _ids.find(*request.key); id != _ids.end()) {
+        auto& entry = _slots.at(id->second);
+        // An unpublished slot here was claimed by an earlier column of this call with the same
+        // key. That column fills it, and this one reads the host table.
+        if (entry.is_published) {
+          _lru.splice(_lru.end(), _lru, entry.lru);
+          ++_hit_lookups;
+          lookups[i] = {.kind     = column_cache_lookup_kind::hit,
+                        .entry_id = id->second,
+                        .bytes    = entry.bytes,
+                        .payload  = entry.payload};
+        }
+        continue;
       }
-      continue;
-    }
 
-    auto const estimate = request.estimated_bytes;
-    if (!request.is_fillable || estimate == 0 || estimate > _limits.max_entry_bytes ||
-        estimate > _limits.budget_bytes) {
-      continue;
-    }
+      auto const estimate = request.estimated_bytes;
+      if (!request.is_fillable || estimate == 0 || estimate > _limits.max_entry_bytes ||
+          estimate > _limits.budget_bytes) {
+        continue;
+      }
 
-    // Fill only a key that repeats: the reads before `fill_on_read` only count.
-    // A duplicate in this call after its first occurrence reads the host table: had that
-    // occurrence claimed the key, the lookup above would have found it.
-    if (std::ranges::any_of(
-          counted, [&](column_cache_key const* other) { return *other == *request.key; })) {
-      continue;
-    }
-    counted.push_back(request.key);
-    auto& reads = _reads.try_emplace(*request.key, 0).first->second;
-    if (reads < std::numeric_limits<std::uint32_t>::max()) { ++reads; }
-    if (reads < std::max<std::uint32_t>(_limits.fill_on_read, 1)) {
-      ++_counted_reads;
-      continue;
-    }
-    if (!make_room(estimate, evictions)) { continue; }
+      // A duplicate in this call after its first occurrence reads the host table: had that
+      // occurrence claimed the key, the lookup above would have found it.
+      if (!counted.insert(request.key).second) { continue; }
+      // Fill only a key that repeats: the reads before `fill_on_read` only count.
+      auto& reads = _reads.try_emplace(*request.key, 0).first->second;
+      if (reads < std::numeric_limits<std::uint32_t>::max()) { ++reads; }
+      if (!request.is_repeat_expected && reads < std::max<std::uint32_t>(_limits.fill_on_read, 1)) {
+        ++_counted_reads;
+        continue;
+      }
+      if (!make_room(estimate, evictions)) { continue; }
 
-    auto const entry_id = next_entry_id();
-    slot claimed;
-    claimed.key   = *request.key;
-    claimed.bytes = estimate;
-    _slots.emplace(entry_id, std::move(claimed));
-    _ids.emplace(*request.key, entry_id);
-    _reserved_bytes += estimate;
-    ++_claims;
-    lookups[i] = {.kind     = column_cache_lookup_kind::fill,
-                  .entry_id = entry_id,
-                  .bytes    = estimate,
-                  .payload  = {}};
+      auto const entry_id = next_entry_id();
+      auto const slot_it  = _slots
+                             .emplace(entry_id,
+                                      slot{.key          = *request.key,
+                                           .is_published = false,
+                                           .bytes        = estimate,
+                                           .pins         = 0,
+                                           .payload      = {},
+                                           .lru          = {}})
+                             .first;
+      try {
+        _ids.emplace(*request.key, entry_id);
+      } catch (...) {
+        _slots.erase(slot_it);
+        throw;
+      }
+      claimed.push_back(entry_id);  // Within the reserved capacity: cannot throw.
+      _reserved_bytes += estimate;
+      ++_claims;
+      lookups[i] = {.kind     = column_cache_lookup_kind::fill,
+                    .entry_id = entry_id,
+                    .bytes    = estimate,
+                    .payload  = {}};
+    }
+  } catch (...) {
+    // No claim of a failed call stays behind: its caller never learns of them.
+    for (auto const entry_id : claimed) {
+      if (auto const it = _slots.find(entry_id); it != _slots.end()) { remove_claim(it); }
+    }
+    _changed.notify_all();
+    throw;
   }
   return lookups;
 }
@@ -217,29 +269,26 @@ std::shared_ptr<column_cache_payload> column_cache_index::pin(std::uint64_t entr
   return it->second.payload;
 }
 
-void column_cache_index::unpin(std::uint64_t entry_id)
+void column_cache_index::unpin(std::uint64_t entry_id) noexcept
 {
   std::lock_guard guard(_mutex);
   auto const it = _slots.find(entry_id);
   if (it == _slots.end() || !it->second.is_published || it->second.pins == 0) { return; }
   --it->second.pins;
   --_pins;
-  _changed.notify_all();
 }
 
-void column_cache_index::begin_fill_window(std::uint64_t entry_id)
+void column_cache_index::record_hits(std::uint64_t copies) noexcept
 {
   std::lock_guard guard(_mutex);
-  auto const it = _slots.find(entry_id);
-  if (it == _slots.end() || it->second.is_published || it->second.is_in_window) { return; }
-  it->second.is_in_window = true;
-  ++_windows;
+  _hits += copies;
 }
 
 bool column_cache_index::publish(std::uint64_t entry_id,
                                  std::shared_ptr<column_cache_payload>& payload,
                                  std::uint64_t bytes,
-                                 column_cache_evictions& evictions)
+                                 column_cache_evictions& evictions,
+                                 std::function<void()> const& before_visible)
 {
   std::lock_guard guard(_mutex);
   auto const it = _slots.find(entry_id);
@@ -248,15 +297,25 @@ bool column_cache_index::publish(std::uint64_t entry_id,
 
   // The reservation ends either way.
   _reserved_bytes -= entry.bytes;
-  if (entry.is_in_window) {
-    entry.is_in_window = false;
-    --_windows;
+  entry.bytes = 0;
+
+  bool fits = _is_active && payload != nullptr && bytes > 0 && bytes <= _limits.max_entry_bytes &&
+              bytes <= _limits.budget_bytes;
+  // The LRU node is allocated apart and spliced in once the entry is visible, which cannot throw.
+  std::list<std::uint64_t> node;
+  try {
+    if (fits) {
+      node.push_back(entry_id);
+      fits = make_room(bytes, evictions);
+    }
+  } catch (...) {
+    --_claims;
+    _ids.erase(entry.key);
+    _slots.erase(it);
+    _changed.notify_all();
+    throw;
   }
   --_claims;
-
-  bool const fits = _is_active && payload != nullptr && bytes > 0 &&
-                    bytes <= _limits.max_entry_bytes && bytes <= _limits.budget_bytes &&
-                    make_room(bytes, evictions);
   if (!fits) {
     _ids.erase(entry.key);
     _slots.erase(it);
@@ -264,41 +323,31 @@ bool column_cache_index::publish(std::uint64_t entry_id,
     return false;
   }
 
+  // The fill's evidence comes before the entry is visible: no hit or removal can precede it.
+  if (before_visible) {
+    try {
+      before_visible();
+    } catch (...) {
+    }
+  }
   entry.is_published = true;
   entry.bytes        = bytes;
   entry.payload      = std::move(payload);
-  entry.lru          = _lru.insert(_lru.end(), entry_id);
+  entry.lru          = node.begin();
+  _lru.splice(_lru.end(), node);
   _used_bytes += bytes;
   ++_fills;
   _changed.notify_all();
   return true;
 }
 
-void column_cache_index::abandon(std::uint64_t entry_id)
+void column_cache_index::abandon(std::uint64_t entry_id) noexcept
 {
   std::lock_guard guard(_mutex);
   auto const it = _slots.find(entry_id);
   if (it == _slots.end() || it->second.is_published) { return; }
-  _reserved_bytes -= it->second.bytes;
-  if (it->second.is_in_window) { --_windows; }
-  --_claims;
-  _ids.erase(it->second.key);
-  _slots.erase(it);
+  remove_claim(it);
   _changed.notify_all();
-}
-
-std::optional<column_cache_eviction> column_cache_index::evict_for_allocation(
-  bool may_wait, column_cache_evict_reason reason)
-{
-  std::unique_lock guard(_mutex);
-  while (true) {
-    if (auto const victim = lru_unpinned(); victim != _slots.end()) {
-      return remove_published(victim, reason);
-    }
-    // Pins and fill windows only enqueue device work, so their holders end them without waiting.
-    if (!may_wait || (_pins == 0 && _windows == 0)) { return std::nullopt; }
-    _changed.wait(guard);
-  }
 }
 
 std::optional<column_cache_eviction> column_cache_index::evict(std::uint64_t entry_id,
@@ -315,22 +364,13 @@ std::optional<column_cache_eviction> column_cache_index::evict(std::uint64_t ent
 column_cache_evictions column_cache_index::invalidate_table(column_cache_uuid const& table_id)
 {
   std::lock_guard guard(_mutex);
-  std::erase_if(_reads, [&](auto const& read) { return read.first.table_id == table_id; });
-  column_cache_evictions evictions;
-  for (auto it = _slots.begin(); it != _slots.end();) {
-    auto const next = std::next(it);
-    if (it->second.is_published && it->second.pins == 0 && it->second.key.table_id == table_id) {
-      evictions.push_back(remove_published(it, column_cache_evict_reason::invalidate));
-    }
-    it = next;
-  }
-  return evictions;
+  return remove_all_locked(column_cache_evict_reason::invalidate, &table_id);
 }
 
 column_cache_evictions column_cache_index::clear(column_cache_evict_reason reason)
 {
   std::lock_guard guard(_mutex);
-  return clear_locked(reason);
+  return remove_all_locked(reason, nullptr);
 }
 
 column_cache_statistics column_cache_index::statistics() const
@@ -341,6 +381,7 @@ column_cache_statistics column_cache_index::statistics() const
           .entries        = _lru.size(),
           .claims         = _claims,
           .pins           = _pins,
+          .hit_lookups    = _hit_lookups,
           .hits           = _hits,
           .fills          = _fills,
           .counted_reads  = _counted_reads,
@@ -348,13 +389,14 @@ column_cache_statistics column_cache_index::statistics() const
           .evictions      = _evictions};
 }
 
-column_cache_eviction column_cache_index::remove_published(
-  std::unordered_map<std::uint64_t, slot>::iterator it, column_cache_evict_reason reason)
+column_cache_eviction column_cache_index::remove_published(slot_iterator it,
+                                                           column_cache_evict_reason reason)
 {
   auto& entry = it->second;
   column_cache_eviction eviction{
     .entry_id = it->first, .reason = reason, .payload = std::move(entry.payload)};
   _used_bytes -= entry.bytes;
+  _pins -= entry.pins;
   _lru.erase(entry.lru);
   _ids.erase(entry.key);
   _slots.erase(it);
@@ -362,18 +404,28 @@ column_cache_eviction column_cache_index::remove_published(
   return eviction;
 }
 
-std::unordered_map<std::uint64_t, column_cache_index::slot>::iterator
-column_cache_index::lru_unpinned()
+void column_cache_index::remove_claim(slot_iterator it) noexcept
+{
+  _reserved_bytes -= it->second.bytes;
+  --_claims;
+  _ids.erase(it->second.key);
+  _slots.erase(it);
+}
+
+column_cache_index::slot_iterator column_cache_index::lru_unpinned()
 {
   for (auto const entry_id : _lru) {
     auto const it = _slots.find(entry_id);
-    if (it != _slots.end() && it->second.pins == 0) { return it; }
+    if (it != _slots.end() && it->second.is_published && it->second.pins == 0) { return it; }
   }
   return _slots.end();
 }
 
 bool column_cache_index::make_room(std::uint64_t bytes, column_cache_evictions& evictions)
 {
+  if (_used_bytes + _reserved_bytes + bytes <= _limits.budget_bytes) { return true; }
+  // Every eviction below then appends without allocating, so none is lost to an exception.
+  evictions.reserve(evictions.size() + _lru.size());
   while (_used_bytes + _reserved_bytes + bytes > _limits.budget_bytes) {
     auto const victim = lru_unpinned();
     if (victim == _slots.end()) { return false; }
@@ -382,17 +434,30 @@ bool column_cache_index::make_room(std::uint64_t bytes, column_cache_evictions& 
   return true;
 }
 
-column_cache_evictions column_cache_index::clear_locked(column_cache_evict_reason reason)
+column_cache_evictions column_cache_index::remove_all_locked(column_cache_evict_reason reason,
+                                                             column_cache_uuid const* table_id)
 {
-  _reads.clear();
   column_cache_evictions evictions;
+  evictions.reserve(_lru.size());
+  if (table_id == nullptr) {
+    _reads.clear();
+  } else {
+    std::erase_if(_reads, [&](auto const& read) { return read.first.table_id == *table_id; });
+  }
+  bool removed_claim = false;
   for (auto it = _slots.begin(); it != _slots.end();) {
     auto const next = std::next(it);
-    if (it->second.is_published && it->second.pins == 0) {
-      evictions.push_back(remove_published(it, reason));
+    if (table_id == nullptr || it->second.key.table_id == *table_id) {
+      if (it->second.is_published) {
+        evictions.push_back(remove_published(it, reason));
+      } else {
+        remove_claim(it);
+        removed_claim = true;
+      }
     }
     it = next;
   }
+  if (removed_claim) { _changed.notify_all(); }
   return evictions;
 }
 

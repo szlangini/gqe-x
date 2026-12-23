@@ -19,6 +19,7 @@
 
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/physical/plan.hpp>
+#include <gqe/storage/column_cache_index.hpp>
 #include <gqe/storage/descriptor.hpp>
 #include <gqe/task_manager/remote_table_cache.hpp>
 #include <gqe/task_manager/service.hpp>
@@ -31,6 +32,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -114,10 +116,25 @@ class plan_executor {
                      std::vector<storage::descriptor> descriptors,
                      std::uint64_t epoch);
 
+  /**
+   * @brief End a request's device column cache scope after the request failed or ended without
+   * its final execution (P-CACHE). A no-op if the scope already ended.
+   *
+   * @param[in] scope The request's scope id.
+   */
+  void end_cache_scope(utility::uuid const& scope);
+
  private:
   task_manager_context* _ctx;
   remote_table_cache _cache;
   int _rank;
+  /// P-CACHE: the scope of the current client request, and the most query-pool bytes any of its
+  /// executions had allocated at once, with `track_query_memory`.
+  std::optional<utility::uuid> _request_scope;
+  std::uint64_t _request_peak_bytes = 0;
+  /// P-CACHE: the client request whose cache counters `_cache_request_start` holds at its start.
+  std::optional<utility::uuid> _cache_request;
+  storage::detail::column_cache_statistics _cache_request_start;
   bool _multi_process;
 };
 

@@ -28,14 +28,18 @@
 #include <cudf/types.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime_api.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 
 namespace gqe {
 struct optimization_parameters;
@@ -60,7 +64,7 @@ class device_column_payload final : public detail::column_cache_payload {
   device_column_payload(device_column_payload&&)                 = delete;
   device_column_payload& operator=(device_column_payload&&)      = delete;
 
-  /** @brief The bytes of all buffers. */
+  /** @brief The bytes of all buffers, each rounded up to the arena's 256-byte granularity. */
   [[nodiscard]] std::uint64_t bytes() const noexcept;
 
   /** @brief The bytes of the buffers per payload part, as the evidence copy sites declare them. */
@@ -96,42 +100,59 @@ class device_column_payload final : public detail::column_cache_payload {
  * again. The cache keeps a device copy of each such column for the duration of the client
  * request, so later reads copy it device to device instead.
  *
+ * # Memory guarantee
+ *
+ * Cache buffers never live in the query pool. They come from a separate arena, a CUDA stream
+ * ordered memory pool (`cudaMallocAsync`) outside the query pool, and a fill takes arena memory
+ * only while the device keeps at least `device_column_cache_min_free_bytes` free outside every
+ * pool after it. Hence:
+ *
+ * - A read that misses or fills issues the same query-pool allocations as without the cache, in
+ *   the same order: the fill's copy goes to the arena.
+ * - A hit allocates from the query pool exactly the read's output buffers, of the sizes the host
+ *   path's outputs have, and skips the host path's transient allocations. The query pool's live
+ *   bytes therefore never exceed those without the cache, at any point.
+ * - The query pool's capacity is fixed (task managers preallocate it), so no cache byte can take
+ *   memory a query allocation could have used, and evicting is never needed to let a query
+ *   allocation succeed. A query allocation that fails would fail without the cache too, up to
+ *   the placement differences of the skipped transients, which are of the same kind as those
+ *   between two runs of a multi-worker execution.
+ * - Allocations outside the pools (CUDA driver, kernels' local memory, libraries) keep at least
+ *   the reserve. A fill that would cut into it is skipped.
+ *
+ * With several ranks per device (MPG mode) free memory is shared, so the task manager disables
+ * the cache (see `task_manager_context`).
+ *
  * # Design
  *
  * - **Scope.** Entries live within one request. The node manager sends one scope id with every
  *   execution of a client query and marks its last execution as final. `begin_execution` drops
- *   every entry when the scope changes, and `end_execution` drops every entry after the final
- *   execution. No entry is ever shared across client queries.
+ *   every entry when the scope changes, `end_execution` drops every entry after the final
+ *   execution, and `end_scope` drops them when the request ended without its final execution
+ *   (the node manager's scope guard, also on errors). No entry is ever shared across client
+ *   queries.
  * - **Granularity and key.** An entry is one projected column of one read-task work range,
  *   keyed by the table's id and storage revision, the row groups read, the column, its type and
  *   its null count (see `detail::column_cache_key`). Only base-table columns are cached, never
  *   operator results, so a hit can only stand in for a transfer.
- * - **Hit.** A hit allocates a fresh column of the cached geometry from the query's memory
- *   resource and copies every buffer with one `cudaMemcpyAsync` device to device. Consumers
- *   receive a column they own alone, exactly as from the host path. Borrowed views were rejected
- *   because they would tie cache lifetime to QEP state lifetime and leave the hit without
- *   observable device work.
  * - **Coverage.** A column is keyed only if every row group of its read is read whole, i.e. has one
- *   consolidated partition [0, size()). Zone-map pruning that drops part of a row group makes the
- *   column uncacheable. Pruning that drops whole row groups leaves them out of the key, which
- *   then names exactly the rows read.
+ *   consolidated partition [0, size()), and is stored contiguously (uncompressed). Zone-map pruning
+ *   that drops part of a row group makes the column uncacheable. Pruning that drops whole row
+ *   groups leaves them out of the key, which then names exactly the rows read.
  * - **Fill on repeat.** The first read of a key in the request only counts it, and the second
  *   read fills it (`detail::column_cache_limits::fill_on_read`). A column read once per request
- *   thus costs no device memory and no copy. Counting at run time rather than from the plan sees
- *   the actual keys, which depend on pruning and work-range splitting, and spans the separate
- *   executions of materialized CTEs and recursive iterations. Its price is one more host read
- *   per repeated key.
+ *   thus costs no device memory and no copy. Where the plan proves the repeat, the first read
+ *   fills: a column that several read nodes of one plan project, and every read of a recursive
+ *   CTE's recursive term, whose plan runs once per iteration (`is_repeating_plan`).
+ * - **Hit.** A hit allocates a fresh column of the cached geometry from the query's memory
+ *   resource and copies every buffer with one `cudaMemcpyAsync` device to device. Consumers
+ *   receive a column they own alone, exactly as from the host path.
  * - **Fill.** A fill builds the column from the host table as without the cache. The cache then
- *   copies it, device to device on the cache stream, into buffers of its own. Moving the built
- *   column into the cache was rejected for the same reasons as borrowed views.
- * - **Memory.** Cache buffers come from the query pool, because the pool is fixed and is all the
- *   device memory there is. The query resource is wrapped so that a failed query allocation
- *   first evicts cache entries and retries (see `yield_for_allocation`). A query allocation
- *   therefore fails only if it would fail with an empty cache. A hit whose own allocation fails
- *   evicts its entry and reads the host table instead.
+ *   copies it, device to device on the cache stream, into arena buffers of its own.
  * - **Budget.** Entries and fill reservations never exceed `device_column_cache_bytes`, and one
- *   entry never exceeds `device_column_cache_max_entry_bytes`. A known pool size caps the budget
- *   at half the pool.
+ *   entry never exceeds `device_column_cache_max_entry_bytes`. Both count every buffer rounded up
+ *   to the arena's 256-byte allocation granularity. The arena's physical footprint, in 2 MiB
+ *   pages, is bounded separately by the reserve check.
  *
  * # Stream ordering
  *
@@ -141,14 +162,17 @@ class device_column_payload final : public detail::column_cache_payload {
  * - A hit makes the query stream wait on `ready`, copies on the query stream, and makes the cache
  *   stream wait for that copy.
  * - Evicted buffers are freed on the cache stream, which is therefore ordered after every copy
- *   that read them. The pool hands their blocks to other streams with an event wait.
+ *   that read them. At the end of a request the cache stream is synchronized and the arena
+ *   trimmed, so its memory returns to the device.
  *
  * # Evidence
  *
- * With `GQE_EVIDENCE=1`, the cache emits `gqe_evidence:cache_evict:<entry>:<reason>` for every
- * removed entry. The read path emits `cache_hit` and `cache_fill` marks and declares the copies as
- * `copy dir=d2d` sites (see `output_table_builder::build`). The plan executor emits
- * `cache_scope`. Cache decisions never depend on the evidence setting.
+ * With `GQE_EVIDENCE=1`, the read path emits `cache_hit` and `cache_fill` marks and declares the
+ * copies as `copy dir=d2d` sites (see `output_table_builder::build`). The first of them in an
+ * execution is preceded by one `cache_scope` mark (`mark_execution`). `cache_evict` marks are
+ * emitted only in an execution that already has its `cache_scope` mark. An execution without a
+ * fill or hit, in particular every execution with the cache off, emits no cache mark at all.
+ * Cache decisions never depend on the evidence setting.
  *
  * # Thread Safety
  *
@@ -156,12 +180,8 @@ class device_column_payload final : public detail::column_cache_payload {
  */
 class device_column_cache {
  public:
-  /**
-   * @brief Create an empty, inactive cache.
-   *
-   * @param[in] upstream The query pool, without the yield wrapper. Cache buffers come from it.
-   */
-  explicit device_column_cache(cuda::mr::any_resource<cuda::mr::device_accessible> upstream);
+  /** @brief Create an empty, inactive cache. The arena is created on the first fill. */
+  device_column_cache();
 
   /** @brief Release every entry, then the cache stream. */
   ~device_column_cache();
@@ -176,11 +196,12 @@ class device_column_cache {
    *
    * @param[in] scope The request's scope, or empty for an execution outside a client query.
    * @param[in] params The execution's parameters, which enable the cache and bound it.
-   * @param[in] pool_bytes The size of the query pool, if known.
+   * @param[in] is_repeating_plan Whether the node manager runs this plan repeatedly within the
+   * request (a recursive CTE's recursive term), so that its reads fill on their first read.
    */
   void begin_execution(std::optional<utility::uuid> scope,
                        optimization_parameters const& params,
-                       std::optional<std::size_t> pool_bytes);
+                       bool is_repeating_plan = false);
 
   /**
    * @brief End one execution, successful or not.
@@ -188,6 +209,13 @@ class device_column_cache {
    * @param[in] is_final Whether it was its request's final execution.
    */
   void end_execution(bool is_final) noexcept;
+
+  /**
+   * @brief End a request that did not end with a final execution, e.g. after an error.
+   *
+   * Drops every entry of `scope` if it is the current scope, and returns the arena's memory.
+   */
+  void end_scope(utility::uuid const& scope) noexcept;
 
   /** @brief Drop every entry of a table whose descriptor changed. */
   void invalidate_table(utility::uuid const& table_id) noexcept;
@@ -197,36 +225,6 @@ class device_column_cache {
 
   /** @brief Whether reads of the current execution may use the cache. */
   [[nodiscard]] bool is_active() const noexcept;
-
-  /**
-   * @brief Free one entry so that a failed query allocation can retry.
-   *
-   * @param[in] bytes The size of the failed allocation, for the log.
-   * @return Whether an entry was freed, that is, whether the allocation should retry.
-   */
-  [[nodiscard]] bool yield_for_allocation(std::size_t bytes) noexcept;
-
-  /**
-   * @brief The `rmm::mr::failure_callback_t` of the query resource's yield wrapper.
-   *
-   * @param[in] bytes The size of the failed allocation.
-   * @param[in] cache The `device_column_cache`.
-   */
-  [[nodiscard]] static bool on_allocation_failure(std::size_t bytes, void* cache) noexcept;
-
-  /**
-   * @brief Note that the calling thread starts holding pins or a fill window.
-   *
-   * A yield from a thread that holds them must not wait for pins and windows to end, because it
-   * could wait for its own. Calls nest.
-   */
-  static void begin_thread_hold() noexcept;
-
-  /** @brief Note that the calling thread ends one `begin_thread_hold`. */
-  static void end_thread_hold() noexcept;
-
-  /** @brief Whether the calling thread holds pins or a fill window. */
-  [[nodiscard]] static bool thread_holds() noexcept;
 
   /** @brief The host-side index. */
   [[nodiscard]] detail::column_cache_index& index() noexcept { return _index; }
@@ -238,17 +236,31 @@ class device_column_cache {
   }
 
   /**
-   * @brief The resource that entry buffers come from.
+   * @brief Allocate an entry's buffers from the arena on the cache stream.
    *
-   * Buffers keep a copy, which shares the pool, so an entry may outlive the cache object.
+   * Succeeds only if the device keeps the reserve free after the allocation. Never touches the
+   * query pool.
+   *
+   * @param[in,out] payload Receives the buffers, uninitialized.
+   * @param[in] data_bytes, mask_bytes, offsets_bytes The buffer sizes.
+   * @return Whether the buffers were allocated. On failure `payload` holds no buffer.
    */
-  [[nodiscard]] cuda::mr::any_resource<cuda::mr::device_accessible> const& upstream() const noexcept
-  {
-    return _upstream;
-  }
+  [[nodiscard]] bool allocate_entry(device_column_payload& payload,
+                                    std::size_t data_bytes,
+                                    std::size_t mask_bytes,
+                                    std::size_t offsets_bytes) noexcept;
 
   /**
-   * @brief Release removed entries outside every lock and emit their `cache_evict` marks.
+   * @brief Opt-in evidence: emit this execution's `cache_scope` mark if it has none yet.
+   *
+   * Called before every `cache_hit` and `cache_fill` mark.
+   */
+  void mark_execution() noexcept;
+
+  /**
+   * @brief Release removed entries outside every lock.
+   *
+   * Emits their `cache_evict` marks if this execution has its `cache_scope` mark.
    *
    * @param[in] evictions The removed entries.
    */
@@ -257,10 +269,27 @@ class device_column_cache {
   /** @brief The index's counters. */
   [[nodiscard]] detail::column_cache_statistics statistics() const;
 
+  /** @brief The device bytes the arena holds, including freed but not yet trimmed memory. */
+  [[nodiscard]] std::uint64_t arena_reserved_bytes() const noexcept;
+
+  /** @brief The most device bytes the arena held since the last call, which resets it. */
+  [[nodiscard]] std::uint64_t take_arena_peak_bytes() noexcept;
+
  private:
-  cuda::mr::any_resource<cuda::mr::device_accessible> _upstream;
+  /** @brief Return the arena's freed memory to the device, after the cache stream's frees. */
+  void trim_arena() noexcept;
+
   rmm::cuda_stream _stream;
   detail::column_cache_index _index;
+
+  mutable std::mutex _arena_mutex;  ///< Serializes the reserve check with the allocation.
+  std::optional<rmm::mr::cuda_async_memory_resource> _arena;  ///< Created on the first fill.
+  bool _is_arena_unavailable = false;  ///< Creating the arena failed; the cache never fills.
+  std::atomic<std::uint64_t> _min_free_bytes{0};  ///< The current execution's reserve.
+
+  std::mutex _mark_mutex;  ///< Orders the lazy `cache_scope` mark before every cache mark.
+  std::atomic<bool> _is_marked{false};  ///< Whether this execution emitted `cache_scope`.
+  std::string _scope_text;              ///< The current scope id, for the mark.
 };
 
 namespace detail {
@@ -320,15 +349,14 @@ void order_after(cuda::stream_ref waiter, cuda::stream_ref producer);
 [[nodiscard]] bool is_cacheable_column(cudf::column const& column) noexcept;
 
 /**
- * @brief Allocate an entry for a built column, on the cache stream from the cache's upstream.
+ * @brief Allocate an entry for a built column from the cache's arena, on the cache stream.
  *
  * Releases and reassembles `column` to read its exact buffer sizes. That changes no device data
- * and launches no device work. On a failed allocation it evicts unpinned entries and retries,
- * without waiting.
+ * and launches no device work. Never allocates from the query pool.
  *
  * @param[in,out] column The built column, reassembled before return.
  * @param[in,out] cache The cache.
- * @return The entry with uninitialized buffers, or null if the memory could not be found.
+ * @return The entry with uninitialized buffers, or null if the arena could not take it.
  */
 [[nodiscard]] std::shared_ptr<device_column_payload> allocate_fill(
   std::unique_ptr<cudf::column>& column, device_column_cache& cache);

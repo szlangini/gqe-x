@@ -19,8 +19,10 @@
 
 #include <gqe/utility/uuid.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace gqe::storage {
 
@@ -38,6 +40,11 @@ struct device_cache_table_identity {
 
   std::uint64_t storage_revision{};  ///< Revision of the table's reader-visible storage.
 
+  /// The output positions of one read whose column other read relations of the same plan also
+  /// project. Their first read may fill the cache, because the plan proves the repeat. Set per
+  /// read by QEP lowering; not part of the table's identity.
+  std::vector<std::size_t> repeated_positions;
+
   bool operator==(device_cache_table_identity const&) const = default;
 };
 
@@ -51,6 +58,11 @@ struct device_cache_scope {
   utility::uuid id;  ///< The request's scope id.
 
   bool is_final = false;  ///< Whether this is the request's last execution.
+
+  /// Whether the node manager runs this execution's plan repeatedly within the request (the
+  /// recursive term of a recursive CTE, once per iteration), so that its reads may fill on their
+  /// first read.
+  bool is_repeating_plan = false;
 
   bool operator==(device_cache_scope const&) const = default;
 };

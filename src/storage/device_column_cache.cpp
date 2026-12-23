@@ -40,19 +40,16 @@ void copy_d2d(void* destination, void const* source, std::size_t bytes, cuda::st
   GQE_CUDA_TRY(cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, stream.get()));
 }
 
-/** @brief Pins and fill windows the calling thread holds, see `begin_thread_hold`. */
-thread_local std::uint32_t thread_hold_depth = 0;
+/// The physical granularity of the arena's pool. The reserve check counts every buffer in whole
+/// pages, an upper bound of what the allocation can map.
+constexpr std::size_t arena_page_bytes = std::size_t{2} << 20;
 
-}  // namespace
-
-void device_column_cache::begin_thread_hold() noexcept { ++thread_hold_depth; }
-
-void device_column_cache::end_thread_hold() noexcept
+[[nodiscard]] std::size_t arena_pages_bytes(std::size_t bytes) noexcept
 {
-  if (thread_hold_depth > 0) { --thread_hold_depth; }
+  return bytes == 0 ? 0 : (bytes + arena_page_bytes - 1) / arena_page_bytes * arena_page_bytes;
 }
 
-bool device_column_cache::thread_holds() noexcept { return thread_hold_depth > 0; }
+}  // namespace
 
 device_column_payload::~device_column_payload()
 {
@@ -62,7 +59,9 @@ device_column_payload::~device_column_payload()
 
 std::uint64_t device_column_payload::bytes() const noexcept
 {
-  return data.size() + null_mask.size() + offsets.size();
+  return detail::column_cache_buffer_bytes(data.size()) +
+         detail::column_cache_buffer_bytes(null_mask.size()) +
+         detail::column_cache_buffer_bytes(offsets.size());
 }
 
 utility::evidence_payload device_column_payload::parts() const noexcept
@@ -78,11 +77,7 @@ utility::evidence_payload device_column_payload::parts() const noexcept
   return payload;
 }
 
-device_column_cache::device_column_cache(
-  cuda::mr::any_resource<cuda::mr::device_accessible> upstream)
-  : _upstream(std::move(upstream)), _stream(rmm::cuda_stream::flags::non_blocking)
-{
-}
+device_column_cache::device_column_cache() : _stream(rmm::cuda_stream::flags::non_blocking) {}
 
 device_column_cache::~device_column_cache()
 {
@@ -94,32 +89,60 @@ device_column_cache::~device_column_cache()
 
 void device_column_cache::begin_execution(std::optional<utility::uuid> scope,
                                           optimization_parameters const& params,
-                                          std::optional<std::size_t> pool_bytes)
+                                          bool is_repeating_plan)
 {
   std::optional<detail::column_cache_uuid> scope_bytes;
   if (scope.has_value()) { scope_bytes = detail::to_column_cache_uuid(*scope); }
+  {
+    // A new execution has no mark yet; entries of another scope dropped below are released
+    // without marks, because they belong to no execution of this one.
+    std::lock_guard guard(_mark_mutex);
+    _is_marked.store(false, std::memory_order_release);
+    _scope_text = scope.has_value() ? scope->to_string() : std::string{};
+  }
+  _min_free_bytes.store(params.device_column_cache_min_free_bytes, std::memory_order_relaxed);
 
-  std::uint64_t budget = params.device_column_cache_bytes;
-  // The cache shares the fixed query pool with the query. Keeping it to half the pool leaves
-  // room for fragmentation, and yielding (see `yield_for_allocation`) keeps queries whole.
-  if (pool_bytes.has_value()) { budget = std::min<std::uint64_t>(budget, *pool_bytes / 2); }
+  std::uint64_t const budget = params.device_column_cache_bytes;
   detail::column_cache_limits const limits{
     .is_enabled      = params.use_device_column_cache,
     .budget_bytes    = budget,
     .max_entry_bytes = std::min<std::uint64_t>(params.device_column_cache_max_entry_bytes, budget),
-    // Fill a column on its second read in the request: a scan that runs once pays nothing.
-    .fill_on_read = 2};
-  release(_index.begin_execution(scope_bytes, limits));
+    // Fill a column on its second read in the request, so that a scan that runs once pays
+    // nothing; in a plan the node manager runs repeatedly, on its first.
+    .fill_on_read = is_repeating_plan ? 1U : 2U};
+  auto evictions        = _index.begin_execution(scope_bytes, limits);
+  bool const is_dropped = !evictions.empty();
+  release(std::move(evictions));
+  if (is_dropped) { trim_arena(); }
 }
 
 void device_column_cache::end_execution(bool is_final) noexcept
 {
   try {
     release(_index.end_execution(is_final));
+    if (is_final) { trim_arena(); }
   } catch (std::exception const& error) {
     GQE_LOG_ERROR("Failed to end a device column cache execution: {}", error.what());
   } catch (...) {
     GQE_LOG_ERROR("Failed to end a device column cache execution: unknown error");
+  }
+}
+
+void device_column_cache::end_scope(utility::uuid const& scope) noexcept
+{
+  try {
+    auto evictions = _index.end_scope(detail::to_column_cache_uuid(scope));
+    GQE_LOG_DEBUG(
+      "Device column cache: request {} ended without its final execution; {} entries "
+      "dropped",
+      scope,
+      evictions.size());
+    release(std::move(evictions));
+    trim_arena();
+  } catch (std::exception const& error) {
+    GQE_LOG_ERROR("Failed to end a device column cache scope: {}", error.what());
+  } catch (...) {
+    GQE_LOG_ERROR("Failed to end a device column cache scope: unknown error");
   }
 }
 
@@ -138,6 +161,7 @@ void device_column_cache::clear() noexcept
 {
   try {
     release(_index.clear(detail::column_cache_evict_reason::scope_end));
+    trim_arena();
   } catch (std::exception const& error) {
     GQE_LOG_ERROR("Failed to clear the device column cache: {}", error.what());
   } catch (...) {
@@ -154,37 +178,81 @@ bool device_column_cache::is_active() const noexcept
   }
 }
 
-bool device_column_cache::yield_for_allocation(std::size_t bytes) noexcept
+bool device_column_cache::allocate_entry(device_column_payload& payload,
+                                         std::size_t data_bytes,
+                                         std::size_t mask_bytes,
+                                         std::size_t offsets_bytes) noexcept
 {
   try {
-    // A thread that holds pins only takes unpinned entries: waiting could wait for itself. Other
-    // threads wait for pins and fill windows to end, which their holders do without waiting.
-    auto eviction = _index.evict_for_allocation(!thread_holds());
-    if (!eviction.has_value()) { return false; }
-    GQE_LOG_DEBUG("Device column cache yields entry {} to a failed allocation of {} bytes",
-                  eviction->entry_id,
-                  bytes);
-    detail::column_cache_evictions evictions;
-    evictions.push_back(std::move(*eviction));
-    release(std::move(evictions));
+    std::lock_guard guard(_arena_mutex);
+    if (!_arena.has_value()) {
+      if (_is_arena_unavailable) { return false; }
+      try {
+        // Release threshold 0: freed arena memory returns to the device at the next
+        // synchronization instead of staying reserved by the arena.
+        _arena.emplace(std::nullopt, std::optional<std::size_t>{0});
+      } catch (std::exception const& error) {
+        _is_arena_unavailable = true;
+        GQE_LOG_WARN("Device column cache disabled: cannot create its memory pool: {}",
+                     error.what());
+        return false;
+      }
+    }
+
+    // Only memory that is free outside every pool, beyond the reserve, may hold an entry. The
+    // query pool is preallocated, so its capacity is never part of the free memory.
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+      std::ignore = cudaGetLastError();
+      return false;
+    }
+    auto const needed = arena_pages_bytes(data_bytes) + arena_pages_bytes(mask_bytes) +
+                        arena_pages_bytes(offsets_bytes);
+    auto const reserve = _min_free_bytes.load(std::memory_order_relaxed);
+    if (free_bytes < needed || free_bytes - needed < reserve) { return false; }
+
+    cuda::mr::any_resource<cuda::mr::device_accessible> arena{*_arena};
+    try {
+      payload.data      = rmm::device_buffer(data_bytes, stream(), arena);
+      payload.null_mask = rmm::device_buffer(mask_bytes, stream(), arena);
+      payload.offsets   = rmm::device_buffer(offsets_bytes, stream(), arena);
+    } catch (...) {
+      payload.data      = rmm::device_buffer{};
+      payload.null_mask = rmm::device_buffer{};
+      payload.offsets   = rmm::device_buffer{};
+      return false;
+    }
     return true;
   } catch (...) {
     return false;
   }
 }
 
-bool device_column_cache::on_allocation_failure(std::size_t bytes, void* cache) noexcept
+void device_column_cache::mark_execution() noexcept
 {
-  if (cache == nullptr) { return false; }
-  return static_cast<device_column_cache*>(cache)->yield_for_allocation(bytes);
+  if (!utility::evidence_enabled() || _is_marked.load(std::memory_order_acquire)) { return; }
+  try {
+    std::lock_guard guard(_mark_mutex);
+    if (_is_marked.load(std::memory_order_relaxed)) { return; }
+    utility::evidence_mark("cache_scope", _scope_text);
+    _is_marked.store(true, std::memory_order_release);
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
 }
 
 void device_column_cache::release(detail::column_cache_evictions evictions) noexcept
 {
+  bool const is_marked = utility::evidence_enabled() && _is_marked.load(std::memory_order_acquire);
   for (auto& eviction : evictions) {
-    if (utility::evidence_enabled()) {
-      auto const entry = std::to_string(eviction.entry_id);
-      utility::evidence_mark("cache_evict", entry, detail::to_string(eviction.reason));
+    if (is_marked) {
+      try {
+        auto const entry = std::to_string(eviction.entry_id);
+        utility::evidence_mark("cache_evict", entry, detail::to_string(eviction.reason));
+      } catch (...) {
+        utility::evidence_record_loss();
+      }
     }
     eviction.payload.reset();
   }
@@ -193,6 +261,48 @@ void device_column_cache::release(detail::column_cache_evictions evictions) noex
 detail::column_cache_statistics device_column_cache::statistics() const
 {
   return _index.statistics();
+}
+
+std::uint64_t device_column_cache::arena_reserved_bytes() const noexcept
+{
+  std::lock_guard guard(_arena_mutex);
+  if (!_arena.has_value()) { return 0; }
+  std::uint64_t bytes = 0;
+  if (cudaMemPoolGetAttribute(_arena->pool_handle(), cudaMemPoolAttrReservedMemCurrent, &bytes) !=
+      cudaSuccess) {
+    std::ignore = cudaGetLastError();
+    return 0;
+  }
+  return bytes;
+}
+
+std::uint64_t device_column_cache::take_arena_peak_bytes() noexcept
+{
+  std::lock_guard guard(_arena_mutex);
+  if (!_arena.has_value()) { return 0; }
+  std::uint64_t bytes = 0;
+  if (cudaMemPoolGetAttribute(_arena->pool_handle(), cudaMemPoolAttrReservedMemHigh, &bytes) !=
+      cudaSuccess) {
+    std::ignore = cudaGetLastError();
+    return 0;
+  }
+  std::uint64_t zero = 0;
+  std::ignore =
+    cudaMemPoolSetAttribute(_arena->pool_handle(), cudaMemPoolAttrReservedMemHigh, &zero);
+  return bytes;
+}
+
+void device_column_cache::trim_arena() noexcept
+{
+  std::lock_guard guard(_arena_mutex);
+  if (!_arena.has_value()) { return; }
+  // The frees of the released entries are enqueued on the cache stream; only completed frees
+  // can be returned.
+  if (cudaStreamSynchronize(_stream.value()) != cudaSuccess ||
+      cudaMemPoolTrimTo(_arena->pool_handle(), 0) != cudaSuccess) {
+    std::ignore = cudaGetLastError();
+    GQE_LOG_WARN("Device column cache: cannot return the arena's memory to the device");
+  }
 }
 
 namespace detail {
@@ -296,24 +406,7 @@ std::shared_ptr<device_column_payload> allocate_fill(std::unique_ptr<cudf::colum
                                             std::move(contents.children));
   }
 
-  while (true) {
-    try {
-      payload->data      = rmm::device_buffer(data_bytes, cache.stream(), cache.upstream());
-      payload->null_mask = rmm::device_buffer(mask_bytes, cache.stream(), cache.upstream());
-      payload->offsets   = rmm::device_buffer(offsets_bytes, cache.stream(), cache.upstream());
-      break;
-    } catch (std::bad_alloc const&) {
-      payload->data      = rmm::device_buffer{};
-      payload->null_mask = rmm::device_buffer{};
-      payload->offsets   = rmm::device_buffer{};
-      // Never wait here: the caller holds a fill window.
-      auto eviction = cache.index().evict_for_allocation(false);
-      if (!eviction.has_value()) { return nullptr; }
-      column_cache_evictions evictions;
-      evictions.push_back(std::move(*eviction));
-      cache.release(std::move(evictions));
-    }
-  }
+  if (!cache.allocate_entry(*payload, data_bytes, mask_bytes, offsets_bytes)) { return nullptr; }
   GQE_CUDA_TRY(cudaEventCreateWithFlags(&payload->ready, cudaEventDisableTiming));
   return payload;
 }

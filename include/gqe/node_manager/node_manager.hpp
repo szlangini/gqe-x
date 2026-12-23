@@ -306,6 +306,18 @@ class node_manager {
   [[nodiscard]] std::shared_ptr<task_manager_group> acquire_ready_group();
 
   /**
+   * @brief P-CACHE: end a request's device column cache scope on every task manager.
+   *
+   * Sent when a request ends without its final execution, e.g. after an error, so that no cache
+   * entry outlives the request. Best effort and never throws: it uses the current group only if
+   * it is ready, and a task manager that misses it drops the entries when the next request
+   * begins. A restarted group holds no entry of the request.
+   *
+   * @param scope The request's scope id.
+   */
+  void end_cache_scope_on_task_managers(utility::uuid const& scope) noexcept;
+
+  /**
    * @brief Execute a Substrait SELECT plan.
    *
    * Parses, optimises, and executes the plan on task managers.

@@ -192,6 +192,15 @@ rank_result<proto::RefreshStatsResponse> task_manager_client::refresh_stats(
     status, std::move(response), std::format("Task manager rank {} stats refresh failed", _rank));
 }
 
+rank_result<proto::EndCacheScopeResponse> task_manager_client::end_cache_scope(
+  grpc::ClientContext& context, proto::EndCacheScopeRequest const& request)
+{
+  proto::EndCacheScopeResponse response;
+  auto const status = _stub->EndCacheScope(&context, request, &response);
+  return classify(
+    status, std::move(response), std::format("Task manager rank {} cache scope end failed", _rank));
+}
+
 // ============================================================================
 // Node manager side: node teardown
 // ============================================================================

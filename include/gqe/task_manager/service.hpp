@@ -147,6 +147,9 @@ class service final : public proto::TaskManagerService::Service {
                                                     std::vector<storage::descriptor> descriptors,
                                                     std::uint64_t epoch)>;
 
+  /** @brief Callback invoked to end a request's device column cache scope. */
+  using end_cache_scope_callback = std::function<void(utility::uuid scope)>;
+
   /**
    * @brief Values returned by the @ref init_nvshmem_callback after NVSHMEM initialisation.
    */
@@ -217,6 +220,12 @@ class service final : public proto::TaskManagerService::Service {
   void on_refresh_stats(refresh_stats_callback cb);
 
   /**
+   * @brief Register the callback for the EndCacheScope RPC.
+   * @param cb Callback to invoke when EndCacheScope is received.
+   */
+  void on_end_cache_scope(end_cache_scope_callback cb);
+
+  /**
    * @brief Register the callback invoked when a bootstrap RPC fails.
    * @param cb Callback that makes the process exit.
    */
@@ -253,6 +262,16 @@ class service final : public proto::TaskManagerService::Service {
   grpc::Status HealthCheck(grpc::ServerContext* context,
                            proto::HealthCheckRequest const* request,
                            proto::HealthCheckResponse* response) override;
+
+  /**
+   * @brief End a request's device column cache scope (P-CACHE).
+   *
+   * Delegates to the registered @ref end_cache_scope_callback. The node manager sends it when a
+   * request ends without its final execution, so that no cache entry outlives the request.
+   */
+  grpc::Status EndCacheScope(grpc::ServerContext* context,
+                             proto::EndCacheScopeRequest const* request,
+                             proto::EndCacheScopeResponse* response) override;
 
   /**
    * @brief Generate a NVSHMEM unique ID.
@@ -313,6 +332,7 @@ class service final : public proto::TaskManagerService::Service {
   int _rank = -1;  ///< Written by the owner thread before `_state` leaves `starting`.
   execute_callback _on_execute;
   refresh_stats_callback _on_refresh_stats;
+  end_cache_scope_callback _on_end_cache_scope;
   init_nvshmem_callback _on_init_nvshmem;
   set_peer_info_callback _on_set_peer_info;
   fail_stop_callback _on_fail_stop;

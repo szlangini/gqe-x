@@ -1708,6 +1708,11 @@ add_executable(context_test node_manager/context_test.cpp
                             ${CMAKE_SOURCE_DIR}/src/node_manager/context.cpp)
 target_link_libraries(context_test PRIVATE gqe GTest::gtest_main GTest::gmock)
 add_test(NAME context_test COMMAND context_test)
+# These tests create or attach to the fixed shared-memory segment `gqe_shared_memory` and unlink it;
+# concurrent ctest jobs must not share it.
+set_tests_properties(
+  device_column_cache in_memory_read_task chunked_in_memory_writer stats_tables_test context_test
+  PROPERTIES RESOURCE_LOCK gqe_shared_memory)
 
 # The root find_package(Boost) requests no components, so the compiled `process`
 # library target (Boost::process) is never defined; request it explicitly here.
@@ -1759,7 +1764,7 @@ add_test(NAME flight_sql_gqex_semantics_test
 set_tests_properties(
   flight_sql_gqex_semantics_test
   PROPERTIES ENVIRONMENT_MODIFICATION
-             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql"
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_gqex_semantics_test.log"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
              PASS_REGULAR_EXPRESSION
              "\\[  PASSED  \\] ${GQEX_SEMANTICS_TEST_COUNT} tests")

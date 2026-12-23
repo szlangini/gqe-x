@@ -147,6 +147,9 @@ void task_manager::run()
     _executor->refresh_stats(std::move(writes), query_id, std::move(descriptors), epoch);
   });
 
+  // P-CACHE: a request that ended without its final execution drops its device columns.
+  service.on_end_cache_scope([this](utility::uuid scope) { _executor->end_cache_scope(scope); });
+
   // InitNvshmem callback: initialise NVSHMEM and create the execution context.
   service.on_init_nvshmem(
     [this](int rank, int nranks, std::string_view uid_bytes) -> service::init_nvshmem_result {
