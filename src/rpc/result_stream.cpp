@@ -25,10 +25,16 @@
 
 #include <algorithm>
 #include <charconv>
+#include <condition_variable>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <format>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 namespace gqe::rpc {
 
@@ -71,9 +77,52 @@ std::vector<row_range> result_row_ranges(std::int64_t num_rows,
   return ranges;
 }
 
-std::string to_arrow_ipc(arrow::RecordBatch const& batch)
+namespace {
+
+/**
+ * @brief An output stream that writes into a `std::string` of a known size.
+ *
+ * The string is sized once by the caller, so the stream neither grows nor copies it. A write past
+ * the end fails, which `to_arrow_ipc` reports as an error (the size comes from a first pass of the
+ * same writer, so it does not happen).
+ */
+class fixed_string_output_stream final : public arrow::io::OutputStream {
+ public:
+  explicit fixed_string_output_stream(std::string* out) : _out(out) {}
+
+  arrow::Status Close() override
+  {
+    _is_closed = true;
+    return arrow::Status::OK();
+  }
+
+  [[nodiscard]] bool closed() const override { return _is_closed; }
+
+  [[nodiscard]] arrow::Result<std::int64_t> Tell() const override { return _position; }
+
+  arrow::Status Write(void const* data, std::int64_t nbytes) override
+  {
+    if (_is_closed) { return arrow::Status::IOError("The IPC output stream is closed"); }
+    if (nbytes < 0 || nbytes > static_cast<std::int64_t>(_out->size()) - _position) {
+      return arrow::Status::IOError("The IPC output exceeds its measured size");
+    }
+    if (nbytes > 0) {
+      std::memcpy(_out->data() + _position, data, static_cast<std::size_t>(nbytes));
+    }
+    _position += nbytes;
+    return arrow::Status::OK();
+  }
+
+ private:
+  std::string* _out;
+  std::int64_t _position = 0;
+  bool _is_closed        = false;
+};
+
+/// Writes @p batch as an Arrow IPC stream (the schema, the batch, the end marker) to @p sink.
+void write_arrow_ipc(arrow::RecordBatch const& batch,
+                     std::shared_ptr<arrow::io::OutputStream> const& sink)
 {
-  auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
   auto writer_result = arrow::ipc::MakeStreamWriter(sink, batch.schema());
   if (!writer_result.ok()) {
     throw std::runtime_error(
@@ -89,8 +138,29 @@ std::string to_arrow_ipc(arrow::RecordBatch const& batch)
     throw std::runtime_error(
       std::format("Failed to close Arrow IPC writer: {}", status.ToString()));
   }
-  auto buffer = sink->Finish().ValueOrDie();
-  return std::string(reinterpret_cast<char const*>(buffer->data()), buffer->size());
+}
+
+}  // namespace
+
+std::string to_arrow_ipc(arrow::RecordBatch const& batch)
+{
+  // First pass: the exact size, without copying any data (a mock stream only counts bytes).
+  auto const counter = std::make_shared<arrow::io::MockOutputStream>();
+  write_arrow_ipc(batch, counter);
+  auto const size = counter->GetExtentBytesWritten();
+
+  // Second pass: the same writer on the same batch writes the same bytes, straight into the
+  // string that the result message takes over. There is no growing sink and no copy of it.
+  std::string ipc;
+  ipc.resize(static_cast<std::size_t>(size));
+  auto const sink = std::make_shared<fixed_string_output_stream>(&ipc);
+  write_arrow_ipc(batch, sink);
+  auto const written = sink->Tell().ValueOrDie();
+  if (written != size) {
+    throw std::runtime_error(
+      std::format("The Arrow IPC writer wrote {} bytes, {} were measured", written, size));
+  }
+  return ipc;
 }
 
 namespace {
@@ -151,6 +221,76 @@ std::int64_t send_result_slices(
     sent += send_range(range, max_message_bytes, to_host, send);
   }
   return sent;
+}
+
+pipelined_slice_sender::pipelined_slice_sender(std::function<void(std::string)> send)
+  : _send(std::move(send))
+{
+  if (!_send) { throw std::invalid_argument("pipelined_slice_sender: no send function"); }
+  _thread = std::thread([this] { run(); });
+}
+
+pipelined_slice_sender::~pipelined_slice_sender()
+{
+  {
+    std::lock_guard guard(_mutex);
+    _is_stopping = true;
+  }
+  _changed.notify_all();
+  // A send in progress completes first; the thread never starts another one.
+  if (_thread.joinable()) { _thread.join(); }
+}
+
+void pipelined_slice_sender::wait_until_idle(std::unique_lock<std::mutex>& guard)
+{
+  _changed.wait(guard, [this] { return !_is_busy; });
+  if (_error) { std::rethrow_exception(_error); }
+}
+
+void pipelined_slice_sender::operator()(std::string slice)
+{
+  std::unique_lock guard(_mutex);
+  wait_until_idle(guard);
+  _pending = std::move(slice);
+  _is_busy = true;
+  guard.unlock();
+  _changed.notify_all();
+}
+
+std::int64_t pipelined_slice_sender::finish()
+{
+  std::unique_lock guard(_mutex);
+  wait_until_idle(guard);
+  return _sent;
+}
+
+void pipelined_slice_sender::run()
+{
+  std::unique_lock guard(_mutex);
+  while (true) {
+    _changed.wait(guard, [this] { return _is_busy || _is_stopping; });
+    // The destructor stops the thread when the producer failed. A slice handed over but not yet
+    // started is then dropped, since the query fails and the node manager discards its slices.
+    if (_is_stopping) { return; }
+    auto slice = std::move(_pending);
+    _pending   = std::string{};
+    guard.unlock();
+    std::exception_ptr error;
+    try {
+      _send(std::move(slice));
+    } catch (...) {
+      error = std::current_exception();
+    }
+    guard.lock();
+    if (error) {
+      _error = error;
+    } else {
+      ++_sent;
+    }
+    _is_busy = false;
+    _changed.notify_all();
+    if (_error) { return; }  // No slice after a failed one.
+  }
 }
 
 std::vector<std::shared_ptr<arrow::RecordBatch>> read_result_slice(std::string ipc)

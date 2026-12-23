@@ -23,15 +23,21 @@
  * `ExecutePlan` is a server-streaming RPC. Every message but the last carries one slice of the
  * result in `arrow_ipc_result`: an Arrow IPC stream with the schema and one record batch. The last
  * message carries no slice and the status fields, among them `result_slices`, the number of slices
- * sent; the node manager rejects the answer if another number arrived. A protobuf message cannot exceed 2 GiB, and the
- * task manager used to hold the whole result about four times in host memory (to_arrow_host,
- * CombineChunks, the IPC sink and a string copy). Now it holds one slice at a time:
+ * sent; the node manager rejects the answer if another number arrived. A protobuf message cannot
+ * exceed 2 GiB, and the task manager used to hold the whole result about four times in host memory
+ * (to_arrow_host, CombineChunks, the IPC sink and a string copy). Now it holds a bounded number of
+ * slices:
  * - The task manager cuts each result view into row ranges of about
  *   @ref task_result_slice_bytes() device bytes (@ref result_row_ranges), copies one range to the
- *   host and serializes it (@ref send_result_slices). A slice over @ref max_result_message_bytes is
- *   halved until it fits; a single row over the bound fails the query.
- * - The node manager decodes each slice as it arrives (@ref read_result_slice, every batch of it)
- *   and keeps a rank's slices only if the rank's last message reports success. Any failed rank
+ *   host and serializes it (@ref send_result_slices) into a string of its exact size
+ *   (@ref to_arrow_ipc). A slice over @ref max_result_message_bytes is halved until it fits; a
+ *   single row over the bound fails the query.
+ * - A result of several ranges is sent by a @ref pipelined_slice_sender: range i+1 is copied and
+ *   serialized while slice i is sent. The task manager then holds one range's host copy and at
+ *   most two serialized slices.
+ * - The node manager decodes each slice as it arrives (@ref read_result_slice, every batch of it,
+ *   zero-copy on the message's bytes) and keeps a rank's slices only if the rank's last message
+ *   reports success. It answers with these batches as they are (no combined copy). Any failed rank
  *   fails the query, so a partial result never counts.
  * - Order: the rows of rank 0's slices in stream order, then rank 1's, and so on
  *   (`merge_partial_results`); within a rank, the result views in root-task order, each view's
@@ -45,10 +51,14 @@
 
 #include <arrow/type_fwd.h>
 
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gqe::rpc {
@@ -90,7 +100,16 @@ struct row_range {
                                                        std::int64_t estimated_bytes,
                                                        std::int64_t slice_bytes);
 
-/** @brief @p batch as an Arrow IPC stream: the schema and the one record batch. */
+/**
+ * @brief @p batch as an Arrow IPC stream: the schema and the one record batch.
+ *
+ * The writer runs twice on the same batch. The first pass only counts the bytes (no data is
+ * copied), and the second writes them into a string of exactly that size. The bytes are the ones a
+ * single pass into a growing buffer would produce, without that buffer's reallocations and its
+ * final copy into the string.
+ *
+ * @throws std::runtime_error if Arrow cannot write the batch.
+ */
 [[nodiscard]] std::string to_arrow_ipc(arrow::RecordBatch const& batch);
 
 /**
@@ -115,6 +134,78 @@ std::int64_t send_result_slices(
   std::int64_t max_message_bytes,
   std::function<std::shared_ptr<arrow::RecordBatch>(row_range)> const& to_host,
   std::function<void(std::string)> const& send);
+
+/**
+ * @brief Sends serialized result slices on a background thread, in order, so that a task manager
+ * copies and serializes the next slice while the previous one is sent.
+ *
+ * # Design
+ *
+ * The producer (the thread that copies result rows to the host) hands each slice to `operator()`.
+ * The sender thread calls the send function on it. `operator()` first waits until the previous
+ * slice has been sent, so at most two serialized slices exist at a time, one being sent and one
+ * being handed over. The producer's own host copy of the next slice exists alongside them. The
+ * send function is called on one thread, one slice at a time, in hand-over order, so the order of
+ * the slices on the stream is the order of the `operator()` calls.
+ *
+ * Only the send function runs on the sender thread. It must not use CUDA or thread-local state of
+ * the producer. The device-to-host copies stay on the producer's thread.
+ *
+ * ## Failure behavior
+ *
+ * An exception from the send function is kept, and the thread sends no further slice. The next
+ * `operator()` or `finish()` call rethrows it on the producer's thread. The destructor never
+ * throws. It drops a slice that was handed over but not yet started, waits for a send in progress
+ * and joins the thread. A producer that fails therefore unwinds without waiting for more than the
+ * send in progress.
+ */
+class pipelined_slice_sender {
+ public:
+  /**
+   * @brief Starts the sender thread.
+   *
+   * @param send Takes one serialized slice. It runs on the sender thread.
+   * @throws std::invalid_argument if @p send is empty.
+   */
+  explicit pipelined_slice_sender(std::function<void(std::string)> send);
+
+  /// Stops and joins the sender thread (see the failure behavior above).
+  ~pipelined_slice_sender();
+
+  pipelined_slice_sender(pipelined_slice_sender const&)            = delete;
+  pipelined_slice_sender& operator=(pipelined_slice_sender const&) = delete;
+  pipelined_slice_sender(pipelined_slice_sender&&)                 = delete;
+  pipelined_slice_sender& operator=(pipelined_slice_sender&&)      = delete;
+
+  /**
+   * @brief Hands @p slice to the sender thread after the previous slice was sent.
+   *
+   * @throws Whatever the send function threw for an earlier slice.
+   */
+  void operator()(std::string slice);
+
+  /**
+   * @brief Waits until every slice handed over was sent.
+   *
+   * @return The number of slices sent.
+   * @throws Whatever the send function threw.
+   */
+  std::int64_t finish();
+
+ private:
+  void run();
+  void wait_until_idle(std::unique_lock<std::mutex>& guard);
+
+  std::function<void(std::string)> _send;
+  std::mutex _mutex;
+  std::condition_variable _changed;  ///< Signals every change of the fields below.
+  std::string _pending;              ///< The slice handed over and not yet taken.
+  bool _is_busy     = false;         ///< Whether a slice was handed over and not yet sent.
+  bool _is_stopping = false;         ///< Whether the destructor stops the thread.
+  std::exception_ptr _error;         ///< The send function's exception, if any.
+  std::int64_t _sent = 0;            ///< The slices sent.
+  std::thread _thread;               ///< Started last, after every field it uses.
+};
 
 /**
  * @brief Decodes one slice that a task manager sent: every record batch of its Arrow IPC stream,
