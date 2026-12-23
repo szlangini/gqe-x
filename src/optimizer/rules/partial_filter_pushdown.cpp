@@ -109,24 +109,25 @@ class partial_filter_pushdown::apply_visitor : public gqe::logical::relation_vis
     }
     auto const projected = read.column_names();
     bool mapped          = true;
-    // Every node is replaced by a clone (a column reference by one with the base position), so
-    // that the filter's own condition, whose children the clones would otherwise share, is not
-    // modified.
+    // `clone()` copies the whole tree (expression copy construction clones every child), so the
+    // hint is private to the read. It is remapped in place: a column reference is replaced by one
+    // with the base position, every other node is kept (nullptr), so the work is linear in the
+    // size of the condition and the filter's own condition is not modified.
     auto modifier = [&](gqe::expression* expression,
                         [[maybe_unused]] std::vector<cudf::data_type> const& column_types)
       -> std::unique_ptr<gqe::expression> {
       if (expression->type() != gqe::expression::expression_type::column_reference) {
-        return expression->clone();
+        return nullptr;
       }
       auto const index = static_cast<gqe::column_reference_expression*>(expression)->column_idx();
       if (index < 0 || static_cast<std::size_t>(index) >= projected.size()) {
         mapped = false;
-        return expression->clone();
+        return nullptr;
       }
       auto const it = std::find(base_columns.begin(), base_columns.end(), projected[index]);
       if (it == base_columns.end()) {
         mapped = false;
-        return expression->clone();
+        return nullptr;
       }
       return std::make_unique<gqe::column_reference_expression>(
         static_cast<cudf::size_type>(std::distance(base_columns.begin(), it)));
