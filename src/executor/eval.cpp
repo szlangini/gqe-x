@@ -631,7 +631,7 @@ std::unique_ptr<cudf::column> round_like_duckdb(cudf::column_view const& input,
     tree.push(cudf::ast::operation{cudf::ast::ast_operator::NOT_EQUAL, difference, zero_literal});
   utility::evidence_expr_dispatch(round_dispatches[3]);
   auto const mask =
-    cudf::compute_column(cudf::table_view{{result->view()}}, non_finite, stream, mr);
+    gqe::detail::compute_ast_column(cudf::table_view{{result->view()}}, non_finite, stream, mr);
   utility::evidence_expr_dispatch(round_dispatches[4]);
   if (negative) { return cudf::copy_if_else(zero, result->view(), mask->view(), stream, mr); }
   return cudf::copy_if_else(input, result->view(), mask->view(), stream, mr);
@@ -961,7 +961,8 @@ std::unique_ptr<cudf::column> margin_check(cudf::column_view const& input,
     auto const& nan = tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, x, x));
     tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, near, nan));
     utility::evidence_expr_dispatch(margin_check_dispatches[0]);
-    auto const flags = cudf::compute_column(cudf::table_view{{input}}, tree.back(), stream, mr);
+    auto const flags =
+      gqe::detail::compute_ast_column(cudf::table_view{{input}}, tree.back(), stream, mr);
     utility::evidence_expr_dispatch(margin_check_dispatches[1]);
     if (any_true(flags->view(), stream, mr)) {
       throw std::domain_error(
@@ -1032,8 +1033,8 @@ std::unique_ptr<cudf::column> margin_check(cudf::column_view const& input,
        op(ast_operator::NOT, op(ast_operator::IS_NULL, x)),
        op(ast_operator::NULL_LOGICAL_OR, too_many, exceeds));
     utility::evidence_expr_dispatch(margin_check_dispatches[2]);
-    auto const flags =
-      cudf::compute_column(cudf::table_view{{input, rows, mean, sd}}, tree.back(), stream, mr);
+    auto const flags = gqe::detail::compute_ast_column(
+      cudf::table_view{{input, rows, mean, sd}}, tree.back(), stream, mr);
     utility::evidence_expr_dispatch(margin_check_dispatches[3]);
     if (any_true(flags->view(), stream, mr)) {
       throw std::domain_error(
@@ -1349,7 +1350,8 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
     finite_tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, not_plus, not_minus));
   }
   utility::evidence_expr_dispatch("compute_column");
-  auto const finite = cudf::compute_column(days_table, finite_tree.back(), stream, temporary_mr);
+  auto const finite =
+    gqe::detail::compute_ast_column(days_table, finite_tree.back(), stream, temporary_mr);
 
   std::unique_ptr<cudf::column> part;
   if (component == component_t::WEEKDAY) {
@@ -1368,7 +1370,7 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
         cudf::ast::operation(ast_operator::ADD, weekday, tree.push(cudf::ast::literal(one))));
     }
     utility::evidence_expr_dispatch("compute_column");
-    part = cudf::compute_column(days_table, tree.back(), stream, temporary_mr);
+    part = gqe::detail::compute_ast_column(days_table, tree.back(), stream, temporary_mr);
   } else {
     if (component == component_t::YEAR || component == component_t::MONTH ||
         component == component_t::DAY) {
@@ -1392,7 +1394,8 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
         tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, not_plus, not_minus));
       tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, finite_day, outside));
       utility::evidence_expr_dispatch("compute_column");
-      auto const violations = cudf::compute_column(days_table, tree.back(), stream, temporary_mr);
+      auto const violations =
+        gqe::detail::compute_ast_column(days_table, tree.back(), stream, temporary_mr);
       utility::evidence_expr_dispatch("reduce");
       auto const any = cudf::reduce(violations->view(),
                                     *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
@@ -1433,7 +1436,7 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
         thursday_tree.push(cudf::ast::operation(ast_operator::SUB, shifted, weekday));
       }
       utility::evidence_expr_dispatch("compute_column");
-      auto const thursday_days = cudf::compute_column(
+      auto const thursday_days = gqe::detail::compute_ast_column(
         cudf::table_view({finite_days->view()}), thursday_tree.back(), stream, temporary_mr);
       // Every day is checked above or 0, so t is an INT32 day within cuDF's calendar.
       utility::evidence_expr_dispatch("cast");
@@ -1456,7 +1459,7 @@ std::unique_ptr<cudf::column> datepart_like_duckdb(cudf::column_view const& inpu
           cudf::ast::operation(ast_operator::ADD, weeks, week_tree.push(cudf::ast::literal(one))));
       }
       utility::evidence_expr_dispatch("compute_column");
-      part = cudf::compute_column(
+      part = gqe::detail::compute_ast_column(
         cudf::table_view({day_of_year->view()}), week_tree.back(), stream, temporary_mr);
     } else {
       utility::evidence_expr_dispatch("extract_datetime_component");
@@ -1550,7 +1553,7 @@ std::unique_ptr<cudf::column> date_diff_days(cudf::column_view const& a,
     ast_operator::CAST_TO_INT64, tree.push(cudf::ast::column_reference(1))));
   tree.push(cudf::ast::operation(ast_operator::SUB, left, right));
   utility::evidence_expr_dispatch("compute_column");
-  return cudf::compute_column(days, tree.back(), stream, mr);
+  return gqe::detail::compute_ast_column(days, tree.back(), stream, mr);
 }
 
 /**
@@ -1596,7 +1599,8 @@ void check_unary_domain(cudf::column_view const& input,
     tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, not_finite, negative));
   }
   utility::evidence_expr_dispatch("compute_column");
-  auto const violations = cudf::compute_column(cudf::table_view({input}), tree.back(), stream, mr);
+  auto const violations =
+    gqe::detail::compute_ast_column(cudf::table_view({input}), tree.back(), stream, mr);
   utility::evidence_expr_dispatch("reduce");
   auto const any = cudf::reduce(violations->view(),
                                 *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
@@ -1694,14 +1698,14 @@ std::unique_ptr<cudf::column> strings_to_bigint(cudf::column_view const& input,
     tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, shorter, at_bound));
   tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, c_digits, in_range));
   utility::evidence_expr_dispatch("compute_column");
-  auto const valid = cudf::compute_column(cudf::table_view({digits_only->view(),
-                                                            length->view(),
-                                                            negative->view(),
-                                                            below_max->view(),
-                                                            below_min->view()}),
-                                          tree.back(),
-                                          stream,
-                                          temporary_mr);
+  auto const valid = gqe::detail::compute_ast_column(cudf::table_view({digits_only->view(),
+                                                                       length->view(),
+                                                                       negative->view(),
+                                                                       below_max->view(),
+                                                                       below_min->view()}),
+                                                     tree.back(),
+                                                     stream,
+                                                     temporary_mr);
   utility::evidence_expr_dispatch("reduce");
   auto const all = cudf::reduce(valid->view(),
                                 *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
@@ -2173,15 +2177,15 @@ expression_evaluator::evaluate(bool use_like_shift_and,
                                   cudf::is_fixed_width(context->data_type()) && has_input_geometry;
 
     if (can_use_cudf_ast) {
-      // evaluate the the `cudf::ast` (sub-)expression using `cudf::compute_column`
+      // evaluate the `cudf::ast` (sub-)expression with the semantics of `cudf::compute_column`
       if (_use_ast_jit) {
         utility::evidence_expr_dispatch("compute_column_jit");
         append_result(cudf::compute_column_jit(
           table, *context->cudf_ast_expression.value(), _stream, output_mr));
       } else {
         utility::evidence_expr_dispatch("compute_column");
-        append_result(
-          cudf::compute_column(table, *context->cudf_ast_expression.value(), _stream, output_mr));
+        append_result(gqe::detail::compute_ast_column(
+          table, *context->cudf_ast_expression.value(), _stream, output_mr));
       }
     } else {
       // fallback evaluation method

@@ -22,16 +22,25 @@
 
 #include <cudf/ast/detail/expression_evaluator.cuh>
 #include <cudf/ast/detail/expression_parser.hpp>
+#include <cudf/ast/detail/expression_transformer.hpp>
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/transform.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 
 namespace gqe::detail {
 namespace {
@@ -284,6 +293,275 @@ std::unique_ptr<cudf::column> masked_ast(cudf::table_view table,
   return output;
 }
 }  // namespace
+
+// ----- Unmasked AST evaluation -----
+//
+// The kernel and the body of `compute_ast_column` below are adapted from cuDF v26.10.02
+// (commit 2cd6c6c), files `cpp/src/transform/compute_column.cu` (`detail::compute_column`, the
+// non-JIT branch) and `cpp/src/transform/compute_column_kernel.cuh` (`compute_column_kernel`).
+// Re-diff both files on every cuDF version change: byte identity with `cudf::compute_column`
+// depends on the same steps in the same order.
+//
+// SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights
+// reserved. SPDX-License-Identifier: Apache-2.0
+
+/** @brief Maximum block size of the unmasked AST kernel, as cuDF's `MAX_BLOCK_SIZE`. */
+constexpr cudf::size_type ast_compute_column_max_block_size = 128;
+
+/**
+ * @brief Evaluate an AST for every row of a table into an output column.
+ *
+ * The kernel is a grid-stride loop that writes through cuDF's
+ * `mutable_column_expression_result`. Each thread uses `num_intermediates` dynamic shared-memory
+ * slots.
+ *
+ * @tparam has_nulls Whether the output column may contain nulls.
+ * @tparam has_complex_type Whether the plan references strings or fixed-point types.
+ */
+template <bool has_nulls, bool has_complex_type>
+__launch_bounds__(ast_compute_column_max_block_size) __global__ void gqe_ast_compute_column_kernel(
+  cudf::table_device_view const table,
+  cudf::ast::detail::expression_device_view device_expression_data,
+  cudf::mutable_column_device_view output_column)
+{
+  // A char array avoids conflicting extern shared declarations between template instances.
+  extern __shared__ char raw_intermediate_storage[];
+  auto* const intermediate_storage =
+    reinterpret_cast<cudf::ast::detail::IntermediateDataType<has_nulls>*>(raw_intermediate_storage);
+  auto* const thread_intermediate_storage =
+    &intermediate_storage[threadIdx.x * device_expression_data.num_intermediates];
+  auto const start_idx = cudf::detail::grid_1d::global_thread_id();
+  auto const stride    = cudf::detail::grid_1d::grid_stride();
+  auto evaluator       = cudf::ast::detail::expression_evaluator<has_nulls, has_complex_type>(
+    table, device_expression_data);
+  for (cudf::thread_index_type row_index = start_idx; row_index < table.num_rows();
+       row_index += stride) {
+    auto output_dest =
+      cudf::ast::detail::mutable_column_expression_result<has_nulls>(output_column);
+    evaluator.evaluate(output_dest, row_index, thread_intermediate_storage);
+  }
+}
+
+namespace {
+/**
+ * @brief Whether `LIBCUDF_JIT_ENABLED` requests cuDF's JIT evaluation.
+ *
+ * This restates cuDF's `get_bool_env_or` rule, which libcudf does not export. The value's first
+ * whitespace-delimited token is compared with the true values ON, on, 1, true, TRUE and True.
+ * The variable is read once per process, as cuDF reads it once into its context.
+ */
+bool is_cudf_jit_enabled()
+{
+  static bool const is_enabled = [] {
+    char const* const value = std::getenv("LIBCUDF_JIT_ENABLED");
+    if (value == nullptr) { return false; }
+    std::stringstream tokens(value);
+    std::string token;
+    tokens >> token;
+    return token == "ON" || token == "on" || token == "1" || token == "true" || token == "TRUE" ||
+           token == "True";
+  }();
+  return is_enabled;
+}
+
+/**
+ * @brief Find operators that cuDF evaluates with approximate device math functions.
+ *
+ * The trigonometric, hyperbolic, exponential, logarithmic, cube-root and power operators call
+ * CUDA math library approximations. GQE's kernel and cuDF's kernel may be compiled by different
+ * CUDA toolkits, whose approximations are not guaranteed to agree bit for bit. Every other AST
+ * operator is exact or correctly rounded under the default `-prec-div` and `-prec-sqrt`, so its
+ * result does not depend on the toolkit. The search visits each node once.
+ */
+class approximate_operator_finder final : public cudf::ast::detail::expression_transformer {
+ public:
+  /** @brief Whether a visited operation uses an approximate math function. */
+  bool is_found = false;
+
+  std::reference_wrapper<cudf::ast::expression const> visit(
+    cudf::ast::literal const& expression) override
+  {
+    return expression;
+  }
+
+  std::reference_wrapper<cudf::ast::expression const> visit(
+    cudf::ast::column_reference const& expression) override
+  {
+    return expression;
+  }
+
+  std::reference_wrapper<cudf::ast::expression const> visit(
+    cudf::ast::column_name_reference const& expression) override
+  {
+    return expression;
+  }
+
+  std::reference_wrapper<cudf::ast::expression const> visit(
+    cudf::ast::operation const& expression) override
+  {
+    is_found = is_found || is_approximate(expression.get_operator());
+    for (auto const& operand : expression.get_operands()) {
+      static_cast<void>(operand.get().accept(*this));
+    }
+    return expression;
+  }
+
+ private:
+  [[nodiscard]] static bool is_approximate(cudf::ast::ast_operator op)
+  {
+    using cudf::ast::ast_operator;
+    switch (op) {
+      case ast_operator::POW:
+      case ast_operator::SIN:
+      case ast_operator::COS:
+      case ast_operator::TAN:
+      case ast_operator::ARCSIN:
+      case ast_operator::ARCCOS:
+      case ast_operator::ARCTAN:
+      case ast_operator::SINH:
+      case ast_operator::COSH:
+      case ast_operator::TANH:
+      case ast_operator::ARCSINH:
+      case ast_operator::ARCCOSH:
+      case ast_operator::ARCTANH:
+      case ast_operator::EXP:
+      case ast_operator::LOG:
+      case ast_operator::CBRT: return true;
+      default: return false;
+    }
+  }
+};
+
+/** @brief Whether `expression` contains an operator that uses an approximate math function. */
+[[nodiscard]] bool has_approximate_operator(cudf::ast::expression const& expression)
+{
+  approximate_operator_finder finder;
+  static_cast<void>(expression.accept(finder));
+  return finder.is_found;
+}
+
+/**
+ * @brief Launch one unmasked AST kernel specialization.
+ *
+ * @tparam has_nulls Whether the output column may contain nulls.
+ * @tparam has_complex_type Whether the plan references strings or fixed-point types.
+ */
+template <bool has_nulls, bool has_complex_type>
+void launch_ast_compute_column(cudf::table_device_view const& table,
+                               cudf::ast::detail::expression_device_view device_expression_data,
+                               cudf::mutable_column_device_view& output,
+                               cudf::detail::grid_1d const& config,
+                               size_t shmem_per_block,
+                               cuda::stream_ref stream)
+{
+  gqe_ast_compute_column_kernel<has_nulls, has_complex_type>
+    <<<config.num_blocks, config.num_threads_per_block, shmem_per_block, stream.get()>>>(
+      table, device_expression_data, output);
+  GQE_CUDA_TRY(cudaGetLastError());
+}
+}  // namespace
+
+std::unique_ptr<cudf::column> compute_ast_column(cudf::table_view table,
+                                                 cudf::ast::expression const& expression,
+                                                 cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref mr)
+{
+  // cuDF would take `compute_column_jit` here, so keep cuDF's behavior.
+  if (is_cudf_jit_enabled()) { return cudf::compute_column(table, expression, stream, mr); }
+  // Byte identity with cuDF's kernel cannot be guaranteed for approximate math functions.
+  if (has_approximate_operator(expression)) {
+    return cudf::compute_column(table, expression, stream, mr);
+  }
+
+  // If evaluating the expression may produce null outputs, create a nullable output column and
+  // follow the null-supporting evaluation path.
+  bool has_nulls = false;
+  std::unique_ptr<cudf::ast::detail::expression_parser> parser;
+  try {
+    has_nulls = expression.may_evaluate_null(table, stream);
+    parser    = std::make_unique<cudf::ast::detail::expression_parser>(
+      expression, table, has_nulls, stream, mr);
+  } catch (std::logic_error const&) {
+    // An unsupported expression. cuDF runs the same analysis and throws the same exception.
+    return cudf::compute_column(table, expression, stream, mr);
+  }
+  auto const has_complex_type = parser->has_complex_type();
+  if (!cudf::is_fixed_width(parser->output_type())) {
+    return cudf::compute_column(table, expression, stream, mr);
+  }
+
+  // Configure kernel parameters. The device query launches and copies nothing, so doing it before
+  // the allocation keeps cuDF's order of device work.
+  int block_size = ast_compute_column_max_block_size;
+  if (table.num_rows() != 0) {
+    int device_id;
+    GQE_CUDA_TRY(cudaGetDevice(&device_id));
+    int shmem_limit_per_block;
+    GQE_CUDA_TRY(cudaDeviceGetAttribute(
+      &shmem_limit_per_block, cudaDevAttrMaxSharedMemoryPerBlock, device_id));
+    if (parser->shmem_per_thread != 0) {
+      block_size = std::min(ast_compute_column_max_block_size,
+                            shmem_limit_per_block / parser->shmem_per_thread);
+    }
+    // One thread's scratch exceeds the block's shared memory. Keep cuDF's behavior.
+    if (block_size <= 0) { return cudf::compute_column(table, expression, stream, mr); }
+  }
+
+  auto const output_column_mask_state =
+    has_nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
+  auto output_column = cudf::make_fixed_width_column(
+    parser->output_type(), table.num_rows(), output_column_mask_state, stream, mr);
+  if (table.num_rows() == 0) { return output_column; }
+  auto mutable_output_device =
+    cudf::mutable_column_device_view::create(output_column->mutable_view(), stream, mr);
+
+  auto const& device_expression_data = parser->device_expression_data;
+  auto const config                  = cudf::detail::grid_1d{table.num_rows(), block_size};
+  auto const shmem_per_block         = static_cast<size_t>(parser->shmem_per_thread) *
+                               static_cast<size_t>(config.num_threads_per_block);
+
+  auto table_device = cudf::table_device_view::create(table, stream, mr);
+
+  // Execute the kernel with the appropriate template parameters.
+  if (has_nulls) {
+    if (has_complex_type) {
+      launch_ast_compute_column<true, true>(*table_device,
+                                            device_expression_data,
+                                            *mutable_output_device,
+                                            config,
+                                            shmem_per_block,
+                                            stream);
+    } else {
+      launch_ast_compute_column<true, false>(*table_device,
+                                             device_expression_data,
+                                             *mutable_output_device,
+                                             config,
+                                             shmem_per_block,
+                                             stream);
+    }
+  } else {
+    if (has_complex_type) {
+      launch_ast_compute_column<false, true>(*table_device,
+                                             device_expression_data,
+                                             *mutable_output_device,
+                                             config,
+                                             shmem_per_block,
+                                             stream);
+    } else {
+      launch_ast_compute_column<false, false>(*table_device,
+                                              device_expression_data,
+                                              *mutable_output_device,
+                                              config,
+                                              shmem_per_block,
+                                              stream);
+    }
+  }
+
+  GQE_CUDA_TRY(cudaPeekAtLastError());
+  output_column->set_null_count(
+    cudf::null_count(mutable_output_device->null_mask(), 0, output_column->size(), stream));
+  return output_column;
+}
 
 std::unique_ptr<cudf::column> masked_filter_ast(cudf::table_view table,
                                                 cudf::ast::expression const& expression,

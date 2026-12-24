@@ -17,6 +17,8 @@
 
 #include <gqe/qep/operator/ordered_window.hpp>
 
+#include "../../executor/masked_ast.hpp"
+
 #include <gqe/qep/column_materialization.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
@@ -128,7 +130,8 @@ void check_ordered_float(cudf::column_view const& column,
 
   utility::evidence_op_range evidence_compute;
   if (utility::evidence_op_plan_active()) { evidence_compute.open("compute_column"); }
-  auto const violations = cudf::compute_column(cudf::table_view({column}), tree.back(), stream, mr);
+  auto const violations =
+    gqe::detail::compute_ast_column(cudf::table_view({column}), tree.back(), stream, mr);
   evidence_compute.close();
 
   utility::evidence_op_range evidence_reduce;
@@ -239,7 +242,7 @@ std::unique_ptr<cudf::column> running_window(cudf::aggregation::Kind kind,
     utility::evidence_op_range evidence_compute;
     if (utility::evidence_op_plan_active()) { evidence_compute.open("compute_column"); }
     auto const valid =
-      cudf::compute_column(cudf::table_view({counts->view()}), tree.back(), stream, mr);
+      gqe::detail::compute_ast_column(cudf::table_view({counts->view()}), tree.back(), stream, mr);
     evidence_compute.close();
     utility::evidence_op_range evidence_mask;
     if (utility::evidence_op_plan_active()) { evidence_mask.open("bools_to_mask"); }

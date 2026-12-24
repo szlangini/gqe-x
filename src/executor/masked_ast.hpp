@@ -73,4 +73,38 @@ namespace gqe::detail {
   cudf::data_type expected_type,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
+/**
+ * @brief Evaluate an AST over every row, as `cudf::compute_column` does, without cuDF's context.
+ *
+ * The result is byte-identical to `cudf::compute_column(table, expression, stream, mr)`. That
+ * covers the output type, nullability, null count, the validity bits and the data of every valid
+ * row. The body is the non-JIT branch of cuDF's `compute_column`, using the same parser, evaluator
+ * and output writer. The kernel is GQE's own `gqe_ast_compute_column_kernel`.
+ *
+ * `cudf::compute_column` first calls `cudf::get_context()`, which builds cuDF's process-wide
+ * context, including `rtcx::initialize()` and `initialize_jit()`, only to read
+ * `LIBCUDF_JIT_ENABLED`. This function never builds that context while cuDF's JIT is off.
+ *
+ * It delegates to `cudf::compute_column` in these cases.
+ * - `LIBCUDF_JIT_ENABLED` holds one of cuDF's true values, read once per process.
+ * - The expression uses an approximate math operator (POW, EXP, LOG, CBRT, trigonometric or
+ *   hyperbolic functions). GQE never emits these, and their results may depend on the toolkit.
+ * - Null analysis or parsing throws a `std::logic_error`. cuDF rethrows the same exception.
+ * - One thread's AST scratch exceeds the device's shared memory per block.
+ * - The parser output type is not fixed-width.
+ *
+ * Work is O(n * k) and scratch is O(k) per thread for n rows and k AST intermediates.
+ *
+ * @param table The input columns referenced by `expression`.
+ * @param expression The AST to evaluate.
+ * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Device memory resource used to allocate the returned column and the AST plan.
+ *
+ * @return The evaluated column.
+ */
+[[nodiscard]] std::unique_ptr<cudf::column> compute_ast_column(
+  cudf::table_view table,
+  cudf::ast::expression const& expression,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
 }  // namespace gqe::detail

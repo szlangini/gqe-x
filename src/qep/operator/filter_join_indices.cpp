@@ -18,6 +18,7 @@
 #include <gqe/qep/operator/filter_join_indices.hpp>
 
 #include "../../executor/join_predicate.hpp"
+#include "../../executor/masked_ast.hpp"
 
 #include <gqe/executor/eval.hpp>
 #include <gqe/executor/spatial_temporal.hpp>
@@ -342,7 +343,7 @@ state_container filter_join_indices_task::filter_with_gathered_predicate_operand
                                                     expression_input(cudf::table_view{}),
                                                     stream,
                                                     mr);
-  auto mask      = cudf::compute_column(predicate_table, predicate.root(), stream, mr);
+  auto mask      = gqe::detail::compute_ast_column(predicate_table, predicate.root(), stream, mr);
   evidence_predicate.close();
 
   cudf::numeric_scalar<cudf::size_type> zero{0, true, stream, mr};

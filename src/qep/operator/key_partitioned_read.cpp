@@ -16,6 +16,8 @@
  */
 #include <gqe/qep/operator/key_partitioned_read.hpp>
 
+#include "../../executor/masked_ast.hpp"
+
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/qep/shapes/indirect_table.hpp>
 #include <gqe/qep/shapes/masked_table.hpp>
@@ -175,7 +177,7 @@ struct key_partitioned_read_state final : task_private_state {
   auto const& selected =
     tree.push(cudf::ast::operation(cudf::ast::ast_operator::EQUAL, bucket, wanted_lit));
   auto const mask =
-    cudf::compute_column(cudf::table_view{{hashes->view()}}, selected, stream, mr);
+    gqe::detail::compute_ast_column(cudf::table_view{{hashes->view()}}, selected, stream, mr);
   hashes.reset();
   return cudf::apply_retention_mask(table, mask->view(), stream, mr);
 }
