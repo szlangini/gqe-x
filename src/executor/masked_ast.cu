@@ -32,12 +32,14 @@
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -296,7 +298,7 @@ std::unique_ptr<cudf::column> masked_ast(cudf::table_view table,
 
 // ----- Unmasked AST evaluation -----
 //
-// The kernel and the body of `compute_ast_column` below are adapted from cuDF v26.10.02
+// The kernel and the body of `try_compute_ast_column` below are adapted from cuDF v26.10.02
 // (commit 2cd6c6c), files `cpp/src/transform/compute_column.cu` (`detail::compute_column`, the
 // non-JIT branch) and `cpp/src/transform/compute_column_kernel.cuh` (`compute_column_kernel`).
 // Re-diff both files on every cuDF version change: byte identity with `cudf::compute_column`
@@ -457,54 +459,49 @@ void launch_ast_compute_column(cudf::table_device_view const& table,
   gqe_ast_compute_column_kernel<has_nulls, has_complex_type>
     <<<config.num_blocks, config.num_threads_per_block, shmem_per_block, stream.get()>>>(
       table, device_expression_data, output);
-  GQE_CUDA_TRY(cudaGetLastError());
+  CUDF_CUDA_TRY(cudaGetLastError());
 }
 }  // namespace
 
-std::unique_ptr<cudf::column> compute_ast_column(cudf::table_view table,
-                                                 cudf::ast::expression const& expression,
-                                                 cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+std::unique_ptr<cudf::column> try_compute_ast_column(cudf::table_view const& table,
+                                                     cudf::ast::expression const& expression,
+                                                     cuda::stream_ref stream,
+                                                     rmm::device_async_resource_ref mr)
 {
   // cuDF would take `compute_column_jit` here, so keep cuDF's behavior.
-  if (is_cudf_jit_enabled()) { return cudf::compute_column(table, expression, stream, mr); }
-  // Byte identity with cuDF's kernel cannot be guaranteed for approximate math functions.
-  if (has_approximate_operator(expression)) {
-    return cudf::compute_column(table, expression, stream, mr);
-  }
+  if (is_cudf_jit_enabled()) { return nullptr; }
 
   // If evaluating the expression may produce null outputs, create a nullable output column and
-  // follow the null-supporting evaluation path.
+  // follow the null-supporting evaluation path. The parser lives in place, as in cuDF.
   bool has_nulls = false;
-  std::unique_ptr<cudf::ast::detail::expression_parser> parser;
+  std::optional<cudf::ast::detail::expression_parser> parser;
   try {
+    // Byte identity with cuDF's kernel cannot be guaranteed for approximate math functions.
+    if (has_approximate_operator(expression)) { return nullptr; }
     has_nulls = expression.may_evaluate_null(table, stream);
-    parser    = std::make_unique<cudf::ast::detail::expression_parser>(
-      expression, table, has_nulls, stream, mr);
+    parser.emplace(expression, table, has_nulls, stream, mr);
   } catch (std::logic_error const&) {
     // An unsupported expression. cuDF runs the same analysis and throws the same exception.
-    return cudf::compute_column(table, expression, stream, mr);
+    return nullptr;
   }
   auto const has_complex_type = parser->has_complex_type();
-  if (!cudf::is_fixed_width(parser->output_type())) {
-    return cudf::compute_column(table, expression, stream, mr);
-  }
+  if (!cudf::is_fixed_width(parser->output_type())) { return nullptr; }
 
   // Configure kernel parameters. The device query launches and copies nothing, so doing it before
   // the allocation keeps cuDF's order of device work.
   int block_size = ast_compute_column_max_block_size;
   if (table.num_rows() != 0) {
     int device_id;
-    GQE_CUDA_TRY(cudaGetDevice(&device_id));
+    CUDF_CUDA_TRY(cudaGetDevice(&device_id));
     int shmem_limit_per_block;
-    GQE_CUDA_TRY(cudaDeviceGetAttribute(
+    CUDF_CUDA_TRY(cudaDeviceGetAttribute(
       &shmem_limit_per_block, cudaDevAttrMaxSharedMemoryPerBlock, device_id));
     if (parser->shmem_per_thread != 0) {
       block_size = std::min(ast_compute_column_max_block_size,
                             shmem_limit_per_block / parser->shmem_per_thread);
     }
     // One thread's scratch exceeds the block's shared memory. Keep cuDF's behavior.
-    if (block_size <= 0) { return cudf::compute_column(table, expression, stream, mr); }
+    if (block_size <= 0) { return nullptr; }
   }
 
   auto const output_column_mask_state =
@@ -557,10 +554,19 @@ std::unique_ptr<cudf::column> compute_ast_column(cudf::table_view table,
     }
   }
 
-  GQE_CUDA_TRY(cudaPeekAtLastError());
+  CUDF_CHECK_CUDA(stream.get());
   output_column->set_null_count(
     cudf::null_count(mutable_output_device->null_mask(), 0, output_column->size(), stream));
   return output_column;
+}
+
+std::unique_ptr<cudf::column> compute_ast_column(cudf::table_view const& table,
+                                                 cudf::ast::expression const& expression,
+                                                 cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref mr)
+{
+  if (auto result = try_compute_ast_column(table, expression, stream, mr)) { return result; }
+  return cudf::compute_column(table, expression, stream, mr);
 }
 
 std::unique_ptr<cudf::column> masked_filter_ast(cudf::table_view table,

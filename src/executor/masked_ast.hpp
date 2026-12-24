@@ -103,7 +103,27 @@ namespace gqe::detail {
  * @return The evaluated column.
  */
 [[nodiscard]] std::unique_ptr<cudf::column> compute_ast_column(
-  cudf::table_view table,
+  cudf::table_view const& table,
+  cudf::ast::expression const& expression,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
+/**
+ * @brief Evaluate an AST with GQE's kernel, or decline.
+ *
+ * This is the GQE path of `compute_ast_column`. It returns null in exactly the cases in which
+ * `compute_ast_column` delegates to `cudf::compute_column`, and it never builds cuDF's context. A
+ * non-null result therefore proves that GQE's kernel ran, which lets tests tell the two paths
+ * apart. Declining costs no device work beyond the AST analysis that cuDF repeats.
+ *
+ * @param table The input columns referenced by `expression`.
+ * @param expression The AST to evaluate.
+ * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Device memory resource used to allocate the returned column and the AST plan.
+ *
+ * @return The evaluated column, or null if the expression must be delegated to cuDF.
+ */
+[[nodiscard]] std::unique_ptr<cudf::column> try_compute_ast_column(
+  cudf::table_view const& table,
   cudf::ast::expression const& expression,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
