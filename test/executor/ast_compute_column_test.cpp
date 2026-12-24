@@ -28,12 +28,17 @@
  * unspecified in both functions and are not compared.
  *
  * Every case also states its expected outcome, independently of both functions.
- * - `native()`: cuDF succeeds, and `try_compute_ast_column` returns a column. A non-null result
- *   proves that GQE's kernel ran and that nothing was delegated.
+ * - `native()`: cuDF succeeds, `try_compute_ast_column` returns a column, and the production
+ *   wrapper `compute_ast_column` returns the same bytes. A non-null result means that GQE handled
+ *   the case natively. Its kernel runs only for nonempty inputs. In builds with
+ *   `GQE_ENABLE_FAULT_INJECTION`, the wrapper's native-result counter must also advance by one,
+ *   which proves that the wrapper itself did not delegate.
  * - `delegated()`: cuDF succeeds, `try_compute_ast_column` declines, and `compute_ast_column`
  *   returns cuDF's result.
  * - `fails<E>()`: cuDF throws exactly `E`, `try_compute_ast_column` declines without throwing,
  *   and `compute_ast_column` throws the same type with the same message.
+ *
+ * Delegated and failing cases must leave the wrapper's native-result counter unchanged.
  *
  * The expectations follow the operator definitions of cuDF v26.10.02
  * (`cudf/detail/operators/*.cuh`, `cpp/src/ast/expression_parser.cpp`). Inputs avoid undefined
@@ -323,6 +328,26 @@ expectation fails()
   return {route::delegated, std::type_index(typeid(Error))};
 }
 
+/** @brief The wrapper's native-result count, or nothing in builds without the test counter. */
+std::optional<std::uint64_t> native_results()
+{
+#ifdef GQE_ENABLE_FAULT_INJECTION
+  return gqe::detail::compute_ast_column_native_results();
+#else
+  return std::nullopt;
+#endif
+}
+
+/** @brief Require that one wrapper call added `added` native results, where countable. */
+void expect_native_results(std::optional<std::uint64_t> before,
+                           std::uint64_t added,
+                           std::string const& label)
+{
+  auto const after = native_results();
+  if (!before.has_value() || !after.has_value()) { return; }
+  EXPECT_EQ(*after, *before + added) << label << ": the wrapper took the wrong path";
+}
+
 /** @brief Evaluate with both paths and require the expected, identical outcome. */
 void check(cudf::table_view const& table,
            cudf::ast::expression const& expression,
@@ -343,24 +368,35 @@ void check(cudf::table_view const& table,
       << label << ": cuDF threw " << reference.error << ", expected " << expected.error->name();
     ASSERT_EQ(attempt.column.get(), nullptr)
       << label << ": GQE evaluated an expression cuDF rejects";
+    auto const before = native_results();
     auto const actual =
       run([&] { return gqe::detail::compute_ast_column(table, expression, stream, mr); });
     ASSERT_EQ(reference.error, actual.error) << label;
+    expect_native_results(before, 0, label);
     return;
   }
 
   ASSERT_FALSE(reference.error_type.has_value()) << label << ": cuDF threw " << reference.error;
   if (expected.path == route::native) {
     ASSERT_NE(attempt.column.get(), nullptr)
-      << label << ": GQE delegated instead of running its kernel";
+      << label << ": GQE delegated instead of handling the case natively";
     expect_identical(reference.column->view(), attempt.column->view(), label);
+    auto const before = native_results();
+    auto const actual =
+      run([&] { return gqe::detail::compute_ast_column(table, expression, stream, mr); });
+    ASSERT_FALSE(actual.error_type.has_value()) << label << ": wrapper threw " << actual.error;
+    expect_identical(reference.column->view(), actual.column->view(), label + " (wrapper)");
+    expect_native_results(before, 1, label);
     return;
   }
-  ASSERT_EQ(attempt.column.get(), nullptr) << label << ": GQE ran its kernel instead of delegating";
+  ASSERT_EQ(attempt.column.get(), nullptr)
+    << label << ": GQE handled the case natively instead of delegating";
+  auto const before = native_results();
   auto const actual =
     run([&] { return gqe::detail::compute_ast_column(table, expression, stream, mr); });
   ASSERT_FALSE(actual.error_type.has_value()) << label << ": " << actual.error;
   expect_identical(reference.column->view(), actual.column->view(), label);
+  expect_native_results(before, 0, label);
 }
 
 std::string describe(ast_operator op) { return "op " + std::to_string(static_cast<int>(op)); }
@@ -752,6 +788,26 @@ TEST(AstComputeColumnTest, TimestampsAndDurations)
         auto const& duration = tree.push(cudf::ast::column_reference(3));
         tree.push(cudf::ast::operation(op, duration, duration));
         check(table, tree.back(), base + " duration_D " + describe(op), native());
+      }
+      // Two time points subtract to a duration of their common precision: DURATION_DAYS for
+      // timestamp_D, DURATION_MILLISECONDS for timestamp_ms.
+      {
+        cudf::ast::tree tree;
+        auto const& left  = tree.push(cudf::ast::column_reference(0));
+        auto const& right = tree.push(cudf::ast::column_reference(1));
+        tree.push(cudf::ast::operation(ast_operator::SUB, left, right));
+        check(table, tree.back(), base + " timestamp_D SUB", native());
+        auto const& day = tree.push(cudf::ast::literal(day_literal));
+        tree.push(cudf::ast::operation(ast_operator::SUB, left, day));
+        check(table, tree.back(), base + " timestamp_D SUB literal", native());
+        tree.push(cudf::ast::operation(ast_operator::SUB, day, right));
+        check(table, tree.back(), base + " literal SUB timestamp_D", native());
+        auto const& millis    = tree.push(cudf::ast::column_reference(2));
+        auto const& ms_scalar = tree.push(cudf::ast::literal(ms_literal));
+        tree.push(cudf::ast::operation(ast_operator::SUB, millis, ms_scalar));
+        check(table, tree.back(), base + " timestamp_ms SUB literal", native());
+        tree.push(cudf::ast::operation(ast_operator::SUB, millis, millis));
+        check(table, tree.back(), base + " timestamp_ms SUB timestamp_ms", native());
       }
       // Two time points have no `+`, and a time point has no conversion to an integer.
       {

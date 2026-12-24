@@ -36,6 +36,8 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -508,6 +510,7 @@ std::unique_ptr<cudf::column> try_compute_ast_column(cudf::table_view const& tab
     has_nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
   auto output_column = cudf::make_fixed_width_column(
     parser->output_type(), table.num_rows(), output_column_mask_state, stream, mr);
+  // An empty input is handled natively without a kernel launch, as in cuDF.
   if (table.num_rows() == 0) { return output_column; }
   auto mutable_output_device =
     cudf::mutable_column_device_view::create(output_column->mutable_view(), stream, mr);
@@ -560,12 +563,29 @@ std::unique_ptr<cudf::column> try_compute_ast_column(cudf::table_view const& tab
   return output_column;
 }
 
+#ifdef GQE_ENABLE_FAULT_INJECTION
+namespace {
+/** @brief Test support: native `compute_ast_column` results in this process. */
+std::atomic<std::uint64_t> native_results{0};
+}  // namespace
+
+std::uint64_t compute_ast_column_native_results()
+{
+  return native_results.load(std::memory_order_relaxed);
+}
+#endif
+
 std::unique_ptr<cudf::column> compute_ast_column(cudf::table_view const& table,
                                                  cudf::ast::expression const& expression,
                                                  cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
-  if (auto result = try_compute_ast_column(table, expression, stream, mr)) { return result; }
+  if (auto result = try_compute_ast_column(table, expression, stream, mr)) {
+#ifdef GQE_ENABLE_FAULT_INJECTION
+    native_results.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return result;
+  }
   return cudf::compute_column(table, expression, stream, mr);
 }
 

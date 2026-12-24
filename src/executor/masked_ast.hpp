@@ -22,6 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstdint>
 #include <memory>
 namespace gqe::detail {
 /**
@@ -112,8 +113,10 @@ namespace gqe::detail {
  *
  * This is the GQE path of `compute_ast_column`. It returns null in exactly the cases in which
  * `compute_ast_column` delegates to `cudf::compute_column`, and it never builds cuDF's context. A
- * non-null result therefore proves that GQE's kernel ran, which lets tests tell the two paths
- * apart. Declining costs no device work beyond the AST analysis that cuDF repeats.
+ * non-null result therefore means that GQE handled the expression natively, which lets tests tell
+ * the two paths apart. GQE's kernel runs only for nonempty inputs. An empty input returns an empty
+ * column without a launch, as in cuDF. Declining costs no device work beyond the AST analysis that
+ * cuDF repeats.
  *
  * @param table The input columns referenced by `expression`.
  * @param expression The AST to evaluate.
@@ -122,6 +125,17 @@ namespace gqe::detail {
  *
  * @return The evaluated column, or null if the expression must be delegated to cuDF.
  */
+#ifdef GQE_ENABLE_FAULT_INJECTION
+/**
+ * @brief Test support: the number of `compute_ast_column` results produced natively by GQE.
+ *
+ * Compiled only into builds with `GQE_ENABLE_FAULT_INJECTION`, so a regular build carries no
+ * counter. Lets tests prove which path the production wrapper took.
+ *
+ * @return The process-wide count, read with relaxed ordering.
+ */
+[[nodiscard]] std::uint64_t compute_ast_column_native_results();
+#endif
 [[nodiscard]] std::unique_ptr<cudf::column> try_compute_ast_column(
   cudf::table_view const& table,
   cudf::ast::expression const& expression,
