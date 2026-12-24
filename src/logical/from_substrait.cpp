@@ -1550,17 +1550,78 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_subquery_expressio
 
 namespace {
 
-/// CP5a: Substrait function names whose result may differ between two evaluations. GQE parses
-/// none of them today; the list keeps a future one from being hoisted.
-constexpr std::array<std::string_view, 8> volatile_function_names{
-  "random", "rand", "setseed", "uuid", "gen_random_uuid", "random_uuid", "nextval", "currval"};
+/// CP5a: the Substrait functions (base names) that GQE parses and that compute the same result
+/// for the same input rows in every evaluation (see recursive_invariance). Sorted.
+constexpr std::string_view deterministic_function_names[]{
+  "abs",
+  "add",
+  "and",
+  "avg",
+  "character_length",
+  "count",
+  "date_part",
+  "divide",
+  "equal",
+  "gqe_date_add_days",
+  "gqe_date_diff_days",
+  "gqe_decimal_avg",
+  "gqe_decimal_checked_sum",
+  "gqe_decimal_range",
+  "gqe_decimal_scale",
+  "gqe_decimal_unscale",
+  "gqe_interval_avg",
+  "gqe_interval_micros",
+  "gqe_margin_check",
+  "gqe_regexp_replace",
+  "gqe_st_distance",
+  "gqe_st_dwithin",
+  "gqe_st_geomfromwkb",
+  "gqe_st_intersects",
+  "gqe_st_within",
+  "gqe_st_x",
+  "gqe_st_y",
+  "gqe_tie_check",
+  "gqe_ts_diff",
+  "gt",
+  "gte",
+  "ilike",
+  "is_not_distinct_from",
+  "is_not_null",
+  "is_null",
+  "like",
+  "ln",
+  "lower",
+  "lt",
+  "lte",
+  "max",
+  "median",
+  "min",
+  "multiply",
+  "not",
+  "not_equal",
+  "nullif",
+  "octet_length",
+  "or",
+  "round",
+  "stddev",
+  "str_concat",
+  "substring",
+  "subtract",
+  "sum",
+  "variance"};
 
 }  // namespace
 
-bool gqe::recursive_invariance::is_volatile_function(std::string_view name)
+bool gqe::recursive_invariance::is_deterministic_function(std::string_view name)
 {
   auto const base = name.substr(0, name.find(':'));
-  return std::ranges::find(volatile_function_names, base) != volatile_function_names.end();
+  if (base.empty()) { return false; }
+  return std::ranges::binary_search(deterministic_function_names, base);
+}
+
+bool gqe::recursive_invariance::is_internal_table(std::string_view name)
+{
+  return name.starts_with("_gqe_") || name.starts_with("__gqe_");
 }
 
 std::string gqe::recursive_invariance::canonical_bytes(substrait::Rel const& relation)
@@ -1606,13 +1667,21 @@ void gqe::recursive_invariance::visit_fields(google::protobuf::Message const& me
       reference != nullptr && !reference->is_repeated() &&
       reference->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_UINT32) {
     auto const name = functions.find(reflection->GetUInt32(message, reference));
-    if (name == functions.end() || is_volatile_function(name->second)) { into.is_known = false; }
+    if (name == functions.end() || !is_deterministic_function(name->second)) {
+      into.is_known = false;
+    }
   }
+  // A field that this Substrait version does not define: its meaning is unknown.
+  if (!reflection->GetUnknownFields(message).empty()) { into.is_known = false; }
   std::vector<google::protobuf::FieldDescriptor const*> fields;
   reflection->ListFields(message, &fields);
   for (auto const* field : fields) {
-    // A reference to an enclosing query's row, or an extension that may change the semantics.
-    if (field->name() == "outer_reference" || field->name() == "advanced_extension") {
+    // A reference to an enclosing query's row; an extension that may change the semantics; a
+    // window function, whose frame may depend on the order of tied rows; a sort's custom
+    // comparison function; a table that an extension reads.
+    if (field->name() == "outer_reference" || field->name() == "advanced_extension" ||
+        field->name() == "window_function" || field->name() == "comparison_function_reference" ||
+        field->name() == "extension_table") {
       into.is_known = false;
     }
     if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
@@ -1643,12 +1712,16 @@ gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
 {
   if (auto const found = _memo.find(&relation); found != _memo.end()) { return found->second; }
   facts result;
+  // A field that this Substrait version does not define, such as a newer relation kind.
+  if (!relation.GetReflection()->GetUnknownFields(relation).empty()) { result.is_known = false; }
   switch (relation.rel_type_case()) {
     case substrait::Rel::kExtensionLeaf: {
       auto const& leaf = relation.extension_leaf();
       gqe::proto::WorkTableExtension extension;
       if (leaf.has_detail() && leaf.detail().type_url() == "gqe_work_table" &&
-          extension.ParseFromString(leaf.detail().value())) {
+          extension.ParseFromString(leaf.detail().value()) &&
+          extension.GetReflection()->GetUnknownFields(extension).empty()) {
+        visit_fields(relation, functions, result);
         result.free_work_tables.insert(extension.id());
       } else {
         result.is_known = false;
@@ -1659,7 +1732,9 @@ gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
       auto const& multi = relation.extension_multi();
       gqe::proto::RecursiveQueryExtension extension;
       if (multi.has_detail() && multi.detail().type_url() == "gqe_recursive_query" &&
-          extension.ParseFromString(multi.detail().value()) && multi.inputs_size() == 2) {
+          extension.ParseFromString(multi.detail().value()) &&
+          extension.GetReflection()->GetUnknownFields(extension).empty() &&
+          multi.inputs_size() == 2) {
         // Copies: the memo grows meanwhile (its elements stay valid, but the copies are edited).
         facts const static_term = analyze(multi.inputs(0), functions);
         facts recursive_term    = analyze(multi.inputs(1), functions);
@@ -1668,16 +1743,31 @@ gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
         merge(result, static_term);
         merge(result, recursive_term);
         result.is_heavy = true;
+        // Its own fields besides the inputs and the detail.
+        if (multi.has_common()) { visit_fields(multi.common(), functions, result); }
+        if (!multi.GetReflection()->GetUnknownFields(multi).empty()) { result.is_known = false; }
       } else {
         result.is_known = false;
       }
       break;
     }
     case substrait::Rel::kRead:
+      visit_fields(relation, functions, result);
+      // The statistics and temporary tables change during a request.
+      if (relation.read().has_named_table()) {
+        for (auto const& name : relation.read().named_table().names()) {
+          if (is_internal_table(name)) { result.is_known = false; }
+        }
+      }
+      break;
     case substrait::Rel::kProject:
-    case substrait::Rel::kFetch:
     case substrait::Rel::kFilter:
     case substrait::Rel::kSort: visit_fields(relation, functions, result); break;
+    case substrait::Rel::kFetch:
+      // Without a total order below it, two evaluations may keep other rows.
+      visit_fields(relation, functions, result);
+      result.is_known = false;
+      break;
     case substrait::Rel::kJoin:
     case substrait::Rel::kAggregate:
     case substrait::Rel::kSet:

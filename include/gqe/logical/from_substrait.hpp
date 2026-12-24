@@ -96,14 +96,20 @@ struct work_table_binding {
  * @brief CP5a: which Substrait relations of a recursive term read no work table.
  *
  * A relation is *invariant* if every work table it reads (a `gqe_work_table` `ExtensionLeafRel`)
- * belongs to a recursive query inside the relation, every extension relation in it is a
- * well-formed `gqe_recursive_query` or `gqe_work_table`, every relation kind in it is one that
- * the parser reads, it holds no outer reference, and every function it calls is known and not
- * volatile. Every field of every message is visited (protobuf reflection), so a work table read
- * in an expression subquery counts too. Within one plan, equal bytes of an invariant relation
- * compute equal rows in every iteration of every recursive CTE of the request: the parse of a
- * relation depends only on its bytes, the work-table bindings (none are free), the recursive
- * query handler (equal ids compute equal rows) and the one-row handler (constant).
+ * belongs to a recursive query inside the relation, and everything in it is known to compute the
+ * same rows in every evaluation. The analysis fails closed: every extension relation in it must be
+ * a well-formed `gqe_recursive_query` or `gqe_work_table`; every relation kind one that the parser
+ * reads, except `Fetch` (without a total order, two evaluations may keep other rows); every
+ * function one of a fixed list of deterministic functions (@ref is_deterministic_function); every
+ * named table read a client table, not an internal one (`_gqe_*` statistics, `__gqe_*` temporary
+ * tables, which change during a request); and no message holds an outer reference, an advanced
+ * extension, an extension-table read, a sort's custom comparison function or a field that this
+ * Substrait version does not define (an unknown field). Every field of every message is visited
+ * (protobuf reflection), so a work table read in an expression subquery counts too. Within one
+ * plan, equal bytes of an invariant relation compute equal rows in every iteration of every
+ * recursive CTE of the request: the parse of a relation depends only on its bytes, the work-table
+ * bindings (none are free), the recursive query handler (equal ids compute equal rows) and the
+ * one-row handler (constant).
  *
  * A *hoist point* is an invariant relation that joins, aggregates, combines sets or computes a
  * nested recursive CTE; a read, filter or projection of one table is not worth a temporary table.
@@ -121,7 +127,7 @@ class recursive_invariance {
   /// What the analysis found in one relation.
   struct facts {
     std::set<uint32_t> free_work_tables;  ///< Ids of the work tables read and not bound inside.
-    bool is_known = true;   ///< Every relation, extension and function is known and not volatile.
+    bool is_known = true;   ///< Everything in it is known to be deterministic (see the class).
     bool is_heavy = false;  ///< Holds a join, aggregate, set or nested recursive CTE.
   };
 
@@ -138,8 +144,17 @@ class recursive_invariance {
   /// Forget every memoized relation.
   void clear() noexcept { _memo.clear(); }
 
-  /// Whether the base name of a Substrait function (before any `:`) is volatile.
-  [[nodiscard]] static bool is_volatile_function(std::string_view name);
+  /**
+   * @brief Whether the base name of a Substrait function (before any `:`) is one that GQE parses
+   * and that computes the same result for the same input rows in every evaluation.
+   *
+   * Not listed: every name GQE does not parse (such as `random`), and `any_value`, `row_number`
+   * and `lag`, whose result may depend on the order in which the rows arrive.
+   */
+  [[nodiscard]] static bool is_deterministic_function(std::string_view name);
+
+  /// Whether `name` is an internal table of GQE (`_gqe_*` or `__gqe_*`), whose rows change.
+  [[nodiscard]] static bool is_internal_table(std::string_view name);
 
   /// The deterministic serialization of `relation`: its key within one plan.
   [[nodiscard]] static std::string canonical_bytes(substrait::Rel const& relation);

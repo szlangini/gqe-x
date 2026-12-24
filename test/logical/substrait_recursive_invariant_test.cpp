@@ -32,11 +32,16 @@
 
 #include <cudf/types.hpp>
 
+#include <google/protobuf/message.h>
+#include <google/protobuf/unknown_field_set.h>
+
 #include <substrait/algebra.pb.h>
 #include <substrait/plan.pb.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -261,21 +266,180 @@ TEST(RecursiveInvarianceTest, UnknownExtensionsAndRelationsFailClosed)
   EXPECT_FALSE(invariance.is_invariant(over_outer, functions));
 }
 
-TEST(RecursiveInvarianceTest, VolatileAndUnknownFunctionsFailClosed)
+TEST(RecursiveInvarianceTest, OnlyListedDeterministicFunctionsAreInvariant)
 {
   gqe::recursive_invariance invariance;
   // Anchor 0 is proto3's default value, which reflection does not list.
-  functions_type const functions{{0, "add:i64_i64"}, {1, "random:"}};
-  auto const add_call     = project_call(heavy(), 0);
-  auto const random_call  = project_call(heavy(), 1);
-  auto const unknown_call = project_call(heavy(), 7);
+  functions_type const functions{{0, "add:i64_i64"},
+                                 {1, "random:"},
+                                 {2, "any_value:any"},
+                                 {3, "some_new_function:i64"},
+                                 {4, ""}};
+  auto const add_call        = project_call(heavy(), 0);
+  auto const random_call     = project_call(heavy(), 1);
+  auto const any_value_call  = project_call(heavy(), 2);
+  auto const declared_call   = project_call(heavy(), 3);
+  auto const empty_name_call = project_call(heavy(), 4);
+  auto const undeclared_call = project_call(heavy(), 7);
   EXPECT_TRUE(invariance.is_hoist_point(add_call, functions));
   EXPECT_FALSE(invariance.is_invariant(random_call, functions));
-  EXPECT_FALSE(invariance.is_invariant(unknown_call, functions));
-  EXPECT_TRUE(gqe::recursive_invariance::is_volatile_function("random:"));
-  EXPECT_TRUE(gqe::recursive_invariance::is_volatile_function("gen_random_uuid"));
-  EXPECT_FALSE(gqe::recursive_invariance::is_volatile_function("add:i64_i64"));
-  EXPECT_FALSE(gqe::recursive_invariance::is_volatile_function("randomize_nothing"));
+  EXPECT_FALSE(invariance.is_invariant(any_value_call, functions));
+  // Declared in the plan, but not on the list.
+  EXPECT_FALSE(invariance.is_invariant(declared_call, functions));
+  EXPECT_FALSE(invariance.is_invariant(empty_name_call, functions));
+  EXPECT_FALSE(invariance.is_invariant(undeclared_call, functions));
+  using gqe::recursive_invariance;
+  EXPECT_TRUE(recursive_invariance::is_deterministic_function("add:i64_i64"));
+  EXPECT_TRUE(recursive_invariance::is_deterministic_function("sum"));
+  EXPECT_TRUE(recursive_invariance::is_deterministic_function("gqe_decimal_scale:dec"));
+  for (auto const* name : {"random:",
+                           "gen_random_uuid",
+                           "randomize_nothing",
+                           "any_value",
+                           "row_number",
+                           "lag",
+                           "",
+                           ":i64",
+                           "Add"}) {
+    EXPECT_FALSE(recursive_invariance::is_deterministic_function(name)) << name;
+  }
+}
+
+TEST(RecursiveInvarianceTest, WindowsFetchesAndSortComparatorsFailClosed)
+{
+  gqe::recursive_invariance invariance;
+  functions_type const functions{{0, "sum"}};
+  // A window function, even of a listed name.
+  auto windowed = heavy();
+  {
+    substrait::Rel rel;
+    *rel.mutable_project()->mutable_input() = std::move(windowed);
+    rel.mutable_project()->add_expressions()->mutable_window_function()->set_function_reference(0);
+    windowed = std::move(rel);
+  }
+  auto const window_call = windowed;
+  EXPECT_FALSE(invariance.is_invariant(window_call, functions));
+  // A Fetch, also over a sort.
+  substrait::Rel fetch;
+  *fetch.mutable_fetch()->mutable_input() = heavy();
+  fetch.mutable_fetch()->mutable_count_expr()->mutable_literal()->set_i64(1);
+  auto const unordered = fetch;
+  EXPECT_FALSE(invariance.is_invariant(unordered, functions));
+  EXPECT_TRUE(invariance.is_hoist_point(unordered.fetch().input(), functions));
+  substrait::Rel sorted;
+  *sorted.mutable_sort()->mutable_input() = heavy();
+  sorted.mutable_sort()->add_sorts()->set_direction(
+    substrait::SortField::SORT_DIRECTION_ASC_NULLS_LAST);
+  substrait::Rel ordered;
+  *ordered.mutable_fetch()->mutable_input() = sorted;
+  ordered.mutable_fetch()->mutable_count_expr()->mutable_literal()->set_i64(1);
+  auto const top = aggregate(ordered);
+  EXPECT_FALSE(invariance.is_invariant(top, functions));
+  EXPECT_TRUE(invariance.is_hoist_point(sorted, functions));
+  // A sort by a custom comparison function.
+  substrait::Rel custom;
+  *custom.mutable_sort()->mutable_input() = heavy();
+  custom.mutable_sort()->add_sorts()->set_comparison_function_reference(0);
+  auto const custom_sort = custom;
+  EXPECT_FALSE(invariance.is_invariant(custom_sort, functions));
+}
+
+TEST(RecursiveInvarianceTest, InternalTablesAndExtensionTablesFailClosed)
+{
+  gqe::recursive_invariance invariance;
+  functions_type const functions;
+  EXPECT_TRUE(gqe::recursive_invariance::is_internal_table("_gqe_table_stats"));
+  EXPECT_TRUE(gqe::recursive_invariance::is_internal_table("__gqe_recursive_7"));
+  EXPECT_FALSE(gqe::recursive_invariance::is_internal_table("nation"));
+  EXPECT_FALSE(gqe::recursive_invariance::is_internal_table("gqe_nation"));
+  auto stats = read_nation();
+  stats.mutable_read()->mutable_named_table()->set_names(0, "_gqe_table_stats");
+  auto const over_stats = join(read_nation(), stats);
+  EXPECT_FALSE(invariance.is_invariant(over_stats, functions));
+  auto temporary = read_nation();
+  temporary.mutable_read()->mutable_named_table()->set_names(0, "__gqe_recursive_3");
+  auto const over_temporary = aggregate(temporary);
+  EXPECT_FALSE(invariance.is_invariant(over_temporary, functions));
+  auto extension_read = read_nation();
+  extension_read.mutable_read()->mutable_extension_table()->mutable_detail()->set_type_url("x");
+  auto const over_extension = aggregate(extension_read);
+  EXPECT_FALSE(invariance.is_invariant(over_extension, functions));
+}
+
+TEST(RecursiveInvarianceTest, UnknownFieldsFailClosed)
+{
+  gqe::recursive_invariance invariance;
+  functions_type const functions;
+  // Field 999 is defined by no Substrait message: a newer field, or a newer relation kind.
+  auto const with_unknown = [](google::protobuf::Message& message) {
+    message.GetReflection()->MutableUnknownFields(&message)->AddVarint(999, 1);
+  };
+  auto in_relation = heavy();
+  with_unknown(in_relation);
+  auto const unknown_relation = in_relation;
+  EXPECT_FALSE(invariance.is_invariant(unknown_relation, functions));
+  auto in_join = heavy();
+  with_unknown(*in_join.mutable_aggregate()->mutable_input()->mutable_join());
+  auto const unknown_join = in_join;
+  EXPECT_FALSE(invariance.is_invariant(unknown_join, functions));
+  auto in_expression = heavy();
+  with_unknown(
+    *in_expression.mutable_aggregate()->mutable_input()->mutable_join()->mutable_expression());
+  auto const unknown_expression = in_expression;
+  EXPECT_FALSE(invariance.is_invariant(unknown_expression, functions));
+  // In the extension's own message.
+  gqe::proto::RecursiveQueryExtension extension;
+  extension.set_name("r");
+  extension.set_id(2);
+  with_unknown(extension);
+  auto in_extension = recursive_query(2, read_nation(), join(work_table(2), read_nation()));
+  in_extension.mutable_extension_multi()->mutable_detail()->set_value(
+    extension.SerializeAsString());
+  auto const unknown_extension = in_extension;
+  EXPECT_FALSE(invariance.is_invariant(unknown_extension, functions));
+  auto in_multi = recursive_query(2, read_nation(), join(work_table(2), read_nation()));
+  with_unknown(*in_multi.mutable_extension_multi());
+  auto const unknown_multi = in_multi;
+  EXPECT_FALSE(invariance.is_invariant(unknown_multi, functions));
+  // The same relations without them are invariant.
+  auto const plain = recursive_query(2, read_nation(), join(work_table(2), read_nation()));
+  EXPECT_TRUE(invariance.is_invariant(plain, functions));
+}
+
+/// CP5a: GQE_RECURSIVE_INVARIANT_MAX_BYTES takes only a full unsigned decimal up to INT64_MAX.
+TEST(RecursiveInvariantMaxBytesTest, ParsesOnlyAFullUnsignedByteCount)
+{
+  constexpr char const* name = "GQE_RECURSIVE_INVARIANT_MAX_BYTES";
+  std::optional<std::string> saved;
+  if (auto const* value = std::getenv(name); value != nullptr) { saved = value; }
+  auto const defaults = gqe::make_optimization_parameters(true).recursive_invariant_max_bytes;
+  EXPECT_EQ(defaults, std::size_t{4} << 30);
+  auto const parsed = [&](char const* value) {
+    setenv(name, value, /*overwrite=*/1);
+    return gqe::make_optimization_parameters(false).recursive_invariant_max_bytes;
+  };
+  EXPECT_EQ(parsed("0"), 0U);
+  EXPECT_EQ(parsed("1"), 1U);
+  EXPECT_EQ(parsed("4294967296"), std::size_t{4} << 30);
+  EXPECT_EQ(parsed("9223372036854775807"), std::size_t{9223372036854775807ULL});
+  for (auto const* invalid : {"",
+                              "-1",
+                              "+5",
+                              " 5",
+                              "5 ",
+                              "12abc",
+                              "0x10",
+                              "1e9",
+                              "9223372036854775808",
+                              "18446744073709551615",
+                              "99999999999999999999999"}) {
+    EXPECT_EQ(parsed(invalid), defaults) << "'" << invalid << "'";
+  }
+  if (saved) {
+    setenv(name, saved->c_str(), /*overwrite=*/1);
+  } else {
+    unsetenv(name);
+  }
 }
 
 TEST(RecursiveInvarianceTest, EqualRelationsHaveEqualBytes)
