@@ -56,19 +56,56 @@
 namespace {
 
 /**
- * @brief Point cuDF's kernel cache at a fresh, not yet existing directory.
+ * @brief A fresh temporary directory that is removed with all its contents on destruction.
+ *
+ * Destruction runs on every exit from a test body, including failed assertions, so repeated runs
+ * leave no cache directories or extracted JIT bundles behind.
+ */
+class owned_temporary_directory {
+ public:
+  owned_temporary_directory()
+  {
+    std::string pattern =
+      (std::filesystem::temp_directory_path() / "gqe_ast_no_jit_init_XXXXXX").string();
+    if (::mkdtemp(pattern.data()) != nullptr) { _path = pattern; }
+  }
+
+  owned_temporary_directory(owned_temporary_directory const&)            = delete;
+  owned_temporary_directory& operator=(owned_temporary_directory const&) = delete;
+
+  ~owned_temporary_directory()
+  {
+    if (_path.empty()) { return; }
+    std::error_code error;
+    std::filesystem::remove_all(_path, error);
+  }
+
+  /** @brief The directory, or an empty path if it could not be created. */
+  [[nodiscard]] std::filesystem::path const& path() const { return _path; }
+
+ private:
+  std::filesystem::path _path;
+};
+
+/**
+ * @brief Point cuDF's kernel cache at a not yet existing directory inside `owned`.
  *
  * @return The directory that cuDF creates when it builds its context.
  */
-std::filesystem::path isolate_kernel_cache()
+std::filesystem::path isolate_kernel_cache(owned_temporary_directory const& owned)
 {
-  std::string pattern =
-    (std::filesystem::temp_directory_path() / "gqe_ast_no_jit_init_XXXXXX").string();
-  char* const created = ::mkdtemp(pattern.data());
-  EXPECT_NE(created, nullptr) << "mkdtemp failed for " << pattern;
-  auto const cache = std::filesystem::path(pattern) / "kernel_cache";
+  auto const cache = owned.path() / "kernel_cache";
   EXPECT_EQ(::setenv("LIBCUDF_KERNEL_CACHE_PATH", cache.c_str(), 1), 0);
   return cache;
+}
+
+/** @brief Whether `path` exists. A failure to inspect it fails the test. */
+bool path_exists(std::filesystem::path const& path)
+{
+  std::error_code error;
+  bool const is_present = std::filesystem::exists(path, error);
+  EXPECT_FALSE(error) << "cannot inspect " << path << ": " << error.message();
+  return is_present;
 }
 
 /** @brief Evaluate `a + b` and `a < 5` through GQE's public expression entry point. */
@@ -112,12 +149,6 @@ void call_cudf_compute_column()
                                  result->view());
 }
 
-bool exists(std::filesystem::path const& path)
-{
-  std::error_code error;
-  return std::filesystem::exists(path, error);
-}
-
 }  // namespace
 
 // Runs with `LIBCUDF_JIT_ENABLED` unset. GQE's AST evaluation must not reach cuDF's context.
@@ -125,15 +156,17 @@ bool exists(std::filesystem::path const& path)
 TEST(AstNoJitInitTest, GqeAstEvaluationDoesNotInitializeCudfJitContext)
 {
   ASSERT_EQ(std::getenv("LIBCUDF_JIT_ENABLED"), nullptr);
-  auto const cache = isolate_kernel_cache();
-  ASSERT_FALSE(exists(cache));
+  owned_temporary_directory const owned;
+  ASSERT_FALSE(owned.path().empty()) << "mkdtemp failed";
+  auto const cache = isolate_kernel_cache(owned);
+  ASSERT_FALSE(path_exists(cache));
 
   evaluate_gqe_ast_expressions();
-  EXPECT_FALSE(exists(cache)) << "GQE AST evaluation built cuDF's JIT context (created " << cache
-                              << ")";
+  EXPECT_FALSE(path_exists(cache))
+    << "GQE AST evaluation built cuDF's JIT context (created " << cache << ")";
 
   call_cudf_compute_column();
-  EXPECT_TRUE(exists(cache / "rtcx_cache"))
+  EXPECT_TRUE(path_exists(cache / "rtcx_cache"))
     << "positive control: cudf::compute_column did not create " << cache / "rtcx_cache";
 }
 
@@ -144,10 +177,12 @@ TEST(AstNoJitInitTest, JitEnabledEnvironmentDelegatesToCudf)
   if (std::getenv("LIBCUDF_JIT_ENABLED") == nullptr) {
     GTEST_SKIP() << "needs LIBCUDF_JIT_ENABLED (ctest ast_no_jit_init_jit_enabled)";
   }
-  auto const cache = isolate_kernel_cache();
-  ASSERT_FALSE(exists(cache));
+  owned_temporary_directory const owned;
+  ASSERT_FALSE(owned.path().empty()) << "mkdtemp failed";
+  auto const cache = isolate_kernel_cache(owned);
+  ASSERT_FALSE(path_exists(cache));
 
   evaluate_gqe_ast_expressions();
-  EXPECT_TRUE(exists(cache / "rtcx_cache"))
+  EXPECT_TRUE(path_exists(cache / "rtcx_cache"))
     << "with LIBCUDF_JIT_ENABLED set, GQE did not delegate to cuDF's JIT path";
 }
