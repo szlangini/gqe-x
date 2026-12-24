@@ -55,6 +55,11 @@ class row_group_interface;
  * Nested LIST and STRUCT columns are not supported because `output_data_types` does not describe
  * their child schemas.
  *
+ * With a partial filter and `use_scan_late_materialization`, the read uploads the filter's columns
+ * first, evaluates the filter on the device, and fetches its other columns only for the surviving
+ * rows (see `src/storage/scan_late_materialization.hpp`). It then emits exactly the filter's
+ * survivors in their original row order, which the pushdown contract permits: the filter above
+ * the read still runs.
  * Row-group references are non-owning. Their pointees must outlive this task and every task
  * returned by `split()` or `clone()`. Splitting copies only the
  * assigned row-group addresses into the returned task and does not modify the source task.

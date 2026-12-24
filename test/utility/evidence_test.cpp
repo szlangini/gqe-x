@@ -372,6 +372,64 @@ TEST(EvidenceTest, OperatorPlanAssignsSequentialSites)
   EXPECT_EQ(after.lost, before.lost);
 }
 
+// CP4: a call whose sites are declared step by step. The first extension starts the plan, later
+// ones add sites whose indices continue, and a zero extension before any plan does nothing.
+TEST(EvidenceTest, InventoryExtensionsContinueTheSiteIndices)
+{
+  static_assert(noexcept(evidence_op_inventory_extend(0)));
+  sink_guard const guard;
+  auto const before = evidence_counter_snapshot();
+  std::string const label{"r5.read#0"};
+  {
+    evidence_task_call const call{label, "next", "gqe::storage::oneshot_in_memory_read_task"};
+    evidence_op_inventory_extend(0);
+    EXPECT_FALSE(evidence_op_plan_active());
+    evidence_op_inventory_extend(1);
+    {
+      evidence_op_range copy;
+      copy.open_copy(evidence_copy_direction::h2d, 64, evidence_copy_part::values);
+    }
+    evidence_op_inventory_extend(2);
+    {
+      evidence_op_range gather;
+      gather.open("scan_gather");
+    }
+    evidence_op_outcome("gather", "skipped_empty");
+    evidence_op_inventory_extend(0);
+  }
+  auto const after = evidence_counter_snapshot();
+  if (evidence_enabled()) {
+    std::vector<event> const expected{
+      {detail::evidence_event::range_open,
+       "gqe_task:r5.read#0:next:gqe::storage::oneshot_in_memory_read_task"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory:r5.read#0:1"},
+      {detail::evidence_event::range_open, "gqe_op:r5.read#0:0:copy:dir=h2d:bytes=64:part=values"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory_extend:r5.read#0:2:3"},
+      {detail::evidence_event::range_open, "gqe_op:r5.read#0:1:scan_gather"},
+      {detail::evidence_event::range_close, ""},
+      {detail::evidence_event::mark, "gqe_evidence:op_outcome:r5.read#0:2:gather:skipped_empty"},
+      {detail::evidence_event::mark, "gqe_evidence:op_inventory_extend:r5.read#0:0:3"},
+      {detail::evidence_event::range_close, ""},
+    };
+    EXPECT_EQ(recorded_events(), expected);
+  } else {
+    EXPECT_TRUE(recorded_events().empty());
+  }
+  EXPECT_EQ(after.lost, before.lost);
+
+  // An extension that declares more sites than the call takes is still a mismatch.
+  auto const before_mismatch = evidence_counter_snapshot();
+  {
+    evidence_task_call const call{label, "next", "gqe::storage::oneshot_in_memory_read_task"};
+    evidence_op_inventory_extend(1);
+    evidence_op_inventory_extend(1);
+    evidence_op_outcome("gather", "skipped_empty");
+  }
+  auto const after_mismatch = evidence_counter_snapshot();
+  EXPECT_EQ(after_mismatch.lost - before_mismatch.lost, evidence_enabled() ? 1U : 0U);
+}
+
 TEST(EvidenceTest, OperatorPlanMismatchIsLost)
 {
   sink_guard const guard;

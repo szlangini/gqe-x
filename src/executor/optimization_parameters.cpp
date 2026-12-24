@@ -357,6 +357,11 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.zone_map_partition_size =
       parse_env_variable("GQE_ZONE_MAP_PARTITION_SIZE", p.zone_map_partition_size);
 
+    p.use_scan_late_materialization =
+      parse_env_variable("GQE_USE_SCAN_LATE_MATERIALIZATION", p.use_scan_late_materialization);
+    p.scan_gather_max_cost_ratio =
+      parse_env_variable("GQE_SCAN_GATHER_MAX_COST_RATIO", p.scan_gather_max_cost_ratio);
+
     p.use_device_column_cache =
       parse_env_variable("GQE_USE_DEVICE_COLUMN_CACHE", p.use_device_column_cache);
     p.device_column_cache_bytes =
@@ -453,6 +458,12 @@ void validate_optimization_parameters(optimization_parameters const& parameters)
       parameters.join_materialization_threshold <= 1.0,
     "optimization_parameters: join_materialization_threshold must be finite and in [0, 1]",
     std::invalid_argument);
+
+  GQE_EXPECTS(std::isfinite(parameters.scan_gather_max_cost_ratio) &&
+                parameters.scan_gather_max_cost_ratio >= 0.0 &&
+                parameters.scan_gather_max_cost_ratio <= 1.0,
+              "optimization_parameters: scan_gather_max_cost_ratio must be finite and in [0, 1]",
+              std::invalid_argument);
 
   GQE_EXPECTS(parameters.join_probe_max_pairs >= 1 &&
                 parameters.join_probe_max_pairs <=

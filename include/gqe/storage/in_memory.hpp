@@ -2431,6 +2431,20 @@ class output_table_builder {
                        std::unique_ptr<pruning_results_t> pruning_results);
 
   /**
+   * @brief Construct an output table builder over pruning results it shares with its caller.
+   *
+   * @param[in] ctx_ref Execution context used for streams, memory resources, and semaphores.
+   * @param[in] column_indexes Projected source column indices.
+   * @param[in] data_types Expected cuDF data types for the projected columns.
+   * @param[in] pruning_results Row groups and partitions selected by predicate pruning. Must not
+   * be null.
+   */
+  output_table_builder(context_reference ctx_ref,
+                       std::vector<cudf::size_type> column_indexes,
+                       std::vector<cudf::data_type> data_types,
+                       std::shared_ptr<pruning_results_t> pruning_results);
+
+  /**
    * @brief Materialize the selected row-group partitions as a cuDF table.
    *
    * The builder may allocate and fill the output buffers on other internal streams. Before
@@ -2445,6 +2459,45 @@ class output_table_builder {
    */
   [[nodiscard]] std::unique_ptr<cudf::table> build(cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Materialize the selected partitions column by column, leaving deferred positions out.
+   *
+   * Behaves like `build`, except that a position marked by `set_deferrable_positions` is built
+   * only if the device column cache hits it or fills it in this call. Every other deferrable
+   * position is returned as a null pointer and costs no transfer. Scan-level late
+   * materialization uses this to fetch the columns of a filter's first conjunct, plus every
+   * column that the cache serves anyway, before it evaluates the filter.
+   *
+   * @param[in] stream CUDA stream that every output buffer retains, and so is deallocated on.
+   * @param[in] mr Memory resource used for device allocations.
+   * @return One column per projected position, null for each deferred position.
+   */
+  [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> build_columns(
+    cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Mark output positions that `build_columns` may leave unbuilt.
+   *
+   * @param[in] deferrable One flag per projected position. Empty marks no position.
+   */
+  void set_deferrable_positions(std::vector<bool> deferrable)
+  {
+    _deferrable_positions = std::move(deferrable);
+  }
+
+  /**
+   * @brief Opt-in evidence: let the build extend the calling task call's operator inventory.
+   *
+   * A task call that runs several builds and further device steps declares its sites step by
+   * step (`utility::evidence_op_inventory_extend`). The build then adds its own sites instead of
+   * declaring the call's inventory. Implies `set_evidence_inventory_owner`.
+   */
+  void set_evidence_inventory_extension() noexcept
+  {
+    _evidence_inventory_owner     = true;
+    _evidence_inventory_extension = true;
+  }
 
   /**
    * @brief Opt-in evidence: let `build` emit the calling task call's operator inventory.
@@ -2474,6 +2527,8 @@ class output_table_builder {
   std::shared_ptr<pruning_results_t> _pruning_results;
   std::vector<std::unique_ptr<output_column_builder>> _output_columns;
   bool _evidence_inventory_owner = false;  ///< Whether `build` emits the operator inventory.
+  bool _evidence_inventory_extension = false;  ///< Whether `build` extends the inventory.
+  std::vector<bool> _deferrable_positions;     ///< Positions `build_columns` may leave unbuilt.
   std::optional<device_cache_table_identity> _device_cache_identity;  ///< Enables the cache.
 };
 

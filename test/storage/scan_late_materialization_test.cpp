@@ -1,0 +1,503 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file
+ * @brief CP4: scan-level late materialization in `oneshot_in_memory_read_task`.
+ *
+ * Three row groups of 1000 rows with 100-row zone-map partitions hold a sorted BIGINT key, a
+ * nullable INTEGER, a nullable string and a DOUBLE. Every read is compared with the exact rows the
+ * filter keeps, computed on the host, or, where the read must fall back, with the plain read
+ * (`use_scan_late_materialization` off). The interfaces are those of the base engine, so on the
+ * base the selective cases fail (the base read returns every candidate partition's rows) and the
+ * fallback cases pass.
+ */
+
+#include "../utility.hpp"
+
+#include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/literal.hpp>
+#include <gqe/qep/state.hpp>
+#include <gqe/storage/device_cache_identity.hpp>
+#include <gqe/storage/device_column_cache.hpp>
+#include <gqe/task_manager_context.hpp>
+#include <gqe/utility/uuid.hpp>
+#include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/oneshot_in_memory_reader.hpp>
+#include <gqe/storage/zone_map.hpp>
+#include <gqe/utility/evidence.hpp>
+#include <gqe_test/base_fixture.hpp>
+
+#include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/table_utilities.hpp>
+#include <gtest/gtest.h>
+
+#include <cudf/column/column.hpp>
+#include <cudf/table/table.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using expr_ptr = std::shared_ptr<gqe::expression>;
+
+constexpr int rows_per_group = 1000;
+constexpr int num_groups     = 3;
+constexpr int partition_size = 100;
+
+expr_ptr col(cudf::size_type idx)
+{
+  return std::make_shared<gqe::column_reference_expression>(idx);
+}
+
+template <typename T>
+expr_ptr lit(T value)
+{
+  return std::make_shared<gqe::literal_expression<T>>(value);
+}
+
+// Base columns: 0 key (BIGINT, sorted), 1 v (INTEGER, nullable), 2 s (VARCHAR, nullable),
+// 3 d (DOUBLE).
+std::int64_t key_of(int row) { return std::int64_t{10} * row; }
+std::int32_t v_of(int row) { return static_cast<std::int32_t>((row * 7919) % 1000); }
+bool v_valid(int row) { return row % 17 != 0; }
+std::string s_of(int row) { return "s" + std::to_string(row); }
+bool s_valid(int row) { return row % 4 != 3; }
+double d_of(int row) { return 0.5 * row; }
+
+/// Host-side rows, in order, that a filter keeps.
+using row_predicate = std::function<bool(int)>;
+
+std::vector<int> rows_where(row_predicate const& keep)
+{
+  std::vector<int> rows;
+  for (int row = 0; row < rows_per_group * num_groups; ++row) {
+    if (keep(row)) { rows.push_back(row); }
+  }
+  return rows;
+}
+
+/// The expected table of `rows` for a projection of base columns.
+std::unique_ptr<cudf::table> expected_table(std::vector<int> const& rows,
+                                            std::vector<cudf::size_type> const& projection)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  for (auto const base : projection) {
+    switch (base) {
+      case 0: {
+        std::vector<std::int64_t> values;
+        for (auto row : rows) {
+          values.push_back(key_of(row));
+        }
+        columns.push_back(
+          cudf::test::fixed_width_column_wrapper<std::int64_t>(values.begin(), values.end())
+            .release());
+        break;
+      }
+      case 1: {
+        std::vector<std::int32_t> values;
+        std::vector<bool> valid;
+        for (auto row : rows) {
+          values.push_back(v_of(row));
+          valid.push_back(v_valid(row));
+        }
+        bool const has_nulls = std::find(valid.begin(), valid.end(), false) != valid.end();
+        columns.push_back(
+          has_nulls ? cudf::test::fixed_width_column_wrapper<std::int32_t>(
+                        values.begin(), values.end(), valid.begin())
+                        .release()
+                    : cudf::test::fixed_width_column_wrapper<std::int32_t>(values.begin(),
+                                                                          values.end())
+                        .release());
+        break;
+      }
+      case 2: {
+        std::vector<std::string> values;
+        std::vector<bool> valid;
+        for (auto row : rows) {
+          values.push_back(s_valid(row) ? s_of(row) : std::string{});
+          valid.push_back(s_valid(row));
+        }
+        bool const has_nulls = std::find(valid.begin(), valid.end(), false) != valid.end();
+        columns.push_back(
+          has_nulls
+            ? cudf::test::strings_column_wrapper(values.begin(), values.end(), valid.begin())
+                .release()
+            : cudf::test::strings_column_wrapper(values.begin(), values.end()).release());
+        break;
+      }
+      default: {
+        std::vector<double> values;
+        for (auto row : rows) {
+          values.push_back(d_of(row));
+        }
+        columns.push_back(
+          cudf::test::fixed_width_column_wrapper<double>(values.begin(), values.end()).release());
+        break;
+      }
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+/** @brief The events of an evidence sink, for the evidence test. */
+std::vector<std::string>& sink_messages()
+{
+  static std::vector<std::string> messages;
+  return messages;
+}
+
+void record_message(gqe::utility::detail::evidence_event event, std::string_view message) noexcept
+{
+  try {
+    if (event != gqe::utility::detail::evidence_event::range_close) {
+      sink_messages().emplace_back(message);
+    }
+  } catch (...) {
+  }
+}
+
+}  // namespace
+
+class ScanLateMaterializationTest : public gqe::test::BaseFixture {
+ protected:
+  gqe::context_reference ctx_ref() { return {get_task_manager_ctx(), get_query_ctx()}; }
+
+  void SetUp() override
+  {
+    get_query_ctx()->parameters.use_partition_pruning         = true;
+    get_query_ctx()->parameters.zone_map_partition_size       = partition_size;
+    get_query_ctx()->parameters.use_scan_late_materialization = true;
+    get_query_ctx()->parameters.scan_gather_max_cost_ratio    = 0.5;
+  }
+
+  /// Three row groups; with `pinned`, the columns live in registered host memory (zero copy).
+  void make_row_groups(bool pinned = false)
+  {
+    _row_groups.clear();
+    for (int group = 0; group < num_groups; ++group) {
+      std::vector<std::int64_t> keys;
+      std::vector<std::int32_t> vs;
+      std::vector<bool> v_valids;
+      std::vector<std::string> ss;
+      std::vector<bool> s_valids;
+      std::vector<double> ds;
+      for (int i = 0; i < rows_per_group; ++i) {
+        auto const row = group * rows_per_group + i;
+        keys.push_back(key_of(row));
+        vs.push_back(v_of(row));
+        v_valids.push_back(v_valid(row));
+        ss.push_back(s_valid(row) ? s_of(row) : std::string{});
+        s_valids.push_back(s_valid(row));
+        ds.push_back(d_of(row));
+      }
+      std::vector<std::unique_ptr<cudf::column>> device;
+      device.push_back(
+        cudf::test::fixed_width_column_wrapper<std::int64_t>(keys.begin(), keys.end()).release());
+      device.push_back(cudf::test::fixed_width_column_wrapper<std::int32_t>(
+                         vs.begin(), vs.end(), v_valids.begin())
+                         .release());
+      device.push_back(
+        cudf::test::strings_column_wrapper(ss.begin(), ss.end(), s_valids.begin()).release());
+      device.push_back(
+        cudf::test::fixed_width_column_wrapper<double>(ds.begin(), ds.end()).release());
+
+      std::vector<cudf::column_view> views;
+      for (auto const& column : device) {
+        views.push_back(column->view());
+      }
+      auto zone_map = std::make_unique<gqe::local_zone_map>(cudf::table_view{views}, partition_size);
+      std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
+      for (auto& column : device) {
+        if (pinned) {
+          auto host = std::make_unique<cudf::column>(
+            column->view(), cudf::get_default_stream(), rmm::device_async_resource_ref{_pinned});
+          columns.push_back(std::make_unique<gqe::storage::contiguous_column>(std::move(*host)));
+        } else {
+          columns.push_back(std::make_unique<gqe::storage::contiguous_column>(std::move(*column)));
+        }
+      }
+      _row_groups.emplace_back(std::move(columns), std::move(zone_map));
+    }
+    cudf::get_default_stream().sync();
+  }
+
+  std::vector<gqe::storage::row_group_interface const*> refs() const
+  {
+    std::vector<gqe::storage::row_group_interface const*> out;
+    for (auto const& row_group : _row_groups) {
+      out.push_back(&row_group);
+    }
+    return out;
+  }
+
+  static std::vector<cudf::data_type> types_of(std::vector<cudf::size_type> const& projection)
+  {
+    std::vector<cudf::data_type> types;
+    for (auto const base : projection) {
+      switch (base) {
+        case 0: types.emplace_back(cudf::type_id::INT64); break;
+        case 1: types.emplace_back(cudf::type_id::INT32); break;
+        case 2: types.emplace_back(cudf::type_id::STRING); break;
+        default: types.emplace_back(cudf::type_id::FLOAT64); break;
+      }
+    }
+    return types;
+  }
+
+  /// Read the row groups once with the given projection and filter.
+  std::unique_ptr<cudf::table> read(
+    std::vector<cudf::size_type> const& projection,
+    expr_ptr const& filter,
+    std::optional<gqe::storage::device_cache_table_identity> identity = std::nullopt)
+  {
+    gqe::storage::oneshot_in_memory_read_task task{
+      refs(), projection, types_of(projection), filter->clone()};
+    task.set_device_cache_identity(std::move(identity));
+    auto const& stream = gqe::query_stream::default_stream();
+    auto mr            = cudf::get_current_device_resource_ref();
+    auto iterator      = task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
+    auto output = task.next(gqe::qep::state_container_view{iterator}, ctx_ref(), stream, mr);
+    if (!output) { throw std::logic_error("one-shot task emitted no output"); }
+    task.finalize(std::move(iterator), ctx_ref(), stream, mr);
+    auto view = gqe::qep::to_table_view(*output);
+    if (!view) { throw std::logic_error("one-shot task emitted no table"); }
+    return std::make_unique<cudf::table>(*view);
+  }
+
+  /// The plain read, as without late materialization.
+  std::unique_ptr<cudf::table> plain_read(std::vector<cudf::size_type> const& projection,
+                                          expr_ptr const& filter)
+  {
+    get_query_ctx()->parameters.use_scan_late_materialization = false;
+    auto table = read(projection, filter);
+    get_query_ctx()->parameters.use_scan_late_materialization = true;
+    return table;
+  }
+
+  rmm::mr::pinned_host_memory_resource _pinned;
+  std::deque<gqe::storage::row_group> _row_groups;
+};
+
+// 1 % of the rows survive `v >= 990`: the read returns exactly them, in row order, for a
+// projection in another order than the table. Strings and both null masks survive the gather.
+TEST_F(ScanLateMaterializationTest, SelectiveFilterReturnsExactlyTheSurvivors)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{2, 0, 3, 1};
+  auto const rows = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
+  ASSERT_GT(rows.size(), 10U);
+  auto const expected = expected_table(rows, projection);
+  auto const actual   = read(projection, filter);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// The same read from registered host memory: the gather reads the row groups in place.
+TEST_F(ScanLateMaterializationTest, ZeroCopyGatherFromPinnedHostMemory)
+{
+  make_row_groups(/*pinned=*/true);
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const rows = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
+  auto const expected = expected_table(rows, projection);
+  auto const actual   = read(projection, filter);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// Two conjuncts on different columns: `v` (4 bytes) is evaluated first, then `key` only for its
+// survivors; zone maps prune the first row group by `key >= 10000`.
+TEST_F(ScanLateMaterializationTest, CascadeEvaluatesTheCheaperConjunctFirst)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::logical_and_expression>(
+    std::make_shared<gqe::greater_equal_expression>(col(0), lit<std::int64_t>(10'000)),
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990)));
+  std::vector<cudf::size_type> const projection{3, 2, 1, 0};
+  auto const rows = rows_where(
+    [](int row) { return key_of(row) >= 10'000 && v_valid(row) && v_of(row) >= 990; });
+  ASSERT_FALSE(rows.empty());
+  auto const expected = expected_table(rows, projection);
+  auto const actual   = read(projection, filter);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// A point filter keeps one row of the one partition that zone maps keep; a second conjunct that no
+// survivor meets leaves no row, and the read returns an empty table of the projected types.
+TEST_F(ScanLateMaterializationTest, PointAndEmptySurvivors)
+{
+  make_row_groups();
+  int row = 1;
+  while (!v_valid(row) || v_of(row) == 500) {
+    ++row;
+  }
+  auto const point =
+    std::make_shared<gqe::equal_expression>(col(0), lit<std::int64_t>(key_of(row)));
+  std::vector<cudf::size_type> const point_projection{0, 2, 3};
+  auto const expected = expected_table(rows_where([&](int r) { return r == row; }), point_projection);
+  auto const actual   = read(point_projection, point);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+
+  auto const none = std::make_shared<gqe::logical_and_expression>(
+    std::make_shared<gqe::equal_expression>(col(0), lit<std::int64_t>(key_of(row))),
+    std::make_shared<gqe::equal_expression>(col(1), lit<std::int32_t>(500)));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const empty = read(projection, none);
+  EXPECT_EQ(empty->num_rows(), 0);
+  ASSERT_EQ(empty->num_columns(), 4);
+  EXPECT_EQ(empty->get_column(0).type().id(), cudf::type_id::INT64);
+  EXPECT_EQ(empty->get_column(1).type().id(), cudf::type_id::INT32);
+  EXPECT_EQ(empty->get_column(2).type().id(), cudf::type_id::STRING);
+  EXPECT_EQ(empty->get_column(3).type().id(), cudf::type_id::FLOAT64);
+}
+
+// Every row survives: no column is worth a gather, so the read falls back to the plain read and
+// returns its bytes.
+TEST_F(ScanLateMaterializationTest, AllSurvivorsFallBackToThePlainRead)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(0), lit<std::int64_t>(0));
+  std::vector<cudf::size_type> const projection{0, 2, 3, 1};
+  auto const expected = plain_read(projection, filter);
+  auto const actual   = read(projection, filter);
+  EXPECT_EQ(actual->num_rows(), rows_per_group * num_groups);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// A zero gather ratio disables the gather: the selective read falls back to the plain read.
+TEST_F(ScanLateMaterializationTest, ZeroRatioFallsBackToThePlainRead)
+{
+  make_row_groups();
+  get_query_ctx()->parameters.scan_gather_max_cost_ratio = 0.0;
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const expected = plain_read(projection, filter);
+  auto const actual   = read(projection, filter);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// A projection that holds only the filter's columns has nothing to defer: the plain read.
+TEST_F(ScanLateMaterializationTest, NothingToDeferKeepsThePlainRead)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{1};
+  auto const expected = plain_read(projection, filter);
+  auto const actual   = read(projection, filter);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// The cache rule: a column that the read fills or hits is uploaded in full, so the read keeps the
+// plain path for it. A first read that fills every column and a second that hits every column
+// both return the plain read's bytes; a read whose deferred columns miss without a fill gathers
+// them and returns exactly the survivors.
+TEST_F(ScanLateMaterializationTest, DeviceCacheFillHitAndMiss)
+{
+  auto params                          = gqe::make_optimization_parameters(false);
+  params.compression_format            = gqe::compression_format::none;
+  params.use_partition_pruning         = true;
+  params.zone_map_partition_size       = partition_size;
+  params.use_scan_late_materialization = true;
+  params.use_device_column_cache       = true;
+  params.initial_task_manager_memory   = std::size_t{256} * 1024 * 1024;
+  params.max_task_manager_memory       = std::size_t{4} * 1024 * 1024 * 1024;
+  initialize_contexts(params);
+  auto* cache = get_task_manager_ctx()->device_column_cache();
+  ASSERT_NE(cache, nullptr);
+  make_row_groups();
+  for (std::size_t group = 0; group < _row_groups.size(); ++group) {
+    _row_groups[group].set_device_cache_id(100 + group);
+  }
+  // `v` is unsorted: zone maps keep whole row groups, which the cache keys.
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const plain = plain_read(projection, filter);
+
+  cache->begin_execution(gqe::utility::uuid::generate(), params);
+  gqe::storage::device_cache_table_identity const repeated{
+    gqe::utility::uuid::generate(), 1, {0, 1, 2, 3}};
+  auto const fills_before = cache->statistics().fills;
+  auto const filled       = read(projection, filter, repeated);
+  EXPECT_GT(cache->statistics().fills, fills_before);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(plain->view(), filled->view());
+
+  auto const hits_before = cache->statistics().hits;
+  auto const hit         = read(projection, filter, repeated);
+  EXPECT_GT(cache->statistics().hits, hits_before);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(plain->view(), hit->view());
+
+  gqe::storage::device_cache_table_identity const once{gqe::utility::uuid::generate(), 1, {}};
+  auto const missed   = read(projection, filter, once);
+  auto const expected = expected_table(
+    rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; }), projection);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), missed->view());
+  cache->end_execution(true);
+}
+
+// With GQE_EVIDENCE=1 (its own ctest entry): the read's step-by-step inventory loses no record,
+// opens with `scan_lm`, extends its inventory, and names its zero-copy gathers.
+TEST_F(ScanLateMaterializationTest, EvidenceDeclaresEveryStep)
+{
+  if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "needs GQE_EVIDENCE=1"; }
+  make_row_groups(/*pinned=*/true);
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  sink_messages().clear();
+  gqe::utility::detail::set_evidence_sink(&record_message);
+  auto const before = gqe::utility::evidence_counter_snapshot();
+  {
+    std::string const label{"r1.read#0"};
+    gqe::storage::oneshot_in_memory_read_task task{
+      refs(), projection, types_of(projection), filter->clone()};
+    auto const& stream = gqe::query_stream::default_stream();
+    auto mr            = cudf::get_current_device_resource_ref();
+    auto iterator = [&] {
+      gqe::utility::evidence_task_call const call{label, "initialize", "oneshot_in_memory_read_task"};
+      return task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
+    }();
+    gqe::utility::evidence_task_call const call{label, "next", "oneshot_in_memory_read_task"};
+    auto output = task.next(gqe::qep::state_container_view{iterator}, ctx_ref(), stream, mr);
+    ASSERT_TRUE(output.has_value());
+  }
+  auto const after = gqe::utility::evidence_counter_snapshot();
+  gqe::utility::detail::set_evidence_sink(nullptr);
+  EXPECT_EQ(after.lost, before.lost);
+  auto const has = [](std::string_view prefix) {
+    return std::ranges::any_of(sink_messages(),
+                               [&](std::string const& m) { return m.starts_with(prefix); });
+  };
+  EXPECT_TRUE(has("gqe_evidence:scan_lm:r1.read#0:conjuncts=1:columns=4:rows="));
+  EXPECT_TRUE(has("gqe_evidence:op_inventory:r1.read#0:"));
+  EXPECT_TRUE(has("gqe_evidence:op_inventory_extend:r1.read#0:"));
+  EXPECT_TRUE(has("gqe_evidence:scan_lm_step:r1.read#0:0:survivors="));
+  EXPECT_TRUE(has("gqe_evidence:scan_fetch:r1.read#0:3:gather:rows="));
+  EXPECT_TRUE(has("gqe_evidence:scan_gather_bytes:r1.read#0:slot="));
+  EXPECT_TRUE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
+    return m.starts_with("gqe_op:r1.read#0:") && m.ends_with(":scan_gather");
+  }));
+}

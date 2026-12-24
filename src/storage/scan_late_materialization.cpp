@@ -1,0 +1,785 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "scan_late_materialization.hpp"
+
+#include "scan_positions.hpp"
+#include "scan_reader.hpp"
+
+#include <gqe/executor/eval.hpp>
+#include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/utility.hpp>
+#include <gqe/query_context.hpp>
+#include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/scan_planning.hpp>
+#include <gqe/utility/error.hpp>
+#include <gqe/utility/evidence.hpp>
+#include <gqe/utility/logger.hpp>
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/stream_compaction.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <rmm/device_buffer.hpp>
+
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace gqe::storage::detail {
+
+namespace {
+
+/// Whether `expression` holds a node whose value depends on other rows or on a subquery.
+[[nodiscard]] bool has_non_row_wise_node(gqe::expression const* expression)
+{
+  if (expression == nullptr) { return true; }
+  auto const type = expression->type();
+  if (type == gqe::expression::expression_type::subquery ||
+      type == gqe::expression::expression_type::gen_ident_col) {
+    return true;
+  }
+  return std::ranges::any_of(expression->children(),
+                             [](gqe::expression const* child) { return has_non_row_wise_node(child); });
+}
+
+/// Append the top-level AND conjuncts of `expression` in query order.
+void split_conjuncts(gqe::expression const* expression, std::vector<gqe::expression const*>& out)
+{
+  if (expression->type() == gqe::expression::expression_type::binary_op) {
+    auto const op = static_cast<gqe::binary_op_expression const*>(expression)->binary_operator();
+    if (op == cudf::binary_operator::NULL_LOGICAL_AND || op == cudf::binary_operator::LOGICAL_AND) {
+      for (auto const* child : expression->children()) {
+        split_conjuncts(child, out);
+      }
+      return;
+    }
+  }
+  out.push_back(expression);
+}
+
+}  // namespace
+
+std::optional<scan_lm_plan> make_scan_lm_plan(gqe::expression const& partial_filter,
+                                              std::span<cudf::size_type const> column_indexes)
+{
+  if (column_indexes.empty() || has_non_row_wise_node(&partial_filter)) { return std::nullopt; }
+  std::vector<gqe::expression const*> parts;
+  split_conjuncts(&partial_filter, parts);
+
+  scan_lm_plan plan;
+  plan.conjuncts.reserve(parts.size());
+  for (auto const* part : parts) {
+    scan_conjunct conjunct;
+    std::array<gqe::expression const*, 1> const roots{part};
+    conjunct.base_columns = collect_column_references(roots);
+    if (conjunct.base_columns.empty()) { return std::nullopt; }
+    for (auto const base : conjunct.base_columns) {
+      auto const it = std::ranges::find(column_indexes, base);
+      if (it == column_indexes.end()) { return std::nullopt; }
+      conjunct.positions.push_back(static_cast<std::size_t>(it - column_indexes.begin()));
+    }
+    conjunct.expression = part->clone();
+    plan.conjuncts.push_back(std::move(conjunct));
+  }
+  return plan;
+}
+
+// ----- scan_reader -----
+
+scan_reader::scan_reader(context_reference ctx_ref,
+                         std::span<cudf::size_type const> column_indexes,
+                         std::span<cudf::data_type const> data_types,
+                         std::shared_ptr<pruning_results_t> all,
+                         cuda::stream_ref stream,
+                         rmm::device_async_resource_ref mr)
+  : _ctx_ref(ctx_ref),
+    _column_indexes(column_indexes),
+    _data_types(data_types),
+    _all(std::move(all)),
+    _parameters(ctx_ref._query_context->parameters),
+    _stream(stream),
+    _mr(mr)
+{
+  GQE_EXPECTS(_all != nullptr, "scan_reader: pruning results must not be null");
+  GQE_EXPECTS(_all->size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
+              "scan_reader: too many row groups");
+  _gatherable.resize(_column_indexes.size());
+}
+
+std::string_view scan_reader::label() const noexcept
+{
+  return utility::evidence_current_task_label();
+}
+
+read_space scan_reader::space_of(std::span<std::size_t const> slots,
+                                 std::vector<std::vector<zone_map::partition>> partitions) const
+{
+  GQE_EXPECTS(slots.size() == partitions.size(),
+              "scan_reader::space_of: one partition list per slot");
+  read_space space;
+  space.pruning = std::make_shared<pruning_results_t>();
+  space.pruning->reserve(slots.size());
+  std::vector<scan_planning::scan_segment> ranges;
+  for (std::size_t k = 0; k < slots.size(); ++k) {
+    auto const slot      = slots[k];
+    auto const& selected = (*_all)[slot];
+    pruning_result_t result{partitions[k], selected.second.partition_size()};
+    for (auto const& range : result.consolidated_partitions()) {
+      ranges.push_back({.space_begin = 0,
+                        .slot        = static_cast<std::int32_t>(slot),
+                        .local_begin = range.start,
+                        .local_end   = range.end});
+    }
+    if (result.num_rows() == 0) { continue; }
+    space.slots.push_back(static_cast<std::int32_t>(slot));
+    space.pruning->emplace_back(selected.first, std::move(result));
+  }
+  space.segments = scan_planning::make_segments(ranges);
+  space.rows     = 0;
+  for (auto const& range : ranges) {
+    space.rows += range.local_end - range.local_begin;
+  }
+  GQE_EXPECTS(space.rows <= std::numeric_limits<cudf::size_type>::max(),
+              "scan_reader: the read space exceeds the cuDF row limit");
+  return space;
+}
+
+read_space scan_reader::whole_space() const
+{
+  std::vector<std::size_t> slots(_all->size());
+  std::vector<std::vector<zone_map::partition>> partitions(_all->size());
+  for (std::size_t slot = 0; slot < _all->size(); ++slot) {
+    slots[slot]      = slot;
+    partitions[slot] = (*_all)[slot].second.candidate_partitions();
+  }
+  return space_of(slots, std::move(partitions));
+}
+
+scan_planning::column_estimate scan_reader::estimate(read_space const& space,
+                                                     std::size_t position) const
+{
+  scan_planning::column_estimate estimate;
+  auto const type      = _data_types[position];
+  auto const column    = _column_indexes[position];
+  estimate.is_string   = type.id() == cudf::type_id::STRING;
+  estimate.value_width = cudf::is_fixed_width(type) ? cudf::size_of(type) : 0;
+  estimate.rows        = static_cast<std::uint64_t>(space.rows);
+  long double full     = 0;
+  long double chars    = 0;
+  for (auto const& [row_group, result] : *space.pruning) {
+    auto const& stored = row_group->get_column(column);
+    auto const size    = row_group->size();
+    if (size <= 0) { continue; }
+    auto const share = static_cast<long double>(result.num_rows()) / static_cast<long double>(size);
+    full += share * static_cast<long double>(stored.get_uncompressed_size());
+    if (estimate.is_string) {
+      auto const stats = stored.get_compression_stats();
+      if (auto const* parts = std::get_if<string_compression_statistics>(&stats); parts != nullptr) {
+        chars += share * static_cast<long double>(parts->chars_stats.uncompressed_size);
+      }
+    }
+    estimate.is_nullable = estimate.is_nullable || stored.null_count() > 0;
+  }
+  estimate.full_bytes  = static_cast<std::uint64_t>(full);
+  estimate.chars_bytes = static_cast<std::uint64_t>(chars);
+  return estimate;
+}
+
+namespace {
+
+/// Whether the device can read `pointer` at the same address: device, managed, or registered host
+/// memory mapped under unified addressing.
+[[nodiscard]] bool is_device_addressable(void const* pointer)
+{
+  if (pointer == nullptr) { return true; }
+  cudaPointerAttributes attributes{};
+  if (cudaPointerGetAttributes(&attributes, pointer) != cudaSuccess) {
+    // Clear the error of this query. No engine error is pending at a read's start.
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  switch (attributes.type) {
+    case cudaMemoryTypeDevice:
+    case cudaMemoryTypeManaged: return true;
+    case cudaMemoryTypeHost: return attributes.devicePointer == pointer;
+    default: return false;
+  }
+}
+
+/// Whether every buffer of `view`, and of its children, is device-addressable.
+[[nodiscard]] bool is_device_addressable(cudf::column_view const& view)
+{
+  if (view.size() == 0) { return true; }
+  if (!is_device_addressable(view.head()) ||
+      (view.nullable() && !is_device_addressable(view.null_mask()))) {
+    return false;
+  }
+  for (auto child = view.child_begin(); child != view.child_end(); ++child) {
+    if (!is_device_addressable(*child)) { return false; }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool scan_reader::is_gatherable(std::size_t position)
+{
+  auto& known = _gatherable[position];
+  if (known.has_value()) { return *known; }
+  bool gatherable = _parameters.read_use_zero_copy;
+  for (std::size_t slot = 0; gatherable && slot < _all->size(); ++slot) {
+    auto const& stored = (*_all)[slot].first->get_column(_column_indexes[position]);
+    if (stored.layout() != column_layout::contiguous) {
+      gatherable = false;
+      break;
+    }
+    gatherable =
+      is_device_addressable(dynamic_cast<contiguous_column_interface const&>(stored).view());
+  }
+  known = gatherable;
+  return gatherable;
+}
+
+bool scan_reader::prefers_gather(read_space const& space,
+                                 std::size_t position,
+                                 std::uint64_t survivors)
+{
+  return is_gatherable(position) && scan_planning::prefer_gather(estimate(space, position),
+                                                                 survivors,
+                                                                 _parameters.scan_gather_max_cost_ratio);
+}
+
+// ----- Evidence -----
+
+void scan_reader::open_site(utility::evidence_op_range& range, char const* kind, bool skipped)
+{
+  utility::evidence_op_inventory_extend(1);
+  if (utility::evidence_op_plan_active()) { range.open(kind, skipped); }
+}
+
+void scan_reader::open_site(utility::evidence_op_range& range,
+                            char const* kind,
+                            utility::evidence_payload const& payload,
+                            bool skipped)
+{
+  utility::evidence_op_inventory_extend(1);
+  if (utility::evidence_op_plan_active()) { range.open(kind, payload, skipped); }
+}
+
+void scan_reader::mark_fetch(std::size_t position, char const* path, std::int64_t rows) const
+{
+  if (!utility::evidence_enabled()) { return; }
+  try {
+    utility::evidence_mark("scan_fetch",
+                           label(),
+                           utility::evidence_number(position),
+                           path,
+                           "rows=" + std::to_string(rows));
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
+// ----- Device steps -----
+
+std::vector<std::unique_ptr<cudf::column>> scan_reader::build(
+  read_space const& space,
+  std::span<std::size_t const> positions,
+  std::vector<bool> deferrable,
+  std::optional<device_cache_table_identity> const& cache_identity)
+{
+  std::vector<cudf::size_type> column_indexes;
+  std::vector<cudf::data_type> data_types;
+  column_indexes.reserve(positions.size());
+  data_types.reserve(positions.size());
+  for (auto const position : positions) {
+    column_indexes.push_back(_column_indexes[position]);
+    data_types.push_back(_data_types[position]);
+  }
+  output_table_builder builder{
+    _ctx_ref, std::move(column_indexes), std::move(data_types), space.pruning};
+  builder.set_evidence_inventory_extension();
+  builder.set_device_cache_identity(cache_identity);
+  builder.set_deferrable_positions(std::move(deferrable));
+  return builder.build_columns(_stream, _mr);
+}
+
+scan_mask scan_reader::evaluate(scan_conjunct const& conjunct,
+                                std::span<cudf::column_view const> columns,
+                                cudf::size_type rows)
+{
+  expression_binding const binding{std::span<cudf::size_type const>(conjunct.base_columns)};
+  expression_input const input{cudf::table_view{std::vector<cudf::column_view>(columns.begin(),
+                                                                               columns.end())},
+                               binding,
+                               rows};
+  expression_evaluator evaluator(
+    input, conjunct.expression.get(), _parameters.use_ast_jit, _stream, _mr);
+  // Opt-in evidence: every evaluation is its own single-root inventory, numbered within the call.
+  if (utility::evidence_enabled()) {
+    utility::evidence_expression_inventory(1);
+    evaluator.set_evidence_ordinal(_evidence_ordinal++);
+  }
+  // A column-reference conjunct borrows its input column, which outlives the mask's use.
+  auto [result, owner] = evaluator.evaluate(_parameters.filter_use_like_shift_and);
+  GQE_EXPECTS(result.type().id() == cudf::type_id::BOOL8,
+              "scan_reader: a filter conjunct must evaluate to BOOL8");
+  GQE_EXPECTS(result.size() == rows, "scan_reader: a filter conjunct changed the row count");
+  return {result, std::move(owner)};
+}
+
+void scan_reader::start_survivors(scan_state& state, cudf::column_view mask)
+{
+  auto const rows = static_cast<cudf::size_type>(state.space->rows);
+  std::unique_ptr<cudf::column> sequence;
+  {
+    utility::evidence_op_range evidence_sequence;
+    open_site(evidence_sequence, "other:sequence", rows == 0);
+    sequence = cudf::sequence(rows, cudf::numeric_scalar<cudf::size_type>(0, true, _stream), _stream, _mr);
+  }
+  {
+    utility::evidence_op_range evidence_mask;
+    open_site(evidence_mask, "apply_mask", rows == 0);
+    auto kept = cudf::apply_retention_mask(cudf::table_view{{sequence->view()}}, mask, _stream, _mr);
+    state.positions = std::move(kept->release().front());
+  }
+  state.row_ids     = to_row_ids(*state.space, state.positions->view());
+  state.is_all_rows = false;
+}
+
+std::unique_ptr<cudf::column> scan_reader::to_row_ids(read_space const& space,
+                                                      cudf::column_view positions)
+{
+  utility::evidence_payload payload;
+  payload.counts = space.segments.size() * sizeof(scan_planning::scan_segment);
+  utility::evidence_op_range evidence_row_ids;
+  open_site(evidence_row_ids, "other:scan_row_ids", payload, positions.size() == 0);
+  return scan_positions_to_row_ids(positions, space.segments, _stream, _mr);
+}
+
+std::unique_ptr<cudf::column> scan_reader::to_positions(read_space const& space,
+                                                        cudf::column_view row_ids)
+{
+  utility::evidence_payload payload;
+  payload.counts = space.segments.size() * sizeof(scan_planning::scan_segment);
+  utility::evidence_op_range evidence_positions;
+  open_site(evidence_positions, "other:scan_positions", payload, row_ids.size() == 0);
+  return scan_row_ids_to_positions(row_ids, space.segments, _stream, _mr);
+}
+
+void scan_reader::narrow(scan_state& state, cudf::column_view mask)
+{
+  std::vector<cudf::column_view> views{state.row_ids->view(), state.positions->view()};
+  std::vector<std::size_t> kept_positions;
+  for (std::size_t p = 0; p < state.compact.size(); ++p) {
+    if (state.compact[p] != nullptr) {
+      views.push_back(state.compact[p]->view());
+      kept_positions.push_back(p);
+    }
+  }
+  utility::evidence_op_range evidence_mask;
+  open_site(evidence_mask, "apply_mask", mask.size() == 0);
+  auto kept    = cudf::apply_retention_mask(cudf::table_view{views}, mask, _stream, _mr);
+  auto columns = kept->release();
+  evidence_mask.close();
+  state.row_ids   = std::move(columns[0]);
+  state.positions = std::move(columns[1]);
+  for (std::size_t k = 0; k < kept_positions.size(); ++k) {
+    state.compact[kept_positions[k]] = std::move(columns[k + 2]);
+  }
+}
+
+void scan_reader::gather_from_host(scan_state& state, std::span<std::size_t const> positions)
+{
+  if (positions.empty()) { return; }
+  auto const survivors = state.row_ids->size();
+  auto const num_slots = static_cast<std::int32_t>(_all->size());
+
+  // The survivors of each row group: row ids are ascending, so each slot is one range.
+  std::vector<std::int32_t> bounds(static_cast<std::size_t>(num_slots) + 1, 0);
+  {
+    std::unique_ptr<cudf::column> device_bounds;
+    {
+      utility::evidence_op_range evidence_bounds;
+      open_site(evidence_bounds, "other:scan_slot_bounds");
+      device_bounds = scan_slot_bounds(state.row_ids->view(), num_slots, _stream, _mr);
+    }
+    utility::evidence_op_range evidence_copy;
+    utility::evidence_op_inventory_extend(1);
+    if (utility::evidence_op_plan_active()) {
+      evidence_copy.open_copy(utility::evidence_copy_direction::d2h,
+                              bounds.size() * sizeof(std::int32_t),
+                              utility::evidence_copy_part::counts);
+    }
+    GQE_CUDA_TRY(cudaMemcpyAsync(bounds.data(),
+                                 device_bounds->view().data<std::int32_t>(),
+                                 bounds.size() * sizeof(std::int32_t),
+                                 cudaMemcpyDeviceToHost,
+                                 _stream.get()));
+    _stream.sync();
+  }
+  std::unique_ptr<cudf::column> local_rows;
+  {
+    utility::evidence_op_range evidence_local;
+    open_site(evidence_local, "other:scan_local_rows", survivors == 0);
+    local_rows = scan_local_rows(state.row_ids->view(), _stream, _mr);
+  }
+
+  std::vector<std::vector<std::unique_ptr<cudf::column>>> pieces(positions.size());
+  for (std::int32_t slot = 0; slot < num_slots; ++slot) {
+    auto const begin = bounds[slot];
+    auto const end   = bounds[slot + 1];
+    if (end <= begin) { continue; }
+    auto const* row_group = (*_all)[slot].first;
+    std::vector<cudf::column_view> sources;
+    sources.reserve(positions.size());
+    for (auto const position : positions) {
+      auto const& stored = row_group->get_column(_column_indexes[position]);
+      sources.push_back(dynamic_cast<contiguous_column_interface const&>(stored).view());
+    }
+    cudf::column_view const map{cudf::data_type{cudf::type_id::INT32},
+                                end - begin,
+                                local_rows->view().data<std::int32_t>() + begin,
+                                nullptr,
+                                0};
+    std::unique_ptr<cudf::table> gathered;
+    {
+      // The device reads the surviving rows of the host row group in place (zero copy).
+      utility::evidence_op_range evidence_gather;
+      open_site(evidence_gather, "scan_gather");
+      gathered = cudf::gather(cudf::table_view{sources},
+                              map,
+                              cudf::out_of_bounds_policy::DONT_CHECK,
+                              _stream,
+                              _mr);
+    }
+    mark_gather(slot, gathered->view());
+    auto columns = gathered->release();
+    for (std::size_t k = 0; k < positions.size(); ++k) {
+      pieces[k].push_back(std::move(columns[k]));
+    }
+  }
+
+  for (std::size_t k = 0; k < positions.size(); ++k) {
+    auto const position = positions[k];
+    if (pieces[k].empty()) {
+      state.compact[position] = cudf::make_empty_column(_data_types[position]);
+    } else if (pieces[k].size() == 1) {
+      state.compact[position] = std::move(pieces[k].front());
+    } else {
+      std::vector<cudf::column_view> views;
+      views.reserve(pieces[k].size());
+      for (auto const& piece : pieces[k]) {
+        views.push_back(piece->view());
+      }
+      utility::evidence_op_range evidence_concatenate;
+      open_site(evidence_concatenate, "concatenate");
+      state.compact[position] = cudf::concatenate(views, _stream, _mr);
+    }
+    mark_fetch(position, "gather", survivors);
+  }
+}
+
+void scan_reader::mark_gather(std::int32_t slot, cudf::table_view const& gathered) const
+{
+  if (!utility::evidence_enabled()) { return; }
+  try {
+    utility::evidence_payload payload;
+    auto const rows = static_cast<std::uint64_t>(gathered.num_rows());
+    for (auto const& column : gathered) {
+      if (column.type().id() == cudf::type_id::STRING) {
+        cudf::strings_column_view const strings{column};
+        if (rows > 0) {
+          payload.offsets += (rows + 1) * cudf::size_of(strings.offsets().type());
+          payload.chars += static_cast<std::uint64_t>(strings.chars_size(_stream));
+        }
+      } else {
+        payload.values += rows * cudf::size_of(column.type());
+      }
+      if (column.nullable()) {
+        payload.validity +=
+          cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(rows));
+      }
+    }
+    utility::evidence_mark("scan_gather_bytes",
+                           label(),
+                           "slot=" + std::to_string(slot),
+                           "rows=" + std::to_string(rows),
+                           "values=" + std::to_string(payload.values),
+                           "offsets=" + std::to_string(payload.offsets),
+                           "chars=" + std::to_string(payload.chars),
+                           "validity=" + std::to_string(payload.validity));
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
+void scan_reader::ensure_compact(scan_state& state, std::span<std::size_t const> positions)
+{
+  auto const survivors = static_cast<std::uint64_t>(state.row_ids->size());
+  std::vector<std::size_t> from_full;
+  std::vector<std::size_t> to_gather;
+  std::vector<std::size_t> to_upload;
+  for (auto const position : positions) {
+    if (state.compact[position] != nullptr) { continue; }
+    if (std::ranges::find(from_full, position) != from_full.end() ||
+        std::ranges::find(to_gather, position) != to_gather.end() ||
+        std::ranges::find(to_upload, position) != to_upload.end()) {
+      continue;
+    }
+    if (state.full[position] != nullptr) {
+      from_full.push_back(position);
+    } else if (survivors == 0) {
+      state.compact[position] = cudf::make_empty_column(_data_types[position]);
+      mark_fetch(position, "empty", 0);
+    } else if (prefers_gather(*state.space, position, survivors)) {
+      to_gather.push_back(position);
+    } else {
+      to_upload.push_back(position);
+    }
+  }
+
+  if (!to_upload.empty()) {
+    auto built = build(*state.space, to_upload, {}, std::nullopt);
+    for (std::size_t k = 0; k < to_upload.size(); ++k) {
+      state.full[to_upload[k]] = std::move(built[k]);
+      mark_fetch(to_upload[k], "full", state.space->rows);
+      from_full.push_back(to_upload[k]);
+    }
+  }
+  if (!from_full.empty()) {
+    std::vector<cudf::column_view> views;
+    views.reserve(from_full.size());
+    for (auto const position : from_full) {
+      views.push_back(state.full[position]->view());
+    }
+    std::unique_ptr<cudf::table> compacted;
+    {
+      utility::evidence_op_range evidence_gather;
+      open_site(evidence_gather, "gather", survivors == 0);
+      compacted = cudf::gather(cudf::table_view{views},
+                               state.positions->view(),
+                               cudf::out_of_bounds_policy::DONT_CHECK,
+                               _stream,
+                               _mr);
+    }
+    auto columns = compacted->release();
+    for (std::size_t k = 0; k < from_full.size(); ++k) {
+      state.compact[from_full[k]] = std::move(columns[k]);
+      // The full column is no longer needed: every later step narrows the compact one.
+      state.full[from_full[k]].reset();
+    }
+  }
+  gather_from_host(state, to_gather);
+}
+
+std::vector<cudf::column_view> scan_reader::conjunct_inputs(scan_state const& state,
+                                                            scan_conjunct const& conjunct) const
+{
+  std::vector<cudf::column_view> views;
+  views.reserve(conjunct.positions.size());
+  for (auto const position : conjunct.positions) {
+    auto const& column = state.is_all_rows ? state.full[position] : state.compact[position];
+    GQE_EXPECTS(column != nullptr, "scan_reader: a conjunct column is not materialized");
+    views.push_back(column->view());
+  }
+  return views;
+}
+
+void scan_reader::mark_step(std::size_t step, std::int64_t survivors, std::int64_t of) const
+{
+  if (!utility::evidence_enabled()) { return; }
+  try {
+    utility::evidence_mark("scan_lm_step",
+                           label(),
+                           utility::evidence_number(step),
+                           "survivors=" + std::to_string(survivors),
+                           "of=" + std::to_string(of));
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
+bool scan_reader::filter(scan_state& state,
+                         std::span<scan_conjunct const* const> conjuncts,
+                         bool allow_fallback)
+{
+  for (std::size_t step = 0; step < conjuncts.size(); ++step) {
+    auto const& conjunct = *conjuncts[step];
+    std::int64_t rows    = 0;
+    if (state.is_all_rows) {
+      rows             = state.space->rows;
+      auto const input = conjunct_inputs(state, conjunct);
+      auto const mask  = evaluate(conjunct, input, static_cast<cudf::size_type>(rows));
+      start_survivors(state, mask.view);
+    } else {
+      rows = state.row_ids->size();
+      if (rows == 0) { break; }
+      ensure_compact(state, conjunct.positions);
+      auto const input = conjunct_inputs(state, conjunct);
+      auto const mask  = evaluate(conjunct, input, static_cast<cudf::size_type>(rows));
+      narrow(state, mask.view);
+    }
+    auto const survivors = state.row_ids->size();
+    mark_step(step, survivors, rows);
+    if (step == 0 && allow_fallback && survivors > 0) {
+      // The plain read, unless some column still to fetch would be gathered at this count.
+      bool any_gather = false;
+      for (std::size_t position = 0; position < _column_indexes.size() && !any_gather; ++position) {
+        if (state.full[position] == nullptr &&
+            prefers_gather(*state.space, position, static_cast<std::uint64_t>(survivors))) {
+          any_gather = true;
+        }
+      }
+      if (!any_gather) { return false; }
+    }
+  }
+  return true;
+}
+
+std::unique_ptr<cudf::table> scan_reader::assemble_compact(scan_state& state)
+{
+  std::vector<std::size_t> all(_column_indexes.size());
+  std::iota(all.begin(), all.end(), std::size_t{0});
+  ensure_compact(state, all);
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.reserve(all.size());
+  for (auto& column : state.compact) {
+    // A survivor column without nulls carries no mask, as an upload without nulls does not.
+    if (column->nullable() && column->null_count() == 0) {
+      column->set_null_mask(rmm::device_buffer{0, _stream, _mr}, 0);
+    }
+    columns.push_back(std::move(column));
+  }
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+std::unique_ptr<cudf::table> scan_reader::assemble_full(scan_state& state)
+{
+  std::vector<std::size_t> missing;
+  for (std::size_t position = 0; position < state.full.size(); ++position) {
+    if (state.full[position] == nullptr) { missing.push_back(position); }
+  }
+  if (!missing.empty()) {
+    auto built = build(*state.space, missing, {}, std::nullopt);
+    for (std::size_t k = 0; k < missing.size(); ++k) {
+      state.full[missing[k]] = std::move(built[k]);
+      mark_fetch(missing[k], "full", state.space->rows);
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(state.full));
+}
+
+std::vector<scan_conjunct const*> scan_reader::order_conjuncts(read_space const& space,
+                                                               scan_lm_plan const& plan) const
+{
+  std::vector<std::uint64_t> costs;
+  costs.reserve(plan.conjuncts.size());
+  for (auto const& conjunct : plan.conjuncts) {
+    std::uint64_t cost = 0;
+    for (auto const position : conjunct.positions) {
+      cost += estimate(space, position).full_bytes;
+    }
+    costs.push_back(cost);
+  }
+  std::vector<scan_conjunct const*> ordered;
+  for (auto const index : scan_planning::order_by_cost(costs)) {
+    ordered.push_back(&plan.conjuncts[index]);
+  }
+  return ordered;
+}
+
+void scan_reader::mark_begin(scan_lm_plan const& plan, read_space const& space) const
+{
+  if (!utility::evidence_enabled()) { return; }
+  try {
+    utility::evidence_mark("scan_lm",
+                           label(),
+                           "conjuncts=" + std::to_string(plan.conjuncts.size()),
+                           "columns=" + std::to_string(_column_indexes.size()),
+                           "rows=" + std::to_string(space.rows));
+  } catch (...) {
+    utility::evidence_record_loss();
+  }
+}
+
+// ----- Entry point -----
+
+std::unique_ptr<cudf::table> read_late_materialized(scan_lm_inputs const& inputs,
+                                                    scan_lm_plan const& plan,
+                                                    cuda::stream_ref stream,
+                                                    rmm::device_async_resource_ref mr)
+{
+  scan_reader reader{
+    inputs.ctx_ref, inputs.column_indexes, inputs.data_types, inputs.pruning_results, stream, mr};
+  auto const space   = reader.whole_space();
+  auto const ordered = reader.order_conjuncts(space, plan);
+  GQE_EXPECTS(!ordered.empty(), "read_late_materialized: the plan has no conjunct");
+
+  // The first fetch builds the first conjunct's columns; every other column is deferrable.
+  auto const num_positions = inputs.column_indexes.size();
+  std::vector<bool> deferrable(num_positions, true);
+  for (auto const position : ordered.front()->positions) {
+    deferrable[position] = false;
+  }
+  bool const has_later_fetch =
+    std::ranges::any_of(deferrable, [](bool is_deferrable) { return is_deferrable; });
+  if (!has_later_fetch) { return nullptr; }
+
+  reader.mark_begin(plan, space);
+  scan_state state;
+  state.space = &space;
+  state.compact.resize(num_positions);
+  std::vector<std::size_t> all(num_positions);
+  std::iota(all.begin(), all.end(), std::size_t{0});
+  state.full = reader.build(space, all, deferrable, inputs.cache_identity);
+  for (std::size_t position = 0; position < num_positions; ++position) {
+    if (state.full[position] != nullptr) {
+      reader.mark_fetch(position, deferrable[position] ? "cache" : "first", space.rows);
+    }
+  }
+
+  if (!reader.filter(state, ordered, /*allow_fallback=*/true)) {
+    if (utility::evidence_enabled()) {
+      try {
+        utility::evidence_mark("scan_lm_fallback",
+                               reader.label(),
+                               "survivors=" + std::to_string(state.row_ids->size()),
+                               "of=" + std::to_string(space.rows));
+      } catch (...) {
+        utility::evidence_record_loss();
+      }
+    }
+    return reader.assemble_full(state);
+  }
+  return reader.assemble_compact(state);
+}
+
+}  // namespace gqe::storage::detail

@@ -373,6 +373,21 @@ void evidence_op_inventory(std::size_t count, char const* none_reason) noexcept
   }
 }
 
+void evidence_op_inventory_extend(std::size_t count) noexcept
+{
+  if (!evidence_enabled()) { return; }
+  if (!current_op_plan.active) {
+    if (count == 0) { return; }
+    evidence_op_inventory(count);
+    return;
+  }
+  current_op_plan.count += count;
+  evidence_mark("op_inventory_extend",
+                evidence_current_task_label(),
+                evidence_number(count),
+                evidence_number(current_op_plan.count));
+}
+
 bool evidence_op_plan_active() noexcept { return evidence_enabled() && current_op_plan.active; }
 
 void evidence_op_outcome(char const* kind, char const* reason) noexcept
