@@ -48,6 +48,7 @@
 #include <gqe/rpc/serialization/storage.hpp>
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
+#include <gqe/storage/shared_segment.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
 #include <gqe/utility/fault_injection.hpp>
@@ -67,7 +68,9 @@
 #include <arrow/type.h>
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <format>
@@ -79,7 +82,9 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -1119,6 +1124,59 @@ std::unique_ptr<gqe::logical::relation> read_all(gqe::work_table_binding const& 
     nullptr);
 }
 
+/// CP5a: the bytes a write stored, by its statistics (an in-memory column's buffers; for a
+/// STRING column its offsets and chars).
+std::uint64_t stored_bytes(gqe::table_statistics const& statistics)
+{
+  auto const bytes_of = [](int64_t size) {
+    return static_cast<std::uint64_t>(std::max<int64_t>(size, 0));
+  };
+  std::uint64_t bytes = 0;
+  for (auto const& column : statistics.column_stats) {
+    std::visit(
+      [&](auto const& stats) {
+        using stats_type = std::decay_t<decltype(stats)>;
+        if constexpr (std::is_same_v<stats_type, gqe::fixed_width_compression_statistics>) {
+          bytes += bytes_of(stats.compressed_size);
+        } else {
+          bytes += bytes_of(stats.offsets_stats.compressed_size) +
+                   bytes_of(stats.chars_stats.compressed_size);
+        }
+      },
+      column.compression_stats);
+  }
+  return bytes;
+}
+
+/**
+ * @brief CP5a: whether a failed execution's error is a host allocation failure (the shared
+ * segment, whose allocator throws `std::bad_alloc`), not a device one (RMM's `out_of_memory`,
+ * whose message also starts with `std::bad_alloc`) or a CUDA error.
+ */
+bool is_host_allocation_failure(std::string_view message)
+{
+  return message.find("std::bad_alloc") != std::string_view::npos &&
+         message.find("out_of_memory") == std::string_view::npos &&
+         message.find("CUDA") == std::string_view::npos &&
+         message.find("cuda") == std::string_view::npos;
+}
+
+/**
+ * @brief CP5a: one subplan of a recursive term that reads no work table, computed once per
+ * request (`execute_substrait_query`).
+ */
+struct invariant_subplan {
+  std::string key;          ///< The digest of its canonical bytes.
+  uint32_t cte_id = 0;      ///< The recursive CTE whose term met it first.
+  std::size_t iteration = 0;  ///< That term's iteration.
+  std::optional<gqe::work_table_binding> table;  ///< Its rows; empty after a fallback.
+  std::optional<utility::uuid> child;  ///< The write's execution (also of a dropped table).
+  int64_t rows        = 0;
+  std::uint64_t bytes = 0;  ///< Stored bytes (also of a dropped table).
+  std::uint64_t reads = 0;  ///< Occurrences that read `table`.
+  char const* fallback = nullptr;  ///< Why it is computed inline: disabled, budget, segment, bytes.
+};
+
 /**
  * @brief F27: the rows of `term` that are not in `accumulated`, each once (UNION between the
  * terms of a recursive CTE).
@@ -1209,6 +1267,49 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   // iteration, and its tables are dropped after it.
   std::vector<std::unordered_map<uint32_t, gqe::work_table_binding>> recursive_results(1);
   std::vector<recursive_cte_step> recursive_steps;
+  // F27 / CP5a: writes `input` into `table` on the task managers, as COPY does; returns the
+  // write's own execution, and the rows and bytes it stored.
+  struct written_table {
+    std::optional<utility::uuid> id;
+    int64_t rows        = 0;
+    std::uint64_t bytes = 0;
+  };
+  auto const write_table = [&](std::shared_ptr<gqe::logical::relation> input,
+                               gqe::work_table_binding const& table) -> written_table {
+    std::shared_ptr<gqe::logical::relation> plan = std::make_shared<gqe::logical::write_relation>(
+      std::move(input), table.column_names, table.column_types, table.table_name);
+    auto rule_config =
+      gqe::optimizer::default_optimizer_rules(_config.opt_params.use_partition_pruning);
+    gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
+    auto optimized = optimizer.optimize(plan);
+    gqe::physical_plan_builder plan_builder(_catalog.get(), &_config.opt_params);
+    auto physical_plan = plan_builder.build(optimized.get());
+    table_name_collector collector;
+    collector.collect(physical_plan.get());
+    refresh_stats_tables_if_stale(collector.table_names);
+    written_table written;
+    execution_result result;
+    // P-CACHE: no cache scope, the request is recursive (see `is_recursive`).
+    try {
+      result = execute_on_task_managers(physical_plan, nullptr, &written.id, nullptr);
+    } catch (unconfirmed_completion_error const&) {
+      recursive_tables.keep_unusable();
+      throw;
+    }
+    if (result.write_stats) {
+      written.rows  = result.write_stats->num_rows;
+      written.bytes = stored_bytes(*result.write_stats);
+      _catalog->append_table_statistics(table.table_name, *result.write_stats);
+    }
+    return written;
+  };
+  // CP5a: the subplans of recursive terms that read no work table, each computed once per request
+  // into a temporary table (`recursive_tables`), by canonical bytes, in first-occurrence order.
+  std::unordered_map<std::string, std::size_t> invariant_index;
+  std::vector<invariant_subplan> invariant_subplans;
+  std::uint64_t invariant_bytes_left = _config.opt_params.recursive_invariant_max_bytes;
+  // The recursive CTEs whose terms are being parsed (innermost last): id and iteration.
+  std::vector<std::pair<uint32_t, std::size_t>> parsing_terms;
   // F27: computes one recursive CTE into a temporary table (see recursive_cte_tables): the static
   // term, then the recursive term over the last iteration's rows until an iteration is empty.
   std::function<gqe::work_table_binding(gqe::recursive_query_command const&)> materialize =
@@ -1226,39 +1327,16 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
     auto const write      = [&](std::shared_ptr<gqe::logical::relation> input,
                            gqe::work_table_binding const& table,
                            char const* kind) -> int64_t {
-      std::shared_ptr<gqe::logical::relation> plan = std::make_shared<gqe::logical::write_relation>(
-        std::move(input), table.column_names, table.column_types, table.table_name);
-      auto rule_config =
-        gqe::optimizer::default_optimizer_rules(_config.opt_params.use_partition_pruning);
-      gqe::optimizer::logical_optimizer optimizer(&rule_config, _catalog.get());
-      auto optimized = optimizer.optimize(plan);
-      gqe::physical_plan_builder plan_builder(_catalog.get(), &_config.opt_params);
-      auto physical_plan = plan_builder.build(optimized.get());
-      table_name_collector collector;
-      collector.collect(physical_plan.get());
-      refresh_stats_tables_if_stale(collector.table_names);
-      std::optional<utility::uuid> step_id;
-      execution_result result;
-      // P-CACHE: no cache scope, the request is recursive (see `is_recursive`).
-      try {
-        result = execute_on_task_managers(physical_plan, nullptr, &step_id, nullptr);
-      } catch (unconfirmed_completion_error const&) {
-        tables.keep_unusable();
-        throw;
-      }
-      int64_t const rows = result.write_stats ? result.write_stats->num_rows : 0;
-      if (result.write_stats) {
-        _catalog->append_table_statistics(table.table_name, *result.write_stats);
-      }
-      if (step_id) { steps.push_back({*step_id, command.id, iteration, kind, rows}); }
+      auto const written = write_table(std::move(input), table);
+      if (written.id) { steps.push_back({*written.id, command.id, iteration, kind, written.rows}); }
       GQE_LOG_INFO("Recursive CTE {} (id {}): iteration {} {} wrote {} rows as query {}",
                    command.name,
                    command.id,
                    iteration,
                    kind,
-                   rows,
-                   step_id ? step_id->to_string() : std::string("<none>"));
-      return rows;
+                   written.rows,
+                   written.id ? written.id->to_string() : std::string("<none>"));
+      return written.rows;
     };
 
     auto const result                             = tables.create(types);
@@ -1278,12 +1356,19 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       parser.bind_work_table(command.id, work);
       recursive_results.emplace_back();
       std::shared_ptr<gqe::logical::relation> term;
+      // CP5a: the term's subplans that read no work table go to the invariant subplan handler.
+      parsing_terms.emplace_back(command.id, iteration);
+      bool const was_hoisting = parser.set_hoist_invariants(true);
       try {
         term = parser.parse_relation(*command.recursive_term);
       } catch (...) {
+        parser.set_hoist_invariants(was_hoisting);
+        parsing_terms.pop_back();
         parser.unbind_work_table(command.id);
         throw;
       }
+      parser.set_hoist_invariants(was_hoisting);
+      parsing_terms.pop_back();
       parser.unbind_work_table(command.id);
       if (term->data_types() != types) {
         throw std::invalid_argument(std::format(
@@ -1322,6 +1407,115 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       std::vector<std::unique_ptr<gqe::expression>>{},
       std::move(measures));
   });
+  // CP5a: a subplan of a recursive term that reads no work table (see
+  // gqe::recursive_invariance), computed once per request into a temporary table that every later
+  // occurrence reads, in this and every later iteration and in every recursive CTE. The tables
+  // live until the request ends, within `recursive_invariant_max_bytes` and half the shared
+  // segment's free memory; a subplan beyond them, or whose write ran out of shared memory, is
+  // computed inline at each occurrence, as before (a fallback).
+  parser.set_invariant_subplan_handler(
+    [&](substrait::Rel const& relation,
+        std::string const& bytes) -> std::unique_ptr<gqe::logical::relation> {
+      // Parses the subplan itself, without hoisting it again.
+      auto const parse_inline = [&]() -> std::unique_ptr<gqe::logical::relation> {
+        bool const was_hoisting = parser.set_hoist_invariants(false);
+        try {
+          auto parsed = parser.parse_relation(relation);
+          parser.set_hoist_invariants(was_hoisting);
+          return parsed;
+        } catch (...) {
+          parser.set_hoist_invariants(was_hoisting);
+          throw;
+        }
+      };
+      if (auto const found = invariant_index.find(bytes); found != invariant_index.end()) {
+        auto& known = invariant_subplans[found->second];
+        if (!known.table) { return parse_inline(); }
+        ++known.reads;
+        return read_all(*known.table);
+      }
+      // Elements are addressed by index: parsing the subplan may add others.
+      auto const index = invariant_subplans.size();
+      {
+        invariant_subplan subplan;
+        subplan.key = gqe::recursive_invariance::digest(bytes);
+        if (!parsing_terms.empty()) {
+          subplan.cte_id    = parsing_terms.back().first;
+          subplan.iteration = parsing_terms.back().second;
+        }
+        invariant_subplans.push_back(std::move(subplan));
+        invariant_index.emplace(bytes, index);
+      }
+      auto const fall_back = [&](char const* reason) -> std::unique_ptr<gqe::logical::relation> {
+        auto& subplan    = invariant_subplans[index];
+        subplan.fallback = reason;
+        GQE_LOG_INFO(
+          "Recursive CTE id {}: iteration {} computes the subplan {} inline at each occurrence "
+          "({})",
+          subplan.cte_id,
+          subplan.iteration,
+          subplan.key,
+          reason);
+        return parse_inline();
+      };
+      if (_config.opt_params.recursive_invariant_max_bytes == 0) { return fall_back("disabled"); }
+      if (invariant_bytes_left == 0) { return fall_back("budget"); }
+      // At most half the shared segment's free memory, which the work tables need as well.
+      std::uint64_t const half_free = _ctx->shared_memory_segment().get_free_memory() / 2;
+      auto const limit              = std::min(invariant_bytes_left, half_free);
+      if (limit == 0) { return fall_back("segment"); }
+      // A recursive CTE computed for the subplan is only read by its write: its own level.
+      recursive_results.emplace_back();
+      auto const release_level = [&] {
+        for (auto const& [id, inner] : recursive_results.back()) {
+          recursive_tables.release(inner.table_name);
+        }
+        recursive_results.pop_back();
+      };
+      std::shared_ptr<gqe::logical::relation> body = parse_inline();
+      auto const table = recursive_tables.create(body->data_types());
+      written_table written;
+      try {
+        written = write_table(std::move(body), table);
+      } catch (task_manager_group_failed_error const&) {
+        throw;
+      } catch (std::runtime_error const& error) {
+        // Clean only if every rank confirmed its failure (otherwise the error above) and the node
+        // stays up: nothing read the table yet, so it is dropped and the subplan runs inline.
+        if (_teardown.has_begun() || !is_host_allocation_failure(error.what())) { throw; }
+        GQE_LOG_INFO("The write of the subplan {} ran out of shared memory: {}",
+                     invariant_subplans[index].key,
+                     error.what());
+        recursive_tables.release(table.table_name);
+        release_level();
+        return fall_back("segment");
+      }
+      release_level();
+      {
+        auto& subplan = invariant_subplans[index];
+        subplan.child = written.id;
+        subplan.rows  = written.rows;
+        subplan.bytes = written.bytes;
+      }
+      if (written.bytes > limit) {
+        recursive_tables.release(table.table_name);
+        return fall_back(written.bytes > invariant_bytes_left ? "bytes" : "segment");
+      }
+      invariant_bytes_left -= written.bytes;
+      auto& subplan = invariant_subplans[index];
+      subplan.table = table;
+      subplan.reads = 1;
+      GQE_LOG_INFO(
+        "Recursive CTE id {}: iteration {} computed the subplan {} once: {} rows, {} bytes as "
+        "query {}",
+        subplan.cte_id,
+        subplan.iteration,
+        subplan.key,
+        subplan.rows,
+        subplan.bytes,
+        subplan.child ? subplan.child->to_string() : std::string("<none>"));
+      return read_all(table);
+    });
   parser.set_recursive_query_handler(
     [&](gqe::recursive_query_command const& command) -> std::unique_ptr<gqe::logical::relation> {
       for (auto const& level : recursive_results) {
@@ -1389,6 +1583,52 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
     auto const rows   = std::to_string(step.rows);
     utility::evidence_mark("recursive_step", parent, child, id, k, step.kind, rows);
     GQE_LOG_INFO("gqe_recursive_step:{}:{}:{}:{}:{}:{}", parent, child, id, k, step.kind, rows);
+  }
+  // CP5a: every subplan computed once per request, or computed inline after a fallback.
+  for (auto const& subplan : invariant_subplans) {
+    auto const parent = final_id ? final_id->to_string() : std::string("none");
+    auto const id     = std::to_string(subplan.cte_id);
+    auto const k      = std::to_string(subplan.iteration);
+    auto const bytes  = std::to_string(subplan.bytes);
+    if (subplan.table) {
+      auto const child = subplan.child ? subplan.child->to_string() : std::string("none");
+      auto const rows  = std::to_string(subplan.rows);
+      auto const reads = std::to_string(subplan.reads);
+      utility::evidence_mark(
+        "recursive_invariant", parent, child, subplan.key, id, k, rows, bytes, reads);
+      GQE_LOG_INFO("gqe_recursive_invariant:{}:{}:{}:{}:{}:{}:{}:{}",
+                   parent,
+                   child,
+                   subplan.key,
+                   id,
+                   k,
+                   rows,
+                   bytes,
+                   reads);
+      continue;
+    }
+    // A written and dropped table names its execution and bytes; otherwise none and 0.
+    std::string_view const reason = subplan.fallback != nullptr ? subplan.fallback : "none";
+    bool const was_written = reason == "bytes" || (reason == "segment" && subplan.child);
+    auto const child =
+      was_written && subplan.child ? subplan.child->to_string() : std::string("none");
+    auto const written_bytes = was_written ? bytes : std::string("0");
+    utility::evidence_mark("recursive_invariant_fallback",
+                           parent,
+                           child,
+                           subplan.key,
+                           id,
+                           k,
+                           reason,
+                           written_bytes);
+    GQE_LOG_INFO("gqe_recursive_invariant_fallback:{}:{}:{}:{}:{}:{}:{}",
+                 parent,
+                 child,
+                 subplan.key,
+                 id,
+                 k,
+                 reason,
+                 written_bytes);
   }
   for (auto& batch : batches) {
     batch = relabel_batch_columns(std::move(batch), query.output_column_names);

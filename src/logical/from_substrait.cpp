@@ -51,11 +51,16 @@
 
 #include <ddl_extension.pb.h>
 #include <google/protobuf/any.pb.h>
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+#include <google/protobuf/message.h>
 #include <google/protobuf/util/json_util.h>
 #include <recursive_extension.pb.h>
 #include <substrait/algebra.pb.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -109,6 +114,8 @@ std::vector<gqe::parsed_query> gqe::substrait_parser::from_plan(substrait::Plan&
   std::vector<gqe::parsed_query> queries;
 
   for (auto relation : query_plan.relations()) {
+    // CP5a: the invariance memo is keyed by relation addresses, which are only valid in this copy.
+    _invariance.clear();
     // Get the top-level Rel
     substrait::Rel const* top_rel = nullptr;
     if (!relation.has_root()) {
@@ -1541,9 +1548,172 @@ std::unique_ptr<gqe::expression> gqe::substrait_parser::parse_subquery_expressio
   throw std::logic_error("Subquery expression parser has not been implemented");
 }
 
+namespace {
+
+/// CP5a: Substrait function names whose result may differ between two evaluations. GQE parses
+/// none of them today; the list keeps a future one from being hoisted.
+constexpr std::array<std::string_view, 8> volatile_function_names{
+  "random", "rand", "setseed", "uuid", "gen_random_uuid", "random_uuid", "nextval", "currval"};
+
+}  // namespace
+
+bool gqe::recursive_invariance::is_volatile_function(std::string_view name)
+{
+  auto const base = name.substr(0, name.find(':'));
+  return std::ranges::find(volatile_function_names, base) != volatile_function_names.end();
+}
+
+std::string gqe::recursive_invariance::canonical_bytes(substrait::Rel const& relation)
+{
+  std::string bytes;
+  {
+    // The stream writes its last bytes when it is destroyed.
+    google::protobuf::io::StringOutputStream stream(&bytes);
+    google::protobuf::io::CodedOutputStream coded(&stream);
+    coded.SetSerializationDeterministic(true);
+    if (!relation.SerializeToCodedStream(&coded)) {
+      throw std::invalid_argument("Cannot serialize a Substrait relation of a recursive term");
+    }
+  }
+  return bytes;
+}
+
+std::string gqe::recursive_invariance::digest(std::string_view bytes)
+{
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char const byte : bytes) {
+    hash ^= byte;
+    hash *= 1099511628211ULL;
+  }
+  return std::format("{:016x}", hash);
+}
+
+void gqe::recursive_invariance::merge(facts& into, facts const& from)
+{
+  into.free_work_tables.insert(from.free_work_tables.begin(), from.free_work_tables.end());
+  into.is_known = into.is_known && from.is_known;
+  into.is_heavy = into.is_heavy || from.is_heavy;
+}
+
+void gqe::recursive_invariance::visit_fields(google::protobuf::Message const& message,
+                                             function_names const& functions,
+                                             facts& into)
+{
+  auto const* descriptor = message.GetDescriptor();
+  auto const* reflection = message.GetReflection();
+  // A function call. proto3 lists no field at its default value (anchor 0), so it is read here.
+  if (auto const* reference = descriptor->FindFieldByName("function_reference");
+      reference != nullptr && !reference->is_repeated() &&
+      reference->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_UINT32) {
+    auto const name = functions.find(reflection->GetUInt32(message, reference));
+    if (name == functions.end() || is_volatile_function(name->second)) { into.is_known = false; }
+  }
+  std::vector<google::protobuf::FieldDescriptor const*> fields;
+  reflection->ListFields(message, &fields);
+  for (auto const* field : fields) {
+    // A reference to an enclosing query's row, or an extension that may change the semantics.
+    if (field->name() == "outer_reference" || field->name() == "advanced_extension") {
+      into.is_known = false;
+    }
+    if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
+    auto const visit = [&](google::protobuf::Message const& child) {
+      if (child.GetDescriptor() != substrait::Rel::descriptor()) {
+        visit_fields(child, functions, into);
+        return;
+      }
+      auto const* relation = dynamic_cast<substrait::Rel const*>(&child);
+      if (relation == nullptr) {
+        into.is_known = false;
+        return;
+      }
+      merge(into, analyze(*relation, functions));
+    };
+    if (field->is_repeated()) {
+      for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
+        visit(reflection->GetRepeatedMessage(message, field, i));
+      }
+    } else {
+      visit(reflection->GetMessage(message, field));
+    }
+  }
+}
+
+gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
+  substrait::Rel const& relation, function_names const& functions)
+{
+  if (auto const found = _memo.find(&relation); found != _memo.end()) { return found->second; }
+  facts result;
+  switch (relation.rel_type_case()) {
+    case substrait::Rel::kExtensionLeaf: {
+      auto const& leaf = relation.extension_leaf();
+      gqe::proto::WorkTableExtension extension;
+      if (leaf.has_detail() && leaf.detail().type_url() == "gqe_work_table" &&
+          extension.ParseFromString(leaf.detail().value())) {
+        result.free_work_tables.insert(extension.id());
+      } else {
+        result.is_known = false;
+      }
+      break;
+    }
+    case substrait::Rel::kExtensionMulti: {
+      auto const& multi = relation.extension_multi();
+      gqe::proto::RecursiveQueryExtension extension;
+      if (multi.has_detail() && multi.detail().type_url() == "gqe_recursive_query" &&
+          extension.ParseFromString(multi.detail().value()) && multi.inputs_size() == 2) {
+        // Copies: the memo grows meanwhile (its elements stay valid, but the copies are edited).
+        facts const static_term = analyze(multi.inputs(0), functions);
+        facts recursive_term    = analyze(multi.inputs(1), functions);
+        // The recursive term's own work table is bound inside this relation.
+        recursive_term.free_work_tables.erase(extension.id());
+        merge(result, static_term);
+        merge(result, recursive_term);
+        result.is_heavy = true;
+      } else {
+        result.is_known = false;
+      }
+      break;
+    }
+    case substrait::Rel::kRead:
+    case substrait::Rel::kProject:
+    case substrait::Rel::kFetch:
+    case substrait::Rel::kFilter:
+    case substrait::Rel::kSort: visit_fields(relation, functions, result); break;
+    case substrait::Rel::kJoin:
+    case substrait::Rel::kAggregate:
+    case substrait::Rel::kSet:
+      visit_fields(relation, functions, result);
+      result.is_heavy = true;
+      break;
+    default:
+      // A relation kind that the parser does not read.
+      result.is_known = false;
+      break;
+  }
+  return _memo.emplace(&relation, std::move(result)).first->second;
+}
+
+bool gqe::recursive_invariance::is_invariant(substrait::Rel const& relation,
+                                             function_names const& functions)
+{
+  auto const& found = analyze(relation, functions);
+  return found.is_known && found.free_work_tables.empty();
+}
+
+bool gqe::recursive_invariance::is_hoist_point(substrait::Rel const& relation,
+                                               function_names const& functions)
+{
+  return is_invariant(relation, functions) && analyze(relation, functions).is_heavy;
+}
+
 std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_relation(
   substrait::Rel const& relation) const
 {
+  // CP5a: inside a recursive term, a relation that reads no work table is computed once per
+  // request by the handler, which returns a read of its rows.
+  if (_hoist_invariants && _invariant_subplan_handler &&
+      _invariance.is_hoist_point(relation, function_reference_to_name)) {
+    return _invariant_subplan_handler(relation, recursive_invariance::canonical_bytes(relation));
+  }
   if (relation.has_read())
     return parse_read_relation(relation.read());
   else if (relation.has_project())
@@ -2423,7 +2593,9 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_set_relatio
   std::transform(set_relation.inputs().begin(),
                  set_relation.inputs().end(),
                  std::back_inserter(inputs),
-                 [this](substrait::Rel input) { return parse_relation(input); });
+                 // CP5a: by reference, so that every relation parsed has its address in the
+                 // plan (recursive_invariance memoizes by address).
+                 [this](substrait::Rel const& input) { return parse_relation(input); });
   // Parse set operation
   gqe::logical::set_relation::set_operator_type op;
   switch (set_relation.op()) {

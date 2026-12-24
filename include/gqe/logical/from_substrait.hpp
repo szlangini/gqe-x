@@ -29,9 +29,11 @@
 
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace gqe {
@@ -90,6 +92,70 @@ struct work_table_binding {
   std::vector<cudf::data_type> column_types;
 };
 
+/**
+ * @brief CP5a: which Substrait relations of a recursive term read no work table.
+ *
+ * A relation is *invariant* if every work table it reads (a `gqe_work_table` `ExtensionLeafRel`)
+ * belongs to a recursive query inside the relation, every extension relation in it is a
+ * well-formed `gqe_recursive_query` or `gqe_work_table`, every relation kind in it is one that
+ * the parser reads, it holds no outer reference, and every function it calls is known and not
+ * volatile. Every field of every message is visited (protobuf reflection), so a work table read
+ * in an expression subquery counts too. Within one plan, equal bytes of an invariant relation
+ * compute equal rows in every iteration of every recursive CTE of the request: the parse of a
+ * relation depends only on its bytes, the work-table bindings (none are free), the recursive
+ * query handler (equal ids compute equal rows) and the one-row handler (constant).
+ *
+ * A *hoist point* is an invariant relation that joins, aggregates, combines sets or computes a
+ * nested recursive CTE; a read, filter or projection of one table is not worth a temporary table.
+ *
+ * The analysis is memoized by the relation's address, so the plan must outlive it, or @ref clear
+ * must be called before another plan is analyzed. Callers must pass relations of the plan itself,
+ * never copies: a temporary's address could be reused by another relation (the parser parses
+ * every input by reference).
+ */
+class recursive_invariance {
+ public:
+  /// The function names of the plan by anchor (`SimpleExtensionDeclaration`).
+  using function_names = std::unordered_map<uint32_t, std::string>;
+
+  /// What the analysis found in one relation.
+  struct facts {
+    std::set<uint32_t> free_work_tables;  ///< Ids of the work tables read and not bound inside.
+    bool is_known = true;   ///< Every relation, extension and function is known and not volatile.
+    bool is_heavy = false;  ///< Holds a join, aggregate, set or nested recursive CTE.
+  };
+
+  /// The facts of `relation` under the plan's `functions`.
+  facts const& analyze(substrait::Rel const& relation, function_names const& functions);
+
+  /// Whether `relation` reads no free work table and is known (see the class).
+  [[nodiscard]] bool is_invariant(substrait::Rel const& relation, function_names const& functions);
+
+  /// Whether `relation` is invariant and heavy (see the class).
+  [[nodiscard]] bool is_hoist_point(substrait::Rel const& relation,
+                                    function_names const& functions);
+
+  /// Forget every memoized relation.
+  void clear() noexcept { _memo.clear(); }
+
+  /// Whether the base name of a Substrait function (before any `:`) is volatile.
+  [[nodiscard]] static bool is_volatile_function(std::string_view name);
+
+  /// The deterministic serialization of `relation`: its key within one plan.
+  [[nodiscard]] static std::string canonical_bytes(substrait::Rel const& relation);
+
+  /// The FNV-1a 64-bit digest of `bytes` as 16 lowercase hex digits (evidence and logs).
+  [[nodiscard]] static std::string digest(std::string_view bytes);
+
+ private:
+  void visit_fields(google::protobuf::Message const& message,
+                    function_names const& functions,
+                    facts& into);
+  static void merge(facts& into, facts const& from);
+
+  std::unordered_map<substrait::Rel const*, facts> _memo;
+};
+
 class substrait_parser {
  public:
   /**
@@ -106,6 +172,14 @@ class substrait_parser {
    * rows of a Substrait `VirtualTable` over it.
    */
   using one_row_handler = std::function<std::unique_ptr<gqe::logical::relation>()>;
+
+  /**
+   * @brief CP5a: returns the relation that reads the rows of a hoist point of a recursive term
+   * (see @ref recursive_invariance), given the relation and its canonical bytes. The node manager
+   * installs it; it computes each distinct relation once per request.
+   */
+  using invariant_subplan_handler = std::function<std::unique_ptr<gqe::logical::relation>(
+    substrait::Rel const&, std::string const&)>;
 
   /// F27d: the most rows of a `VirtualTable` that GQE plans; more are refused.
   static constexpr int max_virtual_table_rows = 64;
@@ -204,6 +278,24 @@ class substrait_parser {
 
   /// @brief F27: end the binding of @ref bind_work_table.
   void unbind_work_table(uint32_t id) const { _work_tables.erase(id); }
+
+  /**
+   * @brief CP5a: install the handler of hoist points. Without one, nothing is hoisted.
+   */
+  void set_invariant_subplan_handler(invariant_subplan_handler handler)
+  {
+    _invariant_subplan_handler = std::move(handler);
+  }
+
+  /**
+   * @brief CP5a: whether @ref parse_relation hands hoist points to the handler (off by default).
+   * The node manager turns it on while it parses a recursive term, and off while it parses a
+   * hoisted relation itself. Returns the previous value.
+   */
+  bool set_hoist_invariants(bool hoist) const noexcept
+  {
+    return std::exchange(_hoist_invariants, hoist);
+  }
 
   /**
    * @brief Parse a Substrait DdlRel into a ddl_command.
@@ -483,6 +575,9 @@ class substrait_parser {
   gqe::optimization_parameters const* _optimization_parameters;
   recursive_query_handler _recursive_query_handler;
   one_row_handler _one_row_handler;
+  invariant_subplan_handler _invariant_subplan_handler;
+  mutable bool _hoist_invariants = false;
+  mutable recursive_invariance _invariance;
   mutable std::unordered_map<uint32_t, work_table_binding> _work_tables;
   std::unordered_map<uint32_t, std::string> function_reference_to_name;
 };
