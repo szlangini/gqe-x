@@ -973,6 +973,19 @@ set_tests_properties(
   PROPERTIES ENVIRONMENT_MODIFICATION
              "LIBCUDF_JIT_ENABLED=set:1;GQE_EVIDENCE=unset:" LABELS nvrtc)
 
+# CP5b: gqe::detail::compute_ast_column is byte-identical to cudf::compute_column.
+add_executable(ast_compute_column_test executor/ast_compute_column_test.cpp)
+target_include_directories(ast_compute_column_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ast_compute_column_test PUBLIC gqe GTest::gtest_main
+                                                     GTest::gmock)
+target_link_libraries(ast_compute_column_test PUBLIC cudf::cudftestutil
+                                                     cudf::cudftestutil_impl)
+add_test(NAME ast_compute_column COMMAND ast_compute_column_test)
+set_tests_properties(
+  ast_compute_column PROPERTIES ENVIRONMENT_MODIFICATION
+                                "LIBCUDF_JIT_ENABLED=unset:;GQE_EVIDENCE=unset:")
+
 # Spatial S0/S1: the L3 point decoder and the point kernels against DuckDB 1.5.6.
 # -ffp-contract=off: the host reference must not fuse a multiply and an add.
 add_executable(spatial_points_test executor/spatial_points_test.cpp)
