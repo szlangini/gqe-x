@@ -65,6 +65,8 @@
 #include <gqe/qep/operator/top_k.hpp>
 #include <gqe/qep/operator/union_all.hpp>
 #include <gqe/qep/operator/unique_key_inner_join.hpp>
+#include <gqe/qep/runtime_join_filter.hpp>
+#include <gqe/storage/oneshot_in_memory_reader.hpp>
 #include <gqe/storage/readable_view.hpp>
 #include <gqe/storage/table.hpp>
 #include <gqe/storage/table_provider.hpp>
@@ -364,6 +366,25 @@ class qep_lowering_visitor : public physical::relation_visitor {
     gather_for_ordinary_boundary(result, root, lowering_role::materialize_output);
   }
 
+  /**
+   * @brief A runtime join filter that lowering found eligible, before the fan-out check
+   * (`bind_runtime_join_filters`).
+   */
+  struct runtime_join_filter_candidate {
+    storage::oneshot_in_memory_read_task* read;   ///< The probe-side read.
+    std::size_t read_position;                    ///< The read's output column of the probe key.
+    runtime_join_filter_producer* build;          ///< The join's build task.
+    task const* probe;                            ///< The join's probe task.
+    std::shared_ptr<runtime_join_filter> filter;  ///< The filter to bind to both.
+  };
+
+  /** @brief The eligible runtime join filters, in lowering order. */
+  [[nodiscard]] std::vector<runtime_join_filter_candidate> const& runtime_join_filter_candidates()
+    const noexcept
+  {
+    return _runtime_join_filter_candidates;
+  }
+
   void visit(physical::read_relation* rel) override
   {
     auto const table_name = rel->table_name();
@@ -446,6 +467,10 @@ class qep_lowering_visitor : public physical::relation_visitor {
       terminal =
         add_task(std::move(reader.resolve), rel, output_data_types, lowering_role::read_resolve);
       _qep_builder->add_successor(read_ptr, terminal);
+    } else if (auto* oneshot = dynamic_cast<storage::oneshot_in_memory_read_task*>(read_ptr);
+               oneshot != nullptr) {
+      // CP3: a possible target of a runtime join filter (`runtime_join_filter_target`).
+      _oneshot_reads.emplace(rel, oneshot);
     }
     _result = {terminal, output_data_types};
   }
@@ -1164,6 +1189,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
       materialized_is_right ? std::move(keys.right) : std::move(keys.left);
     auto streaming_key_indices =
       materialized_is_right ? std::move(keys.left) : std::move(keys.right);
+    // CP3 runtime join filter: the key pairs, before the task constructors take them.
+    auto const runtime_filter_build_keys     = materialized_key_indices;
+    auto const runtime_filter_streaming_keys = streaming_key_indices;
     auto const materialized_input = lower(children[materialized_child_index]);
     auto streaming_input          = lower(children[streaming_child_index]);
     if (is_mixed_join && rel->join_type() == join_type_type::left) {
@@ -1274,6 +1302,48 @@ class qep_lowering_visitor : public physical::relation_visitor {
       auto* filter_ptr = add_task(std::move(filter), rel, output_data_types, lowering_role::filter);
       _qep_builder->add_successor(probe_ptr, filter_ptr);
       gather_input = filter_ptr;
+    }
+
+    // CP3: each output row of an inner, left semi or left join derives from exactly one row of its
+    // streaming input and carries that row's columns unchanged, so a runtime join filter of an
+    // enclosing join may trace a streaming column through it.
+    if (rel->join_type() == join_type_type::inner || rel->join_type() == join_type_type::left ||
+        rel->join_type() == join_type_type::left_semi) {
+      _runtime_filter_pass_through.emplace(
+        rel,
+        runtime_filter_join_shape{.left_column_count = left_column_count,
+                                  .streaming_is_left = streaming_child_index == 0});
+    }
+    // The target join: an inner or left semi probe drops every streaming row whose key equals no
+    // build key; with NULLs unequal, a NULL key equals none.
+    if (_parameters.use_runtime_join_filters && _parameters.use_partition_pruning &&
+        _parameters.zone_map_partition_size > 0 && !use_perfect_hashing &&
+        (rel->join_type() == join_type_type::inner ||
+         rel->join_type() == join_type_type::left_semi) &&
+        keys.null_equality == cudf::null_equality::UNEQUAL) {
+      // One key (each key equality alone is necessary for a match): the first fixed-width key
+      // that traces to a read, else the first such STRING key, whose bounds cost a host copy of
+      // two strings.
+      auto* producer = dynamic_cast<runtime_join_filter_producer*>(build_ptr);
+      bool bound     = producer == nullptr;
+      for (int pass = 0; pass < 2 && !bound; ++pass) {
+        for (std::size_t i = 0; i < runtime_filter_build_keys.size() && !bound; ++i) {
+          auto const key_type = build_types[static_cast<std::size_t>(runtime_filter_build_keys[i])];
+          bool const is_string = key_type.id() == cudf::type_id::STRING;
+          if (!runtime_join_filter::supports(key_type) || is_string != (pass == 1)) { continue; }
+          auto const target = runtime_join_filter_target(children[streaming_child_index],
+                                                         runtime_filter_streaming_keys[i]);
+          if (!target.has_value() || target->type != key_type) { continue; }
+          _runtime_join_filter_candidates.push_back(runtime_join_filter_candidate{
+            .read          = target->read,
+            .read_position = target->position,
+            .build         = producer,
+            .probe         = probe_ptr,
+            .filter =
+              std::make_shared<runtime_join_filter>(key_type, static_cast<cudf::size_type>(i))});
+          bound = true;
+        }
+      }
     }
 
     return {gather_input, std::move(output_data_types)};
@@ -1816,7 +1886,105 @@ class qep_lowering_visitor : public physical::relation_visitor {
     return positions;
   }
 
+  /** @brief The streaming side of a join that a runtime join filter may trace through. */
+  struct runtime_filter_join_shape {
+    cudf::size_type left_column_count;  ///< Width of the logical left input.
+    bool streaming_is_left;             ///< Whether the logical left input is streamed.
+  };
+
+  /** @brief The oneshot read column that a probe key traces back to. */
+  struct runtime_filter_read_target {
+    storage::oneshot_in_memory_read_task* read;  ///< The read task.
+    std::size_t position;                        ///< Its output column.
+    cudf::data_type type;                        ///< The column type.
+  };
+
+  /**
+   * @brief Trace column `column` of `rel` back to a oneshot in-memory read whose column carries
+   * the same value in every row, or `std::nullopt`.
+   *
+   * The trace passes through a filter (its projection), a bare column reference of a project, and
+   * the streaming side of an inner, left semi or left equality join lowered before
+   * (`_runtime_filter_pass_through`): each maps an output row to one input row and copies the
+   * column. Any other relation ends it. Fan-out is checked on the QEP afterwards
+   * (`bind_runtime_join_filters`).
+   */
+  [[nodiscard]] std::optional<runtime_filter_read_target> runtime_join_filter_target(
+    physical::relation* rel, cudf::size_type column) const
+  {
+    constexpr std::size_t max_depth = 256;
+    for (std::size_t depth = 0; depth < max_depth && rel != nullptr; ++depth) {
+      auto const types = rel->output_data_types();
+      if (column < 0 || static_cast<std::size_t>(column) >= types.size()) { return std::nullopt; }
+      auto const children = rel->children_unsafe();
+      switch (rel->type()) {
+        case physical::relation::relation_type::read: {
+          auto const read = _oneshot_reads.find(rel);
+          if (read == _oneshot_reads.end()) { return std::nullopt; }
+          return runtime_filter_read_target{.read     = read->second,
+                                            .position = static_cast<std::size_t>(column),
+                                            .type     = types[static_cast<std::size_t>(column)]};
+        }
+        case physical::relation::relation_type::filter: {
+          auto const& projection =
+            static_cast<physical::filter_relation*>(rel)->projection_indices();
+          if (children.size() != 1 || static_cast<std::size_t>(column) >= projection.size()) {
+            return std::nullopt;
+          }
+          column = projection[static_cast<std::size_t>(column)];
+          rel    = children[0];
+          break;
+        }
+        case physical::relation::relation_type::project: {
+          auto const expressions =
+            static_cast<physical::project_relation*>(rel)->output_expressions_unsafe();
+          if (children.size() != 1 || static_cast<std::size_t>(column) >= expressions.size()) {
+            return std::nullopt;
+          }
+          auto const* expr = expressions[static_cast<std::size_t>(column)];
+          if (expr == nullptr || expr->type() != expression::expression_type::column_reference) {
+            return std::nullopt;
+          }
+          column = static_cast<column_reference_expression const*>(expr)->column_idx();
+          rel    = children[0];
+          break;
+        }
+        case physical::relation::relation_type::broadcast_join: {
+          auto const shape = _runtime_filter_pass_through.find(rel);
+          if (shape == _runtime_filter_pass_through.end() || children.size() != 2) {
+            return std::nullopt;
+          }
+          auto const projection =
+            static_cast<physical::broadcast_join_relation*>(rel)->projection_indices();
+          if (static_cast<std::size_t>(column) >= projection.size()) { return std::nullopt; }
+          auto const index = projection[static_cast<std::size_t>(column)];
+          auto const left  = shape->second.left_column_count;
+          if (shape->second.streaming_is_left) {
+            if (index < 0 || index >= left) { return std::nullopt; }
+            column = index;
+            rel    = children[0];
+          } else {
+            if (index < left) { return std::nullopt; }
+            column = index - left;
+            rel    = children[1];
+          }
+          break;
+        }
+        default: return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
   bool _has_device_cache_scope;  ///< P-CACHE: whether to count reads and attach repeat hints.
+  /// CP3: oneshot in-memory reads by relation, the targets of runtime join filters.
+  std::unordered_map<physical::relation const*, storage::oneshot_in_memory_read_task*>
+    _oneshot_reads;
+  /// CP3: lowered equality joins whose streaming columns pass through to their output.
+  std::unordered_map<physical::relation const*, runtime_filter_join_shape>
+    _runtime_filter_pass_through;
+  /// CP3: eligible runtime join filters, bound after the fan-out check.
+  std::vector<runtime_join_filter_candidate> _runtime_join_filter_candidates;
   /// P-CACHE: read relations per table and projected column (see `count_column_reads`).
   std::unordered_map<std::string, std::unordered_map<std::string, int>> _column_reads;
   storage::table_provider const* _table_provider;  ///< Non-owning. Resolves table names to
@@ -1839,6 +2007,47 @@ class qep_lowering_visitor : public physical::relation_visitor {
     _assigned_stable_keys;  ///< Stable keys already assigned by this visitor.
   physical::plan_node_ids const& _relation_node_ids;  ///< Physical relation to node ID lookup.
 };
+
+/**
+ * @brief Whether every row `read` emits reaches `probe`, and nothing else: each task from `read`
+ * on has exactly one successor, until `probe`.
+ */
+[[nodiscard]] bool reaches_only(query_execution_plan const& plan,
+                                task const* read,
+                                task const* probe)
+{
+  auto const task_count = plan.tasks().size();
+  task const* current   = read;
+  for (std::size_t step = 0; step < task_count; ++step) {
+    auto const successors = plan.successors(current);
+    if (successors.size() != 1) { return false; }
+    if (successors.front() == probe) { return true; }
+    current = successors.front();
+  }
+  return false;
+}
+
+/**
+ * @brief Bind each eligible runtime join filter whose read feeds only its join's probe to the read
+ * and to the build task. A shared read (fan-out) gets none.
+ */
+void bind_runtime_join_filters(
+  query_execution_plan const& plan,
+  std::vector<qep_lowering_visitor::runtime_join_filter_candidate> const& candidates)
+{
+  for (auto const& candidate : candidates) {
+    if (!candidate.read->has_zone_map()) {
+      GQE_LOG_DEBUG("Runtime join filter not bound: the probe-side read has no zone map");
+      continue;
+    }
+    if (!reaches_only(plan, candidate.read, candidate.probe)) {
+      GQE_LOG_DEBUG("Runtime join filter not bound: the probe-side read has another consumer");
+      continue;
+    }
+    candidate.read->add_runtime_join_filter(candidate.filter, candidate.read_position);
+    candidate.build->bind_runtime_join_filter(candidate.filter);
+  }
+}
 
 }  // namespace
 
@@ -1871,6 +2080,7 @@ physical_qep_transformation_result physical_qep_transformation(
   visitor.lower_root(root);
 
   auto plan = qep_bld.build();
+  bind_runtime_join_filters(plan, visitor.runtime_join_filter_candidates());
   GQE_EXPECTS(stable_keys.size() == plan.tasks().size(),
               "physical_qep_transformation: stable task key count differs from QEP task count",
               std::logic_error);

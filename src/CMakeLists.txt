@@ -207,6 +207,7 @@ add_library(
   qep/pipeline_normalization.cpp
   qep/physical_qep_transformation.cpp
   qep/query_execution_plan.cpp
+  qep/runtime_join_filter.cpp
   qep/shapes/deferred_column.cpp
   qep/shapes/indirect_table.cpp
   qep/shapes/keyed_accumulator.cpp

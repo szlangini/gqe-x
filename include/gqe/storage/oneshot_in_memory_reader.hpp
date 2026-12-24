@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gqe/context_reference.hpp>
+#include <gqe/qep/runtime_join_filter.hpp>
 #include <gqe/qep/task.hpp>
 #include <gqe/qep/traits/splittable_source_trait.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
@@ -27,6 +28,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace gqe {
@@ -127,12 +129,48 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
     _device_cache_identity = std::move(identity);
   }
 
+  /**
+   * @brief A runtime join filter on one output column (CP3, see `qep::runtime_join_filter`).
+   */
+  struct runtime_join_filter_binding {
+    std::shared_ptr<qep::runtime_join_filter const> filter;  ///< The build side's filter.
+    std::size_t output_position;                             ///< The probe key's output column.
+  };
+
+  /**
+   * @brief Let `initialize` prune with the bounds of a join's completed build.
+   *
+   * `initialize` adds the filter's predicate on the base-table column of `output_position` to the
+   * zone-map evaluation of the partial filter, when the filter is published by then. QEP lowering
+   * binds a filter only if every row this task emits reaches only that join's probe, on its
+   * streaming side, with the column unchanged. Splits and clones keep the bindings.
+   *
+   * @param[in] filter The filter, not null.
+   * @param[in] output_position The output column holding the probe key; its type must be the
+   * filter's key type.
+   *
+   * @throws std::invalid_argument If the filter is null, the position is out of range, or the type
+   * differs.
+   */
+  void add_runtime_join_filter(std::shared_ptr<qep::runtime_join_filter const> filter,
+                               std::size_t output_position);
+
+  /** @brief Whether any row group of this task has a zone map, so that it can prune. */
+  [[nodiscard]] bool has_zone_map() const;
+
+  /** @brief The runtime join filters, in binding order. */
+  [[nodiscard]] std::span<runtime_join_filter_binding const> runtime_join_filters() const noexcept
+  {
+    return _runtime_join_filters;
+  }
+
  private:
   std::vector<row_group_interface const*> _row_groups;
   std::vector<cudf::size_type> _column_indexes;
   std::vector<cudf::data_type> _output_data_types;
   std::unique_ptr<gqe::expression> _partial_filter;
   std::optional<device_cache_table_identity> _device_cache_identity;  ///< See the setter.
+  std::vector<runtime_join_filter_binding> _runtime_join_filters;     ///< See the adder.
 };
 
 }  // namespace storage

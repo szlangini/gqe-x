@@ -178,6 +178,11 @@ struct optimization_parameters_data {
   bool use_overlap_mtx =
     true;  ///< Enable better overlap and pipelining by using locks in memory read task
   bool use_partition_pruning = true;  ///< Enable partition pruning for in-memory tables.
+  bool use_runtime_join_filters =
+    true;  ///< Let the completed build of an inner or (non-mark) left semi equality join pass the
+           ///< min and max of one key to the oneshot in-memory read of its probe side, which then
+           ///< skips the zone-map partitions outside that range (`qep::runtime_join_filter`).
+           ///< Needs `use_partition_pruning`. Overridable via GQE_USE_RUNTIME_JOIN_FILTERS.
   bool use_device_column_cache =
     true;  ///< Let in-memory reads within one client query share their projected columns on the
            ///< device: the second read of the same table range (the first where the plan proves

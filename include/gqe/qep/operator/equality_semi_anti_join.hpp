@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <gqe/qep/runtime_join_filter.hpp>
 #include <gqe/qep/task.hpp>
 #include <gqe/query_context.hpp>
 
@@ -64,7 +65,7 @@ namespace gqe::qep {
  * `finalize` resource, which must outlive the build state. cuDF allocates key metadata and build
  * scratch from the current device resource, not `mr`.
  */
-class equality_semi_anti_join_build_task : public fold_task {
+class equality_semi_anti_join_build_task : public fold_task, public runtime_join_filter_producer {
  public:
   /**
    * @brief Construct an equality semi/anti build task.

@@ -116,6 +116,16 @@ class build_state : public task_private_state {
 
   [[nodiscard]] bool has_filtered_join() const noexcept { return _join != nullptr; }
 
+  /** @brief The build key at `position`, or `std::nullopt` without build keys. */
+  [[nodiscard]] std::optional<cudf::column_view> key_column(std::size_t position) const
+  {
+    if (_build_key_states.empty()) { return std::nullopt; }
+    auto const keys = to_table_view(state_container_view(_build_key_states));
+    GQE_EXPECTS(keys.has_value(),
+                "equality_semi_anti_join build_state: states must form a plain table");
+    return keys->column(static_cast<cudf::size_type>(position));
+  }
+
   [[nodiscard]] std::size_t build_key_count() const noexcept { return _build_key_count; }
 
   [[nodiscard]] std::span<cudf::data_type const> build_key_types() const noexcept
@@ -199,7 +209,10 @@ equality_semi_anti_join_build_task::equality_semi_anti_join_build_task(
 
 std::unique_ptr<task> equality_semi_anti_join_build_task::clone() const
 {
-  return std::make_unique<equality_semi_anti_join_build_task>(_build_key_indices, _null_equality);
+  auto copy =
+    std::make_unique<equality_semi_anti_join_build_task>(_build_key_indices, _null_equality);
+  copy->bind_runtime_join_filter(runtime_join_filter_binding());
+  return copy;
 }
 
 state_container equality_semi_anti_join_build_task::initialize(context_reference,
@@ -262,8 +275,11 @@ state_container equality_semi_anti_join_build_task::finalize(
     "equality_semi_anti_join_build_task::finalize: expected exactly one accumulator state");
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
 
-  // Opt-in evidence: one key concatenation and one `hash_build` when any chunk arrived.
-  utility::evidence_op_inventory(state.chunks.empty() ? 0 : 2, "empty_input");
+  // Opt-in evidence: one key concatenation and one `hash_build` when any chunk arrived, then the
+  // `minmax` of a bound runtime join filter.
+  bool const has_chunks = !state.chunks.empty();
+  utility::evidence_op_inventory(
+    has_chunks ? 2 + (runtime_join_filter_binding() != nullptr ? 1 : 0) : 0, "empty_input");
   state_container build_key_states;
   if (!state.chunks.empty()) {
     std::vector<cudf::table_view> key_views;
@@ -293,6 +309,10 @@ state_container equality_semi_anti_join_build_task::finalize(
 
   auto finalized = std::make_unique<build_state>(
     std::move(build_key_states), _build_key_indices.size(), _null_equality, stream_handle, mr);
+  // CP3 runtime join filter: the bounds of the complete build's key, after the existing sites.
+  if (auto const& filter = runtime_join_filter_binding(); filter != nullptr && has_chunks) {
+    filter->publish(finalized->key_column(filter->build_key_position()), stream, mr);
+  }
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(finalized)})
     .build();

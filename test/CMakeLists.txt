@@ -724,6 +724,18 @@ target_link_libraries(qep_join_integration_test PUBLIC cudf::cudftestutil
                                                        cudf::cudftestutil_impl)
 add_test(NAME qep_join_integration COMMAND qep_join_integration_test)
 
+add_executable(qep_runtime_join_filter_integration_test
+               executor/qep_runtime_join_filter_integration_test.cpp)
+target_include_directories(qep_runtime_join_filter_integration_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_runtime_join_filter_integration_test PUBLIC gqe)
+target_link_libraries(qep_runtime_join_filter_integration_test
+                      PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(qep_runtime_join_filter_integration_test
+                      PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
+add_test(NAME qep_runtime_join_filter_integration
+         COMMAND qep_runtime_join_filter_integration_test)
+
 add_executable(qep_deferred_column_test qep/shapes/deferred_column_test.cpp)
 target_include_directories(qep_deferred_column_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

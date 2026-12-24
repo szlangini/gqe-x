@@ -30,8 +30,11 @@
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
 #include <gqe/utility/helpers.hpp>
+#include <gqe/utility/logger.hpp>
 
 #include <cudf/utilities/traits.hpp>
+
+#include <arrow/compute/expression.h>
 
 #include <algorithm>
 #include <cassert>
@@ -163,6 +166,25 @@ qep::state_container oneshot_in_memory_read_task::initialize(
   auto partial_filter = _partial_filter
                           ? zone_map_expression_transformer::transform(*_partial_filter)
                           : std::optional<arrow::compute::Expression>{};
+  // CP3 runtime join filters: each published build range is one more conjunct of the zone-map
+  // filter. Each is transformed on its own, so a static filter that cannot be mapped does not
+  // discard it; `and_kleene` keeps a partition whose result is unknown, as the transformer's AND.
+  std::size_t runtime_filters_applied = 0;
+  for (auto const& binding : _runtime_join_filters) {
+    auto const predicate = binding.filter->predicate(_column_indexes[binding.output_position]);
+    if (predicate == nullptr) { continue; }
+    auto transformed = zone_map_expression_transformer::transform(*predicate);
+    if (!transformed.has_value()) { continue; }
+    partial_filter = partial_filter.has_value()
+                       ? arrow::compute::call("and_kleene", {*partial_filter, *transformed})
+                       : std::move(*transformed);
+    ++runtime_filters_applied;
+  }
+  if (!_runtime_join_filters.empty()) {
+    GQE_LOG_DEBUG("oneshot_in_memory_read_task: {} of {} runtime join filters published",
+                  runtime_filters_applied,
+                  _runtime_join_filters.size());
+  }
 
   auto pruning_results =
     detail::evaluate_in_memory_pruning(_row_groups,
@@ -253,7 +275,29 @@ std::unique_ptr<qep::iterate_task> oneshot_in_memory_read_task::split(
     _output_data_types,
     _partial_filter ? _partial_filter->clone() : nullptr);
   task->set_device_cache_identity(_device_cache_identity);
+  task->_runtime_join_filters = _runtime_join_filters;
   return task;
+}
+
+bool oneshot_in_memory_read_task::has_zone_map() const
+{
+  return std::ranges::any_of(
+    _row_groups, [](auto const* row_group) { return row_group->zone_map() != nullptr; });
+}
+
+void oneshot_in_memory_read_task::add_runtime_join_filter(
+  std::shared_ptr<qep::runtime_join_filter const> filter, std::size_t output_position)
+{
+  GQE_EXPECTS(filter != nullptr,
+              "oneshot_in_memory_read_task: a runtime join filter must not be null",
+              std::invalid_argument);
+  GQE_EXPECTS(output_position < _column_indexes.size(),
+              "oneshot_in_memory_read_task: runtime join filter column is out of range",
+              std::invalid_argument);
+  GQE_EXPECTS(_output_data_types[output_position] == filter->key_type(),
+              "oneshot_in_memory_read_task: runtime join filter key type differs from the column",
+              std::invalid_argument);
+  _runtime_join_filters.push_back({std::move(filter), output_position});
 }
 
 std::unique_ptr<qep::task> oneshot_in_memory_read_task::clone() const

@@ -354,6 +354,9 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.use_partition_pruning =
       parse_env_variable("GQE_USE_PARTITION_PRUNING", p.use_partition_pruning);
 
+    p.use_runtime_join_filters =
+      parse_env_variable("GQE_USE_RUNTIME_JOIN_FILTERS", p.use_runtime_join_filters);
+
     p.zone_map_partition_size =
       parse_env_variable("GQE_ZONE_MAP_PARTITION_SIZE", p.zone_map_partition_size);
 

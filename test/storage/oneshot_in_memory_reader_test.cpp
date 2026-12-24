@@ -671,3 +671,202 @@ TEST_F(OneshotInMemoryReaderTest, EmptySourceSplitPreservesOutputShape)
   split_reader->finalize(std::move(iterator), ctx_ref());
   EXPECT_THROW(std::ignore = source.split({1, 1}), std::invalid_argument);
 }
+
+namespace {
+
+/// Append a one-column STRING row group with a zone map of `partition_size` rows.
+void append_string_row_group(std::deque<gqe::storage::row_group>& row_groups,
+                             std::vector<std::string> const& values,
+                             cudf::size_type partition_size)
+{
+  cudf::test::strings_column_wrapper wrapper(values.begin(), values.end());
+  auto column = wrapper.release();
+  auto zone_map =
+    std::make_unique<gqe::local_zone_map>(cudf::table_view{{column->view()}}, partition_size);
+  std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
+  columns.push_back(std::make_unique<gqe::storage::contiguous_column>(std::move(*column)));
+  row_groups.emplace_back(std::move(columns), std::move(zone_map));
+}
+
+/// The rows a read emits, as a host vector of its first INT32 column.
+std::vector<int32_t> int32_rows(gqe::qep::state_container const& output)
+{
+  auto const table = gqe::qep::to_table_view(output);
+  if (!table || table->num_columns() == 0) { return {}; }
+  auto const host = cudf::test::to_host<int32_t>(table->column(0));
+  return {host.first.begin(), host.first.end()};
+}
+
+}  // namespace
+
+// CP3 runtime join filter: a published build range prunes the partitions whose zone-map range is
+// disjoint from it, exactly as a static partial filter would; an unpublished filter prunes none.
+TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterPrunesDisjointPartitionsOncePublished)
+{
+  get_query_ctx()->parameters.use_partition_pruning   = true;
+  get_query_ctx()->parameters.zone_map_partition_size = 2;
+
+  row_group_storage row_groups;
+  append_row_group(row_groups, {{0, 1, 2, 3}}, 2);
+  append_row_group(row_groups, {{10, 11, 12, 13}}, 2);
+  append_row_group(row_groups, {{20, 21, 30, 31}}, 2);
+
+  auto const int32_type = cudf::data_type{cudf::type_id::INT32};
+  auto filter           = std::make_shared<gqe::qep::runtime_join_filter>(int32_type, 0);
+  gqe::storage::oneshot_in_memory_read_task task{row_group_refs(row_groups), {0}, {int32_type}};
+  task.add_runtime_join_filter(filter, 0);
+  ASSERT_EQ(task.runtime_join_filters().size(), 1);
+
+  // Not yet published: every row.
+  EXPECT_EQ(int32_rows(execute_once(task, ctx_ref())),
+            (std::vector<int32_t>{0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 30, 31}));
+
+  // The build keys {13, 20} with NULLs: the bounds ignore the NULLs.
+  cudf::test::fixed_width_column_wrapper<int32_t> keys({20, 0, 13, 0}, {true, false, true, false});
+  filter->publish(cudf::column_view{keys});
+  ASSERT_TRUE(filter->published().has_value());
+  EXPECT_EQ(*filter->published(),
+            (gqe::qep::runtime_join_filter::bounds{.min = int32_t{13}, .max = int32_t{20}}));
+
+  // Partitions [0,1], [2,3], [10,11] and [30,31] are disjoint from [13, 20].
+  EXPECT_EQ(int32_rows(execute_once(task, ctx_ref())), (std::vector<int32_t>{12, 13, 20, 21}));
+  // Splits and clones keep the binding.
+  auto const split = task.split({1, 3});
+  EXPECT_EQ(int32_rows(execute_once(*split, ctx_ref())), (std::vector<int32_t>{12, 13, 20, 21}));
+  auto const clone = task.clone();
+  EXPECT_EQ(
+    int32_rows(execute_once(dynamic_cast<gqe::qep::iterate_task const&>(*clone), ctx_ref())),
+    (std::vector<int32_t>{12, 13, 20, 21}));
+
+  // With pruning disabled the filter is not applied.
+  get_query_ctx()->parameters.use_partition_pruning = false;
+  EXPECT_EQ(int32_rows(execute_once(task, ctx_ref())).size(), 12);
+  get_query_ctx()->parameters.use_partition_pruning = true;
+}
+
+// The runtime range is one more conjunct of the static partial filter; a static filter that the
+// zone map cannot evaluate does not discard it.
+TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterComposesWithTheStaticPartialFilter)
+{
+  get_query_ctx()->parameters.use_partition_pruning   = true;
+  get_query_ctx()->parameters.zone_map_partition_size = 2;
+
+  row_group_storage row_groups;
+  append_row_group(row_groups, {{0, 1, 10, 11, 20, 21, 30, 31}}, 2);
+  auto const int32_type = cudf::data_type{cudf::type_id::INT32};
+  cudf::test::fixed_width_column_wrapper<int32_t> keys({5, 25});
+
+  // Static `value > 15` and runtime [5, 25]: only [20, 21].
+  auto filter = std::make_shared<gqe::qep::runtime_join_filter>(int32_type, 0);
+  filter->publish(cudf::column_view{keys});
+  gqe::storage::oneshot_in_memory_read_task combined{
+    row_group_refs(row_groups),
+    {0},
+    {int32_type},
+    std::make_unique<gqe::greater_expression>(
+      std::make_unique<gqe::column_reference_expression>(0),
+      std::make_unique<gqe::literal_expression<int32_t>>(15))};
+  combined.add_runtime_join_filter(filter, 0);
+  EXPECT_EQ(int32_rows(execute_once(combined, ctx_ref())), (std::vector<int32_t>{20, 21}));
+
+  // `value <> 15` cannot be mapped to the zone map; the runtime range still prunes.
+  gqe::storage::oneshot_in_memory_read_task unmappable{
+    row_group_refs(row_groups),
+    {0},
+    {int32_type},
+    std::make_unique<gqe::not_equal_expression>(
+      std::make_unique<gqe::column_reference_expression>(0),
+      std::make_unique<gqe::literal_expression<int32_t>>(15))};
+  unmappable.add_runtime_join_filter(filter, 0);
+  EXPECT_EQ(int32_rows(execute_once(unmappable, ctx_ref())),
+            (std::vector<int32_t>{10, 11, 20, 21}));
+}
+
+// STRING bounds are bytewise (unsigned) both in `cudf::minmax` and in the zone-map comparison, so
+// bytes >= 0x80 sort after ASCII. A signed order anywhere would change the kept rows.
+TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterOrdersStringsBytewise)
+{
+  get_query_ctx()->parameters.use_partition_pruning   = true;
+  get_query_ctx()->parameters.zone_map_partition_size = 2;
+
+  row_group_storage row_groups;
+  append_string_row_group(row_groups, {"C", "D"}, 2);                  // inside [B, \x80]: kept
+  append_string_row_group(row_groups, {"\x90", "\xff"}, 2);            // above: pruned
+  append_string_row_group(row_groups, {"A", "A"}, 2);                  // below: pruned
+  append_string_row_group(row_groups, {"A", "\xc0"}, 2);               // spans it: kept
+  append_string_row_group(row_groups, {"D_2450816", "D_2450830"}, 2);  // inside: kept
+
+  auto const string_type = cudf::data_type{cudf::type_id::STRING};
+  auto filter            = std::make_shared<gqe::qep::runtime_join_filter>(string_type, 0);
+  cudf::test::strings_column_wrapper keys({"\x80", "B", "D_2450820"});
+  filter->publish(cudf::column_view{keys});
+  ASSERT_TRUE(filter->published().has_value());
+  EXPECT_EQ(
+    *filter->published(),
+    (gqe::qep::runtime_join_filter::bounds{.min = std::string{"B"}, .max = std::string{"\x80"}}));
+
+  gqe::storage::oneshot_in_memory_read_task task{row_group_refs(row_groups), {0}, {string_type}};
+  task.add_runtime_join_filter(filter, 0);
+  auto const output = execute_once(task, ctx_ref());
+  auto const table  = gqe::qep::to_table_view(output);
+  ASSERT_TRUE(table);
+  cudf::test::strings_column_wrapper expected({"C", "D", "A", "\xc0", "D_2450816", "D_2450830"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, table->column(0));
+}
+
+// Nothing is published for a build without a non-null key; a second publication withdraws the
+// bounds, and the binding is checked against the column.
+TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterPublishesOnlyCompleteNonNullBounds)
+{
+  auto const int64_type = cudf::data_type{cudf::type_id::INT64};
+  {
+    gqe::qep::runtime_join_filter filter{int64_type, 0};
+    filter.publish(std::nullopt);
+    EXPECT_FALSE(filter.published().has_value());
+    cudf::test::fixed_width_column_wrapper<int64_t> empty{};
+    filter.publish(cudf::column_view{empty});
+    EXPECT_FALSE(filter.published().has_value());
+    cudf::test::fixed_width_column_wrapper<int64_t> all_null({1, 2}, {false, false});
+    filter.publish(cudf::column_view{all_null});
+    EXPECT_FALSE(filter.published().has_value());
+    EXPECT_EQ(filter.predicate(0), nullptr);
+  }
+  {
+    gqe::qep::runtime_join_filter filter{int64_type, 0};
+    cudf::test::fixed_width_column_wrapper<int64_t> first({7, 3});
+    filter.publish(cudf::column_view{first});
+    EXPECT_EQ(*filter.published(),
+              (gqe::qep::runtime_join_filter::bounds{.min = int64_t{3}, .max = int64_t{7}}));
+    EXPECT_NE(filter.predicate(0), nullptr);
+    filter.publish(cudf::column_view{first});
+    EXPECT_FALSE(filter.published().has_value());
+  }
+  {
+    auto const date_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+    gqe::qep::runtime_join_filter filter{date_type, 0};
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> dates(
+      {20000, 19000, 21000});
+    filter.publish(cudf::column_view{dates});
+    EXPECT_EQ(
+      *filter.published(),
+      (gqe::qep::runtime_join_filter::bounds{.min = cudf::timestamp_D{cudf::duration_D{19000}},
+                                             .max = cudf::timestamp_D{cudf::duration_D{21000}}}));
+    cudf::test::fixed_width_column_wrapper<int64_t> wrong_type({1});
+    EXPECT_THROW(filter.publish(cudf::column_view{wrong_type}), std::invalid_argument);
+  }
+  EXPECT_THROW((gqe::qep::runtime_join_filter{cudf::data_type{cudf::type_id::FLOAT64}, 0}),
+               std::invalid_argument);
+
+  row_group_storage row_groups;
+  append_row_group(row_groups, {{1, 2}}, 2);
+  gqe::storage::oneshot_in_memory_read_task task{
+    row_group_refs(row_groups), {0}, {cudf::data_type{cudf::type_id::INT32}}};
+  auto const filter = std::make_shared<gqe::qep::runtime_join_filter>(int64_type, 0);
+  EXPECT_THROW(task.add_runtime_join_filter(filter, 0), std::invalid_argument);
+  EXPECT_THROW(task.add_runtime_join_filter(nullptr, 0), std::invalid_argument);
+  EXPECT_THROW(
+    task.add_runtime_join_filter(
+      std::make_shared<gqe::qep::runtime_join_filter>(cudf::data_type{cudf::type_id::INT32}, 0), 1),
+    std::invalid_argument);
+  EXPECT_TRUE(task.runtime_join_filters().empty());
+}

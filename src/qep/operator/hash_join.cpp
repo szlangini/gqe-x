@@ -324,11 +324,14 @@ state_container hash_join_build_task::finalize(state_container&& accumulator,
 
   // Opt-in evidence: the concatenation sites, then the cached `hash_build` site.
   if (utility::evidence_enabled()) {
-    utility::evidence_op_inventory(
-      state.chunks.empty() ? 0
-                           : detail::evidence_materialized_chunks_op_count(state.chunks) +
-                               (_is_hash_map_cache_enabled ? 1 : 0), "empty_input");
+    utility::evidence_op_inventory(state.chunks.empty()
+                                     ? 0
+                                     : detail::evidence_materialized_chunks_op_count(state.chunks) +
+                                         (_is_hash_map_cache_enabled ? 1 : 0) +
+                                         (runtime_join_filter_binding() != nullptr ? 1 : 0),
+                                   "empty_input");
   }
+  bool const has_chunks = !state.chunks.empty();
   auto concatenated = detail::concatenate_materialized_chunks(state.chunks, stream_handle, mr);
   state_container build_column_states;
   if (concatenated.table.has_value()) {
@@ -343,6 +346,14 @@ state_container hash_join_build_task::finalize(state_container&& accumulator,
                                                  _is_hash_map_cache_enabled,
                                                  stream_handle,
                                                  mr);
+  // CP3 runtime join filter: the bounds of the complete build's key, after the existing sites.
+  if (auto const& filter = runtime_join_filter_binding(); filter != nullptr && has_chunks) {
+    std::optional<cudf::column_view> keys;
+    if (finalized->has_build_relation()) {
+      keys = finalized->build_keys().column(filter->build_key_position());
+    }
+    filter->publish(keys, stream_handle.ref(), mr);
+  }
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(finalized)})
     .build();

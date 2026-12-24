@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gqe/qep/detail/join_materialized_column_layout.hpp>
+#include <gqe/qep/runtime_join_filter.hpp>
 #include <gqe/qep/task.hpp>
 #include <gqe/query_context.hpp>
 
@@ -59,7 +60,7 @@ namespace qep {
  * use those supplied to `finalize`. cuDF allocates device-side column-view metadata through its
  * own resource. These metadata allocations do not use `mr`.
  */
-class unique_key_inner_join_build_task : public fold_task {
+class unique_key_inner_join_build_task : public fold_task, public runtime_join_filter_producer {
  public:
   /**
    * @brief Construct a unique-key inner-join build task.

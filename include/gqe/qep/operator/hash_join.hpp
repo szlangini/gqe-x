@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gqe/qep/detail/join_materialized_column_layout.hpp>
+#include <gqe/qep/runtime_join_filter.hpp>
 #include <gqe/qep/task.hpp>
 
 #include <cudf/types.hpp>
@@ -77,7 +78,7 @@ class filter_join_indices_task;
  * For `R` retained rows, `K` keys, and `D` values across all retained payload columns, finalization
  * takes `O(D + R * K)` expected work and retains `O(D + R)` storage, including cuDF's hash map.
  */
-class hash_join_build_task : public fold_task {
+class hash_join_build_task : public fold_task, public runtime_join_filter_producer {
  public:
   /**
    * @brief Construct a hash-join build task.
