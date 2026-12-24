@@ -1012,6 +1012,11 @@ service::execution_result plan_executor::operator()(
   return result;
 }
 
+void plan_executor::evict_tables(std::vector<std::string> const& table_names)
+{
+  _cache.evict(table_names);
+}
+
 void plan_executor::end_cache_scope(utility::uuid const& scope)
 {
   if (auto* const cache = _ctx->device_column_cache(); cache != nullptr) {

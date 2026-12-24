@@ -149,6 +149,9 @@ void task_manager::run()
 
   // P-CACHE: a request that ended without its final execution drops its device columns.
   service.on_end_cache_scope([this](utility::uuid scope) { _executor->end_cache_scope(scope); });
+  // F27 / CP5a: the temporary tables that the node manager dropped leave the remote table cache.
+  service.on_evict_tables(
+    [this](std::vector<std::string> table_names) { _executor->evict_tables(table_names); });
 
   // InitNvshmem callback: initialise NVSHMEM and create the execution context.
   service.on_init_nvshmem(

@@ -47,9 +47,10 @@ namespace gqe::task_manager {
  *
  * - Table mappings are explicitly allowed to become stale. The node manager is assumed to manage
  * table lifetimes and never execute a query plan that references non-existing table.
- * - The cache can grow to an unbounded size, because descriptors are never deleted. The table
- * mappings are assumed to be rather small. The lifetime of the task manager process ultimately
- * bounds the cache size.
+ * - Descriptors of client tables are only replaced, never deleted: a dropped client table stays
+ * until a table of the same name replaces it, or the task manager process ends. The node manager
+ * evicts the tables that it names once and drops (the temporary tables of recursive CTEs) through
+ * @ref evict, so that they do not accumulate over the process's lifetime.
  */
 class remote_table_cache : public storage::table_provider {
  public:
@@ -69,6 +70,17 @@ class remote_table_cache : public storage::table_provider {
    * @param[in] descriptors The descriptors received from the node manager.
    */
   void update(std::vector<storage::descriptor> descriptors);
+
+  /**
+   * @brief Forget the tables `table_names`, which the node manager dropped.
+   *
+   * Their descriptors, the attached tables (this process's row-group wrappers) and their device
+   * cache identities are removed, and their device column cache entries freed. Names that the
+   * cache does not hold are ignored. A later descriptor of the same name is attached anew.
+   *
+   * @param[in] table_names The names of the dropped tables.
+   */
+  void evict(std::vector<std::string> const& table_names);
 
   /** @copydoc storage::table_provider::get_table */
   [[nodiscard]] std::shared_ptr<storage::table> get_table(

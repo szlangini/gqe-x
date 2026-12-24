@@ -108,6 +108,19 @@ void remote_table_cache::update(std::vector<storage::descriptor> descriptors)
   }
 }
 
+void remote_table_cache::evict(std::vector<std::string> const& table_names)
+{
+  for (auto const& name : table_names) {
+    std::erase_if(_descriptors, [&](auto const& d) {
+      if (storage::table_name_of(d) != name) { return false; }
+      invalidate_device_columns(d, _ctx);
+      return true;
+    });
+    _device_cache_identities.erase(name);
+    _tables.erase(name);
+  }
+}
+
 std::shared_ptr<storage::table> remote_table_cache::get_table(std::string_view table_name) const
 {
   auto it = _tables.find(std::string{table_name});

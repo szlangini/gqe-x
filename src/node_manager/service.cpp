@@ -303,6 +303,8 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::build_get_tab
   arrow::Int64Builder row_count_builder;
 
   for (auto const& name : table_names) {
+    // F27 / CP5a: the temporary tables of a running recursive query are no client tables.
+    if (name.starts_with("__gqe_recursive_")) { continue; }
     ARROW_RETURN_NOT_OK(catalog_name_builder.Append(default_catalog_name));
     ARROW_RETURN_NOT_OK(db_schema_name_builder.Append(default_db_schema_name));
     ARROW_RETURN_NOT_OK(table_name_builder.Append(name));

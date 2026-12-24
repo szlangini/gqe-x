@@ -127,6 +127,8 @@ void service::on_end_cache_scope(end_cache_scope_callback cb)
   _on_end_cache_scope = std::move(cb);
 }
 
+void service::on_evict_tables(evict_tables_callback cb) { _on_evict_tables = std::move(cb); }
+
 void service::on_init_nvshmem(init_nvshmem_callback cb) { _on_init_nvshmem = std::move(cb); }
 
 void service::on_set_peer_info(set_peer_info_callback cb) { _on_set_peer_info = std::move(cb); }
@@ -237,6 +239,12 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
       descriptors.reserve(request->table_catalog_size());
       for (auto const& desc : request->table_catalog()) {
         descriptors.push_back(rpc::deserialize_storage_descriptor(desc));
+      }
+
+      // Tables the node manager dropped since its last request: forgotten before this plan runs.
+      if (_on_evict_tables && request->evicted_tables_size() > 0) {
+        _on_evict_tables(std::vector<std::string>(request->evicted_tables().begin(),
+                                                  request->evicted_tables().end()));
       }
 
       auto opt_params =

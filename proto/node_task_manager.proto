@@ -98,6 +98,10 @@ message ExecutePlanRequest {
   // Whether the node manager runs this plan repeatedly within the scope (a recursive CTE's
   // recursive term, once per iteration). Its reads then fill the cache on their first read.
   bool                  cache_scope_repeating   = 8;
+  // Shared-memory tables that the node manager dropped since its previous request (the temporary
+  // tables of recursive CTEs, which are never named again). The task manager forgets them before
+  // the plan runs, so that its remote table cache does not grow with every such table.
+  repeated string       evicted_tables          = 9;
 }
 
 // P-CACHE: ends a request's device column cache scope on a task manager. The node manager sends

@@ -151,6 +151,12 @@ class service final : public proto::TaskManagerService::Service {
   using end_cache_scope_callback = std::function<void(utility::uuid scope)>;
 
   /**
+   * @brief Callback invoked with the tables that the node manager dropped
+   * (`ExecutePlanRequest.evicted_tables`), before the plan of that request runs.
+   */
+  using evict_tables_callback = std::function<void(std::vector<std::string> table_names)>;
+
+  /**
    * @brief Values returned by the @ref init_nvshmem_callback after NVSHMEM initialisation.
    */
   struct init_nvshmem_result {
@@ -224,6 +230,12 @@ class service final : public proto::TaskManagerService::Service {
    * @param cb Callback to invoke when EndCacheScope is received.
    */
   void on_end_cache_scope(end_cache_scope_callback cb);
+
+  /**
+   * @brief Register the callback for the dropped tables that an ExecutePlan request names.
+   * @param cb Callback to invoke before the request's plan runs; none ignores them.
+   */
+  void on_evict_tables(evict_tables_callback cb);
 
   /**
    * @brief Register the callback invoked when a bootstrap RPC fails.
@@ -333,6 +345,7 @@ class service final : public proto::TaskManagerService::Service {
   execute_callback _on_execute;
   refresh_stats_callback _on_refresh_stats;
   end_cache_scope_callback _on_end_cache_scope;
+  evict_tables_callback _on_evict_tables;
   init_nvshmem_callback _on_init_nvshmem;
   set_peer_info_callback _on_set_peer_info;
   fail_stop_callback _on_fail_stop;

@@ -138,3 +138,24 @@ TEST_F(RemoteTableCacheTest, OnlyChangedTableIsRefreshed)
   EXPECT_EQ(t1_first, t1_second);
   EXPECT_NE(t2_first, t2_second);
 }
+
+// F27 / CP5a: the node manager names the temporary tables it dropped; they leave the cache.
+TEST_F(RemoteTableCacheTest, EvictForgetsDroppedTables)
+{
+  cache.update({
+    make_parquet("__gqe_recursive_1", {"/data/t1.parquet"}),
+    make_parquet("t2", {"/data/t2.parquet"}),
+  });
+  auto const kept = cache.get_table("t2");
+
+  cache.evict({"__gqe_recursive_1", "never_cached"});
+
+  EXPECT_THROW(std::ignore = cache.get_table("__gqe_recursive_1"), std::logic_error);
+  EXPECT_EQ(cache.get_table("t2"), kept);
+  EXPECT_FALSE(cache.device_cache_identity("__gqe_recursive_1").has_value());
+
+  // The same descriptor again is attached anew, not taken for a known one.
+  cache.update({make_parquet("__gqe_recursive_1", {"/data/t1.parquet"})});
+  EXPECT_NE(cache.get_table("__gqe_recursive_1"), nullptr);
+  EXPECT_EQ(cache.get_table("t2"), kept);
+}

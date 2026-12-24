@@ -719,6 +719,11 @@ node_manager::execution_result node_manager::execute_on_task_managers(
     *table_catalog.Add() = rpc::serialize_storage_descriptor(descriptor);
   }
 
+  // F27 / CP5a: the tables dropped since the last execution leave every task manager's remote
+  // table cache. Sent once: a rank that does not receive them (a failed RPC) keeps their
+  // descriptors, which are never read again, until it is replaced.
+  auto const evicted_tables = std::exchange(_evicted_remote_tables, {});
+
   // The group stays alive for the whole operation, also if it fails and is replaced meanwhile.
   auto const group     = acquire_ready_group();
   auto const& channels = group->channels();
@@ -781,6 +786,9 @@ node_manager::execution_result node_manager::execute_on_task_managers(
         *request.mutable_query_id()                = rpc::serialize_uuid(query_id);
         *request.mutable_table_catalog()           = table_catalog;
         *request.mutable_optimization_parameters() = serialized_opt_params;
+        for (auto const& name : evicted_tables) {
+          request.add_evicted_tables(name);
+        }
         if (cache_scope != nullptr) {
           *request.mutable_cache_scope() = rpc::serialize_uuid(cache_scope->id);
           request.set_cache_scope_final(cache_scope->is_final);
@@ -1039,7 +1047,12 @@ constexpr std::size_t max_recursive_iterations = 10'000;
  */
 class recursive_cte_tables {
  public:
-  explicit recursive_cte_tables(gqe::catalog& catalog) : _catalog(catalog) {}
+  /// `dropped` collects the name of every table dropped, for the task managers' remote table
+  /// caches (`node_manager::_evicted_remote_tables`).
+  recursive_cte_tables(gqe::catalog& catalog, std::vector<std::string>& dropped)
+    : _catalog(catalog), _dropped(dropped)
+  {
+  }
   recursive_cte_tables(recursive_cte_tables const&)            = delete;
   recursive_cte_tables& operator=(recursive_cte_tables const&) = delete;
 
@@ -1091,7 +1104,10 @@ class recursive_cte_tables {
   void drop(std::string const& name) noexcept
   {
     try {
-      if (_catalog.has_table(name)) { _catalog.unregister_table(name); }
+      if (_catalog.has_table(name)) {
+        _catalog.unregister_table(name);
+        _dropped.push_back(name);
+      }
     } catch (std::exception const& error) {
       GQE_LOG_ERROR("Cannot drop the recursive CTE table '{}': {}", name, error.what());
     } catch (...) {
@@ -1100,6 +1116,7 @@ class recursive_cte_tables {
   }
 
   gqe::catalog& _catalog;
+  std::vector<std::string>& _dropped;
   std::vector<std::string> _names;
   bool _keep = false;
 };
@@ -1255,7 +1272,7 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   } scope_guard{.self = *this, .scope = cache_scope.id, .is_dispatched = false, .is_ended = false};
   // F27: recursive CTEs are computed while the plan is parsed, each once per id, into temporary
   // tables that live until this query ends; the plan reads their rows.
-  recursive_cte_tables recursive_tables(*_catalog);
+  recursive_cte_tables recursive_tables(*_catalog, _evicted_remote_tables);
   // The computed CTEs by id, one level per bound work table: a CTE computed in an iteration's
   // recursive term may read that iteration's work table, so it is only reused within the
   // iteration, and its tables are dropped after it.

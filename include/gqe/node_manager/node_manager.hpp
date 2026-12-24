@@ -538,6 +538,15 @@ class node_manager {
    * statistics table re-materializes only when this differs from the current version.
    */
   std::optional<std::uint64_t> _materialized_stats_version;
+
+  /**
+   * @brief The shared-memory tables that the node dropped since its last execution on the task
+   * managers and that are never named again (the temporary tables of recursive CTEs). The next
+   * @ref execute_on_task_managers sends them to every task manager
+   * (`ExecutePlanRequest.evicted_tables`), which forgets them in its remote table cache. Guarded
+   * by @c _execute_mutex.
+   */
+  std::vector<std::string> _evicted_remote_tables;
 };
 
 }  // namespace gqe::node_manager

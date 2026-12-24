@@ -129,6 +129,13 @@ class plan_executor {
    */
   void end_cache_scope(utility::uuid const& scope);
 
+  /**
+   * @brief Forget tables that the node manager dropped (see remote_table_cache::evict).
+   *
+   * @param[in] table_names The names of the dropped tables.
+   */
+  void evict_tables(std::vector<std::string> const& table_names);
+
  private:
   task_manager_context* _ctx;
   remote_table_cache _cache;
