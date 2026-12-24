@@ -29,6 +29,7 @@
 #include <gqe/physical/filter.hpp>
 #include <gqe/physical/join.hpp>
 #include <gqe/physical/read.hpp>
+#include <gqe/physical/sort.hpp>
 #include <gqe/qep/operator/equality_semi_anti_join.hpp>
 #include <gqe/qep/operator/hash_join.hpp>
 #include <gqe/qep/operator/unique_key_inner_join.hpp>
@@ -204,9 +205,27 @@ bool has_bound_build(qep::query_execution_plan const& plan)
   return false;
 }
 
+/// `root` ordered by all of its columns, ascending, NULLs first (the order of `cudf::sort`).
+std::shared_ptr<physical::relation> order_by_all(std::shared_ptr<physical::relation> root)
+{
+  auto const width = root->output_data_types().size();
+  std::vector<std::unique_ptr<gqe::expression>> keys;
+  for (std::size_t i = 0; i < width; ++i) {
+    keys.push_back(
+      std::make_unique<gqe::column_reference_expression>(static_cast<cudf::size_type>(i)));
+  }
+  return std::make_shared<physical::concatenate_sort_relation>(
+    std::move(root),
+    std::vector<std::shared_ptr<physical::relation>>{},
+    std::move(keys),
+    std::vector<cudf::order>(width, cudf::order::ASCENDING),
+    std::vector<cudf::null_order>(width, cudf::null_order::BEFORE));
+}
+
 /// The result of one execution and the runtime join filters lowering bound.
 struct execution {
-  std::unique_ptr<cudf::table> sorted;  ///< The sorted result.
+  std::unique_ptr<cudf::table> actual;  ///< The result as the engine returned it.
+  std::unique_ptr<cudf::table> sorted;  ///< The result sorted by `cudf::sort`.
   /// The bound reads of the lowered plan, which share their filters with the executed clones.
   std::vector<storage::oneshot_in_memory_read_task const*> filtered_reads;
   qep::physical_qep_transformation_result lowered;  ///< Owns the reads above.
@@ -266,23 +285,20 @@ class QepRuntimeJoinFilterIntegrationTest : public gqe::test::BaseFixture {
     EXPECT_TRUE(result.has_value());
     auto table = qep::to_table_view(*result);
     EXPECT_TRUE(table.has_value());
-    return execution{cudf::sort(*table), std::move(filtered_reads), std::move(lowered)};
+    return execution{std::make_unique<cudf::table>(*table),
+                     cudf::sort(*table),
+                     std::move(filtered_reads),
+                     std::move(lowered)};
   }
 
-  /// The rows `read` emits now, with its filters as published by the execution.
-  cudf::size_type rows_read(storage::oneshot_in_memory_read_task const& read)
-  {
-    auto iterator        = read.initialize(qep::state_container_view{}, ctx_ref);
-    cudf::size_type rows = 0;
-    while (auto chunk = read.next(qep::state_container_view{iterator}, ctx_ref)) {
-      auto const table = qep::to_table_view(*chunk);
-      if (table) { rows += table->num_rows(); }
-    }
-    read.finalize(std::move(iterator), ctx_ref);
-    return rows;
-  }
-
-  /// Execute `root` with and without runtime join filters; the results must be identical.
+  /**
+   * @brief Execute `root` with and without runtime join filters.
+   *
+   * The join's output order is not defined, so the two results of `root` are compared as sorted
+   * tables. `root` under an ORDER BY of all its columns has a defined order: those two results are
+   * compared as returned, and against the sorted result of `root`. Returns the execution of
+   * `root` with filters, whose filters hold the uses of the reads that actually executed.
+   */
   execution execute_both(std::shared_ptr<physical::relation> root,
                          storage::table_provider const& provider)
   {
@@ -290,7 +306,42 @@ class QepRuntimeJoinFilterIntegrationTest : public gqe::test::BaseFixture {
     EXPECT_TRUE(without.filtered_reads.empty());
     auto with = execute(root, provider, true);
     CUDF_TEST_EXPECT_TABLES_EQUAL(without.sorted->view(), with.sorted->view());
+
+    auto const ordered       = order_by_all(root);
+    auto const ordered_plain = execute(ordered, provider, false);
+    auto const ordered_with  = execute(ordered, provider, true);
+    EXPECT_EQ(ordered_with.filtered_reads.size(), with.filtered_reads.size());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(ordered_plain.actual->view(), ordered_with.actual->view());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(with.sorted->view(), ordered_with.actual->view());
     return with;
+  }
+
+  /// The uses of filter `binding` of the single filtered read, by the reads that executed.
+  static qep::runtime_join_filter::use_statistics uses(execution const& run,
+                                                       std::size_t binding = 0)
+  {
+    EXPECT_EQ(run.filtered_reads.size(), 1);
+    if (run.filtered_reads.empty()) { return {}; }
+    auto const bindings = run.filtered_reads.front()->runtime_join_filters();
+    EXPECT_LT(binding, bindings.size());
+    if (binding >= bindings.size()) { return {}; }
+    return bindings[binding].filter->statistics();
+  }
+
+  /// Every executed split of the filtered read applied the filter and kept `rows_kept` of 40 rows
+  /// in `partitions_kept` of 8 partitions.
+  static void expect_pruned(execution const& run,
+                            std::uint64_t rows_kept,
+                            std::uint64_t partitions_kept,
+                            std::size_t binding = 0)
+  {
+    auto const stats = uses(run, binding);
+    EXPECT_GE(stats.applied_reads, 1U);
+    EXPECT_EQ(stats.unapplied_reads, 0U) << "a split initialized before the build published";
+    EXPECT_EQ(stats.rows_total, 40U);
+    EXPECT_EQ(stats.rows_kept, rows_kept);
+    EXPECT_EQ(stats.partitions_total, 8U);
+    EXPECT_EQ(stats.partitions_kept, partitions_kept);
   }
 
   gqe::context_reference ctx_ref;
@@ -333,7 +384,7 @@ TEST_F(QepRuntimeJoinFilterIntegrationTest, InnerJoinPrunesTheProbeReadAndKeepsT
         EXPECT_EQ(*published,
                   (qep::runtime_join_filter::bounds{.min = int64_t{12}, .max = int64_t{17}}));
       }
-      EXPECT_EQ(rows_read(read), 10);
+      expect_pruned(result, 10, 2);
       // STRING keys have no unique-key join; they take the general hash join.
       bool const unique_build = unique && key_type.id() == cudf::type_id::INT64;
       EXPECT_EQ(has_bound_build<qep::unique_key_inner_join_build_task>(result.lowered.plan),
@@ -358,7 +409,7 @@ TEST_F(QepRuntimeJoinFilterIntegrationTest, SemiJoinPrunesTheProbeRead)
     make_table_from_columns(int64_wrapper{30, 31}.release(), int64_wrapper{300, 310}.release());
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.sorted->view());
   ASSERT_EQ(result.filtered_reads.size(), 1);
-  EXPECT_EQ(rows_read(*result.filtered_reads.front()), 5);
+  expect_pruned(result, 5, 1);
   EXPECT_TRUE(has_bound_build<qep::equality_semi_anti_join_build_task>(result.lowered.plan));
 }
 
@@ -389,8 +440,10 @@ TEST_F(QepRuntimeJoinFilterIntegrationTest, FilterTracesThroughAStreamedInnerJoi
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.sorted->view());
   ASSERT_EQ(result.filtered_reads.size(), 1);
   EXPECT_EQ(result.filtered_reads.front()->runtime_join_filters().size(), 2);
-  // [12, 17] on the key and [100, 130] on the value (10 * key): only the partition of 10..14.
-  EXPECT_EQ(rows_read(*result.filtered_reads.front()), 5);
+  // [12, 17] on the key and [100, 130] on the value (10 * key): only the partition of 10..14,
+  // recorded on both filters.
+  expect_pruned(result, 5, 1, 0);
+  expect_pruned(result, 5, 1, 1);
 }
 
 // No filter where dropping a probe row could change the result, or where the read has another

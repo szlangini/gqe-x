@@ -108,18 +108,41 @@ void runtime_join_filter::publish(std::optional<cudf::column_view> const& keys,
                                  .max = host_bound(*extremes.second, stream)};
   }
   evidence_minmax.close();
-  if (!computed.has_value()) { return; }
 
   std::scoped_lock const guard{_mutex};
   if (_is_published) {
-    // A fold finalizes once, so this does not happen in a lowered plan. Withdraw the bounds rather
-    // than let later reads use bounds that may not cover this build.
+    // The single-publication invariant (see the class): a fold finalizes once. Any second
+    // publication, with or without bounds, withdraws them for every later read.
     GQE_LOG_WARN("runtime_join_filter: published twice; withdrawing the bounds");
     _bounds.reset();
     return;
   }
   _is_published = true;
   _bounds       = std::move(computed);
+}
+
+void runtime_join_filter::record_use(bool applied,
+                                     std::uint64_t partitions_total,
+                                     std::uint64_t partitions_kept,
+                                     std::uint64_t rows_total,
+                                     std::uint64_t rows_kept) const
+{
+  std::scoped_lock const guard{_mutex};
+  if (!applied) {
+    ++_statistics.unapplied_reads;
+    return;
+  }
+  ++_statistics.applied_reads;
+  _statistics.partitions_total += partitions_total;
+  _statistics.partitions_kept += partitions_kept;
+  _statistics.rows_total += rows_total;
+  _statistics.rows_kept += rows_kept;
+}
+
+runtime_join_filter::use_statistics runtime_join_filter::statistics() const
+{
+  std::scoped_lock const guard{_mutex};
+  return _statistics;
 }
 
 std::optional<runtime_join_filter::bounds> runtime_join_filter::published() const

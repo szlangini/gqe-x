@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -156,6 +157,18 @@ class query_execution_plan {
    *         sink.
    */
   [[nodiscard]] std::vector<task const*> successors(task const* t) const;
+
+  /** @brief The number of tasks in the QEP, without copying the task list. */
+  [[nodiscard]] std::size_t task_count() const noexcept { return _tasks.size(); }
+
+  /**
+   * @brief The successors of a task, as `successors` returns them, without copying them.
+   *
+   * @param[in] t The task.
+   *
+   * @return A view into the QEP, valid as long as the QEP. Empty if the task is a sink.
+   */
+  [[nodiscard]] std::span<task const* const> successors_view(task const* t) const noexcept;
 
  private:
   query_execution_plan(std::vector<std::unique_ptr<task>>&& tasks,

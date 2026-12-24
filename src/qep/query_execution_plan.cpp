@@ -70,6 +70,13 @@ std::vector<task const*> query_execution_plan::successors(task const* t) const
   return it != _successors.end() ? it->second : std::vector<task const*>{};
 }
 
+std::span<task const* const> query_execution_plan::successors_view(task const* t) const noexcept
+{
+  auto it = _successors.find(t);
+  return it != _successors.end() ? std::span<task const* const>{it->second}
+                                 : std::span<task const* const>{};
+}
+
 // -----------------------------------------------------------------------------
 // query_execution_plan_builder
 // -----------------------------------------------------------------------------

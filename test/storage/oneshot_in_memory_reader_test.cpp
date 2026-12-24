@@ -728,8 +728,18 @@ TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterPrunesDisjointPartitionsOnceP
   EXPECT_EQ(*filter->published(),
             (gqe::qep::runtime_join_filter::bounds{.min = int32_t{13}, .max = int32_t{20}}));
 
+  EXPECT_EQ(filter->statistics(),
+            (gqe::qep::runtime_join_filter::use_statistics{.unapplied_reads = 1}));
+
   // Partitions [0,1], [2,3], [10,11] and [30,31] are disjoint from [13, 20].
   EXPECT_EQ(int32_rows(execute_once(task, ctx_ref())), (std::vector<int32_t>{12, 13, 20, 21}));
+  EXPECT_EQ(filter->statistics(),
+            (gqe::qep::runtime_join_filter::use_statistics{.applied_reads    = 1,
+                                                           .unapplied_reads  = 1,
+                                                           .partitions_total = 6,
+                                                           .partitions_kept  = 2,
+                                                           .rows_total       = 12,
+                                                           .rows_kept        = 4}));
   // Splits and clones keep the binding.
   auto const split = task.split({1, 3});
   EXPECT_EQ(int32_rows(execute_once(*split, ctx_ref())), (std::vector<int32_t>{12, 13, 20, 21}));
@@ -814,32 +824,83 @@ TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterOrdersStringsBytewise)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, table->column(0));
 }
 
-// Nothing is published for a build without a non-null key; a second publication withdraws the
-// bounds, and the binding is checked against the column.
+// Valid UTF-8 campaign-like strings: multibyte characters (2 and 3 bytes), equal prefixes (a
+// shorter string sorts first), the empty string and embedded NULs, which are bytes like any other
+// (a C-string comparison would end "ab\0c" at "ab"). Bytewise order is also UTF-8 code point order.
+TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterOrdersValidUtf8StringsBytewise)
+{
+  get_query_ctx()->parameters.use_partition_pruning   = true;
+  get_query_ctx()->parameters.zone_map_partition_size = 2;
+
+  using namespace std::string_literals;
+  row_group_storage row_groups;
+  append_string_row_group(row_groups, {""s, "a"s}, 2);             // below: pruned
+  append_string_row_group(row_groups, {"ab"s, "ab\0c"s}, 2);       // max "ab\0c": kept
+  append_string_row_group(row_groups, {"abc"s, "abd"s}, 2);        // inside: kept
+  append_string_row_group(row_groups, {"\u00e9"s, "\u00fc"s}, 2);  // min = max bound: kept
+  append_string_row_group(
+    row_groups, {"\u65e5\u672c"s, "\u65e5\u672c\u8a9e"s}, 2);  // above: pruned
+  append_string_row_group(row_groups, {"ab"s, "ab"s}, 2);      // prefix of the min: pruned
+
+  auto const string_type = cudf::data_type{cudf::type_id::STRING};
+  auto filter            = std::make_shared<gqe::qep::runtime_join_filter>(string_type, 0);
+  std::vector<std::string> const keys{"\u00e9"s, "ab\0b"s, "abz"s, "ab\0b"s};
+  cudf::test::strings_column_wrapper key_column(keys.begin(), keys.end());
+  filter->publish(cudf::column_view{key_column});
+  ASSERT_TRUE(filter->published().has_value());
+  EXPECT_EQ(*filter->published(),
+            (gqe::qep::runtime_join_filter::bounds{.min = "ab\0b"s, .max = "\u00e9"s}));
+
+  gqe::storage::oneshot_in_memory_read_task task{row_group_refs(row_groups), {0}, {string_type}};
+  task.add_runtime_join_filter(filter, 0);
+  auto const output = execute_once(task, ctx_ref());
+  auto const table  = gqe::qep::to_table_view(output);
+  ASSERT_TRUE(table);
+  std::vector<std::string> const kept{"ab"s, "ab\0c"s, "abc"s, "abd"s, "\u00e9"s, "\u00fc"s};
+  cudf::test::strings_column_wrapper expected(kept.begin(), kept.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, table->column(0));
+  auto const stats = filter->statistics();
+  EXPECT_EQ(stats.applied_reads, 1U);
+  EXPECT_EQ(stats.rows_total, 12U);
+  EXPECT_EQ(stats.rows_kept, 6U);
+  EXPECT_EQ(stats.partitions_total, 6U);
+  EXPECT_EQ(stats.partitions_kept, 3U);
+}
+
+// No bounds are published for a build without a non-null key; any second publication, with or
+// without bounds, withdraws them (the single-publication safeguard); the binding is checked
+// against the column.
 TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterPublishesOnlyCompleteNonNullBounds)
 {
   auto const int64_type = cudf::data_type{cudf::type_id::INT64};
-  {
+  cudf::test::fixed_width_column_wrapper<int64_t> empty{};
+  cudf::test::fixed_width_column_wrapper<int64_t> all_null({1, 2}, {false, false});
+  cudf::test::fixed_width_column_wrapper<int64_t> keys({7, 3});
+  std::vector<std::optional<cudf::column_view>> const without_bounds{
+    std::nullopt, cudf::column_view{empty}, cudf::column_view{all_null}};
+  for (auto const& none : without_bounds) {
     gqe::qep::runtime_join_filter filter{int64_type, 0};
-    filter.publish(std::nullopt);
-    EXPECT_FALSE(filter.published().has_value());
-    cudf::test::fixed_width_column_wrapper<int64_t> empty{};
-    filter.publish(cudf::column_view{empty});
-    EXPECT_FALSE(filter.published().has_value());
-    cudf::test::fixed_width_column_wrapper<int64_t> all_null({1, 2}, {false, false});
-    filter.publish(cudf::column_view{all_null});
+    filter.publish(none);
     EXPECT_FALSE(filter.published().has_value());
     EXPECT_EQ(filter.predicate(0), nullptr);
+    // A publication without bounds, then one with bounds: withdrawn.
+    filter.publish(cudf::column_view{keys});
+    EXPECT_FALSE(filter.published().has_value());
   }
-  {
+  for (auto const& second :
+       std::vector<std::optional<cudf::column_view>>{cudf::column_view{keys},
+                                                     std::nullopt,
+                                                     cudf::column_view{empty},
+                                                     cudf::column_view{all_null}}) {
     gqe::qep::runtime_join_filter filter{int64_type, 0};
-    cudf::test::fixed_width_column_wrapper<int64_t> first({7, 3});
-    filter.publish(cudf::column_view{first});
+    filter.publish(cudf::column_view{keys});
     EXPECT_EQ(*filter.published(),
               (gqe::qep::runtime_join_filter::bounds{.min = int64_t{3}, .max = int64_t{7}}));
     EXPECT_NE(filter.predicate(0), nullptr);
-    filter.publish(cudf::column_view{first});
+    // Any second publication withdraws the bounds.
+    filter.publish(second);
     EXPECT_FALSE(filter.published().has_value());
+    EXPECT_EQ(filter.predicate(0), nullptr);
   }
   {
     auto const date_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};

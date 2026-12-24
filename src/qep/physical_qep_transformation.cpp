@@ -2013,13 +2013,13 @@ class qep_lowering_visitor : public physical::relation_visitor {
  * on has exactly one successor, until `probe`.
  */
 [[nodiscard]] bool reaches_only(query_execution_plan const& plan,
+                                std::size_t task_count,
                                 task const* read,
                                 task const* probe)
 {
-  auto const task_count = plan.tasks().size();
-  task const* current   = read;
+  task const* current = read;
   for (std::size_t step = 0; step < task_count; ++step) {
-    auto const successors = plan.successors(current);
+    auto const successors = plan.successors_view(current);
     if (successors.size() != 1) { return false; }
     if (successors.front() == probe) { return true; }
     current = successors.front();
@@ -2035,12 +2035,13 @@ void bind_runtime_join_filters(
   query_execution_plan const& plan,
   std::vector<qep_lowering_visitor::runtime_join_filter_candidate> const& candidates)
 {
+  auto const task_count = plan.task_count();
   for (auto const& candidate : candidates) {
     if (!candidate.read->has_zone_map()) {
       GQE_LOG_DEBUG("Runtime join filter not bound: the probe-side read has no zone map");
       continue;
     }
-    if (!reaches_only(plan, candidate.read, candidate.probe)) {
+    if (!reaches_only(plan, task_count, candidate.read, candidate.probe)) {
       GQE_LOG_DEBUG("Runtime join filter not bound: the probe-side read has another consumer");
       continue;
     }

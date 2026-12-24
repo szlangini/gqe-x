@@ -52,8 +52,16 @@ namespace qep {
  * skipping them cannot change the join's result; rows are never filtered.
  *
  * Publication and consultation are synchronized by a mutex. A read that initializes before the
- * build publishes reads every partition, as without a filter. Nothing is published for a build
- * without a non-null key. A second publication withdraws the bounds for every later read.
+ * build publishes reads every partition, as without a filter. A build without a non-null key
+ * publishes no bounds.
+ *
+ * # Single publication
+ *
+ * A filter is published at most once: lowering creates it per execution and binds it to one build
+ * task, whose fold finalizes once, after every `next`. Reads take a snapshot of the bounds in
+ * `initialize`, which a later publication cannot revoke, so the invariant is what makes the bounds
+ * cover every build row a pruning read is joined with. As a safeguard, any second publication, with
+ * or without bounds, withdraws them for every read that initializes afterwards.
  */
 class runtime_join_filter {
  public:
@@ -97,7 +105,8 @@ class runtime_join_filter {
    * @brief Compute the bounds of the complete build's keys on the device and publish them.
    *
    * One opt-in evidence site of kind `minmax` (`cudf::minmax`, then the host reads of its two
-   * scalars), skipped when `keys` is absent, empty or entirely NULL; then nothing is published.
+   * scalars), skipped when `keys` is absent, empty or entirely NULL; then no bounds are published
+   * (the publication still counts for the single-publication safeguard).
    *
    * @param[in] keys The build's key column, or `std::nullopt` for a build without a relation.
    * @param[in] stream Stream of the build's finalization.
@@ -108,6 +117,33 @@ class runtime_join_filter {
   void publish(std::optional<cudf::column_view> const& keys,
                cuda::stream_ref stream           = cudf::get_default_stream(),
                rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
+  /** @brief How the reads bound to this filter used it (`record_use`), summed over the reads. */
+  struct use_statistics {
+    std::uint64_t applied_reads    = 0;  ///< Reads that pruned with the published bounds.
+    std::uint64_t unapplied_reads  = 0;  ///< Reads without bounds or pruning: read everything.
+    std::uint64_t partitions_total = 0;  ///< Partitions of the applied reads' row groups.
+    std::uint64_t partitions_kept  = 0;  ///< Of those, the partitions the reads kept.
+    std::uint64_t rows_total       = 0;  ///< Rows of the applied reads' row groups.
+    std::uint64_t rows_kept        = 0;  ///< Of those, the rows the reads kept.
+
+    bool operator==(use_statistics const&) const = default;
+  };
+
+  /**
+   * @brief Record one read's use of the filter, in its `initialize`. A read applies the filter when
+   * bounds are published and pruning is on. Partitions are counted in `zone_map_partition_size`
+   * rows (one per row group without a zone map); the kept counts are those of the read's whole
+   * partial filter, of which this filter's range is a conjunct.
+   */
+  void record_use(bool applied,
+                  std::uint64_t partitions_total,
+                  std::uint64_t partitions_kept,
+                  std::uint64_t rows_total,
+                  std::uint64_t rows_kept) const;
+
+  /** @brief The recorded uses (for diagnostics and tests). */
+  [[nodiscard]] use_statistics statistics() const;
 
   /** @brief The published bounds, or `std::nullopt` before or without a publication. */
   [[nodiscard]] std::optional<bounds> published() const;
@@ -126,9 +162,10 @@ class runtime_join_filter {
  private:
   cudf::data_type _key_type;
   cudf::size_type _build_key_position;
-  mutable std::mutex _mutex;      ///< Guards the members below.
-  bool _is_published = false;     ///< Whether `publish` ran at least once with bounds.
-  std::optional<bounds> _bounds;  ///< The bounds; withdrawn by a second publication.
+  mutable std::mutex _mutex;           ///< Guards the members below.
+  bool _is_published = false;          ///< Whether `publish` ran.
+  std::optional<bounds> _bounds;       ///< The bounds; withdrawn by a second publication.
+  mutable use_statistics _statistics;  ///< See `record_use`.
 };
 
 /**

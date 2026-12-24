@@ -193,6 +193,33 @@ qep::state_container oneshot_in_memory_read_task::initialize(
                                        ctx_ref._query_context->parameters.use_partition_pruning,
                                        ctx_ref._query_context->parameters.zone_map_partition_size);
 
+  // CP3: what this read kept, recorded on each of its runtime join filters (diagnostics, tests).
+  if (!_runtime_join_filters.empty()) {
+    auto const& parameters = ctx_ref._query_context->parameters;
+    bool const pruned = parameters.use_partition_pruning && parameters.zone_map_partition_size > 0;
+    std::uint64_t partitions_total = 0;
+    std::uint64_t rows_total       = 0;
+    for (auto const* row_group : _row_groups) {
+      auto const rows = static_cast<std::uint64_t>(row_group->size());
+      rows_total += rows;
+      partitions_total +=
+        row_group->zone_map() != nullptr && parameters.zone_map_partition_size > 0
+          ? gqe::utility::divide_round_up(
+              rows, static_cast<std::uint64_t>(parameters.zone_map_partition_size))
+          : 1;
+    }
+    std::uint64_t partitions_kept = 0;
+    std::uint64_t rows_kept       = 0;
+    for (auto const& [row_group, result] : *pruning_results) {
+      partitions_kept += result.candidate_partitions().size();
+      rows_kept += static_cast<std::uint64_t>(result.num_rows());
+    }
+    for (auto const& binding : _runtime_join_filters) {
+      bool const applied = pruned && binding.filter->published().has_value();
+      binding.filter->record_use(applied, partitions_total, partitions_kept, rows_total, rows_kept);
+    }
+  }
+
   auto private_state = std::make_unique<oneshot_in_memory_iterator_private>();
   if (_column_indexes.empty()) {
     private_state->count_only_rows = detail::checked_row_count(*pruning_results);
