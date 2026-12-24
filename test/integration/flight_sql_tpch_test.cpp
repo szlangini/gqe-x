@@ -9497,6 +9497,21 @@ struct recursive_request_log {
     }
     return most;
   }
+
+  /// Per CTE, sorted: its static-term computations (`k = 0`) and its recursive-term parses.
+  [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>> term_counts() const
+  {
+    std::set<std::string> ctes;
+    for (auto const& s : steps) {
+      ctes.insert(s.cte);
+    }
+    std::vector<std::pair<std::size_t, std::size_t>> counts;
+    for (auto const& cte : ctes) {
+      counts.emplace_back(terms(cte, 0), term_parses(cte));
+    }
+    std::ranges::sort(counts);
+    return counts;
+  }
 };
 
 /** @brief The `:`-separated fields of `text`. */
@@ -9585,117 +9600,133 @@ recursive_request_log recursive_log_after(std::size_t offset, std::string const&
   return last;
 }
 
+/// CP5a: the recursive CTEs over subplans that read no work table, with the expected rows from
+/// DuckDB 1.5.6 over gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/
+/// cp5a_recursive_invariant_duckdb.py).
+constexpr exact_case cp5a_invariant_twice{
+  "WITH RECURSIVE inv(rk, c) AS (SELECT n.n_regionkey, count(*) FROM nation AS n JOIN region "
+  "AS r ON r.r_regionkey = n.n_regionkey GROUP BY n.n_regionkey), t(k, r, d) AS (SELECT "
+  "n_nationkey, n_regionkey, 0 FROM nation WHERE n_nationkey < 3 UNION ALL SELECT t.k + a.c + "
+  "b.c, b.rk, t.d + 1 FROM t JOIN inv AS a ON a.rk = t.r JOIN inv AS b ON b.rk = a.rk WHERE "
+  "t.d < 6) SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
+  "Results (1 rows):\n"
+  "+----+-----+----+----+\n"
+  "| n  | sk  | sd | md |\n"
+  "+----+-----+----+----+\n"
+  "| 21 | 651 | 63 | 6  |\n"
+  "+----+-----+----+----+\n"};
+
+constexpr exact_case cp5a_variant_aggregate{
+  "WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 3 UNION "
+  "ALL SELECT t.k + m.mk, t.d + 1 FROM t CROSS JOIN (SELECT max(k) AS mk FROM t) AS m WHERE "
+  "t.d < 4) SELECT count(*) AS n, sum(k) AS sk, max(k) AS mk, max(d) AS md FROM t",
+  "Results (1 rows):\n"
+  "+----+-----+----+----+\n"
+  "| n  | sk  | mk | md |\n"
+  "+----+-----+----+----+\n"
+  "| 15 | 171 | 32 | 4  |\n"
+  "+----+-----+----+----+\n"};
+
+constexpr exact_case cp5a_nested_invariant{
+  "WITH RECURSIVE ch(k) AS (SELECT n_nationkey FROM nation WHERE n_nationkey < 2 UNION ALL "
+  "SELECT k + 5 FROM ch WHERE k + 5 < 25), t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE "
+  "n_nationkey < 3 UNION ALL SELECT ch.k, t.d + 1 FROM t JOIN ch ON ch.k = t.k + 5) SELECT "
+  "count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
+  "Results (1 rows):\n"
+  "+----+-----+----+----+\n"
+  "| n  | sk  | sd | md |\n"
+  "+----+-----+----+----+\n"
+  "| 11 | 107 | 20 | 4  |\n"
+  "+----+-----+----+----+\n"};
+
+constexpr exact_case cp5a_union_distinct{
+  "WITH RECURSIVE e(s, d) AS (SELECT n.n_nationkey, m.n_nationkey FROM nation AS n JOIN nation "
+  "AS m ON m.n_regionkey = n.n_regionkey AND m.n_nationkey > n.n_nationkey), r(k) AS (SELECT "
+  "n_nationkey FROM nation WHERE n_nationkey < 2 UNION SELECT e.d FROM r JOIN e ON e.s = r.k) "
+  "SELECT count(*) AS n, sum(k) AS sk, min(k) AS lo, max(k) AS hi FROM r",
+  "Results (1 rows):\n"
+  "+----+----+----+----+\n"
+  "| n  | sk | lo | hi |\n"
+  "+----+----+----+----+\n"
+  "| 10 | 97 | 0  | 24 |\n"
+  "+----+----+----+----+\n"};
+
+constexpr exact_case cp5a_nested_variant{
+  "WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 2 UNION "
+  "ALL SELECT u.k, u.d FROM (WITH RECURSIVE u(k, d) AS (SELECT k + 5, d + 1 FROM t WHERE d < 3 "
+  "UNION ALL SELECT u.k + 1, u.d FROM u WHERE u.k < 3 * u.d + 5) SELECT k, d FROM u) AS u) "
+  "SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd FROM t",
+  "Results (1 rows):\n"
+  "+----+-----+----+\n"
+  "| n  | sk  | sd |\n"
+  "+----+-----+----+\n"
+  "| 25 | 274 | 47 |\n"
+  "+----+-----+----+\n"};
+
+/// CP5a: the expected log of a request in a mode of `GQE_RECURSIVE_INVARIANT_MAX_BYTES`.
+enum class cp5a_mode { hoist, disabled, too_large };
+
+/**
+ * @brief The mode that the ctest entry selects: unset or `4294967296` (the default bound, the
+ * semantics entry) hoists, `0` turns hoisting off, `1` makes every computed subplan too large.
+ */
+std::optional<cp5a_mode> cp5a_mode_of_environment()
+{
+  auto const* const max_bytes = std::getenv("GQE_RECURSIVE_INVARIANT_MAX_BYTES");
+  if (max_bytes == nullptr || std::string_view(max_bytes) == "4294967296") {
+    return cp5a_mode::hoist;
+  }
+  if (std::string_view(max_bytes) == "0") { return cp5a_mode::disabled; }
+  if (std::string_view(max_bytes) == "1") { return cp5a_mode::too_large; }
+  return std::nullopt;
+}
+
 /**
  * @brief CP5a: a subplan of a recursive term that reads no work table (of this or an enclosing
  * recursive CTE) is computed once per request into a temporary table, which every later
  * occurrence reads, in this iteration and all later ones; a subplan that reads a work table is
- * still computed in every iteration. Results stay exact: expected rows from DuckDB 1.5.6 over
- * gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/cp5a_recursive_invariant_duckdb.py).
+ * still computed in every iteration. Results stay exact (see the cases above).
  *
  * The node manager logs one `gqe_recursive_invariant` line per computed subplan (the ctest entry
  * sets `GQE_LOG_FILE`), bound to the request by the reply's query id: its own execution (not one
- * of the CTE's steps), its rows, and the number of occurrences that read it. With
- * `GQE_RECURSIVE_INVARIANT_MAX_BYTES` set (the fallback entries), `0` turns hoisting off and `1`
- * makes every computed subplan too large: each subplan then logs one
+ * of the CTE's steps), its rows, its retained shared-memory bytes, and the number of occurrences
+ * that read it. Every CTE's static-term computations and recursive-term parses are checked
+ * exactly, per mode. With `GQE_RECURSIVE_INVARIANT_MAX_BYTES` `0` (hoisting off) or `1` (every
+ * computed subplan too large; the fallback entries), each subplan logs one
  * `gqe_recursive_invariant_fallback` line (`disabled`, or `bytes` with the dropped execution) and
  * is computed in every iteration, as before, with the same results. Every case runs twice: each
- * request computes its subplans anew.
+ * request computes its subplans anew. A failed check does not stop the other cases.
  */
 TEST_F(QepFlightSqlTpchTest, HoistsRecursiveInvariantSubplans)
 {
   ASSERT_NE(std::getenv("GQE_LOG_FILE"), nullptr)
     << "GQE_LOG_FILE is required: the test reads the node manager's recursive-CTE lines from it";
-  enum class mode { hoist, disabled, too_large };
-  auto const* const max_bytes = std::getenv("GQE_RECURSIVE_INVARIANT_MAX_BYTES");
-  auto expected_mode          = mode::hoist;
-  if (max_bytes != nullptr) {
-    ASSERT_TRUE(std::string_view(max_bytes) == "0" || std::string_view(max_bytes) == "1")
-      << "The fallback entries set the bound to 0 (off) or 1 byte, not " << max_bytes;
-    expected_mode = std::string_view(max_bytes) == "0" ? mode::disabled : mode::too_large;
-  }
+  auto const mode_or = cp5a_mode_of_environment();
+  ASSERT_TRUE(mode_or.has_value()) << "GQE_RECURSIVE_INVARIANT_MAX_BYTES must be unset, "
+                                      "4294967296, 0 or 1";
+  auto const expected_mode = *mode_or;
+  using term_counts_type   = std::vector<std::pair<std::size_t, std::size_t>>;
   struct hoist_case {
     exact_case query;
-    std::size_t subplans;     ///< Distinct subplans that read no work table (0 or 1).
-    std::uint64_t copies;     ///< Their occurrences per parse of the recursive term.
-    std::uint64_t rows;       ///< Their rows.
-    bool nested_static_once;  ///< Whether every CTE's static term runs once per request.
+    std::size_t subplans;  ///< Distinct subplans that read no work table (0 or 1).
+    std::uint64_t copies;  ///< Their occurrences per parse of the recursive term.
+    std::uint64_t rows;    ///< Their rows.
+    /// Per CTE, sorted: static-term computations and recursive-term parses, by mode.
+    term_counts_type hoisted;
+    term_counts_type disabled;
+    term_counts_type too_large;
   };
+  // The parses of a CTE include the last one, which finds no new row. cp5a_nested_invariant: the
+  // nested CTE ch (1 static term, 5 parses) is computed once when hoisted; inline, in each of the
+  // 5 iterations of t; after the `bytes` fallback, once more for the dropped table. Its
+  // cp5a_nested_variant: u reads t's work table, so it is computed in each of t's 4 iterations
+  // (4 + 2 + 1 + 0 parses).
   std::array<hoist_case, 5> const cases{{
-    // cp5a_invariant_twice
-    {{"WITH RECURSIVE inv(rk, c) AS (SELECT n.n_regionkey, count(*) FROM nation AS n JOIN region "
-      "AS r ON r.r_regionkey = n.n_regionkey GROUP BY n.n_regionkey), t(k, r, d) AS (SELECT "
-      "n_nationkey, n_regionkey, 0 FROM nation WHERE n_nationkey < 3 UNION ALL SELECT t.k + a.c + "
-      "b.c, b.rk, t.d + 1 FROM t JOIN inv AS a ON a.rk = t.r JOIN inv AS b ON b.rk = a.rk WHERE "
-      "t.d < 6) SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
-      "Results (1 rows):\n"
-      "+----+-----+----+----+\n"
-      "| n  | sk  | sd | md |\n"
-      "+----+-----+----+----+\n"
-      "| 21 | 651 | 63 | 6  |\n"
-      "+----+-----+----+----+\n"},
-     1,
-     2,
-     5,
-     true},
-    // cp5a_variant_aggregate
-    {{"WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 3 UNION "
-      "ALL SELECT t.k + m.mk, t.d + 1 FROM t CROSS JOIN (SELECT max(k) AS mk FROM t) AS m WHERE "
-      "t.d < 4) SELECT count(*) AS n, sum(k) AS sk, max(k) AS mk, max(d) AS md FROM t",
-      "Results (1 rows):\n"
-      "+----+-----+----+----+\n"
-      "| n  | sk  | mk | md |\n"
-      "+----+-----+----+----+\n"
-      "| 15 | 171 | 32 | 4  |\n"
-      "+----+-----+----+----+\n"},
-     0,
-     0,
-     0,
-     true},
-    // cp5a_nested_invariant
-    {{"WITH RECURSIVE ch(k) AS (SELECT n_nationkey FROM nation WHERE n_nationkey < 2 UNION ALL "
-      "SELECT k + 5 FROM ch WHERE k + 5 < 25), t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE "
-      "n_nationkey < 3 UNION ALL SELECT ch.k, t.d + 1 FROM t JOIN ch ON ch.k = t.k + 5) SELECT "
-      "count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
-      "Results (1 rows):\n"
-      "+----+-----+----+----+\n"
-      "| n  | sk  | sd | md |\n"
-      "+----+-----+----+----+\n"
-      "| 11 | 107 | 20 | 4  |\n"
-      "+----+-----+----+----+\n"},
-     1,
-     1,
-     10,
-     true},
-    // cp5a_union_distinct
-    {{"WITH RECURSIVE e(s, d) AS (SELECT n.n_nationkey, m.n_nationkey FROM nation AS n JOIN nation "
-      "AS m ON m.n_regionkey = n.n_regionkey AND m.n_nationkey > n.n_nationkey), r(k) AS (SELECT "
-      "n_nationkey FROM nation WHERE n_nationkey < 2 UNION SELECT e.d FROM r JOIN e ON e.s = r.k) "
-      "SELECT count(*) AS n, sum(k) AS sk, min(k) AS lo, max(k) AS hi FROM r",
-      "Results (1 rows):\n"
-      "+----+----+----+----+\n"
-      "| n  | sk | lo | hi |\n"
-      "+----+----+----+----+\n"
-      "| 10 | 97 | 0  | 24 |\n"
-      "+----+----+----+----+\n"},
-     1,
-     1,
-     50,
-     true},
-    // cp5a_nested_variant
-    {{"WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 2 UNION "
-      "ALL SELECT u.k, u.d FROM (WITH RECURSIVE u(k, d) AS (SELECT k + 5, d + 1 FROM t WHERE d < 3 "
-      "UNION ALL SELECT u.k + 1, u.d FROM u WHERE u.k < 3 * u.d + 5) SELECT k, d FROM u) AS u) "
-      "SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd FROM t",
-      "Results (1 rows):\n"
-      "+----+-----+----+\n"
-      "| n  | sk  | sd |\n"
-      "+----+-----+----+\n"
-      "| 25 | 274 | 47 |\n"
-      "+----+-----+----+\n"},
-     0,
-     0,
-     0,
-     false},
+    {cp5a_invariant_twice, 1, 2, 5, {{1, 7}}, {{1, 7}}, {{1, 7}}},
+    {cp5a_variant_aggregate, 0, 0, 0, {{1, 5}}, {{1, 5}}, {{1, 5}}},
+    {cp5a_nested_invariant, 1, 1, 10, {{1, 5}, {1, 5}}, {{1, 5}, {5, 25}}, {{1, 5}, {6, 30}}},
+    {cp5a_union_distinct, 1, 1, 50, {{1, 2}}, {{1, 2}}, {{1, 2}}},
+    {cp5a_nested_variant, 0, 0, 0, {{1, 4}, {4, 7}}, {{1, 4}, {4, 7}}, {{1, 4}, {4, 7}}},
   }};
   ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
   // gqe-cli prints the reply's query id, which binds the log lines to the request.
@@ -9719,38 +9750,43 @@ TEST_F(QepFlightSqlTpchTest, HoistsRecursiveInvariantSubplans)
         << query.expected << "for: " << query.sql << "\nOutput:\n"
         << output;
       auto const query_id = reply_query_id(output);
-      ASSERT_FALSE(query_id.empty()) << "No reply query id for: " << query.sql << "\n" << output;
+      EXPECT_FALSE(query_id.empty()) << "No reply query id for: " << query.sql << "\n" << output;
+      if (query_id.empty()) { continue; }
       auto const got = recursive_log_after(offset, query_id);
       auto const at  = std::format("run {}: {}", run, query.sql);
-      ASSERT_FALSE(got.steps.empty()) << "No recursive steps logged for " << at;
+      EXPECT_FALSE(got.steps.empty()) << "No recursive steps logged for " << at;
+      if (got.steps.empty()) { continue; }
       EXPECT_EQ(got.malformed, 0U) << at;
+      auto const& counts = expected_mode == cp5a_mode::hoist      ? c.hoisted
+                           : expected_mode == cp5a_mode::disabled ? c.disabled
+                                                                  : c.too_large;
+      EXPECT_EQ(got.term_counts(), counts) << at;
       std::set<std::string> step_children;
       for (auto const& s : got.steps) {
         step_children.insert(s.child);
       }
       if (c.subplans == 0) {
         // Every subplan of the recursive term reads a work table: nothing is hoisted, nothing
-        // falls back, and a nested CTE over the outer work table is computed in every iteration.
+        // falls back.
         EXPECT_TRUE(got.invariants.empty()) << at;
         EXPECT_TRUE(got.fallbacks.empty()) << at;
-        if (!c.nested_static_once) { EXPECT_GT(got.max_static_terms(), 1U) << at; }
         continue;
       }
-      if (expected_mode == mode::hoist) {
-        ASSERT_EQ(got.invariants.size(), c.subplans) << at;
+      if (expected_mode == cp5a_mode::hoist) {
         EXPECT_TRUE(got.fallbacks.empty()) << at;
+        EXPECT_EQ(got.invariants.size(), c.subplans) << at;
+        if (got.invariants.size() != c.subplans) { continue; }
         auto const& inv = got.invariants.front();
         EXPECT_EQ(inv.key.size(), 16U) << at;
         EXPECT_EQ(inv.rows, c.rows) << at;
         EXPECT_GT(inv.bytes, 0U) << at;
+        EXPECT_LE(inv.bytes, std::uint64_t{4} << 30) << at;
         // Read by every occurrence of every parse of the recursive term that met it.
         EXPECT_EQ(inv.k, 1U) << at;
         EXPECT_EQ(inv.reads, c.copies * got.term_parses(inv.cte)) << at;
         EXPECT_GE(got.term_parses(inv.cte), 2U) << "A loop of one parse proves no reuse: " << at;
         // Its own execution, not a step of any CTE.
         EXPECT_FALSE(step_children.contains(inv.child)) << at;
-        // Each CTE's static term ran once: a nested CTE inside the subplan was computed once.
-        EXPECT_EQ(got.max_static_terms(), 1U) << at;
         // A new request computes it anew.
         if (run == 0) {
           first_children[i] = inv.child;
@@ -9761,11 +9797,12 @@ TEST_F(QepFlightSqlTpchTest, HoistsRecursiveInvariantSubplans)
       }
       // Fallback: no subplan is kept, each logs one fallback and is computed in every iteration.
       EXPECT_TRUE(got.invariants.empty()) << at;
-      ASSERT_EQ(got.fallbacks.size(), c.subplans) << at;
+      EXPECT_EQ(got.fallbacks.size(), c.subplans) << at;
+      if (got.fallbacks.size() != c.subplans) { continue; }
       auto const& fb = got.fallbacks.front();
       EXPECT_EQ(fb.key.size(), 16U) << at;
       EXPECT_EQ(fb.k, 1U) << at;
-      if (expected_mode == mode::disabled) {
+      if (expected_mode == cp5a_mode::disabled) {
         EXPECT_EQ(fb.reason, "disabled") << at;
         EXPECT_EQ(fb.child, "none") << at;
         EXPECT_EQ(fb.bytes, 0U) << at;
@@ -9775,11 +9812,94 @@ TEST_F(QepFlightSqlTpchTest, HoistsRecursiveInvariantSubplans)
         EXPECT_FALSE(step_children.contains(fb.child)) << at;
         EXPECT_GT(fb.bytes, 1U) << at;
       }
-      if (c.query.sql.find("ch(k)") != std::string_view::npos) {
-        EXPECT_GT(got.max_static_terms(), 1U) << "The nested CTE was not recomputed: " << at;
-      }
     }
   }
+}
+
+/**
+ * @brief CP5a: the bound counts the retained shared-memory bytes of a kept subplan (row groups,
+ * null masks, zone maps, table structures), not only its column payload, and a kept subplan
+ * never retains more than the bound. cp5a_invariant_twice keeps 5 rows of two integer columns: a
+ * payload of at most 80 bytes. Under the default bound it is kept with its retained bytes R; a
+ * bound of 80 bytes (enough for the payload alone), of R / 2 and of R - 1 drops it (`bytes`),
+ * with the same results; a bound of 2 R keeps it. Every kept subplan retains at most the bound,
+ * every dropped one more. Run in the semantics entry only (the default bound).
+ */
+TEST_F(QepFlightSqlTpchTest, BoundsRecursiveInvariantsByRetainedBytes)
+{
+  ASSERT_NE(std::getenv("GQE_LOG_FILE"), nullptr)
+    << "GQE_LOG_FILE is required: the test reads the node manager's recursive-CTE lines from it";
+  ASSERT_EQ(cp5a_mode_of_environment(), cp5a_mode::hoist)
+    << "Runs under the default bound (the semantics entry)";
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  struct print_query_id {
+    print_query_id() { setenv("GQE_CLI_PRINT_QUERY_ID", "1", /*overwrite=*/1); }
+    ~print_query_id() { unsetenv("GQE_CLI_PRINT_QUERY_ID"); }
+    print_query_id(print_query_id const&)            = delete;
+    print_query_id& operator=(print_query_id const&) = delete;
+  } const query_ids;
+  auto const& query = cp5a_invariant_twice;
+  // Runs the query; the request's log, or nothing after a failed check.
+  auto const run = [&](std::string const& at) -> std::optional<recursive_request_log> {
+    auto const offset        = cache_log_from(0).size();
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+    EXPECT_EQ(exit_code, 0) << at << "\nOutput:\n" << output;
+    if (exit_code != 0) { return std::nullopt; }
+    EXPECT_NE(output.find(query.expected), std::string::npos)
+      << at << "\nExpected:\n"
+      << query.expected << "Output:\n"
+      << output;
+    auto const query_id = reply_query_id(output);
+    EXPECT_FALSE(query_id.empty()) << at << "\n" << output;
+    if (query_id.empty()) { return std::nullopt; }
+    auto got = recursive_log_after(offset, query_id);
+    EXPECT_FALSE(got.steps.empty()) << at;
+    EXPECT_EQ(got.malformed, 0U) << at;
+    EXPECT_EQ(got.invariants.size() + got.fallbacks.size(), 1U) << at;
+    if (got.steps.empty() || got.invariants.size() + got.fallbacks.size() != 1) {
+      return std::nullopt;
+    }
+    return got;
+  };
+
+  auto const unbounded = run("default bound");
+  ASSERT_TRUE(unbounded.has_value());
+  ASSERT_EQ(unbounded->invariants.size(), 1U) << "Not kept under the default bound";
+  auto const retained = unbounded->invariants.front().bytes;
+  constexpr std::uint64_t payload_at_most = 5 * 2 * 8;
+  EXPECT_GT(retained, payload_at_most) << "The retained bytes count only the column payload";
+
+  struct bound_case {
+    std::uint64_t bound;
+    std::optional<bool> is_kept;  ///< Whether it must be kept; either way at the very boundary.
+  };
+  std::array<bound_case, 4> const bounds{{{payload_at_most, false},
+                                          {retained / 2, false},
+                                          {retained - 1, std::nullopt},
+                                          {2 * retained, true}}};
+  for (auto const& [bound, is_kept] : bounds) {
+    auto const at = std::format("bound {} (retained {} under the default bound)", bound, retained);
+    scoped_session_option const option(
+      g_config.client_bin, g_server.port(), "recursive_invariant_max_bytes", std::to_string(bound));
+    EXPECT_TRUE(option.is_set()) << at << ": " << option.error_output();
+    if (!option.is_set()) { continue; }
+    auto const got = run(at);
+    if (!got) { continue; }
+    for (auto const& inv : got->invariants) {
+      EXPECT_LE(inv.bytes, bound) << at;
+      EXPECT_GT(inv.bytes, payload_at_most) << at;
+    }
+    for (auto const& fb : got->fallbacks) {
+      EXPECT_EQ(fb.reason, "bytes") << at;
+      EXPECT_GT(fb.bytes, bound) << at;
+      EXPECT_NE(fb.child, "none") << at;
+    }
+    if (is_kept) { EXPECT_EQ(got->invariants.size(), *is_kept ? 1U : 0U) << at; }
+  }
+  // The bound is restored: kept again.
+  auto const restored = run("restored bound");
+  ASSERT_TRUE(restored.has_value());
+  EXPECT_EQ(restored->invariants.size(), 1U);
 }
 
 /**
