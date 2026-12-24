@@ -81,15 +81,17 @@ std::vector<row_range> result_row_ranges(std::int64_t num_rows,
 namespace {
 
 /**
- * @brief An output stream that writes into a `std::string` of a known size.
+ * @brief An output stream that appends to a `std::string` whose capacity holds a known size.
  *
- * The string is sized once by the caller, so the stream neither grows nor copies it. A write past
- * the end fails, which `to_arrow_ipc` reports as an error (the size comes from a first pass of the
+ * The caller reserves the size once, so the stream neither grows nor copies the string, and no
+ * byte is written twice: `resize` would first zero the whole string. A write past the reserved
+ * size fails, which `to_arrow_ipc` reports as an error (the size comes from a first pass of the
  * same writer, so it does not happen).
  */
 class fixed_string_output_stream final : public arrow::io::OutputStream {
  public:
-  explicit fixed_string_output_stream(std::string* out) : _out(out) {}
+  /// @p out must be empty, with a capacity of at least @p size bytes.
+  fixed_string_output_stream(std::string* out, std::int64_t size) : _out(out), _size(size) {}
 
   arrow::Status Close() override
   {
@@ -99,25 +101,28 @@ class fixed_string_output_stream final : public arrow::io::OutputStream {
 
   [[nodiscard]] bool closed() const override { return _is_closed; }
 
-  [[nodiscard]] arrow::Result<std::int64_t> Tell() const override { return _position; }
+  [[nodiscard]] arrow::Result<std::int64_t> Tell() const override
+  {
+    return static_cast<std::int64_t>(_out->size());
+  }
 
   arrow::Status Write(void const* data, std::int64_t nbytes) override
   {
     if (_is_closed) { return arrow::Status::IOError("The IPC output stream is closed"); }
-    if (nbytes < 0 || nbytes > static_cast<std::int64_t>(_out->size()) - _position) {
+    if (nbytes < 0 || nbytes > _size - static_cast<std::int64_t>(_out->size())) {
       return arrow::Status::IOError("The IPC output exceeds its measured size");
     }
     if (nbytes > 0) {
-      std::memcpy(_out->data() + _position, data, static_cast<std::size_t>(nbytes));
+      // Within the reserved capacity: no reallocation, and only these bytes are written.
+      _out->append(static_cast<char const*>(data), static_cast<std::size_t>(nbytes));
     }
-    _position += nbytes;
     return arrow::Status::OK();
   }
 
  private:
   std::string* _out;
-  std::int64_t _position = 0;
-  bool _is_closed        = false;
+  std::int64_t _size;
+  bool _is_closed = false;
 };
 
 /// Writes @p batch as an Arrow IPC stream (the schema, the batch, the end marker) to @p sink.
@@ -152,9 +157,11 @@ std::string to_arrow_ipc(arrow::RecordBatch const& batch)
 
   // Second pass: the same writer on the same batch writes the same bytes, straight into the
   // string that the result message takes over. There is no growing sink and no copy of it.
+  // The string is reserved, not resized: resizing would zero every byte before the writer
+  // overwrites it, one more pass over the slice's memory.
   std::string ipc;
-  ipc.resize(static_cast<std::size_t>(size));
-  auto const sink = std::make_shared<fixed_string_output_stream>(&ipc);
+  ipc.reserve(static_cast<std::size_t>(size));
+  auto const sink = std::make_shared<fixed_string_output_stream>(&ipc, size);
   write_arrow_ipc(batch, sink);
   auto const written = sink->Tell().ValueOrDie();
   if (written != size) {
