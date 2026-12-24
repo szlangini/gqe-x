@@ -1545,6 +1545,18 @@ target_compile_definitions(
   PUBLIC TEST_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resource/")
 add_test(NAME substrait_json_test COMMAND substrait_json_test)
 
+# CP5a: which subplans of a recursive term read no work table, and the parser's hand-off of them.
+add_executable(substrait_recursive_invariant_test
+               logical/substrait_recursive_invariant_test.cpp)
+target_include_directories(substrait_recursive_invariant_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(substrait_recursive_invariant_test PUBLIC gqe)
+target_link_libraries(substrait_recursive_invariant_test PRIVATE proto)
+target_link_libraries(substrait_recursive_invariant_test PUBLIC GTest::gtest_main
+                                                                GTest::gmock)
+add_test(NAME substrait_recursive_invariant_test
+         COMMAND substrait_recursive_invariant_test)
+
 add_executable(column_name_assignment_test
                optimizer/column_name_assignment_test.cpp)
 target_include_directories(column_name_assignment_test
@@ -1817,6 +1829,22 @@ set_tests_properties(
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
              PASS_REGULAR_EXPRESSION
              "\\[  PASSED  \\] ${GQEX_SEMANTICS_TEST_COUNT} tests")
+
+# CP5a: the fallbacks of the recursive invariant subplans, the same cases and results as in the
+# semantics entry. 0 turns hoisting off; 1 byte makes every computed subplan too large, so it is
+# dropped and computed at each occurrence.
+foreach(GQEX_CP5A_BOUND 0 1)
+  add_test(NAME flight_sql_cp5a_fallback_${GQEX_CP5A_BOUND}_test
+           COMMAND flight_sql_tpch_test
+                   --gtest_filter=QepFlightSqlTpchTest.HoistsRecursiveInvariantSubplans)
+  set_tests_properties(
+    flight_sql_cp5a_fallback_${GQEX_CP5A_BOUND}_test
+    PROPERTIES ENVIRONMENT_MODIFICATION
+               "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_cp5a_fallback_${GQEX_CP5A_BOUND}_test.log;GQE_RECURSIVE_INVARIANT_MAX_BYTES=set:${GQEX_CP5A_BOUND}"
+               FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+               PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 1 test"
+               RESOURCE_LOCK gqe_shared_memory)
+endforeach()
 
 # E1: the query id in a Flight reply (app_metadata, error trailer) is the id of the query's
 # evidence marks. Needs a GPU, evidence on, and the node manager's log file.
