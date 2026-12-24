@@ -27,9 +27,19 @@
  * from 0.0 and NaN payloads, which a value comparison would hide. Null rows' data bytes are
  * unspecified in both functions and are not compared.
  *
- * When cuDF throws, GQE must throw the same exception type with the same message. When cuDF
- * succeeds, GQE's own parser succeeds too, because it is the same parser. So GQE took its own
- * kernel and not a fallback. `LIBCUDF_JIT_ENABLED` is unset by the ctest entry.
+ * Every case also states its expected outcome, independently of both functions.
+ * - `native()`: cuDF succeeds, and `try_compute_ast_column` returns a column. A non-null result
+ *   proves that GQE's kernel ran and that nothing was delegated.
+ * - `delegated()`: cuDF succeeds, `try_compute_ast_column` declines, and `compute_ast_column`
+ *   returns cuDF's result.
+ * - `fails<E>()`: cuDF throws exactly `E`, `try_compute_ast_column` declines without throwing,
+ *   and `compute_ast_column` throws the same type with the same message.
+ *
+ * The expectations follow the operator definitions of cuDF v26.10.02
+ * (`cudf/detail/operators/*.cuh`, `cpp/src/ast/expression_parser.cpp`). Inputs avoid undefined
+ * behavior. Integer divisors are nonzero, signed values cannot overflow, and float-to-integer casts
+ * see only finite, representable, non-negative values. `LIBCUDF_JIT_ENABLED` is unset by the
+ * ctest entry.
  */
 
 #include "../../src/executor/masked_ast.hpp"
@@ -48,6 +58,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -63,9 +74,11 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <type_traits>
+#include <typeindex>
 #include <typeinfo>
 #include <vector>
 
@@ -162,6 +175,31 @@ std::vector<T> make_values(cudf::size_type rows,
 }
 
 /**
+ * @brief Generate finite, non-negative values that every integer type of a cast represents.
+ *
+ * @tparam T The element type.
+ */
+template <typename T>
+std::vector<T> make_cast_safe_values(cudf::size_type rows, std::mt19937& random)
+{
+  std::vector<T> values(static_cast<std::size_t>(rows));
+  if constexpr (std::is_floating_point_v<T>) {
+    std::uniform_real_distribution<double> uniform(0.0, 1e6);
+    for (auto& value : values) {
+      value = static_cast<T>(uniform(random));
+    }
+  } else {
+    std::uniform_int_distribution<std::uint64_t> uniform(
+      0,
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(std::numeric_limits<T>::max()), 1000000));
+    for (auto& value : values) {
+      value = static_cast<T>(uniform(random));
+    }
+  }
+  return values;
+}
+
+/**
  * @brief Build a fixed-width column from host values.
  *
  * @tparam T The column element type.
@@ -245,6 +283,7 @@ void expect_identical(cudf::column_view expected,
 struct outcome {
   std::unique_ptr<cudf::column> column;
   std::string error;
+  std::optional<std::type_index> error_type;
 };
 
 template <typename Evaluate>
@@ -254,25 +293,74 @@ outcome run(Evaluate&& evaluate)
   try {
     result.column = evaluate();
   } catch (std::exception const& error) {
-    result.error = std::string(typeid(error).name()) + ": " + error.what();
+    result.error      = std::string(typeid(error).name()) + ": " + error.what();
+    result.error_type = std::type_index(typeid(error));
   }
   return result;
 }
 
-/** @brief Evaluate with both functions and require identical results or identical exceptions. */
-void check(cudf::table_view table,
-           cudf::ast::expression const& expression,
-           std::string const& label)
+/** @brief Which function produces the result of a case. */
+enum class route { native, delegated };
+
+/** @brief The expected outcome of one case, as described in the file comment. */
+struct expectation {
+  route path;
+  std::optional<std::type_index> error;
+};
+
+expectation native() { return {route::native, std::nullopt}; }
+
+expectation delegated() { return {route::delegated, std::nullopt}; }
+
+/**
+ * @brief cuDF throws exactly `Error`, and GQE delegates.
+ *
+ * @tparam Error The dynamic exception type that cuDF throws.
+ */
+template <typename Error>
+expectation fails()
 {
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-  auto expected     = run([&] { return cudf::compute_column(table, expression, stream, mr); });
-  auto actual = run([&] { return gqe::detail::compute_ast_column(table, expression, stream, mr); });
-  ASSERT_EQ(expected.error, actual.error) << label;
-  if (expected.column != nullptr) {
-    ASSERT_NE(actual.column, nullptr) << label;
-    expect_identical(expected.column->view(), actual.column->view(), label);
+  return {route::delegated, std::type_index(typeid(Error))};
+}
+
+/** @brief Evaluate with both paths and require the expected, identical outcome. */
+void check(cudf::table_view const& table,
+           cudf::ast::expression const& expression,
+           std::string const& label,
+           expectation const& expected)
+{
+  auto const stream    = cudf::get_default_stream();
+  auto const mr        = cudf::get_current_device_resource_ref();
+  auto const reference = run([&] { return cudf::compute_column(table, expression, stream, mr); });
+  auto const attempt =
+    run([&] { return gqe::detail::try_compute_ast_column(table, expression, stream, mr); });
+  ASSERT_FALSE(attempt.error_type.has_value())
+    << label << ": try_compute_ast_column threw " << attempt.error;
+
+  if (expected.error.has_value()) {
+    ASSERT_TRUE(reference.error_type.has_value()) << label << ": cuDF did not throw";
+    ASSERT_TRUE(*reference.error_type == *expected.error)
+      << label << ": cuDF threw " << reference.error << ", expected " << expected.error->name();
+    ASSERT_EQ(attempt.column.get(), nullptr)
+      << label << ": GQE evaluated an expression cuDF rejects";
+    auto const actual =
+      run([&] { return gqe::detail::compute_ast_column(table, expression, stream, mr); });
+    ASSERT_EQ(reference.error, actual.error) << label;
+    return;
   }
+
+  ASSERT_FALSE(reference.error_type.has_value()) << label << ": cuDF threw " << reference.error;
+  if (expected.path == route::native) {
+    ASSERT_NE(attempt.column.get(), nullptr)
+      << label << ": GQE delegated instead of running its kernel";
+    expect_identical(reference.column->view(), attempt.column->view(), label);
+    return;
+  }
+  ASSERT_EQ(attempt.column.get(), nullptr) << label << ": GQE ran its kernel instead of delegating";
+  auto const actual =
+    run([&] { return gqe::detail::compute_ast_column(table, expression, stream, mr); });
+  ASSERT_FALSE(actual.error_type.has_value()) << label << ": " << actual.error;
+  expect_identical(reference.column->view(), actual.column->view(), label);
 }
 
 std::string describe(ast_operator op) { return "op " + std::to_string(static_cast<int>(op)); }
@@ -320,6 +408,49 @@ constexpr std::array<ast_operator, 12> exact_unary{ast_operator::IDENTITY,
                                                    ast_operator::CAST_TO_UINT64,
                                                    ast_operator::CAST_TO_FLOAT64};
 
+/**
+ * @brief Expected outcome of a binary operator on two operands of numeric type `T`.
+ *
+ * Bitwise operators require integers (`cudf::detail::ops::bitwise_*`). Every other listed
+ * operator is defined for all integer and floating-point types.
+ *
+ * @tparam T The operand type.
+ */
+template <typename T>
+expectation binary_expectation(ast_operator op)
+{
+  bool const is_bitwise = op == ast_operator::BITWISE_AND || op == ast_operator::BITWISE_OR ||
+                          op == ast_operator::BITWISE_XOR;
+  return is_bitwise && std::is_floating_point_v<T> ? fails<cudf::logic_error>() : native();
+}
+
+/**
+ * @brief Expected outcome of a unary operator on an operand of numeric type `T`.
+ *
+ * SQRT, CEIL, FLOOR and RINT require floating point, BIT_INVERT requires an integer. IDENTITY,
+ * IS_NULL, ABS, NOT and the casts are defined for all numeric types.
+ *
+ * @tparam T The operand type.
+ */
+template <typename T>
+expectation unary_expectation(ast_operator op)
+{
+  bool const is_float = std::is_floating_point_v<T>;
+  switch (op) {
+    case ast_operator::SQRT:
+    case ast_operator::CEIL:
+    case ast_operator::FLOOR:
+    case ast_operator::RINT: return is_float ? native() : fails<cudf::logic_error>();
+    case ast_operator::BIT_INVERT: return is_float ? fails<cudf::logic_error>() : native();
+    default: return native();
+  }
+}
+
+bool is_integer_cast(ast_operator op)
+{
+  return op == ast_operator::CAST_TO_INT64 || op == ast_operator::CAST_TO_UINT64;
+}
+
 }  // namespace
 
 template <typename T>
@@ -346,7 +477,11 @@ TYPED_TEST(AstComputeColumnNumericTest, OperatorsColumnsLiteralsAndNulls)
       // Integer divisors are nonzero. Division by zero is undefined for integers.
       auto const right = make_column<T, T>(make_values<T>(rows, true, random), mode, random);
       auto const table = cudf::table_view{{left->view(), right->view()}};
-      auto const base  = type_label<T>() + " rows " + std::to_string(rows) + " " + describe(mode);
+      // Float-to-integer casts are undefined outside the target range, so casts see safe values.
+      auto const cast_safe =
+        make_column<T, T>(make_cast_safe_values<T>(rows, random), mode, random);
+      auto const cast_table = cudf::table_view{{cast_safe->view()}};
+      auto const base = type_label<T>() + " rows " + std::to_string(rows) + " " + describe(mode);
 
       cudf::numeric_scalar<T> valid_literal(static_cast<T>(7), true);
       cudf::numeric_scalar<T> null_literal(static_cast<T>(7), false);
@@ -355,34 +490,49 @@ TYPED_TEST(AstComputeColumnNumericTest, OperatorsColumnsLiteralsAndNulls)
         auto const& a = tree.push(cudf::ast::column_reference(0));
         auto const& b = tree.push(cudf::ast::column_reference(1));
         tree.push(cudf::ast::operation(op, a, b));
-        check(table, tree.back(), base + " column " + describe(op) + " column");
+        check(table,
+              tree.back(),
+              base + " column " + describe(op) + " column",
+              binary_expectation<T>(op));
 
         cudf::ast::tree literal_tree;
         auto const& column  = literal_tree.push(cudf::ast::column_reference(0));
         auto const& valid   = literal_tree.push(cudf::ast::literal(valid_literal));
         auto const& is_null = literal_tree.push(cudf::ast::literal(null_literal));
         literal_tree.push(cudf::ast::operation(op, column, valid));
-        check(table, literal_tree.back(), base + " column " + describe(op) + " literal");
+        check(table,
+              literal_tree.back(),
+              base + " column " + describe(op) + " literal",
+              binary_expectation<T>(op));
         literal_tree.push(cudf::ast::operation(op, is_null, column));
-        check(table, literal_tree.back(), base + " null literal " + describe(op) + " column");
+        check(table,
+              literal_tree.back(),
+              base + " null literal " + describe(op) + " column",
+              binary_expectation<T>(op));
       }
       for (auto const op : bitwise_and_logical) {
         cudf::ast::tree tree;
         auto const& a = tree.push(cudf::ast::column_reference(0));
         auto const& b = tree.push(cudf::ast::column_reference(1));
         tree.push(cudf::ast::operation(op, a, b));
-        check(table, tree.back(), base + " column " + describe(op) + " column");
+        check(table,
+              tree.back(),
+              base + " column " + describe(op) + " column",
+              binary_expectation<T>(op));
       }
       for (auto const op : exact_unary) {
         cudf::ast::tree tree;
         auto const& a = tree.push(cudf::ast::column_reference(0));
         tree.push(cudf::ast::operation(op, a));
-        check(table, tree.back(), base + " " + describe(op) + " column");
+        check(is_integer_cast(op) ? cast_table : table,
+              tree.back(),
+              base + " " + describe(op) + " column",
+              unary_expectation<T>(op));
       }
       // A bare column reference and a bare literal (both wrapped in IDENTITY by the parser).
-      check(table, cudf::ast::column_reference(1), base + " bare column reference");
-      check(table, cudf::ast::literal(valid_literal), base + " bare literal");
-      check(table, cudf::ast::literal(null_literal), base + " bare null literal");
+      check(table, cudf::ast::column_reference(1), base + " bare column reference", native());
+      check(table, cudf::ast::literal(valid_literal), base + " bare literal", native());
+      check(table, cudf::ast::literal(null_literal), base + " bare null literal", native());
     }
   }
 }
@@ -415,16 +565,16 @@ TEST(AstComputeColumnTest, BooleanLogic)
         auto const& left  = tree.push(cudf::ast::column_reference(0));
         auto const& right = tree.push(cudf::ast::column_reference(1));
         tree.push(cudf::ast::operation(op, left, right));
-        check(table, tree.back(), base + " " + describe(op));
+        check(table, tree.back(), base + " " + describe(op), native());
         auto const& null = tree.push(cudf::ast::literal(null_literal));
         tree.push(cudf::ast::operation(op, left, null));
-        check(table, tree.back(), base + " " + describe(op) + " null literal");
+        check(table, tree.back(), base + " " + describe(op) + " null literal", native());
       }
       for (auto const op : {ast_operator::NOT, ast_operator::IS_NULL, ast_operator::IDENTITY}) {
         cudf::ast::tree tree;
         auto const& left = tree.push(cudf::ast::column_reference(0));
         tree.push(cudf::ast::operation(op, left));
-        check(table, tree.back(), base + " " + describe(op));
+        check(table, tree.back(), base + " " + describe(op), native());
       }
     }
   }
@@ -467,6 +617,17 @@ TYPED_TEST(AstComputeColumnDecimalTest, FixedPointOperators)
       auto const base  = "decimal rep " + std::to_string(sizeof(Rep) * 8) + " rows " +
                         std::to_string(rows) + " " + describe(mode);
       cudf::fixed_point_scalar<decimal> literal(Rep{1234}, scale, true);
+      // decimal128 supports only comparisons and no decimal128 output (expression_parser.cpp).
+      bool const is_decimal128 = std::is_same_v<Rep, __int128_t>;
+      auto const binary        = [&](ast_operator op) {
+        bool const is_comparison =
+          op != ast_operator::ADD && op != ast_operator::SUB && op != ast_operator::MUL;
+        return is_decimal128 && !is_comparison ? fails<cudf::data_type_error>() : native();
+      };
+      auto const unary = [&](ast_operator op) {
+        return is_decimal128 && op != ast_operator::IS_NULL ? fails<cudf::data_type_error>()
+                                                            : native();
+      };
       for (auto const op : {ast_operator::ADD,
                             ast_operator::SUB,
                             ast_operator::MUL,
@@ -478,16 +639,16 @@ TYPED_TEST(AstComputeColumnDecimalTest, FixedPointOperators)
         auto const& left  = tree.push(cudf::ast::column_reference(0));
         auto const& right = tree.push(cudf::ast::column_reference(1));
         tree.push(cudf::ast::operation(op, left, right));
-        check(table, tree.back(), base + " " + describe(op));
+        check(table, tree.back(), base + " " + describe(op), binary(op));
         auto const& constant = tree.push(cudf::ast::literal(literal));
         tree.push(cudf::ast::operation(op, left, constant));
-        check(table, tree.back(), base + " " + describe(op) + " literal");
+        check(table, tree.back(), base + " " + describe(op) + " literal", binary(op));
       }
       for (auto const op : {ast_operator::IS_NULL, ast_operator::IDENTITY, ast_operator::ABS}) {
         cudf::ast::tree tree;
         auto const& left = tree.push(cudf::ast::column_reference(0));
         tree.push(cudf::ast::operation(op, left));
-        check(table, tree.back(), base + " " + describe(op));
+        check(table, tree.back(), base + " " + describe(op), unary(op));
       }
     }
   }
@@ -527,22 +688,24 @@ TEST(AstComputeColumnTest, StringComparisons)
                             ast_operator::LESS_EQUAL,
                             ast_operator::GREATER_EQUAL,
                             ast_operator::ADD}) {
+        // `string_view` has comparisons but no `+`.
+        auto const expected = op == ast_operator::ADD ? fails<cudf::logic_error>() : native();
         cudf::ast::tree tree;
         auto const& left  = tree.push(cudf::ast::column_reference(0));
         auto const& right = tree.push(cudf::ast::column_reference(1));
         tree.push(cudf::ast::operation(op, left, right));
-        check(table, tree.back(), base + " " + describe(op));
+        check(table, tree.back(), base + " " + describe(op), expected);
         auto const& valid = tree.push(cudf::ast::literal(valid_literal));
         tree.push(cudf::ast::operation(op, left, valid));
-        check(table, tree.back(), base + " " + describe(op) + " literal");
+        check(table, tree.back(), base + " " + describe(op) + " literal", expected);
         auto const& null = tree.push(cudf::ast::literal(null_literal));
         tree.push(cudf::ast::operation(op, null, right));
-        check(table, tree.back(), base + " null literal " + describe(op));
+        check(table, tree.back(), base + " null literal " + describe(op), expected);
       }
       cudf::ast::tree tree;
       auto const& left = tree.push(cudf::ast::column_reference(0));
       tree.push(cudf::ast::operation(ast_operator::IS_NULL, left));
-      check(table, tree.back(), base + " IS_NULL");
+      check(table, tree.back(), base + " IS_NULL", native());
     }
   }
 }
@@ -566,31 +729,45 @@ TEST(AstComputeColumnTest, TimestampsAndDurations)
       for (auto const op : {ast_operator::EQUAL,
                             ast_operator::NULL_EQUAL,
                             ast_operator::LESS,
-                            ast_operator::GREATER_EQUAL,
-                            ast_operator::SUB,
-                            ast_operator::ADD}) {
+                            ast_operator::GREATER_EQUAL}) {
         cudf::ast::tree tree;
         auto const& left  = tree.push(cudf::ast::column_reference(0));
         auto const& right = tree.push(cudf::ast::column_reference(1));
         tree.push(cudf::ast::operation(op, left, right));
-        check(table, tree.back(), base + " timestamp_D " + describe(op));
+        check(table, tree.back(), base + " timestamp_D " + describe(op), native());
         auto const& day = tree.push(cudf::ast::literal(day_literal));
         tree.push(cudf::ast::operation(op, left, day));
-        check(table, tree.back(), base + " timestamp_D " + describe(op) + " literal");
+        check(table, tree.back(), base + " timestamp_D " + describe(op) + " literal", native());
         auto const& millis    = tree.push(cudf::ast::column_reference(2));
         auto const& ms_scalar = tree.push(cudf::ast::literal(ms_literal));
         tree.push(cudf::ast::operation(op, millis, ms_scalar));
-        check(table, tree.back(), base + " timestamp_ms " + describe(op) + " literal");
+        check(table, tree.back(), base + " timestamp_ms " + describe(op) + " literal", native());
         auto const& duration = tree.push(cudf::ast::column_reference(3));
         tree.push(cudf::ast::operation(op, duration, duration));
-        check(table, tree.back(), base + " duration_D " + describe(op));
+        check(table, tree.back(), base + " duration_D " + describe(op), native());
       }
-      for (auto const op :
-           {ast_operator::IS_NULL, ast_operator::IDENTITY, ast_operator::CAST_TO_INT64}) {
+      // Durations add and subtract to a duration of the same type.
+      for (auto const op : {ast_operator::ADD, ast_operator::SUB}) {
+        cudf::ast::tree tree;
+        auto const& duration = tree.push(cudf::ast::column_reference(3));
+        tree.push(cudf::ast::operation(op, duration, duration));
+        check(table, tree.back(), base + " duration_D " + describe(op), native());
+      }
+      // Two time points have no `+`, and a time point has no conversion to an integer.
+      {
+        cudf::ast::tree tree;
+        auto const& left  = tree.push(cudf::ast::column_reference(0));
+        auto const& right = tree.push(cudf::ast::column_reference(1));
+        tree.push(cudf::ast::operation(ast_operator::ADD, left, right));
+        check(table, tree.back(), base + " timestamp_D ADD", fails<cudf::logic_error>());
+        tree.push(cudf::ast::operation(ast_operator::CAST_TO_INT64, left));
+        check(table, tree.back(), base + " timestamp_D CAST_TO_INT64", fails<cudf::logic_error>());
+      }
+      for (auto const op : {ast_operator::IS_NULL, ast_operator::IDENTITY}) {
         cudf::ast::tree tree;
         auto const& left = tree.push(cudf::ast::column_reference(0));
         tree.push(cudf::ast::operation(op, left));
-        check(table, tree.back(), base + " timestamp_D " + describe(op));
+        check(table, tree.back(), base + " timestamp_D " + describe(op), native());
       }
     }
   }
@@ -615,7 +792,7 @@ TEST(AstComputeColumnTest, CallSiteShapes)
         auto const& difference = tree.push(cudf::ast::operation(ast_operator::SUB, value, value));
         auto const& zero_lit   = tree.push(cudf::ast::literal(zero));
         tree.push(cudf::ast::operation(ast_operator::NOT_EQUAL, difference, zero_lit));
-        check(x_table, tree.back(), base + " round non-finite mask");
+        check(x_table, tree.back(), base + " round non-finite mask", native());
       }
       {
         cudf::ast::tree tree;
@@ -633,7 +810,7 @@ TEST(AstComputeColumnTest, CallSiteShapes)
         auto const& negative_zero =
           tree.push(cudf::ast::operation(ast_operator::LOGICAL_AND, is_zero, negative_inverse));
         tree.push(cudf::ast::operation(ast_operator::LOGICAL_OR, not_finite, negative_zero));
-        check(x_table, tree.back(), base + " ordered-window float check");
+        check(x_table, tree.back(), base + " ordered-window float check", native());
       }
       {
         auto const counts = make_column<std::int64_t, std::int64_t>(
@@ -643,7 +820,7 @@ TEST(AstComputeColumnTest, CallSiteShapes)
         auto const& count    = tree.push(cudf::ast::column_reference(0));
         auto const& zero_lit = tree.push(cudf::ast::literal(zero_count));
         tree.push(cudf::ast::operation(ast_operator::GREATER, count, zero_lit));
-        check(cudf::table_view{{counts->view()}}, tree.back(), base + " count > 0");
+        check(cudf::table_view{{counts->view()}}, tree.back(), base + " count > 0", native());
       }
       {
         auto const hashes = make_column<std::uint32_t, std::uint32_t>(
@@ -660,7 +837,10 @@ TEST(AstComputeColumnTest, CallSiteShapes)
         auto const& bucket = tree.push(cudf::ast::operation(ast_operator::DIV, scaled, shift_lit));
         auto const& wanted_lit = tree.push(cudf::ast::literal(wanted));
         tree.push(cudf::ast::operation(ast_operator::EQUAL, bucket, wanted_lit));
-        check(cudf::table_view{{hashes->view()}}, tree.back(), base + " key-partition bucket");
+        check(cudf::table_view{{hashes->view()}},
+              tree.back(),
+              base + " key-partition bucket",
+              native());
       }
       {
         cudf::numeric_scalar<double> bound(100.0, true);
@@ -676,7 +856,7 @@ TEST(AstComputeColumnTest, CallSiteShapes)
         auto const& flagged =
           tree.push(cudf::ast::operation(ast_operator::NULL_LOGICAL_OR, near, nan));
         tree.push(cudf::ast::operation(ast_operator::NULL_LOGICAL_AND, not_null, flagged));
-        check(x_table, tree.back(), base + " margin-check flags");
+        check(x_table, tree.back(), base + " margin-check flags", native());
       }
     }
   }
@@ -714,10 +894,11 @@ TEST(AstComputeColumnTest, ManyIntermediatesShrinkTheBlock)
         for (int i = depth - 2; i >= 0; --i) {
           sum = &tree.push(cudf::ast::operation(ast_operator::ADD, *products[i], *sum));
         }
-        check(table,
-              *sum,
-              "depth " + std::to_string(depth) + " rows " + std::to_string(rows) + " " +
-                describe(mode));
+        check(
+          table,
+          *sum,
+          "depth " + std::to_string(depth) + " rows " + std::to_string(rows) + " " + describe(mode),
+          native());
       }
     }
   }
@@ -752,9 +933,9 @@ TEST(AstComputeColumnTest, SlicedAndMultiColumnInputs)
       auto const& cast    = tree.push(cudf::ast::operation(ast_operator::CAST_TO_FLOAT64, mod));
       tree.push(cudf::ast::operation(ast_operator::LESS, divided, cast));
       auto const label = "offset " + std::to_string(offset) + " end " + std::to_string(end);
-      check(table, tree.back(), label + " comparison");
-      check(table, divided, label + " division");
-      check(table, mod, label + " pymod");
+      check(table, tree.back(), label + " comparison", native());
+      check(table, divided, label + " division", native());
+      check(table, mod, label + " pymod", native());
     }
   }
 }
@@ -770,20 +951,20 @@ TEST(AstComputeColumnTest, UnsupportedExpressionsThrowLikeCudf)
     auto const& left  = tree.push(cudf::ast::column_reference(0));
     auto const& right = tree.push(cudf::ast::column_reference(1));
     tree.push(cudf::ast::operation(ast_operator::ADD, left, right));
-    check(table, tree.back(), "int32 + int64");
+    check(table, tree.back(), "int32 + int64", fails<cudf::logic_error>());
   }
   {
     cudf::ast::tree tree;
     auto const& left = tree.push(cudf::ast::column_reference(2));
     tree.push(cudf::ast::operation(ast_operator::ABS, left));
-    check(table, tree.back(), "ABS of a string");
+    check(table, tree.back(), "ABS of a string", fails<cudf::logic_error>());
   }
   {
     cudf::ast::tree tree;
     auto const& left  = tree.push(cudf::ast::column_reference(0));
     auto const& right = tree.push(cudf::ast::column_reference(7));
     tree.push(cudf::ast::operation(ast_operator::ADD, left, right));
-    check(table, tree.back(), "column index out of range");
+    check(table, tree.back(), "column index out of range", fails<std::out_of_range>());
   }
   {
     auto const scale = numeric::scale_type{0};
@@ -793,12 +974,11 @@ TEST(AstComputeColumnTest, UnsupportedExpressionsThrowLikeCudf)
     auto const& left     = tree.push(cudf::ast::column_reference(0));
     auto const& constant = tree.push(cudf::ast::literal(literal));
     tree.push(cudf::ast::operation(ast_operator::ADD, left, constant));
-    check(cudf::table_view{{d}}, tree.back(), "DECIMAL128 literal");
+    check(cudf::table_view{{d}}, tree.back(), "DECIMAL128 ADD", fails<cudf::data_type_error>());
   }
 }
 
-// Approximate math operators are delegated to cuDF, so the results agree trivially. The case
-// documents the rule and checks that delegation keeps cuDF's result.
+// Approximate math operators are delegated to cuDF, also when nested below exact operators.
 TEST(AstComputeColumnTest, ApproximateOperatorsDelegate)
 {
   std::mt19937 random(31);
@@ -813,10 +993,17 @@ TEST(AstComputeColumnTest, ApproximateOperatorsDelegate)
     cudf::ast::tree tree;
     auto const& value = tree.push(cudf::ast::column_reference(0));
     tree.push(cudf::ast::operation(op, value));
-    check(table, tree.back(), describe(op));
+    check(table, tree.back(), describe(op), delegated());
   }
   cudf::ast::tree tree;
   auto const& value = tree.push(cudf::ast::column_reference(0));
   tree.push(cudf::ast::operation(ast_operator::POW, value, value));
-  check(table, tree.back(), "POW");
+  check(table, tree.back(), "POW", delegated());
+  cudf::ast::tree nested;
+  auto const& x       = nested.push(cudf::ast::column_reference(0));
+  auto const& sine    = nested.push(cudf::ast::operation(ast_operator::SIN, x));
+  auto const& sum     = nested.push(cudf::ast::operation(ast_operator::ADD, x, sine));
+  auto const& is_null = nested.push(cudf::ast::operation(ast_operator::IS_NULL, sum));
+  nested.push(cudf::ast::operation(ast_operator::NOT, is_null));
+  check(table, nested.back(), "SIN nested below ADD, IS_NULL and NOT", delegated());
 }
