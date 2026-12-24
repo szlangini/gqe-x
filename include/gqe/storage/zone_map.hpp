@@ -376,7 +376,7 @@ class zone_map {
    * @brief The MIN and MAX of `column` per partition, if it is stored as a signed integer, a date
    * or a timestamp (compared by its integer representation).
    *
-   * Host metadata only. Opt-in evidence: `host_partition_filter:topk_threshold`.
+   * Host metadata only; the caller marks the comparisons it makes with the bounds.
    *
    * @param[in] column The source column index.
    * @return The bounds, or none for another type, an unknown column, or a zone map without them.

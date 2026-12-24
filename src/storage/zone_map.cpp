@@ -923,8 +923,6 @@ template <class StorageHandle>
 std::optional<gqe::zone_map::integer_bounds_t> gqe::basic_zone_map<StorageHandle>::integer_bounds(
   cudf::size_type column) const
 {
-  // Opt-in evidence: the top-k threshold check reads zone-map statistics on the host.
-  gqe::utility::evidence_mark("host_partition_filter", "topk_threshold");
   if (column < 0 || !_zone_map_cache) { return std::nullopt; }
   auto const min_array = _zone_map_cache->GetColumnByName(std::to_string(2 * column));
   auto const max_array = _zone_map_cache->GetColumnByName(std::to_string(2 * column + 1));

@@ -53,6 +53,19 @@
 namespace gqe::storage::detail {
 
 /**
+ * @brief Where the device reads a stored column's buffers from, in increasing order of cost.
+ */
+enum class scan_source_memory : int {
+  device          = 0,  ///< Device memory.
+  managed         = 1,  ///< Managed memory.
+  host_registered = 2,  ///< Registered (pinned) host memory, mapped at the same address.
+  unaddressable   = 3,  ///< Not readable by a device kernel at its address, or not contiguous.
+};
+
+/// The evidence name of `memory`.
+[[nodiscard]] char const* to_string(scan_source_memory memory) noexcept;
+
+/**
  * @brief A read space: a subset of the read's selected partitions, in row order.
  */
 struct read_space {
@@ -84,6 +97,9 @@ struct scan_state {
   std::vector<std::unique_ptr<cudf::column>> full;  ///< Columns over the space, by position.
 
   std::vector<std::unique_ptr<cudf::column>> compact;  ///< Columns over the survivors.
+
+  /// Survivors after the last evaluated conjunct; -1 before any (opt-in evidence only).
+  std::int64_t survivor_count = -1;
 };
 
 /**
@@ -209,6 +225,8 @@ class scan_reader {
 
  private:
   [[nodiscard]] bool is_gatherable(std::size_t position);
+  /// The memory class of the column's stored buffers in every row group, probed once.
+  [[nodiscard]] scan_source_memory source_memory(std::size_t position);
   [[nodiscard]] bool prefers_gather(read_space const& space,
                                     std::size_t position,
                                     std::uint64_t survivors);
@@ -217,10 +235,17 @@ class scan_reader {
                                    cudf::size_type rows);
   [[nodiscard]] std::vector<cudf::column_view> conjunct_inputs(scan_state const& state,
                                                                scan_conjunct const& conjunct) const;
+  [[nodiscard]] bool any_gather(read_space const& space,
+                                scan_state const& state,
+                                std::uint64_t survivors);
+  [[nodiscard]] std::int64_t count_survivors(cudf::column_view mask);
   void start_survivors(scan_state& state, cudf::column_view mask);
   void narrow(scan_state& state, cudf::column_view mask);
   void gather_from_host(scan_state& state, std::span<std::size_t const> positions);
-  void mark_gather(std::int32_t slot, cudf::table_view const& gathered) const;
+  void mark_gather(std::int32_t slot,
+                   cudf::table_view const& gathered,
+                   std::span<std::size_t const> positions,
+                   read_space const& space);
   void mark_step(std::size_t step, std::int64_t survivors, std::int64_t of) const;
 
   context_reference _ctx_ref;
@@ -230,8 +255,7 @@ class scan_reader {
   optimization_parameters const& _parameters;
   cuda::stream_ref _stream;
   rmm::device_async_resource_ref _mr;
-  std::vector<std::optional<bool>> _gatherable;  ///< Whether each position can be gathered.
-  std::uint64_t _evidence_ordinal = 0;           ///< Next expression ordinal of the call.
+  std::vector<std::optional<scan_source_memory>> _source_memory;  ///< See `source_memory`.
 };
 
 

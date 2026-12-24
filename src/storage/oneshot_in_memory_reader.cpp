@@ -255,7 +255,7 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
        .column_indexes  = iter_data->column_indexes,
        .data_types      = _output_data_types,
        .pruning_results = pruning_results,
-       .cache_identity  = std::nullopt},
+       .cache_identity  = _device_cache_identity},
       iter_data->scan_plan.has_value() ? &*iter_data->scan_plan : nullptr,
       *iter_data->topk_plan,
       stream,

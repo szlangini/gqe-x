@@ -27,6 +27,7 @@
 #include "scan_reader.hpp"
 
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/literal.hpp>
 #include <gqe/optimizer/logical_optimization.hpp>
 #include <gqe/optimizer/optimization_configuration.hpp>
 #include <gqe/storage/in_memory.hpp>
@@ -49,6 +50,8 @@
 #include <cstdint>
 #include <array>
 #include <cstring>
+#include <optional>
+#include <type_traits>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -266,6 +269,59 @@ void update_threshold(scan_reader& reader,
   return reader.space_of(slots, std::move(partitions));
 }
 
+/**
+ * @brief Whether `node` is a NULL literal; none for a literal of no known C++ type. As
+ * `literal_null` in `src/executor/eval.cpp`.
+ */
+[[nodiscard]] std::optional<bool> literal_null(gqe::expression const& node)
+{
+  std::optional<bool> result;
+  auto const probe = [&]<typename T>(std::type_identity<T>) {
+    if (auto const* literal = dynamic_cast<gqe::literal_expression<T> const*>(&node)) {
+      result = literal->is_null();
+    }
+  };
+  probe(std::type_identity<std::int8_t>{});
+  probe(std::type_identity<bool>{});
+  probe(std::type_identity<std::int32_t>{});
+  probe(std::type_identity<std::int64_t>{});
+  probe(std::type_identity<float>{});
+  probe(std::type_identity<double>{});
+  probe(std::type_identity<numeric::decimal32>{});
+  probe(std::type_identity<numeric::decimal64>{});
+  probe(std::type_identity<numeric::decimal128>{});
+  probe(std::type_identity<std::string>{});
+  probe(std::type_identity<cudf::timestamp_D>{});
+  return result;
+}
+
+/**
+ * @brief Whether two expressions compute the same value in every row, exactly: every node is
+ * `operator==`-equal, a literal also agrees on NULL-ness, and the children are exactly equal,
+ * recursively. Unknown literal types are never equal. As `same_row_value` in
+ * `src/executor/eval.cpp`.
+ */
+[[nodiscard]] bool same_row_value(gqe::expression const& a, gqe::expression const& b)
+{
+  if (&a == &b) { return true; }
+  if (a.type() != b.type() || !(a == b)) { return false; }
+  if (a.type() == gqe::expression::expression_type::literal) {
+    auto const a_null = literal_null(a);
+    auto const b_null = literal_null(b);
+    return a_null.has_value() && b_null.has_value() && *a_null == *b_null;
+  }
+  auto const a_children = a.children();
+  auto const b_children = b.children();
+  if (a_children.size() != b_children.size()) { return false; }
+  for (std::size_t i = 0; i < a_children.size(); ++i) {
+    if (a_children[i] == nullptr || b_children[i] == nullptr ||
+        !same_row_value(*a_children[i], *b_children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 std::unique_ptr<gqe::expression> remap_column_references(gqe::expression const& expression,
@@ -289,9 +345,13 @@ std::optional<scan_topk_plan> make_scan_topk_plan(scan_topk_hint const& hint,
     // Without a filter above, the read must not drop rows by a filter of its own either.
     if (partial_filter != nullptr) { return std::nullopt; }
   } else {
-    if (partial_filter == nullptr || lm_plan == nullptr) { return std::nullopt; }
+    // Rounds filter some partitions only: no conjunct may raise a row-dependent error that the
+    // skipped partitions would raise in the plain read.
+    if (partial_filter == nullptr || lm_plan == nullptr || !lm_plan->cannot_throw()) {
+      return std::nullopt;
+    }
     auto const remapped = remap_column_references(*hint.filter, column_indexes);
-    if (remapped == nullptr || !(*remapped == *partial_filter)) { return std::nullopt; }
+    if (remapped == nullptr || !same_row_value(*remapped, *partial_filter)) { return std::nullopt; }
   }
   return scan_topk_plan{.hint = hint, .key_column = column_indexes[hint.position]};
 }
@@ -391,11 +451,20 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
   std::int64_t rows_read  = 0;
   std::size_t rounds      = 0;
   std::size_t next        = 0;
+  auto const unit_rows = [&](std::size_t u) {
+    std::int64_t rows = 0;
+    for (auto const& partition : unit_partitions[static_cast<std::size_t>(units[u].index)]) {
+      rows += partition.end - partition.start;
+    }
+    return rows;
+  };
+  std::size_t comparisons  = 0;
   auto const skip_pending = [&] {
     if (!threshold.threshold.has_value()) { return; }
     for (std::size_t u = next; u < units.size(); ++u) {
-      if (states[u] == unit_state::pending &&
-          scan_planning::topk_can_skip(units[u], *threshold.threshold, descending)) {
+      if (states[u] != unit_state::pending || units[u].always_read) { continue; }
+      ++comparisons;
+      if (scan_planning::topk_can_skip(units[u], *threshold.threshold, descending)) {
         states[u] = unit_state::skipped;
       }
     }
@@ -406,10 +475,17 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
       ++next;
     }
     if (next >= units.size() || (rounds > 0 && rows_read >= budget)) { break; }
+    // At most `wanted` units, and within the remaining row budget; at least one unit, so a single
+    // unit larger than the budget is read alone.
     std::vector<std::size_t> batch;
-    auto const wanted = scan_planning::topk_round_units(rounds);
+    std::int64_t batch_rows = 0;
+    auto const wanted       = scan_planning::topk_round_units(rounds);
     for (auto u = next; u < units.size() && batch.size() < wanted; ++u) {
-      if (states[u] == unit_state::pending) { batch.push_back(u); }
+      if (states[u] != unit_state::pending) { continue; }
+      auto const rows = unit_rows(u);
+      if (!batch.empty() && rows_read + batch_rows + rows > budget) { break; }
+      batch.push_back(u);
+      batch_rows += rows;
     }
     auto const space = units_space(reader, batch, units, unit_partitions);
     auto keys        = round_keys(reader, space, lm_plan, key_position, num_positions);
@@ -431,6 +507,11 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
       kept.push_back(u);
     }
   }
+  if (utility::evidence_enabled() && comparisons > 0) {
+    // Opt-in evidence: the threshold was compared with zone-map bounds on the host, as CP1's
+    // `host_partition_filter:zone_map` marks a zone-map evaluation.
+    utility::evidence_mark("host_partition_filter", "topk_threshold");
+  }
   if (utility::evidence_enabled()) {
     try {
       utility::evidence_mark("scan_topk",
@@ -443,16 +524,20 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
       utility::evidence_record_loss();
     }
   }
-  // The final read: every unit that is not skipped, in row order. Without a skipped unit these
-  // are the plain read's rows; the read still finishes here, as its inventory is extended.
-  auto const space = units_space(reader, kept, units, unit_partitions);
+  // The final read: every unit that is not skipped, in row order. Without a skipped unit it is
+  // the read's whole selection, so whole row groups may use the device column cache; the read
+  // still finishes here, as its inventory is extended. Only this build carries the cache
+  // identity (`scan_build_cached` marks it); partial row groups miss.
+  auto const space =
+    skipped == 0 ? reader.whole_space() : units_space(reader, kept, units, unit_partitions);
   if (lm_plan != nullptr) {
-    auto result = read_space_late_materialized(reader, space, *lm_plan, std::nullopt, num_positions);
+    auto result =
+      read_space_late_materialized(reader, space, *lm_plan, inputs.cache_identity, num_positions);
     if (result != nullptr) { return result; }
   }
   std::vector<std::size_t> positions(num_positions);
   std::iota(positions.begin(), positions.end(), std::size_t{0});
-  auto columns = reader.build(space, positions, {}, std::nullopt);
+  auto columns = reader.build(space, positions, {}, inputs.cache_identity);
   return std::make_unique<cudf::table>(std::move(columns));
 }
 

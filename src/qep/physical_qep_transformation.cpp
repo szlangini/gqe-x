@@ -1791,6 +1791,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
   void collect_topk_hints(physical::relation* root)
   {
     std::unordered_map<physical::relation*, int> parents;
+    // Every node of the plan, the root included (q23's Top-K is the root).
+    std::vector<physical::relation*> nodes;
     {
       std::unordered_set<physical::relation*> seen;
       std::vector<physical::relation*> pending{root};
@@ -1798,6 +1800,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
         auto* const rel = pending.back();
         pending.pop_back();
         if (rel == nullptr || !seen.insert(rel).second) { continue; }
+        nodes.push_back(rel);
         for (auto* child : rel->children_unsafe()) {
           ++parents[child];
           pending.push_back(child);
@@ -1813,8 +1816,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
       if (children.size() != 1 || parents[children[0]] != 1) { return nullptr; }
       return children[0];
     };
-    for (auto const& [rel, count] : parents) {
-      static_cast<void>(count);
+    for (auto* const rel : nodes) {
       storage::scan_topk_hint hint;
       cudf::size_type key = 0;
       physical::relation* input = nullptr;
@@ -1864,8 +1866,14 @@ class qep_lowering_visitor : public physical::relation_visitor {
         if (input->type() == physical::relation::relation_type::project) {
           auto const outputs =
             static_cast<physical::project_relation*>(input)->output_expressions_unsafe();
-          if (static_cast<std::size_t>(key) >= outputs.size() ||
-              outputs[key]->type() != expression::expression_type::column_reference) {
+          // Only bare references: a computed output (a checked cast, say) evaluated on the
+          // plain read's rows could raise an error on a row that a skipped partition holds.
+          bool const bare = std::ranges::all_of(outputs, [](expression const* output) {
+            return output != nullptr &&
+                   output->type() == expression::expression_type::column_reference;
+          });
+          if (!bare || static_cast<std::size_t>(key) >= outputs.size() ||
+              !input->subqueries_unsafe().empty()) {
             break;
           }
           key   = static_cast<column_reference_expression*>(outputs[key])->column_idx();

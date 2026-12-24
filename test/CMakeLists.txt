@@ -1606,7 +1606,7 @@ add_test(NAME scan_planning_test COMMAND scan_planning_test)
 # (ASC / DESC, NULL order, OFFSET, ties, filter match).
 add_executable(scan_late_materialization_test storage/scan_late_materialization_test.cpp)
 target_include_directories(scan_late_materialization_test
-                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(scan_late_materialization_test PUBLIC gqe)
 target_link_libraries(scan_late_materialization_test PUBLIC GTest::gtest_main)
 target_link_libraries(scan_late_materialization_test PUBLIC cudf::cudftestutil

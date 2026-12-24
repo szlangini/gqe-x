@@ -3481,3 +3481,119 @@ TEST(PhysicalQepTransformationTest, CountOnlyJoinSkipsJoinMaterialization)
   EXPECT_TRUE(join.output_data_types().empty());
   EXPECT_TRUE(tasks_of_type<qep::join_materialization_task>(lowered.plan).empty());
 }
+
+// ----- CP4: top-k threshold feedback hints -----
+
+class QepTopkHintTest : public gqe::test::BaseFixture {
+ protected:
+  QepTopkHintTest()
+  {
+    _provider.add_table("hits",
+                        std::make_shared<storage::in_memory_table>(
+                          gqe::memory_kind::device{rmm::get_current_cuda_device()},
+                          std::vector<std::string>{"col_0", "col_1"},
+                          std::vector<cudf::data_type>{int64_type(), int64_type()},
+                          get_task_manager_ctx()));
+  }
+
+  /// The hint of the plan's one-shot in-memory read, lowered with the default parameters.
+  std::optional<storage::scan_topk_hint> lowered_hint(
+    physical::relation* root,
+    gqe::optimization_parameters parameters = gqe::make_optimization_parameters(true))
+  {
+    parameters.source_reader = gqe::source_reader_type::oneshot;
+    auto const lowered       = make_physical_qep_transformation(root, &_provider, parameters);
+    auto const* task = single_task_of_type<storage::oneshot_in_memory_read_task>(lowered.plan);
+    EXPECT_NE(task, nullptr);
+    if (task == nullptr) { return std::nullopt; }
+    return static_cast<storage::oneshot_in_memory_read_task const*>(task)->topk_hint();
+  }
+
+  /// The q23 shape: a read whose partial filter is the filter's condition, under the filter.
+  std::pair<std::shared_ptr<physical::read_relation>, std::shared_ptr<physical::filter_relation>>
+  filtered_read()
+  {
+    auto read   = make_read("hits", 2, less_condition(0, 1));
+    auto filter = std::make_shared<physical::filter_relation>(
+      read, std::vector<std::shared_ptr<physical::relation>>{}, less_condition(0, 1),
+      identity_indices(2));
+    return {read, filter};
+  }
+
+  map_table_provider _provider;
+};
+
+// ClickBench q23: the root Top-K (ORDER BY key LIMIT 10) directly over the filter and the read.
+TEST_F(QepTopkHintTest, RootTopKOverFilterHintsTheRead)
+{
+  auto [read, filter] = filtered_read();
+  physical::top_k_relation top_k{filter, 1, cudf::order::ASCENDING, cudf::null_order::AFTER, 2, 10};
+  auto const hint = lowered_hint(&top_k);
+  ASSERT_TRUE(hint.has_value());
+  EXPECT_EQ(hint->position, 1U);
+  EXPECT_EQ(hint->order, cudf::order::ASCENDING);
+  EXPECT_EQ(hint->null_precedence, cudf::null_order::AFTER);
+  EXPECT_EQ(hint->limit, 12);
+  ASSERT_NE(hint->filter, nullptr);
+  EXPECT_TRUE(*hint->filter == *less_condition(0, 1));
+}
+
+// A root Fetch over a Sort hints by the Sort's first key, through a reordering bare projection.
+TEST_F(QepTopkHintTest, RootFetchOverSortHintsByTheFirstKey)
+{
+  auto [read, filter] = filtered_read();
+  std::vector<std::unique_ptr<gqe::expression>> outputs;
+  outputs.push_back(col_ref(1));
+  outputs.push_back(col_ref(0));
+  auto project = std::make_shared<physical::project_relation>(
+    filter, std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  std::vector<std::unique_ptr<gqe::expression>> keys;
+  keys.push_back(col_ref(1));
+  keys.push_back(col_ref(0));
+  auto sort = std::make_shared<physical::concatenate_sort_relation>(
+    project,
+    std::vector<std::shared_ptr<physical::relation>>{},
+    std::move(keys),
+    std::vector<cudf::order>{cudf::order::DESCENDING, cudf::order::ASCENDING},
+    std::vector<cudf::null_order>{cudf::null_order::BEFORE, cudf::null_order::AFTER});
+  physical::fetch_relation fetch{sort, 0, 3};
+  auto const hint = lowered_hint(&fetch);
+  ASSERT_TRUE(hint.has_value());
+  EXPECT_EQ(hint->position, 0U);  // project output 1 is read column 0
+  EXPECT_EQ(hint->order, cudf::order::DESCENDING);
+  EXPECT_EQ(hint->null_precedence, cudf::null_order::BEFORE);
+  EXPECT_EQ(hint->limit, 3);
+}
+
+// No hint through a computed projection, for a shared read, or with the switch off.
+TEST_F(QepTopkHintTest, DeclinedShapesGetNoHint)
+{
+  {
+    auto [read, filter] = filtered_read();
+    std::vector<std::unique_ptr<gqe::expression>> outputs;
+    outputs.push_back(col_ref(0));
+    outputs.push_back(less_condition(0, 1));
+    auto project = std::make_shared<physical::project_relation>(
+      filter, std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+    physical::top_k_relation top_k{project, 0, cudf::order::ASCENDING, cudf::null_order::AFTER, 0, 1};
+    EXPECT_FALSE(lowered_hint(&top_k).has_value());
+  }
+  {
+    auto [read, filter] = filtered_read();
+    physical::top_k_relation top_k{filter, 0, cudf::order::ASCENDING, cudf::null_order::AFTER, 0, 1};
+    auto parameters                  = gqe::make_optimization_parameters(true);
+    parameters.use_scan_topk_pruning = false;
+    EXPECT_FALSE(lowered_hint(&top_k, parameters).has_value());
+  }
+  {
+    // The read under two parents (a Top-K and a filter beside it, under a union).
+    auto read  = make_read("hits", 2, nullptr);
+    auto top_k = std::make_shared<physical::top_k_relation>(
+      read, 0, cudf::order::ASCENDING, cudf::null_order::AFTER, 0, 1);
+    auto other = std::make_shared<physical::filter_relation>(
+      read, std::vector<std::shared_ptr<physical::relation>>{}, less_condition(0, 1),
+      identity_indices(2));
+    physical::union_all_relation both{top_k, other};
+    EXPECT_FALSE(lowered_hint(&both).has_value());
+  }
+}

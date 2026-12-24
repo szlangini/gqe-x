@@ -25,6 +25,7 @@
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <cstdint>
 
 namespace gqe::storage::detail {
@@ -74,21 +75,24 @@ __global__ void slot_bounds_kernel(std::int64_t const* row_ids,
                                    std::int32_t num_slots,
                                    std::int32_t* bounds)
 {
-  auto const slot = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (slot > num_slots) { return; }
-  // The first row id at or after the slot's first possible row id.
-  auto const key   = scan_planning::make_row_id(static_cast<std::int32_t>(slot), 0);
-  std::int64_t low = 0;
-  std::int64_t high = n;
-  while (low < high) {
-    auto const middle = low + (high - low) / 2;
-    if (row_ids[middle] < key) {
-      low = middle + 1;
-    } else {
-      high = middle;
+  auto const stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  auto const count  = static_cast<std::int64_t>(num_slots) + 1;
+  for (auto slot = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; slot < count;
+       slot += stride) {
+    // The first row id at or after the slot's first possible row id.
+    auto const key    = scan_planning::make_row_id(static_cast<std::int32_t>(slot), 0);
+    std::int64_t low  = 0;
+    std::int64_t high = n;
+    while (low < high) {
+      auto const middle = low + (high - low) / 2;
+      if (row_ids[middle] < key) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
     }
+    bounds[slot] = static_cast<std::int32_t>(low);
   }
-  bounds[slot] = static_cast<std::int32_t>(low);
 }
 
 __global__ void local_rows_kernel(std::int64_t const* row_ids, std::int64_t n, std::int32_t* rows)
@@ -175,7 +179,8 @@ std::unique_ptr<cudf::column> scan_slot_bounds(cudf::column_view row_ids,
 {
   GQE_EXPECTS(row_ids.type().id() == cudf::type_id::INT64 && !row_ids.has_nulls(),
               "scan_slot_bounds: row ids must be INT64 without nulls");
-  GQE_EXPECTS(num_slots >= 0, "scan_slot_bounds: num_slots must be non-negative");
+  GQE_EXPECTS(num_slots >= 0 && num_slots < std::numeric_limits<cudf::size_type>::max(),
+              "scan_slot_bounds: num_slots + 1 must fit a cuDF column");
   auto bounds = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                           num_slots + 1,
                                           cudf::mask_state::UNALLOCATED,

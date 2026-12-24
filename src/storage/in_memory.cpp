@@ -3462,6 +3462,30 @@ column_layout pick_column_layout(cudf::column_view const& column,
 }
 
 /**
+ * @brief `input_table`'s columns in stored order: input column i becomes column
+ * `column_indexes[i]`. None unless `column_indexes` is a permutation of the input's positions, so
+ * that a zone map can describe every stored column; the row group then has no zone map and is
+ * never pruned.
+ */
+[[nodiscard]] std::optional<cudf::table_view> destination_ordered(
+  cudf::table_view input_table, std::vector<cudf::size_type> const& column_indexes)
+{
+  auto const n = static_cast<std::size_t>(input_table.num_columns());
+  if (column_indexes.size() != n) { return std::nullopt; }
+  std::vector<cudf::column_view> columns(n);
+  std::vector<bool> filled(n, false);
+  for (std::size_t i = 0; i < n; ++i) {
+    auto const destination = column_indexes[i];
+    if (destination < 0 || static_cast<std::size_t>(destination) >= n || filled[destination]) {
+      return std::nullopt;
+    }
+    filled[destination]  = true;
+    columns[destination] = input_table.column(static_cast<cudf::size_type>(i));
+  }
+  return cudf::table_view{columns};
+}
+
+/**
  * @brief Materialize and append one process-local row group.
  */
 std::optional<table_statistics> write_row_group(
@@ -3526,9 +3550,12 @@ std::optional<table_statistics> write_row_group(
        .compression_stats = columns.at(destination_idx)->get_compression_stats()});
   }
 
-  auto zone_map = partition_size > 0
-                    ? std::make_unique<gqe::local_zone_map>(input_table, partition_size, stream)
-                    : nullptr;
+  // Zone-map column i describes stored column i, so build it over the destination order.
+  auto const zone_map_input = destination_ordered(input_table, column_indexes);
+  auto zone_map             = partition_size > 0 && zone_map_input.has_value()
+                                ? std::make_unique<gqe::local_zone_map>(
+                                    *zone_map_input, partition_size, stream)
+                                : nullptr;
   row_group_appender(
     storage::row_group(input_table.num_rows(), std::move(columns), std::move(zone_map)));
 
@@ -3636,10 +3663,12 @@ std::optional<table_statistics> write_row_group(
     shared_row_group.columns.push_back(*handle);
   }
 
-  if (partition_size > 0) {
+  // Zone-map column i describes stored column i, so build it over the destination order.
+  auto const zone_map_input = destination_ordered(input_table, column_indexes);
+  if (partition_size > 0 && zone_map_input.has_value()) {
     shared_memory_allocator zone_map_alloc(segment.get_segment_manager());
     auto* zone_map_storage = segment.construct<gqe::shared_zone_map_storage>(
-      boost::interprocess::anonymous_instance)(input_table,
+      boost::interprocess::anonymous_instance)(*zone_map_input,
                                                partition_size,
                                                stream,
                                                rmm::mr::get_current_device_resource_ref(),

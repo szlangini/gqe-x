@@ -59,8 +59,10 @@ class row_group_interface;
  * With a partial filter and `use_scan_late_materialization`, the read uploads the filter's columns
  * first, evaluates the filter on the device, and fetches its other columns only for the surviving
  * rows (see `src/storage/scan_late_materialization.hpp`). It then emits exactly the filter's
- * survivors in their original row order, which the pushdown contract permits: the filter above
- * the read still runs.
+ * survivors in their original row order. If no remaining column is worth a gather at the first
+ * conjunct's survivor count, it falls back and emits every selected row, as without late
+ * materialization. Both are permitted by the pushdown contract: the filter above the read still
+ * runs and removes the rows it rejects.
  * Row-group references are non-owning. Their pointees must outlive this task and every task
  * returned by `split()` or `clone()`. Splitting copies only the
  * assigned row-group addresses into the returned task and does not modify the source task.
@@ -143,6 +145,12 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
   void set_scan_topk_hint(std::optional<scan_topk_hint> hint) noexcept override
   {
     _scan_topk_hint = std::move(hint);
+  }
+
+  /// The hint set by `set_scan_topk_hint`, if any.
+  [[nodiscard]] std::optional<scan_topk_hint> const& topk_hint() const noexcept
+  {
+    return _scan_topk_hint;
   }
 
  private:

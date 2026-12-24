@@ -29,10 +29,13 @@
  */
 
 #include "../utility.hpp"
+#include "../../src/storage/scan_late_materialization.hpp"
 
 #include <gqe/expression/binary_op.hpp>
+#include <gqe/expression/cast.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/expression/scalar_function.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/device_column_cache.hpp>
@@ -238,9 +241,9 @@ class ScanLateMaterializationTest : public gqe::test::BaseFixture {
       std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
       for (auto& column : device) {
         if (pinned) {
-          auto host = std::make_unique<cudf::column>(
-            column->view(), cudf::get_default_stream(), rmm::device_async_resource_ref{_pinned});
-          columns.push_back(std::make_unique<gqe::storage::contiguous_column>(std::move(*host)));
+          // The storage copies the column with the resource it is given: the pinned one.
+          columns.push_back(std::make_unique<gqe::storage::contiguous_column>(
+            std::move(*column), cudf::get_default_stream(), rmm::device_async_resource_ref{_pinned}));
         } else {
           columns.push_back(std::make_unique<gqe::storage::contiguous_column>(std::move(*column)));
         }
@@ -305,6 +308,33 @@ class ScanLateMaterializationTest : public gqe::test::BaseFixture {
     return table;
   }
 
+  /// Every buffer of every stored column (values or chars, offsets, validity) is registered host
+  /// memory that the device reads at the same address.
+  void expect_pinned_sources() const
+  {
+    auto const expect_host = [](void const* pointer, char const* what) {
+      if (pointer == nullptr) { return; }
+      cudaPointerAttributes attributes{};
+      ASSERT_EQ(cudaPointerGetAttributes(&attributes, pointer), cudaSuccess) << what;
+      EXPECT_EQ(attributes.type, cudaMemoryTypeHost) << what;
+      EXPECT_EQ(attributes.devicePointer, pointer) << what;
+    };
+    for (auto const& row_group : _row_groups) {
+      for (cudf::size_type c = 0; c < 4; ++c) {
+        auto const view =
+          dynamic_cast<gqe::storage::contiguous_column_interface const&>(row_group.get_column(c))
+            .view();
+        expect_host(view.head(), "values or chars");
+        if (view.nullable()) { expect_host(view.null_mask(), "validity"); }
+        for (auto child = view.child_begin(); child != view.child_end(); ++child) {
+          expect_host(child->head(), "offsets");
+        }
+        if (c == 1 || c == 2) { EXPECT_TRUE(view.nullable()) << "column " << c; }
+        if (c == 2) { EXPECT_EQ(view.num_children(), 1) << "string offsets"; }
+      }
+    }
+  }
+
   rmm::mr::pinned_host_memory_resource _pinned;
   std::deque<gqe::storage::row_group> _row_groups;
 };
@@ -327,6 +357,7 @@ TEST_F(ScanLateMaterializationTest, SelectiveFilterReturnsExactlyTheSurvivors)
 TEST_F(ScanLateMaterializationTest, ZeroCopyGatherFromPinnedHostMemory)
 {
   make_row_groups(/*pinned=*/true);
+  expect_pinned_sources();
   auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
   std::vector<cudf::size_type> const projection{0, 1, 2, 3};
   auto const rows = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
@@ -425,7 +456,9 @@ TEST_F(ScanLateMaterializationTest, DeviceCacheFillHitAndMiss)
 {
   auto params                          = gqe::make_optimization_parameters(false);
   params.compression_format            = gqe::compression_format::none;
-  params.use_partition_pruning         = true;
+  // No partition pruning: the cache keys whole row groups, and `v >= 990` leaves qualifying rows
+  // in only some partitions of each row group.
+  params.use_partition_pruning         = false;
   params.zone_map_partition_size       = partition_size;
   params.use_scan_late_materialization = true;
   params.use_device_column_cache       = true;
@@ -438,7 +471,6 @@ TEST_F(ScanLateMaterializationTest, DeviceCacheFillHitAndMiss)
   for (std::size_t group = 0; group < _row_groups.size(); ++group) {
     _row_groups[group].set_device_cache_id(100 + group);
   }
-  // `v` is unsorted: zone maps keep whole row groups, which the cache keys.
   auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
   std::vector<cudf::size_type> const projection{0, 1, 2, 3};
   auto const plain = plain_read(projection, filter);
@@ -470,6 +502,7 @@ TEST_F(ScanLateMaterializationTest, EvidenceDeclaresEveryStep)
 {
   if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "needs GQE_EVIDENCE=1"; }
   make_row_groups(/*pinned=*/true);
+  expect_pinned_sources();
   auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
   std::vector<cudf::size_type> const projection{0, 1, 2, 3};
   sink_messages().clear();
@@ -502,6 +535,16 @@ TEST_F(ScanLateMaterializationTest, EvidenceDeclaresEveryStep)
   EXPECT_TRUE(has("gqe_evidence:scan_lm_step:r1.read#0:0:survivors="));
   EXPECT_TRUE(has("gqe_evidence:scan_fetch:r1.read#0:3:gather:rows="));
   EXPECT_TRUE(has("gqe_evidence:scan_gather_bytes:r1.read#0:slot="));
+  EXPECT_TRUE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
+    return m.starts_with("gqe_evidence:scan_gather_bytes:") &&
+           m.find(":source=host_registered:") != std::string::npos;
+  }));
+  // The survivor count is read back before any survivor position is built.
+  EXPECT_TRUE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
+    return m.starts_with("gqe_op:r1.read#0:") && m.ends_with(":other:count_survivors");
+  }));
+  // Each conjunct evaluation is a single-root inventory with ordinal 0.
+  EXPECT_TRUE(has("gqe_evidence:expr_inventory:r1.read#0:1"));
   EXPECT_TRUE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
     return m.starts_with("gqe_op:r1.read#0:") && m.ends_with(":scan_gather");
   }));
@@ -572,9 +615,32 @@ TEST_F(ScanLateMaterializationTest, TopkDescendingReadsOnlyTheBestPartition)
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
 }
 
-// ASC with OFFSET 3 LIMIT 4 (limit 7) under a 1 % filter: the read returns exact survivors of the
-// partitions it keeps, fewer than all survivors, and every one of the first 7 survivors.
-TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterKeepsTheFirstRows)
+// ASC with OFFSET 2 LIMIT 3 (limit 5) under a 1 % filter. CP1 keeps 18 partitions (225 rows of
+// probe budget); three rounds read 3 partitions with 5 survivors, which set the threshold and
+// skip 15 partitions. The read returns exact survivors of the kept partitions, fewer than all,
+// and every one of the first 5.
+TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterEstablishesTheThreshold)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const actual = read(projection,
+                           filter,
+                           std::nullopt,
+                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 5, filter));
+  auto const survivors = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
+  ASSERT_GT(survivors.size(), 5U);
+  std::vector<int> const first(survivors.begin(), survivors.begin() + 5);
+  auto const rows = rows_of_keys(actual->get_column(0).view());
+  expect_ordered_superset(rows, survivors, first);
+  EXPECT_LT(rows.size(), survivors.size());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(rows, projection)->view(), actual->view());
+}
+
+// Limit 7 under the same filter: the 225-row budget runs out after 3 partitions with only 5
+// survivors, so no threshold exists and nothing is skipped. The read returns exactly all
+// survivors, byte for byte.
+TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterRunsOutOfBudget)
 {
   make_row_groups();
   auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
@@ -584,13 +650,25 @@ TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterKeepsTheFirstRows)
                            std::nullopt,
                            topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 7, filter));
   auto const survivors = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
-  ASSERT_GT(survivors.size(), 7U);
-  std::vector<int> const first(survivors.begin(), survivors.begin() + 7);
-  auto const rows = rows_of_keys(actual->get_column(0).view());
-  expect_ordered_superset(rows, survivors, first);
-  EXPECT_LT(rows.size(), survivors.size());
-  // The kept rows are byte-identical to the exact survivors among them.
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(rows, projection)->view(), actual->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(survivors, projection)->view(), actual->view());
+}
+
+// A filter that may throw (a cast) is never filtered in threshold rounds: the hint is ignored.
+TEST_F(ScanLateMaterializationTest, TopkIgnoresAThrowingFilter)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::logical_and_expression>(
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990)),
+    std::make_shared<gqe::greater_expression>(
+      std::make_shared<gqe::cast_expression>(col(3), cudf::data_type{cudf::type_id::INT64}),
+      lit<std::int64_t>(-1)));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const expected = read(projection, filter);
+  auto const actual   = read(projection,
+                           filter,
+                           std::nullopt,
+                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 5, filter));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
 }
 
 // A nullable key with many ties (v takes ~3 rows per value) and NULLs ranking last: every row whose
@@ -663,4 +741,42 @@ TEST_F(ScanLateMaterializationTest, TopkWithALargeLimitReadsEverything)
          std::nullopt,
          topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 1'000'000));
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// ----- Plan policy (host only) -----
+
+// At most one conjunct may throw; it is flagged so that it is evaluated first, on every row. Two
+// throwing conjuncts decline the plan. LIKE, comparisons, IS NULL and NOT cannot throw.
+TEST(ScanLateMaterializationPlanTest, ThrowingConjunctsArePinnedOrDeclined)
+{
+  std::vector<cudf::size_type> const columns{0, 1, 2, 3};
+  auto const cast = [](cudf::size_type c) {
+    return std::make_shared<gqe::greater_expression>(
+      std::make_shared<gqe::cast_expression>(col(c), cudf::data_type{cudf::type_id::INT64}),
+      lit<std::int64_t>(0));
+  };
+  auto const cheap = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  auto const like =
+    std::make_shared<gqe::like_expression>(col(2), std::string{"%google%"}, std::string{""});
+
+  gqe::logical_and_expression const safe{cheap, like};
+  auto const safe_plan = gqe::storage::detail::make_scan_lm_plan(safe, columns);
+  ASSERT_TRUE(safe_plan.has_value());
+  EXPECT_TRUE(safe_plan->cannot_throw());
+
+  gqe::logical_and_expression const one{cheap, cast(2)};
+  auto const one_plan = gqe::storage::detail::make_scan_lm_plan(one, columns);
+  ASSERT_TRUE(one_plan.has_value());
+  ASSERT_EQ(one_plan->conjuncts.size(), 2U);
+  EXPECT_FALSE(one_plan->conjuncts[0].may_throw);
+  EXPECT_TRUE(one_plan->conjuncts[1].may_throw);
+  EXPECT_FALSE(one_plan->cannot_throw());
+
+  gqe::logical_and_expression const two{cast(2), cast(3)};
+  EXPECT_FALSE(gqe::storage::detail::make_scan_lm_plan(two, columns).has_value());
+
+  auto const arithmetic = std::make_shared<gqe::greater_expression>(
+    std::make_shared<gqe::add_expression>(col(0), lit<std::int64_t>(1)), lit<std::int64_t>(0));
+  EXPECT_FALSE(gqe::storage::detail::conjunct_cannot_throw(*arithmetic));
+  EXPECT_TRUE(gqe::storage::detail::conjunct_cannot_throw(*like));
 }

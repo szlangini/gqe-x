@@ -28,7 +28,7 @@
  * that freedom to move fewer bytes from the host.
  *
  * 1. The filter is split into its top-level AND conjuncts, ordered by the upload bytes of their
- *    columns, cheapest first. Under three-valued logic a row passes `a AND b` only if `a` and `b`
+ *    columns, cheapest first; a conjunct that may throw goes first. Under three-valued logic a row passes `a AND b` only if `a` and `b`
  *    are TRUE, so evaluating `b` only on the rows where `a` is TRUE keeps the same rows.
  * 2. One `output_table_builder` call uploads the first conjunct's columns over all selected
  *    partitions. It also builds every other projected column that the device column cache hits or
@@ -39,11 +39,12 @@
  *    place from the host row group by `cudf::gather` on the device (zero copy), or uploaded in
  *    full and compacted by a device gather, by the cost rule `scan_planning::prefer_gather`.
  * 5. If at the first conjunct's survivor count no remaining column would be gathered, the read
- *    uploads the remaining columns in full and returns the uncompacted table, as without this
- *    component.
+ *    uploads the remaining columns in full and returns the uncompacted table: every selected row,
+ *    including rows the filter rejects, as without this component. The filter above the read
+ *    removes them.
  *
- * The result holds the survivors in their original row order, with every projected column. A
- * survivor column without nulls carries no null mask.
+ * Otherwise the result holds the survivors in their original row order, with every projected
+ * column. A survivor column without nulls carries no null mask.
  *
  * # Evidence
  *
@@ -80,6 +81,11 @@ struct scan_conjunct {
   std::vector<cudf::size_type> base_columns;  ///< Its distinct column references.
 
   std::vector<std::size_t> positions;  ///< The read's output position of each base column.
+
+  /// Whether evaluating the conjunct may raise an error for some row values (a checked cast,
+  /// arithmetic or another function outside `conjunct_cannot_throw`). Such a conjunct is
+  /// evaluated first, on every selected row, as the filter above the plain read would.
+  bool may_throw = false;
 };
 
 /**
@@ -87,14 +93,35 @@ struct scan_conjunct {
  */
 struct scan_lm_plan {
   std::vector<scan_conjunct> conjuncts;  ///< The conjuncts in query order.
+
+  /// Whether no conjunct may raise a row-dependent error, so that any subset of the rows may be
+  /// filtered (top-k threshold rounds skip whole partitions).
+  [[nodiscard]] bool cannot_throw() const noexcept
+  {
+    for (auto const& conjunct : conjuncts) {
+      if (conjunct.may_throw) { return false; }
+    }
+    return true;
+  }
 };
+
+/**
+ * @brief Whether evaluating `expression` can raise no row-dependent error.
+ *
+ * Only column references, literals, IS NULL, NOT, comparisons, AND / OR and LIKE qualify. Casts,
+ * arithmetic and the other functions may throw on some values (checked conversions, overflow,
+ * domain checks), so a row that an earlier conjunct removes must still reach them.
+ */
+[[nodiscard]] bool conjunct_cannot_throw(gqe::expression const& expression);
 
 /**
  * @brief Split `partial_filter` into a late-materialization plan, or decline.
  *
  * Declines when a conjunct references no column or a column the read does not project, or holds
  * a subquery or a row-number generator (`gen_ident_col`), whose value depends on the rows around
- * it.
+ * it, or when more than one conjunct may throw (`conjunct_cannot_throw`): only one conjunct can
+ * see every selected row, so that the read raises every error that the plain read's filter
+ * raises.
  *
  * @param[in] partial_filter The read's filter over base-table columns.
  * @param[in] column_indexes The read's projected base-table columns, in output order.
