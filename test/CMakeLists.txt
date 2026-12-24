@@ -1620,7 +1620,7 @@ add_executable(scan_late_materialization_test storage/scan_late_materialization_
 target_include_directories(scan_late_materialization_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(scan_late_materialization_test PUBLIC gqe)
-target_link_libraries(scan_late_materialization_test PUBLIC GTest::gtest_main)
+target_link_libraries(scan_late_materialization_test PUBLIC GTest::gtest_main GTest::gmock)
 target_link_libraries(scan_late_materialization_test PUBLIC cudf::cudftestutil
                                                             cudf::cudftestutil_impl)
 add_test(NAME scan_late_materialization_test COMMAND scan_late_materialization_test)
