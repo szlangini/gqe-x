@@ -209,13 +209,17 @@ struct optimization_parameters_data {
                            ///< fill that would leave less is skipped. Overridable via
                            ///< GQE_DEVICE_COLUMN_CACHE_MIN_FREE_BYTES.
   std::size_t recursive_invariant_max_bytes =
-    std::size_t{4} << 30;  ///< CP5a: bound on the shared-memory bytes of the temporary tables that
-                           ///< hold the subplans of recursive terms that read no work table, per
-                           ///< client query. Each such subplan is computed once per query and read
-                           ///< by every later occurrence; one beyond the bound, or beyond half the
-                           ///< shared segment's free memory, is computed at each occurrence as
-                           ///< before. 0 computes every one at each occurrence. Node manager only.
-                           ///< Overridable via GQE_RECURSIVE_INVARIANT_MAX_BYTES.
+    std::size_t{4} << 30;  ///< CP5a: bound on the retained shared-segment bytes (row groups,
+                           ///< column buffers, null masks, zone maps, table structures and the
+                           ///< allocator's overhead, measured as the segment's free-memory change)
+                           ///< of the temporary tables that hold the subplans of recursive terms
+                           ///< that read no work table, per client query. Each such subplan is
+                           ///< computed once per query and read by every later occurrence; one
+                           ///< beyond the remaining bound, or beyond half the shared segment's free
+                           ///< memory, is computed at each occurrence as before. 0 computes every
+                           ///< one at each occurrence. Node manager only. Overridable via
+                           ///< GQE_RECURSIVE_INVARIANT_MAX_BYTES (an unsigned decimal of at most
+                           ///< INT64_MAX; another value is ignored with a warning).
   cudf::size_type zone_map_partition_size = 100'000;  ///< Number of rows per zone map partition.
   bool use_scan_late_materialization =
     true;  ///< Let a one-shot in-memory read with a partial filter upload the filter's columns

@@ -24,12 +24,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -241,6 +244,40 @@ int parse_nvcomp_chunk_size(std::string const& env_variable, int const default_v
   }
 }
 
+/**
+ * @brief Parse an environment variable that holds a byte count.
+ *
+ * Accepts only a full unsigned decimal number up to `INT64_MAX` (the range of a session option).
+ * Any other value (empty, negative, signed, with other characters, or larger) is ignored with a
+ * warning, and the default is used.
+ *
+ * @param[in] env_variable Name of the environment variable.
+ * @param[in] default_value Default value if the variable is unset or invalid.
+ *
+ * @return The parsed value.
+ */
+std::size_t parse_env_byte_count(std::string const& env_variable, std::size_t const default_value)
+{
+  auto const* const val_str = std::getenv(env_variable.c_str());
+  if (val_str == nullptr) { return default_value; }
+  std::string_view const text(val_str);
+  std::uint64_t value = 0;
+  auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+  if (text.empty() || text.front() < '0' || text.front() > '9' || error != std::errc{} ||
+      end != text.data() + text.size() ||
+      value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+    GQE_LOG_WARN(
+      "Ignoring {}='{}': expected an unsigned decimal byte count of at most {}; using {}",
+      env_variable,
+      text,
+      std::numeric_limits<std::int64_t>::max(),
+      default_value);
+    return default_value;
+  }
+  GQE_LOG_DEBUG("{} = {}", env_variable, value);
+  return static_cast<std::size_t>(value);
+}
+
 }  // namespace
 
 namespace gqe {
@@ -376,7 +413,7 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.device_column_cache_min_free_bytes = parse_env_variable(
       "GQE_DEVICE_COLUMN_CACHE_MIN_FREE_BYTES", p.device_column_cache_min_free_bytes);
     p.recursive_invariant_max_bytes =
-      parse_env_variable("GQE_RECURSIVE_INVARIANT_MAX_BYTES", p.recursive_invariant_max_bytes);
+      parse_env_byte_count("GQE_RECURSIVE_INVARIANT_MAX_BYTES", p.recursive_invariant_max_bytes);
 
     p.serialize_tables_to_disk =
       parse_env_variable("GQE_SERIALIZE_TABLES_TO_DISK", p.serialize_tables_to_disk);
