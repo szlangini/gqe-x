@@ -260,4 +260,84 @@ struct scan_segment {
   return segments;
 }
 
+
+// ----- Top-k threshold feedback (CP4 item 2) -----
+
+/// Whether NULL keys rank before every non-NULL key: cuDF's `null_order::BEFORE` makes NULL the
+/// smallest value, so it ranks first in ascending and last in descending order.
+[[nodiscard]] constexpr bool nulls_rank_first(bool descending, bool nulls_before) noexcept
+{
+  return descending != nulls_before;
+}
+
+/**
+ * @brief One zone-map partition of a read below a Top-K.
+ */
+struct topk_unit {
+  std::int32_t slot  = 0;  ///< The row group's slot in the read.
+  std::int32_t index = 0;  ///< The partition's index in its row group's zone map.
+  bool always_read   = true;  ///< Whether no key bound can skip it.
+  std::int64_t best  = 0;  ///< Its best possible non-NULL key (MAX descending, MIN ascending).
+};
+
+/**
+ * @brief Make a unit from a partition's key bounds.
+ *
+ * A unit is always read if a bound is unknown (no zone-map value, or every key NULL), or if it
+ * holds NULL keys and NULLs rank first.
+ */
+[[nodiscard]] constexpr topk_unit make_topk_unit(std::int32_t slot,
+                                                 std::int32_t index,
+                                                 bool has_min,
+                                                 std::int64_t min,
+                                                 bool has_max,
+                                                 std::int64_t max,
+                                                 bool has_key_nulls,
+                                                 bool descending,
+                                                 bool nulls_first) noexcept
+{
+  topk_unit unit{.slot = slot, .index = index};
+  unit.always_read = !has_min || !has_max || (has_key_nulls && nulls_first);
+  unit.best        = descending ? max : min;
+  return unit;
+}
+
+/**
+ * @brief Visit order: units that are always read first, then best bound first; ties and the
+ * always-read units keep the read's order (slot, then partition).
+ */
+inline void order_topk_units(std::vector<topk_unit>& units, bool descending)
+{
+  std::stable_sort(units.begin(), units.end(), [descending](topk_unit const& a, topk_unit const& b) {
+    if (a.always_read != b.always_read) { return a.always_read; }
+    if (a.always_read) { return false; }
+    return descending ? a.best > b.best : a.best < b.best;
+  });
+}
+
+/**
+ * @brief Whether a unit holds no row that can rank before the threshold, the `limit`-th best
+ * non-NULL key of rows already read. Ties with the threshold are kept.
+ */
+[[nodiscard]] constexpr bool topk_can_skip(topk_unit const& unit,
+                                           std::int64_t threshold,
+                                           bool descending) noexcept
+{
+  if (unit.always_read) { return false; }
+  return descending ? unit.best < threshold : unit.best > threshold;
+}
+
+/// Units of the threshold round `round` (0-based): 1, 2, 4, ... units, at most 1024.
+[[nodiscard]] constexpr std::size_t topk_round_units(std::size_t round) noexcept
+{
+  return std::size_t{1} << (round < 10 ? round : 10);
+}
+
+/**
+ * @brief The share of the candidate rows that threshold rounds may read before the final read
+ * takes over: the rounds read the key and filter columns of their units, which the final read
+ * reads again, so this bounds the repeated reading to 1/8 of those columns.
+ */
+inline constexpr std::uint64_t topk_round_rows_divisor = 8;
+
 }  // namespace gqe::storage::scan_planning

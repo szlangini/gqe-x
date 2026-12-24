@@ -66,6 +66,7 @@
 #include <gqe/qep/operator/union_all.hpp>
 #include <gqe/qep/operator/unique_key_inner_join.hpp>
 #include <gqe/storage/readable_view.hpp>
+#include <gqe/storage/scan_topk.hpp>
 #include <gqe/storage/table.hpp>
 #include <gqe/storage/table_provider.hpp>
 #include <gqe/storage/writeable_view.hpp>
@@ -358,6 +359,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
   {
     // P-CACHE: repeat hints only serve an execution with a cache scope.
     if (_has_device_cache_scope) { count_column_reads(root); }
+    // CP4: top-k threshold feedback hints for reads below a Top-K.
+    if (_parameters.use_scan_topk_pruning) { collect_topk_hints(root); }
     auto const result = lower(root);
     if (dynamic_cast<top_k_task*>(result.terminal) == nullptr) { return; }
 
@@ -427,6 +430,13 @@ class qep_lowering_visitor : public physical::relation_visitor {
         identity->repeated_positions = repeated_read_positions(*rel);
       }
       cacheable->set_device_cache_identity(std::move(identity));
+    }
+    // CP4: a read below a Top-K may skip partitions that cannot reach it.
+    if (auto const hint = _topk_hints.find(rel); hint != _topk_hints.end()) {
+      if (auto* prunable = dynamic_cast<storage::topk_prunable_source*>(reader.source.get());
+          prunable != nullptr) {
+        prunable->set_scan_topk_hint(hint->second);
+      }
     }
     // References are opaque source coordinates. The resolver is the first task to emit columns.
     auto const source_types = reader.resolve ? std::span<cudf::data_type const>{}
@@ -1770,6 +1780,126 @@ class qep_lowering_visitor : public physical::relation_visitor {
   }
 
   /**
+   * @brief CP4: hint every read whose rows reach a Top-K, or a Fetch over a Sort, only through
+   * projections and at most one filter, each with a single parent.
+   *
+   * The key is the Top-K's key or the Sort's first key; it must reach the read as a bare column
+   * reference. The filter's condition goes with the hint; the read checks that it emits exactly
+   * that filter's survivors. Every node of the chain must have exactly one parent, so that no
+   * other consumer sees the read's subset.
+   */
+  void collect_topk_hints(physical::relation* root)
+  {
+    std::unordered_map<physical::relation*, int> parents;
+    {
+      std::unordered_set<physical::relation*> seen;
+      std::vector<physical::relation*> pending{root};
+      while (!pending.empty()) {
+        auto* const rel = pending.back();
+        pending.pop_back();
+        if (rel == nullptr || !seen.insert(rel).second) { continue; }
+        for (auto* child : rel->children_unsafe()) {
+          ++parents[child];
+          pending.push_back(child);
+        }
+        for (auto* subquery : rel->subqueries_unsafe()) {
+          ++parents[subquery];
+          pending.push_back(subquery);
+        }
+      }
+    }
+    auto const single_child = [&](physical::relation* rel) -> physical::relation* {
+      auto const children = rel->children_unsafe();
+      if (children.size() != 1 || parents[children[0]] != 1) { return nullptr; }
+      return children[0];
+    };
+    for (auto const& [rel, count] : parents) {
+      static_cast<void>(count);
+      storage::scan_topk_hint hint;
+      cudf::size_type key = 0;
+      physical::relation* input = nullptr;
+      std::int64_t offset = 0;
+      std::int64_t rows   = 0;
+      if (rel->type() == physical::relation::relation_type::top_k) {
+        auto* const top_k = static_cast<physical::top_k_relation*>(rel);
+        key               = top_k->key_index();
+        hint.order        = top_k->column_order();
+        hint.null_precedence = top_k->null_precedence();
+        offset            = top_k->offset();
+        rows              = top_k->count();
+        input             = single_child(rel);
+      } else if (rel->type() == physical::relation::relation_type::fetch) {
+        auto* const sort = single_child(rel);
+        if (sort == nullptr ||
+            sort->type() != physical::relation::relation_type::concatenate_sort ||
+            !sort->subqueries_unsafe().empty()) {
+          continue;
+        }
+        auto* const sort_rel = static_cast<physical::concatenate_sort_relation*>(sort);
+        auto const keys      = sort_rel->keys_unsafe();
+        auto const orders    = sort_rel->column_orders();
+        auto const nulls     = sort_rel->null_precedences();
+        if (keys.empty() || orders.empty() || nulls.empty() ||
+            keys[0]->type() != expression::expression_type::column_reference) {
+          continue;
+        }
+        key                  = static_cast<column_reference_expression*>(keys[0])->column_idx();
+        hint.order           = orders[0];
+        hint.null_precedence = nulls[0];
+        auto* const fetch    = static_cast<physical::fetch_relation*>(rel);
+        offset               = fetch->offset();
+        rows                 = fetch->count();
+        input                = single_child(sort);
+      } else {
+        continue;
+      }
+      if (input == nullptr || offset < 0 || rows <= 0 ||
+          offset > std::numeric_limits<std::int64_t>::max() - rows) {
+        continue;
+      }
+      hint.limit = offset + rows;
+
+      bool has_filter = false;
+      while (input != nullptr && key >= 0) {
+        if (input->type() == physical::relation::relation_type::project) {
+          auto const outputs =
+            static_cast<physical::project_relation*>(input)->output_expressions_unsafe();
+          if (static_cast<std::size_t>(key) >= outputs.size() ||
+              outputs[key]->type() != expression::expression_type::column_reference) {
+            break;
+          }
+          key   = static_cast<column_reference_expression*>(outputs[key])->column_idx();
+          input = single_child(input);
+        } else if (input->type() == physical::relation::relation_type::filter && !has_filter) {
+          auto* const filter = static_cast<physical::filter_relation*>(input);
+          auto const& projection = filter->projection_indices();
+          if (static_cast<std::size_t>(key) >= projection.size() ||
+              !filter->subqueries_unsafe().empty() || filter->condition_unsafe() == nullptr) {
+            break;
+          }
+          key   = projection[key];
+          input = single_child(input);
+          // The condition is over the read's output positions only directly above the read.
+          if (input == nullptr || input->type() != physical::relation::relation_type::read) {
+            break;
+          }
+          hint.filter = std::shared_ptr<expression const>(filter->condition_unsafe()->clone());
+          has_filter  = true;
+        } else if (input->type() == physical::relation::relation_type::read) {
+          auto* const read = static_cast<physical::read_relation*>(input);
+          if (static_cast<std::size_t>(key) < read->column_names().size()) {
+            hint.position = static_cast<std::size_t>(key);
+            _topk_hints.insert_or_assign(read, hint);
+          }
+          break;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  /**
    * @brief P-CACHE: count, per table and column, the distinct read relations of the plan that
    * project the column. A read node shared by several parents runs once and counts once.
    */
@@ -1817,6 +1947,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
   }
 
   bool _has_device_cache_scope;  ///< P-CACHE: whether to count reads and attach repeat hints.
+  /// CP4: top-k threshold feedback hints per read relation (see `collect_topk_hints`).
+  std::unordered_map<physical::relation*, storage::scan_topk_hint> _topk_hints;
   /// P-CACHE: read relations per table and projected column (see `count_column_reads`).
   std::unordered_map<std::string, std::unordered_map<std::string, int>> _column_reads;
   storage::table_provider const* _table_provider;  ///< Non-owning. Resolves table names to

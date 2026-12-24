@@ -732,19 +732,17 @@ void scan_reader::mark_begin(scan_lm_plan const& plan, read_space const& space) 
 
 // ----- Entry point -----
 
-std::unique_ptr<cudf::table> read_late_materialized(scan_lm_inputs const& inputs,
-                                                    scan_lm_plan const& plan,
-                                                    cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+std::unique_ptr<cudf::table> read_space_late_materialized(
+  scan_reader& reader,
+  read_space const& space,
+  scan_lm_plan const& plan,
+  std::optional<device_cache_table_identity> const& cache_identity,
+  std::size_t num_positions)
 {
-  scan_reader reader{
-    inputs.ctx_ref, inputs.column_indexes, inputs.data_types, inputs.pruning_results, stream, mr};
-  auto const space   = reader.whole_space();
   auto const ordered = reader.order_conjuncts(space, plan);
   GQE_EXPECTS(!ordered.empty(), "read_late_materialized: the plan has no conjunct");
 
   // The first fetch builds the first conjunct's columns; every other column is deferrable.
-  auto const num_positions = inputs.column_indexes.size();
   std::vector<bool> deferrable(num_positions, true);
   for (auto const position : ordered.front()->positions) {
     deferrable[position] = false;
@@ -759,7 +757,7 @@ std::unique_ptr<cudf::table> read_late_materialized(scan_lm_inputs const& inputs
   state.compact.resize(num_positions);
   std::vector<std::size_t> all(num_positions);
   std::iota(all.begin(), all.end(), std::size_t{0});
-  state.full = reader.build(space, all, deferrable, inputs.cache_identity);
+  state.full = reader.build(space, all, deferrable, cache_identity);
   for (std::size_t position = 0; position < num_positions; ++position) {
     if (state.full[position] != nullptr) {
       reader.mark_fetch(position, deferrable[position] ? "cache" : "first", space.rows);
@@ -780,6 +778,18 @@ std::unique_ptr<cudf::table> read_late_materialized(scan_lm_inputs const& inputs
     return reader.assemble_full(state);
   }
   return reader.assemble_compact(state);
+}
+
+std::unique_ptr<cudf::table> read_late_materialized(scan_lm_inputs const& inputs,
+                                                    scan_lm_plan const& plan,
+                                                    cuda::stream_ref stream,
+                                                    rmm::device_async_resource_ref mr)
+{
+  scan_reader reader{
+    inputs.ctx_ref, inputs.column_indexes, inputs.data_types, inputs.pruning_results, stream, mr};
+  auto const space = reader.whole_space();
+  return read_space_late_materialized(
+    reader, space, plan, inputs.cache_identity, inputs.column_indexes.size());
 }
 
 }  // namespace gqe::storage::detail

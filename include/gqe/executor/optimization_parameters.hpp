@@ -217,6 +217,12 @@ struct optimization_parameters_data {
           ///< the column's full upload; otherwise it is uploaded in full and compacted on the
           ///< device. Must be finite and in [0, 1]. Zero disables the gather. Overridable via
           ///< GQE_SCAN_GATHER_MAX_COST_RATIO.
+  bool use_scan_topk_pruning =
+    true;  ///< Let a one-shot in-memory read below a Top-K (or a Fetch over a Sort) on a signed
+           ///< integer, date or timestamp key visit its zone-map partitions best bound first,
+           ///< keep the running `offset + count`-th key of the filter's survivors, and skip the
+           ///< partitions whose bound cannot reach it. Ties are kept. A read under a filter also
+           ///< needs `use_scan_late_materialization`. Overridable via GQE_USE_SCAN_TOPK_PRUNING.
   bool filter_use_like_shift_and =
     true;  ///< Allow like filter to be optimized for using shift_and in the middle patterns.
            ///< Like_shift_and requires that the max length of middle patterns is <= 64 chars.

@@ -234,4 +234,20 @@ class scan_reader {
   std::uint64_t _evidence_ordinal = 0;           ///< Next expression ordinal of the call.
 };
 
+
+/**
+ * @brief Late materialization over one read space with an existing reader.
+ *
+ * @param[in] cache_identity The cache identity of the space's first build, if any.
+ * @param[in] num_positions Projected columns.
+ * @return As `read_late_materialized`; null, before any device work, if no column can be
+ * deferred.
+ */
+[[nodiscard]] std::unique_ptr<cudf::table> read_space_late_materialized(
+  scan_reader& reader,
+  read_space const& space,
+  scan_lm_plan const& plan,
+  std::optional<device_cache_table_identity> const& cache_identity,
+  std::size_t num_positions);
+
 }  // namespace gqe::storage::detail

@@ -56,6 +56,7 @@
 #include <gqe/expression/expression.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/pruning.hpp>
+#include <gqe/storage/scan_topk.hpp>
 
 #include <cuda/stream>
 #include <cudf/table/table.hpp>
@@ -132,5 +133,65 @@ struct scan_lm_inputs {
   scan_lm_plan const& plan,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
+
+
+// ----- Top-k threshold feedback (CP4 item 2) -----
+
+/**
+ * @brief `expression` with each column reference `i` replaced by `map[i]`, or null if a
+ * reference is outside `map`.
+ */
+[[nodiscard]] std::unique_ptr<gqe::expression> remap_column_references(
+  gqe::expression const& expression, std::span<cudf::size_type const> map);
+
+/**
+ * @brief A read's validated top-k hint.
+ */
+struct scan_topk_plan {
+  scan_topk_hint hint;  ///< The hint.
+
+  cudf::size_type key_column = 0;  ///< The key's base-table column.
+};
+
+/**
+ * @brief Validate a top-k hint against the read.
+ *
+ * The hint applies if its key is a projected signed integer, date or timestamp column and, under
+ * a filter, the read emits exactly that filter's survivors: its partial filter is the filter's
+ * condition and the read has a late-materialization plan. The threshold is only sound over the
+ * rows the Top-K can see.
+ *
+ * @param[in] hint The hint.
+ * @param[in] partial_filter The read's partial filter, or null.
+ * @param[in] lm_plan The read's late-materialization plan, or null.
+ * @param[in] column_indexes Projected base-table columns.
+ * @param[in] data_types Their stored types.
+ */
+[[nodiscard]] std::optional<scan_topk_plan> make_scan_topk_plan(
+  scan_topk_hint const& hint,
+  gqe::expression const* partial_filter,
+  scan_lm_plan const* lm_plan,
+  std::span<cudf::size_type const> column_indexes,
+  std::span<cudf::data_type const> data_types);
+
+/**
+ * @brief Read the selected partitions with top-k threshold feedback.
+ *
+ * Threshold rounds read the key and filter columns of 1, 2, 4, ... zone-map partitions, best key
+ * bound first, and keep the `limit` best non-NULL keys of the filter's survivors. Once there are
+ * `limit` of them, every partition whose best bound is strictly worse than the `limit`-th is
+ * skipped. The rounds stop when no partition is left or after 1/8 of the candidate rows; the
+ * final read then reads the partitions that are not skipped, in row order, with late
+ * materialization under a filter. The top-k path does not use the device column cache.
+ *
+ * @return The rows of the partitions that are not skipped (exactly the filter's survivors, or all
+ * their rows on a late-materialization fallback), or null, before any device work, if no
+ * partition has a key bound, so that the caller reads as without the hint.
+ */
+[[nodiscard]] std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
+                                                            scan_lm_plan const* lm_plan,
+                                                            scan_topk_plan const& topk,
+                                                            cuda::stream_ref stream,
+                                                            rmm::device_async_resource_ref mr);
 
 }  // namespace gqe::storage::detail

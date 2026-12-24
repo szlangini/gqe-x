@@ -17,7 +17,8 @@
 
 /**
  * @file
- * @brief CP4: scan-level late materialization in `oneshot_in_memory_read_task`.
+ * @brief CP4: scan-level late materialization and top-k threshold feedback in
+ * `oneshot_in_memory_read_task`.
  *
  * Three row groups of 1000 rows with 100-row zone-map partitions hold a sorted BIGINT key, a
  * nullable INTEGER, a nullable string and a DOUBLE. Every read is compared with the exact rows the
@@ -39,10 +40,12 @@
 #include <gqe/utility/uuid.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/storage/oneshot_in_memory_reader.hpp>
+#include <gqe/storage/scan_topk.hpp>
 #include <gqe/storage/zone_map.hpp>
 #include <gqe/utility/evidence.hpp>
 #include <gqe_test/base_fixture.hpp>
 
+#include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
@@ -274,11 +277,13 @@ class ScanLateMaterializationTest : public gqe::test::BaseFixture {
   std::unique_ptr<cudf::table> read(
     std::vector<cudf::size_type> const& projection,
     expr_ptr const& filter,
-    std::optional<gqe::storage::device_cache_table_identity> identity = std::nullopt)
+    std::optional<gqe::storage::device_cache_table_identity> identity = std::nullopt,
+    std::optional<gqe::storage::scan_topk_hint> topk                  = std::nullopt)
   {
     gqe::storage::oneshot_in_memory_read_task task{
-      refs(), projection, types_of(projection), filter->clone()};
+      refs(), projection, types_of(projection), filter ? filter->clone() : nullptr};
     task.set_device_cache_identity(std::move(identity));
+    task.set_scan_topk_hint(std::move(topk));
     auto const& stream = gqe::query_stream::default_stream();
     auto mr            = cudf::get_current_device_resource_ref();
     auto iterator      = task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
@@ -500,4 +505,162 @@ TEST_F(ScanLateMaterializationTest, EvidenceDeclaresEveryStep)
   EXPECT_TRUE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
     return m.starts_with("gqe_op:r1.read#0:") && m.ends_with(":scan_gather");
   }));
+}
+
+// ----- Top-k threshold feedback -----
+
+namespace {
+
+gqe::storage::scan_topk_hint topk_hint(std::size_t position,
+                                       cudf::order order,
+                                       cudf::null_order nulls,
+                                       std::int64_t limit,
+                                       expr_ptr filter = nullptr)
+{
+  gqe::storage::scan_topk_hint hint;
+  hint.position        = position;
+  hint.order           = order;
+  hint.null_precedence = nulls;
+  hint.limit           = limit;
+  hint.filter          = filter ? std::shared_ptr<gqe::expression const>(filter->clone()) : nullptr;
+  return hint;
+}
+
+/// The INT64 key column (base column 0) of a read, as rows (key / 10).
+std::vector<int> rows_of_keys(cudf::column_view keys)
+{
+  auto const [values, mask] = cudf::test::to_host<std::int64_t>(keys);
+  static_cast<void>(mask);
+  std::vector<int> rows;
+  for (auto const value : values) {
+    rows.push_back(static_cast<int>(value / 10));
+  }
+  return rows;
+}
+
+/// Whether `rows` is ascending and a subset of `allowed`, and holds every row of `required`.
+void expect_ordered_superset(std::vector<int> const& rows,
+                             std::vector<int> const& allowed,
+                             std::vector<int> const& required)
+{
+  EXPECT_TRUE(std::ranges::is_sorted(rows));
+  for (auto const row : rows) {
+    EXPECT_TRUE(std::ranges::binary_search(allowed, row)) << "row " << row << " not allowed";
+  }
+  for (auto const row : required) {
+    EXPECT_TRUE(std::ranges::binary_search(rows, row)) << "top row " << row << " missing";
+  }
+}
+
+}  // namespace
+
+// ORDER BY key DESC LIMIT 5 over a sorted key: the first round reads the partition with the
+// largest bound, whose 5th key beats every other partition's bound, so the read returns exactly
+// that partition, byte for byte.
+TEST_F(ScanLateMaterializationTest, TopkDescendingReadsOnlyTheBestPartition)
+{
+  make_row_groups();
+  std::vector<cudf::size_type> const projection{0, 3, 2};
+  auto const actual =
+    read(projection,
+         nullptr,
+         std::nullopt,
+         topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 5));
+  auto const expected = expected_table(
+    rows_where([](int row) { return row >= rows_per_group * num_groups - partition_size; }),
+    projection);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// ASC with OFFSET 3 LIMIT 4 (limit 7) under a 1 % filter: the read returns exact survivors of the
+// partitions it keeps, fewer than all survivors, and every one of the first 7 survivors.
+TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterKeepsTheFirstRows)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const actual = read(projection,
+                           filter,
+                           std::nullopt,
+                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 7, filter));
+  auto const survivors = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
+  ASSERT_GT(survivors.size(), 7U);
+  std::vector<int> const first(survivors.begin(), survivors.begin() + 7);
+  auto const rows = rows_of_keys(actual->get_column(0).view());
+  expect_ordered_superset(rows, survivors, first);
+  EXPECT_LT(rows.size(), survivors.size());
+  // The kept rows are byte-identical to the exact survivors among them.
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(rows, projection)->view(), actual->view());
+}
+
+// A nullable key with many ties (v takes ~3 rows per value) and NULLs ranking last: every row whose
+// key ties with or beats the 5th largest survives.
+TEST_F(ScanLateMaterializationTest, TopkKeepsTiesAndRanksNullsLast)
+{
+  make_row_groups();
+  std::vector<cudf::size_type> const projection{1, 0};
+  auto const actual =
+    read(projection,
+         nullptr,
+         std::nullopt,
+         topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 5));
+  auto all = rows_where([](int) { return true; });
+  std::vector<int> valid = rows_where([](int row) { return v_valid(row); });
+  std::ranges::sort(valid, [](int a, int b) { return v_of(a) > v_of(b); });
+  auto const boundary = v_of(valid[4]);
+  auto const required = rows_where([&](int row) { return v_valid(row) && v_of(row) >= boundary; });
+  auto const rows     = rows_of_keys(actual->get_column(1).view());
+  expect_ordered_superset(rows, all, required);
+  EXPECT_LT(rows.size(), all.size());
+}
+
+// NULLs ranking first in partitions that all hold NULL keys: nothing can be skipped, and the read
+// is the plain read.
+TEST_F(ScanLateMaterializationTest, TopkWithLeadingNullsInEveryPartitionReadsEverything)
+{
+  make_row_groups();
+  std::vector<cudf::size_type> const projection{1, 0};
+  auto const expected = read(projection, nullptr);
+  auto const actual =
+    read(projection,
+         nullptr,
+         std::nullopt,
+         topk_hint(0, cudf::order::DESCENDING, cudf::null_order::AFTER, 5));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// A hint whose filter is not the read's partial filter is ignored: the threshold would be computed
+// over rows the Top-K does not see.
+TEST_F(ScanLateMaterializationTest, TopkIgnoresAHintWithAnotherFilter)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  auto const other  = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(500));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  auto const expected = read(projection, filter);
+  auto const actual   = read(projection,
+                           filter,
+                           std::nullopt,
+                           topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 5, other));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+  // Without any filter in the hint, a read with a partial filter ignores it too.
+  auto const unfiltered = read(projection,
+                               filter,
+                               std::nullopt,
+                               topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 5));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), unfiltered->view());
+}
+
+// A limit beyond the candidate rows skips nothing: the plain read.
+TEST_F(ScanLateMaterializationTest, TopkWithALargeLimitReadsEverything)
+{
+  make_row_groups();
+  std::vector<cudf::size_type> const projection{0, 2};
+  auto const expected = read(projection, nullptr);
+  auto const actual =
+    read(projection,
+         nullptr,
+         std::nullopt,
+         topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 1'000'000));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
 }

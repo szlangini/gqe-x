@@ -920,6 +920,66 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
 }
 
 template <class StorageHandle>
+std::optional<gqe::zone_map::integer_bounds_t> gqe::basic_zone_map<StorageHandle>::integer_bounds(
+  cudf::size_type column) const
+{
+  // Opt-in evidence: the top-k threshold check reads zone-map statistics on the host.
+  gqe::utility::evidence_mark("host_partition_filter", "topk_threshold");
+  if (column < 0 || !_zone_map_cache) { return std::nullopt; }
+  auto const min_array = _zone_map_cache->GetColumnByName(std::to_string(2 * column));
+  auto const max_array = _zone_map_cache->GetColumnByName(std::to_string(2 * column + 1));
+  if (!min_array || !max_array) { return std::nullopt; }
+  auto const id = min_array->type_id();
+  if (max_array->type_id() != id) { return std::nullopt; }
+  // Signed integer representations only: an unsigned 64-bit value does not fit, and floating
+  // bounds are not exact (see `evaluate`).
+  int width = 0;
+  switch (id) {
+    case arrow::Type::INT8: width = 1; break;
+    case arrow::Type::INT16: width = 2; break;
+    case arrow::Type::INT32:
+    case arrow::Type::DATE32: width = 4; break;
+    case arrow::Type::INT64:
+    case arrow::Type::DATE64:
+    case arrow::Type::TIMESTAMP: width = 8; break;
+    default: return std::nullopt;
+  }
+  auto const value_at = [width](arrow::Array const& array,
+                                std::int64_t i) -> std::optional<std::int64_t> {
+    if (array.IsNull(i)) { return std::nullopt; }
+    auto const& data = *array.data();
+    switch (width) {
+      case 1: return data.GetValues<std::int8_t>(1)[i];
+      case 2: return data.GetValues<std::int16_t>(1)[i];
+      case 4: return data.GetValues<std::int32_t>(1)[i];
+      default: return data.GetValues<std::int64_t>(1)[i];
+    }
+  };
+
+  auto const& storage       = _storage_handle.get();
+  auto const& null_counts   = storage.null_counts();
+  auto const num_partitions = static_cast<cudf::size_type>(_zone_map_cache->num_rows());
+  integer_bounds_t bounds;
+  bounds.partition_size = storage.partition_size();
+  bounds.value_width    = width;
+  bounds.partitions.reserve(static_cast<std::size_t>(num_partitions));
+  bounds.min.reserve(static_cast<std::size_t>(num_partitions));
+  bounds.max.reserve(static_cast<std::size_t>(num_partitions));
+  for (cudf::size_type i = 0; i < num_partitions; ++i) {
+    cudf::size_type const start = i * storage.partition_size();
+    cudf::size_type const end   = std::min(start + storage.partition_size(), storage.num_rows());
+    bounds.partitions.push_back(partition{
+      .pruned      = false,
+      .start       = start,
+      .end         = end,
+      .null_counts = std::vector<cudf::size_type>(null_counts[i].begin(), null_counts[i].end())});
+    bounds.min.push_back(value_at(*min_array, i));
+    bounds.max.push_back(value_at(*max_array, i));
+  }
+  return bounds;
+}
+
+template <class StorageHandle>
 void gqe::basic_zone_map<StorageHandle>::serialize_to_disk(
   std::filesystem::path const& zone_map_dir) const
 {

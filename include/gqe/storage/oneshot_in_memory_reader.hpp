@@ -21,6 +21,7 @@
 #include <gqe/qep/task.hpp>
 #include <gqe/qep/traits/splittable_source_trait.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
+#include <gqe/storage/scan_topk.hpp>
 
 #include <cudf/types.hpp>
 
@@ -69,7 +70,8 @@ class row_group_interface;
  */
 class oneshot_in_memory_read_task final : public qep::iterate_task,
                                           public qep::splittable_source_trait,
-                                          public device_cacheable_source {
+                                          public device_cacheable_source,
+                                          public topk_prunable_source {
  public:
   /**
    * @brief Construct a one-shot in-memory read task.
@@ -132,12 +134,24 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
     _device_cache_identity = std::move(identity);
   }
 
+  /**
+   * @copydoc gqe::storage::topk_prunable_source::set_scan_topk_hint
+   *
+   * With `use_scan_topk_pruning`, the read skips the zone-map partitions that cannot reach the
+   * Top-K above it (see `gqe/storage/scan_topk.hpp`).
+   */
+  void set_scan_topk_hint(std::optional<scan_topk_hint> hint) noexcept override
+  {
+    _scan_topk_hint = std::move(hint);
+  }
+
  private:
   std::vector<row_group_interface const*> _row_groups;
   std::vector<cudf::size_type> _column_indexes;
   std::vector<cudf::data_type> _output_data_types;
   std::unique_ptr<gqe::expression> _partial_filter;
   std::optional<device_cache_table_identity> _device_cache_identity;  ///< See the setter.
+  std::optional<scan_topk_hint> _scan_topk_hint;                      ///< See the setter.
 };
 
 }  // namespace storage

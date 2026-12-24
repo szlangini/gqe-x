@@ -1592,7 +1592,8 @@ target_link_libraries(zone_map_pruning_test PUBLIC cudf::cudftestutil
                                                    cudf::cudftestutil_impl)
 add_test(NAME zone_map_pruning_test COMMAND zone_map_pruning_test)
 
-# CP4: the host decisions of scan-level late materialization (cost rule, conjunct order, row ids).
+# CP4: the host decisions of scan-level late materialization (cost rule, conjunct order, row ids)
+# and of top-k threshold feedback (unit order, skip rule against brute force).
 # Host-only: it needs neither a GPU nor libgqe.
 add_executable(scan_planning_test storage/scan_planning_test.cpp)
 target_include_directories(scan_planning_test PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -1601,7 +1602,8 @@ add_test(NAME scan_planning_test COMMAND scan_planning_test)
 
 # CP4: scan-level late materialization in the one-shot reader against the exact survivors and the
 # plain read (NULLs, strings, several row groups, cascade, empty and all survivors, zero copy,
-# device cache fill / hit / miss), and its evidence with evidence on.
+# device cache fill / hit / miss), its evidence with evidence on, and top-k threshold feedback
+# (ASC / DESC, NULL order, OFFSET, ties, filter match).
 add_executable(scan_late_materialization_test storage/scan_late_materialization_test.cpp)
 target_include_directories(scan_late_materialization_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

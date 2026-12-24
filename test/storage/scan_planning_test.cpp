@@ -20,14 +20,18 @@
  * @brief CP4: the host decisions of scan-level late materialization (no GPU work).
  *
  * The cost rule at its documented survivor-fraction thresholds, the conjunct order, and the
- * row-id arithmetic that the device kernels share, against brute-force references.
+ * row-id arithmetic that the device kernels share, and the top-k unit order and skip rule, against
+ * brute-force references.
  */
 
 #include <gqe/storage/scan_planning.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace sp = gqe::storage::scan_planning;
@@ -163,4 +167,163 @@ TEST(ScanPlanningTest, PositionsAndRowIdsRoundTrip)
     {.space_begin = 0, .slot = 5, .local_begin = 100, .local_end = 200}};
   EXPECT_EQ(sp::position_to_row_id(one.data(), 1, 0), sp::make_row_id(5, 100));
   EXPECT_EQ(sp::row_id_to_position(one.data(), 1, sp::make_row_id(5, 199)), 99);
+}
+
+// ----- Top-k threshold feedback -----
+
+// cuDF's NULL order is by value: BEFORE makes NULL the smallest key.
+TEST(ScanPlanningTest, NullsRankFirstFollowsTheSortDirection)
+{
+  EXPECT_TRUE(sp::nulls_rank_first(/*descending=*/false, /*nulls_before=*/true));
+  EXPECT_FALSE(sp::nulls_rank_first(false, false));
+  EXPECT_FALSE(sp::nulls_rank_first(true, true));
+  EXPECT_TRUE(sp::nulls_rank_first(true, false));
+}
+
+// Units without both bounds, and units with NULL keys when NULLs rank first, are always read.
+TEST(ScanPlanningTest, UnitsWithoutBoundsOrWithLeadingNullsAreAlwaysRead)
+{
+  auto const unit = [](bool has_min, bool has_max, bool nulls, bool descending, bool nulls_first) {
+    return sp::make_topk_unit(0, 0, has_min, 5, has_max, 9, nulls, descending, nulls_first);
+  };
+  EXPECT_FALSE(unit(true, true, false, true, true).always_read);
+  EXPECT_EQ(unit(true, true, false, true, true).best, 9);
+  EXPECT_EQ(unit(true, true, false, false, true).best, 5);
+  EXPECT_TRUE(unit(false, true, false, true, false).always_read);
+  EXPECT_TRUE(unit(true, false, false, true, false).always_read);
+  EXPECT_TRUE(unit(true, true, true, true, /*nulls_first=*/true).always_read);
+  EXPECT_FALSE(unit(true, true, true, true, /*nulls_first=*/false).always_read);
+}
+
+// Always-read units first, then best bound first; ties keep the read's order.
+TEST(ScanPlanningTest, UnitOrderIsBestBoundFirstAndStable)
+{
+  std::vector<sp::topk_unit> units{
+    {.slot = 0, .index = 0, .always_read = false, .best = 10},
+    {.slot = 0, .index = 1, .always_read = true, .best = 0},
+    {.slot = 1, .index = 2, .always_read = false, .best = 30},
+    {.slot = 1, .index = 3, .always_read = false, .best = 10},
+    {.slot = 2, .index = 4, .always_read = true, .best = 99},
+  };
+  auto descending = units;
+  sp::order_topk_units(descending, /*descending=*/true);
+  std::vector<std::int32_t> order;
+  for (auto const& unit : descending) {
+    order.push_back(unit.index);
+  }
+  EXPECT_EQ(order, (std::vector<std::int32_t>{1, 4, 2, 0, 3}));
+  auto ascending = units;
+  sp::order_topk_units(ascending, /*descending=*/false);
+  order.clear();
+  for (auto const& unit : ascending) {
+    order.push_back(unit.index);
+  }
+  EXPECT_EQ(order, (std::vector<std::int32_t>{1, 4, 0, 3, 2}));
+}
+
+// A unit is skipped only if its best bound is strictly worse than the threshold: ties stay.
+TEST(ScanPlanningTest, SkipOnlyStrictlyWorseBounds)
+{
+  sp::topk_unit const bounded{.slot = 0, .index = 0, .always_read = false, .best = 10};
+  EXPECT_TRUE(sp::topk_can_skip(bounded, 11, /*descending=*/true));
+  EXPECT_FALSE(sp::topk_can_skip(bounded, 10, true));
+  EXPECT_FALSE(sp::topk_can_skip(bounded, 9, true));
+  EXPECT_TRUE(sp::topk_can_skip(bounded, 9, /*descending=*/false));
+  EXPECT_FALSE(sp::topk_can_skip(bounded, 10, false));
+  sp::topk_unit const always{.slot = 0, .index = 0, .always_read = true, .best = 10};
+  EXPECT_FALSE(sp::topk_can_skip(always, 1'000, true));
+  EXPECT_FALSE(sp::topk_can_skip(always, -1'000, false));
+}
+
+// Rounds double up to 1024 units.
+TEST(ScanPlanningTest, RoundsDouble)
+{
+  EXPECT_EQ(sp::topk_round_units(0), 1U);
+  EXPECT_EQ(sp::topk_round_units(3), 8U);
+  EXPECT_EQ(sp::topk_round_units(10), 1024U);
+  EXPECT_EQ(sp::topk_round_units(40), 1024U);
+}
+
+// Brute force: for random partitions, the skip rule never drops a row of the reference top-k by
+// the first key (rows tied with the boundary key included), for both orders and NULL orders.
+TEST(ScanPlanningTest, SkipRuleKeepsEveryTopRowAgainstBruteForce)
+{
+  std::uint64_t state = 12345;
+  auto const random   = [&state](std::int64_t modulo) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<std::int64_t>((state >> 33) % static_cast<std::uint64_t>(modulo));
+  };
+  for (int trial = 0; trial < 300; ++trial) {
+    bool const descending   = trial % 2 == 0;
+    bool const nulls_before = (trial / 2) % 2 == 0;
+    bool const nulls_first  = sp::nulls_rank_first(descending, nulls_before);
+    auto const limit        = 1 + random(12);
+    auto const num_units    = 2 + static_cast<int>(random(8));
+    // Each unit: some keys, NULL encoded as nullopt.
+    std::vector<std::vector<std::optional<std::int64_t>>> keys(num_units);
+    std::vector<sp::topk_unit> units;
+    for (int u = 0; u < num_units; ++u) {
+      auto const rows = 1 + random(6);
+      std::optional<std::int64_t> min, max;
+      bool nulls = false;
+      for (std::int64_t r = 0; r < rows; ++r) {
+        if (random(5) == 0) {
+          keys[u].push_back(std::nullopt);
+          nulls = true;
+        } else {
+          auto const v = random(20) - 10;
+          keys[u].push_back(v);
+          min = min ? std::min(*min, v) : v;
+          max = max ? std::max(*max, v) : v;
+        }
+      }
+      units.push_back(sp::make_topk_unit(0,
+                                         u,
+                                         min.has_value(),
+                                         min.value_or(0),
+                                         max.has_value(),
+                                         max.value_or(0),
+                                         nulls,
+                                         descending,
+                                         nulls_first));
+    }
+    // Rank: smaller is better.
+    auto const rank = [&](std::optional<std::int64_t> key) -> std::pair<int, std::int64_t> {
+      if (!key) { return {nulls_first ? 0 : 2, 0}; }
+      return {1, descending ? -*key : *key};
+    };
+    std::vector<std::pair<std::pair<int, std::int64_t>, int>> all;
+    for (int u = 0; u < num_units; ++u) {
+      for (auto const& key : keys[u]) {
+        all.push_back({rank(key), u});
+      }
+    }
+    std::ranges::sort(all);
+    // Simulate: read units in order one by one; threshold from non-NULL keys read so far.
+    auto ordered = units;
+    sp::order_topk_units(ordered, descending);
+    std::vector<std::int64_t> seen;
+    std::vector<bool> skipped(num_units, false);
+    for (auto const& unit : ordered) {
+      if (static_cast<std::int64_t>(seen.size()) >= limit) {
+        auto copy = seen;
+        std::ranges::sort(copy);
+        if (descending) { std::ranges::reverse(copy); }
+        if (sp::topk_can_skip(unit, copy[limit - 1], descending)) {
+          skipped[unit.index] = true;
+          continue;
+        }
+      }
+      for (auto const& key : keys[unit.index]) {
+        if (key) { seen.push_back(*key); }
+      }
+    }
+    if (static_cast<std::int64_t>(all.size()) < limit) { continue; }
+    auto const boundary = all[limit - 1].first;
+    for (auto const& [key_rank, unit] : all) {
+      if (key_rank <= boundary) {
+        EXPECT_FALSE(skipped[unit]) << "trial " << trial << " dropped a top row";
+      }
+    }
+  }
 }
