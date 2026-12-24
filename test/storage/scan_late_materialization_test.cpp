@@ -36,6 +36,7 @@
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
 #include <gqe/expression/scalar_function.hpp>
+#include <gqe/qep/runtime_join_filter.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/device_column_cache.hpp>
@@ -53,7 +54,9 @@
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
 
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
@@ -281,12 +284,15 @@ class ScanLateMaterializationTest : public gqe::test::BaseFixture {
     std::vector<cudf::size_type> const& projection,
     expr_ptr const& filter,
     std::optional<gqe::storage::device_cache_table_identity> identity = std::nullopt,
-    std::optional<gqe::storage::scan_topk_hint> topk                  = std::nullopt)
+    std::optional<gqe::storage::scan_topk_hint> topk                  = std::nullopt,
+    std::shared_ptr<gqe::qep::runtime_join_filter const> runtime      = nullptr,
+    std::size_t runtime_position                                      = 0)
   {
     gqe::storage::oneshot_in_memory_read_task task{
       refs(), projection, types_of(projection), filter ? filter->clone() : nullptr};
     task.set_device_cache_identity(std::move(identity));
     task.set_scan_topk_hint(std::move(topk));
+    if (runtime != nullptr) { task.add_runtime_join_filter(std::move(runtime), runtime_position); }
     auto const& stream = gqe::query_stream::default_stream();
     auto mr            = cudf::get_current_device_resource_ref();
     auto iterator      = task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
@@ -907,4 +913,95 @@ TEST_F(ScanLateMaterializationTest, EvidenceAllNullPredicateCountsNoSurvivor)
   EXPECT_TRUE(any([](std::string const& m) {
     return m.starts_with("gqe_evidence:scan_lm_step:r2.read#0:0:survivors=0:of=2000");
   }));
+}
+
+// ----- CP4 x CP3: runtime join filters -----
+
+// A probe read with a published runtime join filter (key in [10000, 19990], row group 1) and the
+// static filter `v >= 990` (late materialization). The runtime range only prunes partitions; it is
+// never a late-materialization conjunct. After the operators above the read (the filter and the
+// join's key range, applied here on the device), the result is byte-identical with each feature
+// on and off. With both on, the read returns exactly the static survivors of row group 1. A
+// top-k hint is declined on a read with a runtime filter.
+TEST_F(ScanLateMaterializationTest, RuntimeJoinFilterComposesWithLateMaterialization)
+{
+  make_row_groups();
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  std::vector<cudf::size_type> const projection{0, 1, 2, 3};
+  std::int64_t const low  = 10'000;
+  std::int64_t const high = 19'990;
+  cudf::test::fixed_width_column_wrapper<std::int64_t> build_keys({low, std::int64_t{15'000}, high});
+  auto runtime =
+    std::make_shared<gqe::qep::runtime_join_filter>(cudf::data_type{cudf::type_id::INT64}, 0);
+  runtime->publish(cudf::column_view{build_keys});
+
+  // The rows the query keeps: the static filter and the join's key range.
+  auto const query_rows = rows_where(
+    [&](int row) { return v_valid(row) && v_of(row) >= 990 && key_of(row) >= low && key_of(row) <= high; });
+  auto const expected = expected_table(query_rows, projection);
+  auto const above = [&](cudf::table_view read) {
+    auto const& stream = cudf::get_default_stream();
+    auto const bool8   = cudf::data_type{cudf::type_id::BOOL8};
+    auto const v_ok    = cudf::binary_operation(read.column(1),
+                                             cudf::numeric_scalar<std::int32_t>(990),
+                                             cudf::binary_operator::GREATER_EQUAL,
+                                             bool8);
+    auto const low_ok  = cudf::binary_operation(read.column(0),
+                                               cudf::numeric_scalar<std::int64_t>(low),
+                                               cudf::binary_operator::GREATER_EQUAL,
+                                               bool8);
+    auto const high_ok = cudf::binary_operation(read.column(0),
+                                                cudf::numeric_scalar<std::int64_t>(high),
+                                                cudf::binary_operator::LESS_EQUAL,
+                                                bool8);
+    auto const range =
+      cudf::binary_operation(low_ok->view(), high_ok->view(), cudf::binary_operator::NULL_LOGICAL_AND, bool8);
+    auto const mask =
+      cudf::binary_operation(v_ok->view(), range->view(), cudf::binary_operator::NULL_LOGICAL_AND, bool8);
+    static_cast<void>(stream);
+    auto kept = cudf::apply_retention_mask(read, mask->view());
+    // The plain read keeps the stored null masks; compare without masks that hold no null.
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    for (auto& column : kept->release()) {
+      if (column->nullable() && column->null_count() == 0) {
+        column->set_null_mask(rmm::device_buffer{}, 0);
+      }
+      columns.push_back(std::move(column));
+    }
+    return std::make_unique<cudf::table>(std::move(columns));
+  };
+
+  for (bool const late : {true, false}) {
+    for (bool const runtime_on : {true, false}) {
+      SCOPED_TRACE(std::string{"late="} + (late ? "on" : "off") + " runtime=" + (runtime_on ? "on" : "off"));
+      get_query_ctx()->parameters.use_scan_late_materialization = late;
+      auto const read_table = read(projection,
+                                   filter,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   runtime_on ? runtime : nullptr,
+                                   0);
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), above(read_table->view())->view());
+      if (late && runtime_on) {
+        // Exactly the static survivors of the partitions the runtime range keeps.
+        auto const survivors_in_group = rows_where([](int row) {
+          return v_valid(row) && v_of(row) >= 990 && row >= rows_per_group && row < 2 * rows_per_group;
+        });
+        CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(survivors_in_group, projection)->view(),
+                                      read_table->view());
+      }
+    }
+  }
+  get_query_ctx()->parameters.use_scan_late_materialization = true;
+
+  // A top-k hint on a read with a runtime filter is declined: the read is the late-materialized
+  // read without the hint.
+  auto const without_hint = read(projection, filter, std::nullopt, std::nullopt, runtime, 0);
+  auto const with_hint    = read(projection,
+                              filter,
+                              std::nullopt,
+                              topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 1, filter),
+                              runtime,
+                              0);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(without_hint->view(), with_hint->view());
 }

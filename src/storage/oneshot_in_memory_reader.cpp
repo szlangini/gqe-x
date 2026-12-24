@@ -240,7 +240,12 @@ qep::state_container oneshot_in_memory_read_task::initialize(
       ctx_ref._query_context->parameters.use_scan_late_materialization) {
     private_state->scan_plan = detail::make_scan_lm_plan(*_partial_filter, _column_indexes);
   }
-  if (_scan_topk_hint.has_value() && !_column_indexes.empty() &&
+  // CP4 x CP3: top-k threshold feedback declines a read with runtime join filters. QEP lowering
+  // never gives a read both (a hinted read reaches only a Top-K through projections and a filter, a
+  // bound one only a join's probe); the check keeps the threshold over exactly the rows the Top-K
+  // sees should that ever change. Runtime ranges only prune partitions: they are never conjuncts
+  // of the late-materialization plan, which is built from the query's static partial filter.
+  if (_scan_topk_hint.has_value() && _runtime_join_filters.empty() && !_column_indexes.empty() &&
       ctx_ref._query_context->parameters.use_scan_topk_pruning) {
     private_state->topk_plan = detail::make_scan_topk_plan(
       *_scan_topk_hint,
