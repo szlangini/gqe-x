@@ -679,23 +679,26 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                                 static_cast<cudf::size_type>(at.range.end)};
     return cudf::slice(views[at.view], bounds, stream).front();
   };
-  // Stages @p at, or returns null if its columns need the old host copy.
-  auto const stage = [&](planned_range const& at) -> std::unique_ptr<pinned_result_slice> {
-    auto const slice = slice_of(at);
+  // Stages @p slice, or returns null if its columns need the old host copy.
+  auto const stage_slice =
+    [&](cudf::table_view const& slice) -> std::unique_ptr<pinned_result_slice> {
     if (!pinned_result_slice::supports(slice)) { return nullptr; }
     return std::make_unique<pinned_result_slice>(slice, column_names, stream, mr);
   };
+  auto const stage = [&](planned_range const& at) { return stage_slice(slice_of(at)); };
   // Prefetching stages range i+1 while range i still holds its device temporaries and pinned
   // memory. It is skipped for a range over `prefetch_max_bytes` device bytes (the ranges are
   // `slice_bytes` on average, a range of long strings can be far larger), and given up for the rest
   // of the result after an allocation fails: the ranges are then sent one at a time, as each fits
-  // on its own.
+  // on its own. Slicing (null counts) and sizing (string offsets read back) are part of the
+  // speculative work, so they are inside the recovery too; the slice is reused for staging.
   bool prefetch             = true;
   auto const prefetch_stage = [&](planned_range const& at) -> std::unique_ptr<pinned_result_slice> {
     if (!prefetch) { return nullptr; }
-    if (device_bytes(slice_of(at), stream) > prefetch_max_bytes) { return nullptr; }
     try {
-      return stage(at);
+      auto const slice = slice_of(at);
+      if (device_bytes(slice, stream) > prefetch_max_bytes) { return nullptr; }
+      return stage_slice(slice);
     } catch (rmm::bad_alloc const& error) {
       GQE_LOG_DEBUG("send_result_views: prefetch failed ({}); sending one range at a time",
                     error.what());

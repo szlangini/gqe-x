@@ -169,8 +169,11 @@ qep::state_container oneshot_in_memory_read_task::initialize(
   // CP3 runtime join filters: each published build range is one more conjunct of the zone-map
   // filter. Each is transformed on its own, so a static filter that cannot be mapped does not
   // discard it; `and_kleene` keeps a partition whose result is unknown, as the transformer's AND.
+  // Whether each binding's range became a conjunct (recorded on its filter below).
+  std::vector<bool> runtime_filter_conjunct(_runtime_join_filters.size(), false);
   std::size_t runtime_filters_applied = 0;
-  for (auto const& binding : _runtime_join_filters) {
+  for (std::size_t i = 0; i < _runtime_join_filters.size(); ++i) {
+    auto const& binding  = _runtime_join_filters[i];
     auto const predicate = binding.filter->predicate(_column_indexes[binding.output_position]);
     if (predicate == nullptr) { continue; }
     auto transformed = zone_map_expression_transformer::transform(*predicate);
@@ -178,6 +181,7 @@ qep::state_container oneshot_in_memory_read_task::initialize(
     partial_filter = partial_filter.has_value()
                        ? arrow::compute::call("and_kleene", {*partial_filter, *transformed})
                        : std::move(*transformed);
+    runtime_filter_conjunct[i] = true;
     ++runtime_filters_applied;
   }
   if (!_runtime_join_filters.empty()) {
@@ -214,9 +218,11 @@ qep::state_container oneshot_in_memory_read_task::initialize(
       partitions_kept += result.candidate_partitions().size();
       rows_kept += static_cast<std::uint64_t>(result.num_rows());
     }
-    for (auto const& binding : _runtime_join_filters) {
-      bool const applied = pruned && binding.filter->published().has_value();
-      binding.filter->record_use(applied, partitions_total, partitions_kept, rows_total, rows_kept);
+    for (std::size_t i = 0; i < _runtime_join_filters.size(); ++i) {
+      // Applied: its range was a conjunct of the filter that pruning evaluated.
+      bool const applied = pruned && runtime_filter_conjunct[i];
+      _runtime_join_filters[i].filter->record_use(
+        applied, partitions_total, partitions_kept, rows_total, rows_kept);
     }
   }
 

@@ -132,9 +132,11 @@ class runtime_join_filter {
 
   /**
    * @brief Record one read's use of the filter, in its `initialize`. A read applies the filter when
-   * bounds are published and pruning is on. Partitions are counted in `zone_map_partition_size`
-   * rows (one per row group without a zone map); the kept counts are those of the read's whole
-   * partial filter, of which this filter's range is a conjunct.
+   * its published range became a conjunct of the read's zone-map filter (taken in the same
+   * `initialize`, so a publication racing it is not counted) and pruning is on. Partitions are
+   * counted in `zone_map_partition_size` rows (one per row group without a zone map); the kept
+   * counts are those of the read's whole partial filter, of which this filter's range is a
+   * conjunct.
    */
   void record_use(bool applied,
                   std::uint64_t partitions_total,

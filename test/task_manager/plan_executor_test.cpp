@@ -722,9 +722,9 @@ std::unique_ptr<cudf::column> make_large_strings(std::vector<std::string> const&
 namespace {
 
 /// Columns of every flat result type with @p rows rows, NULL at @p null_rows where nullable
-/// (31 columns): signed and unsigned integers of every width, floats, BOOL8, the three decimals,
-/// timestamps, two durations, STRING with INT32 and INT64 offsets; then nullable columns without
-/// NULLs, all-NULL columns and columns without a null mask.
+/// (33 columns): signed and unsigned integers of every width, floats, BOOL8, the three decimals,
+/// timestamps, the four Arrow-mapped durations, STRING with INT32 and INT64 offsets; then nullable
+/// columns without NULLs, all-NULL columns and columns without a null mask.
 void push_every_flat_type(int rows, std::vector<int> const& null_rows, template_columns& columns)
 {
   auto const valid = cudf::test::iterators::nulls_at(null_rows);
@@ -763,14 +763,17 @@ void push_every_flat_type(int rows, std::vector<int> const& null_rows, template_
                     typed.begin(), typed.end(), valid)
                     .release()));
   }
-  {
-    auto const values = ints(57);
-    std::vector<cudf::duration_s::rep> typed(values.begin(), values.end());
+  auto const push_duration = [&]<typename Duration>(Duration, int factor) {
+    auto const values = ints(factor);
+    std::vector<typename Duration::rep> typed(values.begin(), values.end());
     columns.views.push_back(
-      columns.own(cudf::test::fixed_width_column_wrapper<cudf::duration_s, cudf::duration_s::rep>(
+      columns.own(cudf::test::fixed_width_column_wrapper<Duration, typename Duration::rep>(
                     typed.begin(), typed.end(), valid)
                     .release()));
-  }
+  };
+  push_duration(cudf::duration_s{}, 57);
+  push_duration(cudf::duration_us{}, 61);
+  push_duration(cudf::duration_ns{}, 67);
   std::vector<std::string> texts(rows);
   for (int i = 0; i < rows; ++i) {
     texts[i] = std::string(static_cast<std::size_t>(i % 9), static_cast<char>('a' + i % 26));
@@ -825,7 +828,7 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
   template_columns columns;
   push_every_flat_type(rows, null_rows, columns);
   cudf::table_view const whole(columns.views);
-  ASSERT_EQ(whole.num_columns(), 31);
+  ASSERT_EQ(whole.num_columns(), 33);
 
   // Rows [3, 37), none, [37, 77): the second view starts at row 37, inside a null-mask word.
   auto const parts = cudf::slice(whole, {3, 37, 37, 37, 37, rows});
@@ -853,7 +856,7 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
   }
   // Many slices of one wide view of 6000 rows, so that the pipelined sender delivers some of them
   // (it starts after 8 slices' worth of bytes and takes slices of at most 2 slice sizes; the IPC
-  // metadata of 31 fields fits a 32 KiB slice many times over).
+  // metadata of 33 fields fits a 32 KiB slice many times over).
   {
     constexpr int wide_rows = 6000;
     std::vector<int> wide_nulls;
@@ -863,7 +866,7 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
     template_columns wide_columns;
     push_every_flat_type(wide_rows, wide_nulls, wide_columns);
     cudf::table_view const wide(wide_columns.views);
-    ASSERT_EQ(wide.num_columns(), 31);
+    ASSERT_EQ(wide.num_columns(), 33);
     // Sliced at row 5, inside a null-mask word.
     std::vector<cudf::table_view> const one{cudf::slice(wide, {5, wide_rows}).front()};
     std::int64_t const slice_bytes = std::int64_t{32} << 10;
