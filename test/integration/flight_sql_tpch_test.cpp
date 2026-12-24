@@ -9440,6 +9440,348 @@ TEST_F(QepFlightSqlTpchTest, SharesDeviceColumnsWithinARequest)
   }
 }
 
+/** @brief CP5a: the node manager's recursive-CTE log lines of one request. */
+struct recursive_request_log {
+  /// One `gqe_recursive_step:<parent>:<child>:<cte>:<k>:<kind>:<rows>` line.
+  struct step {
+    std::string child;
+    std::string cte;
+    std::uint64_t k = 0;
+    std::string kind;
+    std::uint64_t rows = 0;
+  };
+  /// One `gqe_recursive_invariant:<parent>:<child>:<key>:<cte>:<k>:<rows>:<bytes>:<reads>` line.
+  struct invariant {
+    std::string child;
+    std::string key;
+    std::string cte;
+    std::uint64_t k     = 0;
+    std::uint64_t rows  = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t reads = 0;
+  };
+  /// One `gqe_recursive_invariant_fallback:<parent>:<child|none>:<key>:<cte>:<k>:<reason>:<bytes>`.
+  struct fallback {
+    std::string child;
+    std::string key;
+    std::string cte;
+    std::uint64_t k = 0;
+    std::string reason;
+    std::uint64_t bytes = 0;
+  };
+  std::vector<step> steps;
+  std::vector<invariant> invariants;
+  std::vector<fallback> fallbacks;
+  std::size_t malformed = 0;  ///< Lines of the request with another number of fields.
+
+  /// The `term` steps of `cte` with iteration `k`.
+  [[nodiscard]] std::size_t terms(std::string_view cte, std::uint64_t k) const
+  {
+    return static_cast<std::size_t>(std::ranges::count_if(
+      steps, [&](step const& s) { return s.kind == "term" && s.cte == cte && s.k == k; }));
+  }
+
+  /// The recursive term parses of `cte`: its `term` steps after the static term.
+  [[nodiscard]] std::size_t term_parses(std::string_view cte) const
+  {
+    return static_cast<std::size_t>(std::ranges::count_if(
+      steps, [&](step const& s) { return s.kind == "term" && s.cte == cte && s.k > 0; }));
+  }
+
+  /// The most static-term (`k = 0`) computations of any one CTE.
+  [[nodiscard]] std::size_t max_static_terms() const
+  {
+    std::size_t most = 0;
+    for (auto const& s : steps) {
+      most = std::max(most, terms(s.cte, 0));
+    }
+    return most;
+  }
+};
+
+/** @brief The `:`-separated fields of `text`. */
+std::vector<std::string> colon_fields(std::string_view text)
+{
+  std::vector<std::string> fields;
+  for (std::size_t at = 0;;) {
+    auto const end = text.find(':', at);
+    fields.emplace_back(text.substr(at, end == std::string_view::npos ? text.npos : end - at));
+    if (end == std::string_view::npos) { break; }
+    at = end + 1;
+  }
+  return fields;
+}
+
+/** @brief The unsigned decimal `text`, or 0. */
+std::uint64_t log_number(std::string_view text)
+{
+  std::uint64_t value = 0;
+  std::from_chars(text.data(), text.data() + text.size(), value);
+  return value;
+}
+
+/**
+ * @brief The recursive-CTE lines that the node manager logged after byte `offset` for the request
+ * whose final execution is `query_id`. The node manager logs them before it replies; the file may
+ * lag: waits until a step line arrived and nothing changed for 1 s, at most 30 s.
+ */
+recursive_request_log recursive_log_after(std::size_t offset, std::string const& query_id)
+{
+  auto const parse = [&] {
+    recursive_request_log got;
+    std::istringstream text(cache_log_from(offset));
+    for (std::string line; std::getline(text, line);) {
+      for (std::string_view const marker : {"gqe_recursive_step:",
+                                            "gqe_recursive_invariant:",
+                                            "gqe_recursive_invariant_fallback:"}) {
+        auto const at = line.find(marker);
+        if (at == std::string::npos) { continue; }
+        auto rest = std::string_view(line).substr(at + marker.size());
+        if (auto const end = rest.find_first_of(" \r"); end != std::string_view::npos) {
+          rest = rest.substr(0, end);
+        }
+        auto const f = colon_fields(rest);
+        if (f.empty() || f[0] != query_id) { break; }
+        if (marker == "gqe_recursive_step:" && f.size() == 6) {
+          got.steps.push_back({f[1], f[2], log_number(f[3]), f[4], log_number(f[5])});
+        } else if (marker == "gqe_recursive_invariant:" && f.size() == 8) {
+          got.invariants.push_back({f[1],
+                                    f[2],
+                                    f[3],
+                                    log_number(f[4]),
+                                    log_number(f[5]),
+                                    log_number(f[6]),
+                                    log_number(f[7])});
+        } else if (marker == "gqe_recursive_invariant_fallback:" && f.size() == 7) {
+          got.fallbacks.push_back({f[1], f[2], f[3], log_number(f[4]), f[5], log_number(f[6])});
+        } else {
+          ++got.malformed;
+        }
+        break;
+      }
+    }
+    return got;
+  };
+  auto const size_of = [](recursive_request_log const& got) {
+    return got.steps.size() + got.invariants.size() + got.fallbacks.size() + got.malformed;
+  };
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  auto last           = parse();
+  auto quiet_since    = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto now = parse();
+    if (size_of(now) != size_of(last)) {
+      last        = std::move(now);
+      quiet_since = std::chrono::steady_clock::now();
+      continue;
+    }
+    last = std::move(now);
+    if (!last.steps.empty() &&
+        std::chrono::steady_clock::now() - quiet_since > std::chrono::seconds(1)) {
+      break;
+    }
+  }
+  return last;
+}
+
+/**
+ * @brief CP5a: a subplan of a recursive term that reads no work table (of this or an enclosing
+ * recursive CTE) is computed once per request into a temporary table, which every later
+ * occurrence reads, in this iteration and all later ones; a subplan that reads a work table is
+ * still computed in every iteration. Results stay exact: expected rows from DuckDB 1.5.6 over
+ * gqex_tpch_sf0.01 (test/resource/gqex_tpch_sf0.01/cp5a_recursive_invariant_duckdb.py).
+ *
+ * The node manager logs one `gqe_recursive_invariant` line per computed subplan (the ctest entry
+ * sets `GQE_LOG_FILE`), bound to the request by the reply's query id: its own execution (not one
+ * of the CTE's steps), its rows, and the number of occurrences that read it. With
+ * `GQE_RECURSIVE_INVARIANT_MAX_BYTES` set (the fallback entries), `0` turns hoisting off and `1`
+ * makes every computed subplan too large: each subplan then logs one
+ * `gqe_recursive_invariant_fallback` line (`disabled`, or `bytes` with the dropped execution) and
+ * is computed in every iteration, as before, with the same results. Every case runs twice: each
+ * request computes its subplans anew.
+ */
+TEST_F(QepFlightSqlTpchTest, HoistsRecursiveInvariantSubplans)
+{
+  ASSERT_NE(std::getenv("GQE_LOG_FILE"), nullptr)
+    << "GQE_LOG_FILE is required: the test reads the node manager's recursive-CTE lines from it";
+  enum class mode { hoist, disabled, too_large };
+  auto const* const max_bytes = std::getenv("GQE_RECURSIVE_INVARIANT_MAX_BYTES");
+  auto expected_mode          = mode::hoist;
+  if (max_bytes != nullptr) {
+    ASSERT_TRUE(std::string_view(max_bytes) == "0" || std::string_view(max_bytes) == "1")
+      << "The fallback entries set the bound to 0 (off) or 1 byte, not " << max_bytes;
+    expected_mode = std::string_view(max_bytes) == "0" ? mode::disabled : mode::too_large;
+  }
+  struct hoist_case {
+    exact_case query;
+    std::size_t subplans;     ///< Distinct subplans that read no work table (0 or 1).
+    std::uint64_t copies;     ///< Their occurrences per parse of the recursive term.
+    std::uint64_t rows;       ///< Their rows.
+    bool nested_static_once;  ///< Whether every CTE's static term runs once per request.
+  };
+  std::array<hoist_case, 5> const cases{{
+    // cp5a_invariant_twice
+    {{"WITH RECURSIVE inv(rk, c) AS (SELECT n.n_regionkey, count(*) FROM nation AS n JOIN region "
+      "AS r ON r.r_regionkey = n.n_regionkey GROUP BY n.n_regionkey), t(k, r, d) AS (SELECT "
+      "n_nationkey, n_regionkey, 0 FROM nation WHERE n_nationkey < 3 UNION ALL SELECT t.k + a.c + "
+      "b.c, b.rk, t.d + 1 FROM t JOIN inv AS a ON a.rk = t.r JOIN inv AS b ON b.rk = a.rk WHERE "
+      "t.d < 6) SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
+      "Results (1 rows):\n"
+      "+----+-----+----+----+\n"
+      "| n  | sk  | sd | md |\n"
+      "+----+-----+----+----+\n"
+      "| 21 | 651 | 63 | 6  |\n"
+      "+----+-----+----+----+\n"},
+     1,
+     2,
+     5,
+     true},
+    // cp5a_variant_aggregate
+    {{"WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 3 UNION "
+      "ALL SELECT t.k + m.mk, t.d + 1 FROM t CROSS JOIN (SELECT max(k) AS mk FROM t) AS m WHERE "
+      "t.d < 4) SELECT count(*) AS n, sum(k) AS sk, max(k) AS mk, max(d) AS md FROM t",
+      "Results (1 rows):\n"
+      "+----+-----+----+----+\n"
+      "| n  | sk  | mk | md |\n"
+      "+----+-----+----+----+\n"
+      "| 15 | 171 | 32 | 4  |\n"
+      "+----+-----+----+----+\n"},
+     0,
+     0,
+     0,
+     true},
+    // cp5a_nested_invariant
+    {{"WITH RECURSIVE ch(k) AS (SELECT n_nationkey FROM nation WHERE n_nationkey < 2 UNION ALL "
+      "SELECT k + 5 FROM ch WHERE k + 5 < 25), t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE "
+      "n_nationkey < 3 UNION ALL SELECT ch.k, t.d + 1 FROM t JOIN ch ON ch.k = t.k + 5) SELECT "
+      "count(*) AS n, sum(k) AS sk, sum(d) AS sd, max(d) AS md FROM t",
+      "Results (1 rows):\n"
+      "+----+-----+----+----+\n"
+      "| n  | sk  | sd | md |\n"
+      "+----+-----+----+----+\n"
+      "| 11 | 107 | 20 | 4  |\n"
+      "+----+-----+----+----+\n"},
+     1,
+     1,
+     10,
+     true},
+    // cp5a_union_distinct
+    {{"WITH RECURSIVE e(s, d) AS (SELECT n.n_nationkey, m.n_nationkey FROM nation AS n JOIN nation "
+      "AS m ON m.n_regionkey = n.n_regionkey AND m.n_nationkey > n.n_nationkey), r(k) AS (SELECT "
+      "n_nationkey FROM nation WHERE n_nationkey < 2 UNION SELECT e.d FROM r JOIN e ON e.s = r.k) "
+      "SELECT count(*) AS n, sum(k) AS sk, min(k) AS lo, max(k) AS hi FROM r",
+      "Results (1 rows):\n"
+      "+----+----+----+----+\n"
+      "| n  | sk | lo | hi |\n"
+      "+----+----+----+----+\n"
+      "| 10 | 97 | 0  | 24 |\n"
+      "+----+----+----+----+\n"},
+     1,
+     1,
+     50,
+     true},
+    // cp5a_nested_variant
+    {{"WITH RECURSIVE t(k, d) AS (SELECT n_nationkey, 0 FROM nation WHERE n_nationkey < 2 UNION "
+      "ALL SELECT u.k, u.d FROM (WITH RECURSIVE u(k, d) AS (SELECT k + 5, d + 1 FROM t WHERE d < 3 "
+      "UNION ALL SELECT u.k + 1, u.d FROM u WHERE u.k < 3 * u.d + 5) SELECT k, d FROM u) AS u) "
+      "SELECT count(*) AS n, sum(k) AS sk, sum(d) AS sd FROM t",
+      "Results (1 rows):\n"
+      "+----+-----+----+\n"
+      "| n  | sk  | sd |\n"
+      "+----+-----+----+\n"
+      "| 25 | 274 | 47 |\n"
+      "+----+-----+----+\n"},
+     0,
+     0,
+     0,
+     false},
+  }};
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  // gqe-cli prints the reply's query id, which binds the log lines to the request.
+  struct print_query_id {
+    print_query_id() { setenv("GQE_CLI_PRINT_QUERY_ID", "1", /*overwrite=*/1); }
+    ~print_query_id() { unsetenv("GQE_CLI_PRINT_QUERY_ID"); }
+    print_query_id(print_query_id const&)            = delete;
+    print_query_id& operator=(print_query_id const&) = delete;
+  } const query_ids;
+  std::array<std::string, cases.size()> first_children{};
+  for (int run = 0; run < 2; ++run) {
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+      auto const& c            = cases[i];
+      auto const& query        = c.query;
+      auto const offset        = cache_log_from(0).size();
+      auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), query.sql);
+      EXPECT_EQ(exit_code, 0) << "Query failed: " << query.sql << "\nOutput:\n" << output;
+      if (exit_code != 0) { continue; }
+      EXPECT_NE(output.find(query.expected), std::string::npos)
+        << "Expected:\n"
+        << query.expected << "for: " << query.sql << "\nOutput:\n"
+        << output;
+      auto const query_id = reply_query_id(output);
+      ASSERT_FALSE(query_id.empty()) << "No reply query id for: " << query.sql << "\n" << output;
+      auto const got = recursive_log_after(offset, query_id);
+      auto const at  = std::format("run {}: {}", run, query.sql);
+      ASSERT_FALSE(got.steps.empty()) << "No recursive steps logged for " << at;
+      EXPECT_EQ(got.malformed, 0U) << at;
+      std::set<std::string> step_children;
+      for (auto const& s : got.steps) {
+        step_children.insert(s.child);
+      }
+      if (c.subplans == 0) {
+        // Every subplan of the recursive term reads a work table: nothing is hoisted, nothing
+        // falls back, and a nested CTE over the outer work table is computed in every iteration.
+        EXPECT_TRUE(got.invariants.empty()) << at;
+        EXPECT_TRUE(got.fallbacks.empty()) << at;
+        if (!c.nested_static_once) { EXPECT_GT(got.max_static_terms(), 1U) << at; }
+        continue;
+      }
+      if (expected_mode == mode::hoist) {
+        ASSERT_EQ(got.invariants.size(), c.subplans) << at;
+        EXPECT_TRUE(got.fallbacks.empty()) << at;
+        auto const& inv = got.invariants.front();
+        EXPECT_EQ(inv.key.size(), 16U) << at;
+        EXPECT_EQ(inv.rows, c.rows) << at;
+        EXPECT_GT(inv.bytes, 0U) << at;
+        // Read by every occurrence of every parse of the recursive term that met it.
+        EXPECT_EQ(inv.k, 1U) << at;
+        EXPECT_EQ(inv.reads, c.copies * got.term_parses(inv.cte)) << at;
+        EXPECT_GE(got.term_parses(inv.cte), 2U) << "A loop of one parse proves no reuse: " << at;
+        // Its own execution, not a step of any CTE.
+        EXPECT_FALSE(step_children.contains(inv.child)) << at;
+        // Each CTE's static term ran once: a nested CTE inside the subplan was computed once.
+        EXPECT_EQ(got.max_static_terms(), 1U) << at;
+        // A new request computes it anew.
+        if (run == 0) {
+          first_children[i] = inv.child;
+        } else {
+          EXPECT_NE(inv.child, first_children[i]) << at;
+        }
+        continue;
+      }
+      // Fallback: no subplan is kept, each logs one fallback and is computed in every iteration.
+      EXPECT_TRUE(got.invariants.empty()) << at;
+      ASSERT_EQ(got.fallbacks.size(), c.subplans) << at;
+      auto const& fb = got.fallbacks.front();
+      EXPECT_EQ(fb.key.size(), 16U) << at;
+      EXPECT_EQ(fb.k, 1U) << at;
+      if (expected_mode == mode::disabled) {
+        EXPECT_EQ(fb.reason, "disabled") << at;
+        EXPECT_EQ(fb.child, "none") << at;
+        EXPECT_EQ(fb.bytes, 0U) << at;
+      } else {
+        EXPECT_EQ(fb.reason, "bytes") << at;
+        EXPECT_NE(fb.child, "none") << at;
+        EXPECT_FALSE(step_children.contains(fb.child)) << at;
+        EXPECT_GT(fb.bytes, 1U) << at;
+      }
+      if (c.query.sql.find("ch(k)") != std::string_view::npos) {
+        EXPECT_GT(got.max_static_terms(), 1U) << "The nested CTE was not recomputed: " << at;
+      }
+    }
+  }
+}
+
 /**
  * @brief F27: a LIMIT without ORDER BY inside a recursive term is refused while planning: gqe-cli
  * may inline a CTE that the recursive term reads several times, and the evaluations could keep
