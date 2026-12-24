@@ -56,20 +56,6 @@ __global__ void positions_to_row_ids_kernel(std::int32_t const* positions,
   }
 }
 
-__global__ void row_ids_to_positions_kernel(std::int64_t const* row_ids,
-                                            std::int64_t n,
-                                            scan_segment const* segments,
-                                            std::int32_t num_segments,
-                                            std::int32_t* positions)
-{
-  auto const stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
-  for (auto i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-       i += stride) {
-    positions[i] = static_cast<std::int32_t>(
-      scan_planning::row_id_to_position(segments, num_segments, row_ids[i]));
-  }
-}
-
 __global__ void slot_bounds_kernel(std::int64_t const* row_ids,
                                    std::int64_t n,
                                    std::int32_t num_slots,
@@ -104,20 +90,18 @@ __global__ void local_rows_kernel(std::int64_t const* row_ids, std::int64_t n, s
   }
 }
 
-/// The segment table on the device, uploaded on `stream`.
+/// The non-empty segment table on the device, uploaded on `stream`.
 [[nodiscard]] rmm::device_uvector<scan_segment> upload_segments(
   std::span<scan_segment const> segments,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<scan_segment> device_segments(segments.size(), stream, mr);
-  if (!segments.empty()) {
-    GQE_CUDA_TRY(cudaMemcpyAsync(device_segments.data(),
-                                 segments.data(),
-                                 segments.size_bytes(),
-                                 cudaMemcpyHostToDevice,
-                                 stream.get()));
-  }
+  GQE_CUDA_TRY(cudaMemcpyAsync(device_segments.data(),
+                               segments.data(),
+                               segments.size_bytes(),
+                               cudaMemcpyHostToDevice,
+                               stream.get()));
   return device_segments;
 }
 
@@ -146,30 +130,6 @@ std::unique_ptr<cudf::column> scan_positions_to_row_ids(
   GQE_CUDA_TRY(cudaGetLastError());
   // The segment table is freed in stream order after the kernel.
   return row_ids;
-}
-
-std::unique_ptr<cudf::column> scan_row_ids_to_positions(
-  cudf::column_view row_ids,
-  std::span<scan_segment const> segments,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
-{
-  GQE_EXPECTS(row_ids.type().id() == cudf::type_id::INT64 && !row_ids.has_nulls(),
-              "scan_row_ids_to_positions: row ids must be INT64 without nulls");
-  auto const n   = row_ids.size();
-  auto positions = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n, cudf::mask_state::UNALLOCATED, stream, mr);
-  if (n == 0) { return positions; }
-  GQE_EXPECTS(!segments.empty(), "scan_row_ids_to_positions: row ids need segments");
-  auto const device_segments = upload_segments(segments, stream, mr);
-  row_ids_to_positions_kernel<<<grid_size(n), block_size, 0, stream.get()>>>(
-    row_ids.data<std::int64_t>(),
-    n,
-    device_segments.data(),
-    static_cast<std::int32_t>(segments.size()),
-    positions->mutable_view().data<std::int32_t>());
-  GQE_CUDA_TRY(cudaGetLastError());
-  return positions;
 }
 
 std::unique_ptr<cudf::column> scan_slot_bounds(cudf::column_view row_ids,

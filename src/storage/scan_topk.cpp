@@ -490,6 +490,19 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
     }
     if (batch.empty()) { break; }
     auto const space = units_space(reader, batch, units, unit_partitions);
+    if (utility::evidence_enabled()) {
+      // Opt-in evidence: the device work up to the next round mark (or `scan_topk`) is round
+      // `rounds`, which probes `units` units with `rows` rows.
+      try {
+        utility::evidence_mark("scan_topk_round",
+                               reader.label(),
+                               utility::evidence_number(rounds),
+                               "units=" + std::to_string(batch.size()),
+                               "rows=" + std::to_string(space.rows));
+      } catch (...) {
+        utility::evidence_record_loss();
+      }
+    }
     auto keys        = round_keys(reader, space, lm_plan, key_position, num_positions);
     update_threshold(reader, threshold, std::move(keys), limit, descending);
     for (auto const u : batch) {
@@ -524,7 +537,9 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
                              "rounds=" + std::to_string(rounds),
                              "probe_rows=" + std::to_string(rows_read),
                              "budget=" + std::to_string(budget),
-                             "overshoot=" + std::to_string(std::max<std::int64_t>(0, rows_read - budget)));
+                             "overshoot=" + std::to_string(std::max<std::int64_t>(0, rows_read - budget)),
+                             "candidate_rows=" + std::to_string(candidate_rows),
+                             "limit=" + std::to_string(limit));
     } catch (...) {
       utility::evidence_record_loss();
     }

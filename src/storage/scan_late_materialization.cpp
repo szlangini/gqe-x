@@ -404,11 +404,26 @@ std::vector<std::unique_ptr<cudf::column>> scan_reader::build(
     data_types.push_back(_data_types[position]);
   }
   GQE_EXPECTS(!space.pruning->empty(), "scan_reader::build: the read space is empty");
+  auto const build_index = _builds++;
   if (cache_identity.has_value() && utility::evidence_enabled()) {
     // Opt-in evidence: the next builder segment is the call's only one that may hit or fill the
     // device column cache; its hit and fill sites belong to that segment.
     try {
       utility::evidence_mark("scan_build_cached", label());
+    } catch (...) {
+      utility::evidence_record_loss();
+    }
+  }
+  if (utility::evidence_enabled()) {
+    // Opt-in evidence: the next inventory block is this builder's (its `op_inventory`, or its
+    // `op_inventory_extend` in extension mode), so the tools need no heuristic for builder blocks.
+    try {
+      utility::evidence_mark("scan_build",
+                             label(),
+                             utility::evidence_number(build_index),
+                             cache_identity.has_value() ? "cached=1" : "cached=0",
+                             "columns=" + std::to_string(positions.size()),
+                             "rows=" + std::to_string(space.rows));
     } catch (...) {
       utility::evidence_record_loss();
     }
@@ -472,16 +487,6 @@ std::unique_ptr<cudf::column> scan_reader::to_row_ids(read_space const& space,
   utility::evidence_op_range evidence_row_ids;
   open_site(evidence_row_ids, "other:scan_row_ids", payload, positions.size() == 0);
   return scan_positions_to_row_ids(positions, space.segments, _stream, _mr);
-}
-
-std::unique_ptr<cudf::column> scan_reader::to_positions(read_space const& space,
-                                                        cudf::column_view row_ids)
-{
-  utility::evidence_payload payload;
-  payload.counts = space.segments.size() * sizeof(scan_planning::scan_segment);
-  utility::evidence_op_range evidence_positions;
-  open_site(evidence_positions, "other:scan_positions", payload, row_ids.size() == 0);
-  return scan_row_ids_to_positions(row_ids, space.segments, _stream, _mr);
 }
 
 void scan_reader::narrow(scan_state& state, cudf::column_view mask)

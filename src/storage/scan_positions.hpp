@@ -19,7 +19,7 @@
 
 /**
  * @file
- * @brief Device kernels that translate between read-space positions and row ids.
+ * @brief Device kernels that translate read-space positions to row ids and split row ids by slot.
  *
  * See `gqe/storage/scan_planning.hpp` for the terms. Every function launches one kernel on
  * `stream`, after uploading its segment table when it takes one, and allocates its result from
@@ -49,18 +49,6 @@ namespace gqe::storage::detail {
  */
 [[nodiscard]] std::unique_ptr<cudf::column> scan_positions_to_row_ids(
   cudf::column_view positions,
-  std::span<scan_planning::scan_segment const> segments,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
-
-/**
- * @brief The INT32 positions of INT64 `row_ids` in the read space `segments`.
- *
- * @param[in] row_ids Row ids that all lie in the space, without nulls.
- * @param[in] segments The space. Must not be empty when `row_ids` is not.
- */
-[[nodiscard]] std::unique_ptr<cudf::column> scan_row_ids_to_positions(
-  cudf::column_view row_ids,
   std::span<scan_planning::scan_segment const> segments,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);

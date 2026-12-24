@@ -61,13 +61,16 @@
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -502,6 +505,35 @@ TEST_F(ScanLateMaterializationTest, DeviceCacheFillHitAndMiss)
   cache->end_execution(true);
 }
 
+namespace {
+
+/// The `scan_build` marks of `label` count 0, 1, ... in order, and each is followed by an
+/// inventory block (`op_inventory` for the first, `op_inventory_extend` for later ones) before the
+/// next `scan_build` mark or the end.
+void expect_builder_blocks(std::vector<std::string> const& messages, std::string const& label)
+{
+  auto const build_prefix  = "gqe_evidence:scan_build:" + label + ":";
+  auto const base_prefix   = "gqe_evidence:op_inventory:" + label + ":";
+  auto const extend_prefix = "gqe_evidence:op_inventory_extend:" + label + ":";
+  std::size_t builds       = 0;
+  bool open                = false;
+  for (auto const& m : messages) {
+    if (m.starts_with(build_prefix)) {
+      EXPECT_FALSE(open) << "builder " << builds - 1 << " declared no block";
+      EXPECT_TRUE(m.starts_with(build_prefix + std::to_string(builds) + ":cached=")) << m;
+      ++builds;
+      open = true;
+    } else if (open && (m.starts_with(base_prefix) || m.starts_with(extend_prefix))) {
+      EXPECT_EQ(m.starts_with(base_prefix), builds == 1) << m;
+      open = false;
+    }
+  }
+  EXPECT_GT(builds, 0U);
+  EXPECT_FALSE(open) << "the last builder declared no block";
+}
+
+}  // namespace
+
 // With GQE_EVIDENCE=1 (its own ctest entry): the read's step-by-step inventory loses no record,
 // opens with `scan_lm`, extends its inventory, and names its zero-copy gathers.
 TEST_F(ScanLateMaterializationTest, EvidenceDeclaresEveryStep)
@@ -553,6 +585,14 @@ TEST_F(ScanLateMaterializationTest, EvidenceDeclaresEveryStep)
   EXPECT_TRUE(has("gqe_evidence:expr_inventory:r1.read#0:1"));
   EXPECT_TRUE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
     return m.starts_with("gqe_op:r1.read#0:") && m.ends_with(":scan_gather");
+  }));
+  // The first builder call is marked and owns the base inventory; every builder call is marked
+  // in order and declares its own block before the next one.
+  EXPECT_TRUE(has("gqe_evidence:scan_build:r1.read#0:0:cached=0:columns=4:rows="));
+  expect_builder_blocks(sink_messages(), "r1.read#0");
+  // The row-ids-to-positions kernel is gone.
+  EXPECT_FALSE(std::ranges::any_of(sink_messages(), [](std::string const& m) {
+    return m.find("other:scan_positions") != std::string::npos;
   }));
 }
 
@@ -913,6 +953,68 @@ TEST_F(ScanLateMaterializationTest, EvidenceAllNullPredicateCountsNoSurvivor)
   EXPECT_TRUE(any([](std::string const& m) {
     return m.starts_with("gqe_evidence:scan_lm_step:r2.read#0:0:survivors=0:of=2000");
   }));
+}
+
+// With GQE_EVIDENCE=1 (its own ctest entry): the top-k read of TopkDescendingReadsOnlyTheBestPartition
+// marks its one probe round (1 of 30 units, 100 rows), reports `candidate_rows=3000:limit=5` with
+// `budget=375`, and marks both builder calls (the round's key column, then the final read of the
+// one kept unit) in order, each before its inventory block.
+TEST_F(ScanLateMaterializationTest, EvidenceTopkMarksRoundsAndBuilds)
+{
+  if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "needs GQE_EVIDENCE=1"; }
+  make_row_groups();
+  std::vector<cudf::size_type> const projection{0, 3, 2};
+  sink_messages().clear();
+  gqe::utility::detail::set_evidence_sink(&record_message);
+  auto const before = gqe::utility::evidence_counter_snapshot();
+  std::unique_ptr<cudf::table> actual;
+  {
+    std::string const label{"r3.read#0"};
+    gqe::storage::oneshot_in_memory_read_task task{refs(), projection, types_of(projection), nullptr};
+    task.set_scan_topk_hint(topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 5));
+    auto const& stream = gqe::query_stream::default_stream();
+    auto mr            = cudf::get_current_device_resource_ref();
+    auto iterator      = [&] {
+      gqe::utility::evidence_task_call const call{label, "initialize", "oneshot_in_memory_read_task"};
+      return task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
+    }();
+    gqe::utility::evidence_task_call const call{label, "next", "oneshot_in_memory_read_task"};
+    auto output = task.next(gqe::qep::state_container_view{iterator}, ctx_ref(), stream, mr);
+    ASSERT_TRUE(output.has_value());
+    auto view = gqe::qep::to_table_view(*output);
+    ASSERT_TRUE(view.has_value());
+    actual = std::make_unique<cudf::table>(*view);
+  }
+  auto const after = gqe::utility::evidence_counter_snapshot();
+  gqe::utility::detail::set_evidence_sink(nullptr);
+  EXPECT_EQ(after.lost, before.lost);
+  auto const expected = expected_table(
+    rows_where([](int row) { return row >= rows_per_group * num_groups - partition_size; }),
+    projection);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+
+  auto const& messages = sink_messages();
+  auto const index     = [&](std::string_view prefix) {
+    auto const it = std::ranges::find_if(
+      messages, [&](std::string const& m) { return m.starts_with(prefix); });
+    return it == messages.end() ? std::ptrdiff_t{-1} : std::distance(messages.begin(), it);
+  };
+  auto const round = index("gqe_evidence:scan_topk_round:r3.read#0:0:units=1:rows=100");
+  auto const probe = index("gqe_evidence:scan_build:r3.read#0:0:cached=0:columns=1:rows=100");
+  auto const topk  = index(
+    "gqe_evidence:scan_topk:r3.read#0:partitions=30:read=1:skipped=29:rounds=1:probe_rows=100:"
+    "budget=375:overshoot=0:candidate_rows=3000:limit=5");
+  auto const final_read = index("gqe_evidence:scan_build:r3.read#0:1:cached=0:columns=3:rows=100");
+  ASSERT_GE(round, 0);
+  ASSERT_GE(probe, 0);
+  ASSERT_GE(topk, 0);
+  ASSERT_GE(final_read, 0);
+  EXPECT_LT(round, probe);
+  EXPECT_LT(probe, topk);
+  EXPECT_LT(topk, final_read);
+  EXPECT_EQ(index("gqe_evidence:scan_topk_round:r3.read#0:1:"), -1);
+  EXPECT_EQ(index("gqe_evidence:scan_build:r3.read#0:2:"), -1);
+  expect_builder_blocks(messages, "r3.read#0");
 }
 
 // ----- CP4 x CP3: runtime join filters -----

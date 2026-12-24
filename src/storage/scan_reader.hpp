@@ -160,6 +160,10 @@ class scan_reader {
    * @param[in] deferrable Positions, by index into `positions`, that the cache may leave
    * unbuilt.
    * @param[in] cache_identity The cache identity; only the read's first build passes it.
+   *
+   * With evidence on, emits `scan_build:<label>:<i>:cached=<0|1>:columns=<c>:rows=<r>` (after
+   * `scan_build_cached`, if any) right before the builder's inventory block: `i` counts this
+   * reader's builder calls from 0, `c` is `positions.size()` and `r` the space's rows.
    * @return One column per entry of `positions`, null for a deferred one.
    */
   [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> build(
@@ -191,10 +195,6 @@ class scan_reader {
   /// The INT64 row ids of INT32 `positions` of `space`.
   [[nodiscard]] std::unique_ptr<cudf::column> to_row_ids(read_space const& space,
                                                          cudf::column_view positions);
-
-  /// The INT32 positions in `space` of INT64 `row_ids` that it holds.
-  [[nodiscard]] std::unique_ptr<cudf::column> to_positions(read_space const& space,
-                                                           cudf::column_view row_ids);
 
   /// Opt-in evidence: open a compute site of the extended inventory.
   static void open_site(utility::evidence_op_range& range, char const* kind, bool skipped = false);
@@ -256,6 +256,7 @@ class scan_reader {
   cuda::stream_ref _stream;
   rmm::device_async_resource_ref _mr;
   std::vector<std::optional<scan_source_memory>> _source_memory;  ///< See `source_memory`.
+  std::size_t _builds = 0;  ///< Builder calls so far, the index of `scan_build` marks.
 };
 
 
