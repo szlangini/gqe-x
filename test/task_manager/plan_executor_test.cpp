@@ -862,3 +862,138 @@ TEST_F(PlanExecutorTest, SendsAnEmptyResultByteIdenticalToTheReferenceHostCopy)
   ASSERT_EQ(slices.size(), 1U);
   EXPECT_EQ(slices[0], reference_slice_ipc(empty, {0, 0}));
 }
+
+namespace {
+
+/// The old host copy of @p view (compacted, `cudf_table_to_arrow`), the reference batch.
+std::shared_ptr<arrow::RecordBatch> reference_batch(cudf::table_view const& view)
+{
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  std::vector<std::string> names;
+  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+    names.push_back("column_" + std::to_string(i));
+  }
+  auto const compacted = gqe::task_manager::compact_sliced_strings(view, stream, mr);
+  return gqe::utility::cudf_table_to_arrow(
+    std::span<cudf::table_view const>(&compacted.view, 1), names, stream, mr);
+}
+
+std::vector<std::string> column_names_of(cudf::table_view const& view)
+{
+  std::vector<std::string> names;
+  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+    names.push_back("column_" + std::to_string(i));
+  }
+  return names;
+}
+
+/// Expects @p batch to be the reference batch of its rows: equal values and schema, the same
+/// buffers (presence and sizes) per column, and the same IPC bytes.
+void expect_same_host_copy(arrow::RecordBatch const& batch, arrow::RecordBatch const& reference)
+{
+  ASSERT_TRUE(batch.schema()->Equals(*reference.schema(), /*check_metadata=*/true))
+    << batch.schema()->ToString() << "\nvs\n"
+    << reference.schema()->ToString();
+  EXPECT_TRUE(batch.Equals(reference)) << batch.ToString() << "\nvs\n" << reference.ToString();
+  ASSERT_EQ(batch.num_columns(), reference.num_columns());
+  for (int i = 0; i < batch.num_columns(); ++i) {
+    auto const& got  = *batch.column_data(i);
+    auto const& want = *reference.column_data(i);
+    EXPECT_EQ(got.offset, want.offset) << "column " << i;
+    EXPECT_EQ(got.null_count.load(), want.null_count.load()) << "column " << i;
+    ASSERT_EQ(got.buffers.size(), want.buffers.size()) << "column " << i;
+    for (std::size_t b = 0; b < got.buffers.size(); ++b) {
+      EXPECT_EQ(got.buffers[b] == nullptr, want.buffers[b] == nullptr)
+        << "column " << i << " buffer " << b;
+      if (got.buffers[b] != nullptr && want.buffers[b] != nullptr) {
+        EXPECT_EQ(got.buffers[b]->size(), want.buffers[b]->size())
+          << "column " << i << " buffer " << b;
+      }
+    }
+  }
+  EXPECT_EQ(gqe::rpc::to_arrow_ipc(batch), gqe::rpc::to_arrow_ipc(reference));
+}
+
+}  // namespace
+
+// P-RESULT v2: only views with rows and columns, all of them flat (fixed width or STRING), are
+// staged in pinned memory; LIST (and every other nested type) keeps the old host copy.
+TEST_F(PlanExecutorTest, PinnedResultSliceSupportsOnlyFlatColumns)
+{
+  using gqe::task_manager::pinned_result_slice;
+  cudf::test::fixed_width_column_wrapper<std::int64_t> keys({1, 2, 3});
+  cudf::test::fixed_width_column_wrapper<bool> flags({true, false, true});
+  cudf::test::strings_column_wrapper words({"a", "", "ccc"});
+  cudf::test::fixed_point_column_wrapper<std::int32_t> prices({100, 200, 300},
+                                                              numeric::scale_type{-2});
+  cudf::test::lists_column_wrapper<std::int32_t> lists{{1}, {}, {2, 3}};
+  EXPECT_TRUE(pinned_result_slice::supports(cudf::table_view({keys, flags, words, prices})));
+  EXPECT_FALSE(pinned_result_slice::supports(cudf::table_view({keys, lists})));
+  EXPECT_FALSE(pinned_result_slice::supports(cudf::slice(cudf::table_view({keys}), {1, 1})[0]));
+  EXPECT_FALSE(pinned_result_slice::supports(cudf::table_view(std::vector<cudf::column_view>{})));
+}
+
+// P-RESULT v2: a staged slice is the old host copy of its rows: same schema, values, NULLs,
+// buffers (presence and sizes) and IPC bytes. Slices start inside a null-mask word and inside a
+// sliced STRING column. Two slices are staged before either is finished, and finished out of
+// order; the batch outlives its staging object; a staging that is never finished is destroyed
+// safely.
+TEST_F(PlanExecutorTest, PinnedResultSliceIsTheHostCopyOfItsRows)
+{
+  using gqe::task_manager::pinned_result_slice;
+  constexpr int rows = 45;
+  std::vector<int> const null_rows{0, 3, 8, 9, 15, 21, 30, 31, 44};
+  auto const valid = cudf::test::iterators::nulls_at(null_rows);
+  std::vector<std::int64_t> values(rows);
+  std::vector<bool> flags(rows);
+  std::vector<std::string> texts(rows);
+  std::vector<__int128_t> wide(rows);
+  for (int i = 0; i < rows; ++i) {
+    values[i] = i * 37 - 400;
+    flags[i]  = i % 3 == 1;
+    texts[i]  = std::string(static_cast<std::size_t>(i % 7), static_cast<char>('k' + i % 11));
+    wide[i]   = static_cast<__int128_t>(values[i]) * 1'000'000'007 * 1'000'000'009;
+  }
+  cudf::test::fixed_width_column_wrapper<std::int64_t> value_column(
+    values.begin(), values.end(), valid);
+  cudf::test::fixed_width_column_wrapper<bool> flag_column(flags.begin(), flags.end(), valid);
+  cudf::test::strings_column_wrapper text_column(texts.begin(), texts.end(), valid);
+  cudf::test::fixed_point_column_wrapper<__int128_t> wide_column(
+    wide.begin(), wide.end(), valid, numeric::scale_type{-6});
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, cudf::timestamp_ms::rep> time_column(
+    values.begin(), values.end());
+  cudf::table_view const whole({value_column, flag_column, text_column, wide_column, time_column});
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const names  = column_names_of(whole);
+
+  auto const parts = cudf::slice(whole, {0, rows, 5, 20, 20, 44, 44, rows});
+  for (auto const& part : parts) {
+    ASSERT_TRUE(pinned_result_slice::supports(part));
+  }
+  {
+    // Two staged at once, finished in reverse order.
+    auto first              = std::make_unique<pinned_result_slice>(parts[1], names, stream, mr);
+    auto second             = std::make_unique<pinned_result_slice>(parts[2], names, stream, mr);
+    auto const second_batch = second->finish();
+    second.reset();  // The batch keeps its pinned memory.
+    auto const first_batch = first->finish();
+    first.reset();
+    expect_same_host_copy(*first_batch, *reference_batch(parts[1]));
+    expect_same_host_copy(*second_batch, *reference_batch(parts[2]));
+  }
+  for (auto const& part : {parts[0], parts[3]}) {
+    pinned_result_slice staging(part, names, stream, mr);
+    expect_same_host_copy(*staging.finish(), *reference_batch(part));
+  }
+  // Destroyed without `finish` (a failure while it was staged).
+  {
+    pinned_result_slice unfinished(parts[0], names, stream, mr);
+  }
+  {
+    pinned_result_slice staging(parts[3], names, stream, mr);
+    std::ignore = staging.finish();
+    EXPECT_THROW(std::ignore = staging.finish(), std::logic_error);
+  }
+}

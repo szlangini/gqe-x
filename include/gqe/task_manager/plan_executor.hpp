@@ -24,16 +24,21 @@
 #include <gqe/task_manager/remote_table_cache.hpp>
 #include <gqe/task_manager/service.hpp>
 
+#include <cuda/stream_ref>
 #include <cudf/column/column.hpp>
 #include <cudf/table/table_view.hpp>
-
-#include <cuda/stream_ref>
+#include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime_api.h>
+
+#include <arrow/type_fwd.h>
 
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace gqe {
@@ -178,6 +183,113 @@ struct compacted_result_view {
                                                            rmm::device_async_resource_ref mr);
 
 /**
+ * @brief P-RESULT v2: the host copy of one result slice, staged in pinned memory.
+ *
+ * `cudf::to_arrow_host` copies each buffer into fresh pageable host memory, which the driver
+ * stages through its own pinned bounce buffer (a few GB/s, and new pages faulted in for every
+ * slice), and it synchronizes the stream once per nullable column. This class copies the same
+ * buffers (`cudf::slice` rows, @ref compact_sliced_strings, the same null masks, `bools_to_mask`
+ * for BOOL8) with asynchronous copies into one allocation from cuDF's pinned pool
+ * (`cudf::get_pinned_memory_resource`, no new pool) and records one event after them. The
+ * constructor only enqueues: it waits on the host only for the character counts of STRING columns
+ * (`chars_size`, as `to_arrow_host` does) and for `bools_to_mask`'s count. @ref finish waits for
+ * this slice's copies only, so the copies of a slice staged after it keep running while the caller
+ * encodes this one (@ref send_result_views double-buffers that way).
+ *
+ * # Same bytes
+ *
+ * The batch of @ref finish has the schema of `cudf::to_arrow_schema` (as `cudf_table_to_arrow`)
+ * and, per column, the buffers that Arrow's C-data import of `cudf::to_arrow_host`'s array
+ * exposes, with the same contents and sizes: a validity buffer of `ceil(rows / 8)` bytes only if
+ * the column has NULLs, `rows * width` data bytes (BOOL8: `ceil(rows / 8)` bytes of its bit-packed
+ * values), and for STRING `rows + 1` offsets of the offsets child's width and the characters up to
+ * the last offset; null counts as cuDF reports them; offset 0. Its Arrow IPC encoding is therefore
+ * byte-identical to the old host copy's.
+ *
+ * # Supported columns
+ *
+ * Flat columns: fixed-width types (integers, floats, BOOL8, decimals, timestamps, durations) and
+ * STRING. A view with any other column (LIST, STRUCT, DICTIONARY32, EMPTY), without rows or
+ * without columns is not supported (@ref supports); the caller copies it the old way.
+ *
+ * # Lifetime
+ *
+ * The batch's buffers share ownership of the pinned allocation, so the batch may outlive this
+ * object. The destructor waits for the copies before it frees anything, also when @ref finish was
+ * never called (a failure). The pinned allocation goes back to the pool, stream-ordered on the
+ * copy stream, when the last buffer is released; destroy the batch on the calling thread (the
+ * stream may be the per-thread default stream).
+ */
+class pinned_result_slice {
+ public:
+  /**
+   * @brief Whether @p view can be staged: it has rows and columns, and every column is flat
+   * (fixed width or STRING).
+   */
+  [[nodiscard]] static bool supports(cudf::table_view const& view);
+
+  /**
+   * @brief Enqueues the copies of @p view into pinned host memory.
+   *
+   * @pre `supports(view)`.
+   * @param[in] view The rows to copy (e.g. a `cudf::slice` of a result view).
+   * @param[in] column_names The Arrow field names, one per column.
+   * @param[in] stream The stream of the copies and of the device temporaries.
+   * @param[in] mr The memory resource of the device temporaries (compacted strings, masks).
+   */
+  pinned_result_slice(cudf::table_view view,
+                      std::span<std::string const> column_names,
+                      cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr);
+
+  ~pinned_result_slice() = default;
+
+  pinned_result_slice(pinned_result_slice const&)            = delete;
+  pinned_result_slice& operator=(pinned_result_slice const&) = delete;
+  pinned_result_slice(pinned_result_slice&&)                 = delete;
+  pinned_result_slice& operator=(pinned_result_slice&&)      = delete;
+
+  /**
+   * @brief Waits for this slice's copies and returns its rows as an Arrow batch over the pinned
+   * buffer. Releases the device temporaries. Call at most once.
+   */
+  [[nodiscard]] std::shared_ptr<arrow::RecordBatch> finish();
+
+ private:
+  /// Where one column's buffers lie in the pinned allocation (byte offsets; -1: no buffer).
+  struct column_layout {
+    std::int64_t null_count    = 0;
+    std::int64_t validity      = -1;
+    std::int64_t data          = -1;
+    std::int64_t data_bytes    = 0;
+    std::int64_t chars         = -1;
+    std::int64_t chars_bytes   = 0;
+    std::int32_t offsets_width = 0;  ///< STRING: 4 or 8; 0 for fixed-width columns.
+  };
+
+  std::int64_t _rows = 0;
+  std::shared_ptr<arrow::Schema> _schema;
+  std::vector<column_layout> _columns;
+  compacted_result_view _compacted;              ///< Device copies of sliced STRING columns.
+  std::vector<rmm::device_buffer> _temporaries;  ///< Device masks (sliced null masks, BOOL8 bits).
+  std::shared_ptr<rmm::device_buffer> _pinned;   ///< Host-accessible (cuDF pinned pool).
+  bool _finished = false;
+
+  /// The event recorded after this slice's copies. Its destructor waits for the event, then
+  /// destroys it.
+  struct copy_event {
+    cudaEvent_t event = nullptr;
+    copy_event()      = default;
+    ~copy_event();
+    copy_event(copy_event const&)            = delete;
+    copy_event& operator=(copy_event const&) = delete;
+  };
+  /// Declared last, so destroyed first: no buffer above is freed before the copies are done, also
+  /// when the constructor throws.
+  copy_event _copied;
+};
+
+/**
  * @brief The slices' worth of bytes (in units of `slice_bytes`) that @ref send_result_views sends
  * on the calling thread before it uses the pipelined sender.
  *
@@ -213,6 +325,14 @@ inline constexpr std::int64_t pipeline_max_message_slices = 2;
  * slice i, and the host holds one range's copy and at most two serialized slices. @p send_slice
  * then runs on the sender's thread, one slice at a time and in order. The device-to-host copies
  * stay on the calling thread.
+ *
+ * P-RESULT v2: a range of flat columns (@ref pinned_result_slice::supports) is copied into pinned
+ * memory with asynchronous copies instead of `cudf::to_arrow_host`, with the same bytes. The
+ * ranges are known in advance, so the copies of range i+1 are enqueued before range i is waited
+ * for: they run while range i is encoded and handed over (double buffering; at most two staged
+ * ranges, i.e. two ranges' pinned host copies and device temporaries). A halved range's halves
+ * are copied on their own. Other ranges (LIST, STRUCT, ...) and an empty result use the old host
+ * copy.
  *
  * @param[in] views The result views of the root tasks, all of one schema. Must not be empty.
  * @param[in] slice_bytes The target device bytes of one slice (`rpc::task_result_slice_bytes()`).

@@ -41,9 +41,11 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/transform.hpp>
+#include <cudf/utilities/pinned_memory.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-#include <cudf/table/table.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <arrow/api.h>
@@ -54,6 +56,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <memory>
@@ -370,6 +373,219 @@ compacted_result_view compact_sliced_strings(cudf::table_view view,
   return result;
 }
 
+namespace {
+
+/// The bytes of @p bits bits (Arrow's `BytesForBits`, nanoarrow's `_ArrowBytesForBits`).
+constexpr std::int64_t bytes_for_bits(std::int64_t bits) { return (bits + 7) / 8; }
+
+/// Pinned buffers start on 64-byte boundaries, Arrow's preferred alignment.
+constexpr std::int64_t pinned_alignment = 64;
+
+/// A view into a staged slice's pinned allocation that shares ownership of it.
+class pinned_view_buffer final : public arrow::Buffer {
+ public:
+  pinned_view_buffer(std::shared_ptr<rmm::device_buffer> owner,
+                     std::int64_t offset,
+                     std::int64_t size)
+    : arrow::Buffer(static_cast<std::uint8_t const*>(owner->data()) + offset, size),
+      _owner(std::move(owner))
+  {
+  }
+
+ private:
+  std::shared_ptr<rmm::device_buffer> _owner;
+};
+
+/// Whether `pinned_result_slice` copies a column of @p column's type itself.
+bool is_flat_result_column(cudf::column_view const& column)
+{
+  auto const id = column.type().id();
+  if (id == cudf::type_id::STRING) {
+    // A STRING column with rows has its offsets child (INT32 or INT64 offsets).
+    if (column.num_children() <= cudf::strings_column_view::offsets_column_index) { return false; }
+    auto const offsets_id =
+      column.child(cudf::strings_column_view::offsets_column_index).type().id();
+    return offsets_id == cudf::type_id::INT32 || offsets_id == cudf::type_id::INT64;
+  }
+  // Integers, floats, BOOL8, decimals, timestamps and durations (not DICTIONARY32 or EMPTY).
+  return cudf::is_fixed_width(column.type());
+}
+
+}  // namespace
+
+bool pinned_result_slice::supports(cudf::table_view const& view)
+{
+  return view.num_rows() > 0 && view.num_columns() > 0 &&
+         std::ranges::all_of(view,
+                             [](auto const& column) { return is_flat_result_column(column); });
+}
+
+pinned_result_slice::pinned_result_slice(cudf::table_view view,
+                                         std::span<std::string const> column_names,
+                                         cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(supports(view), "pinned_result_slice: unsupported view", std::invalid_argument);
+  GQE_EXPECTS(static_cast<cudf::size_type>(column_names.size()) == view.num_columns(),
+              "pinned_result_slice: one name per column",
+              std::invalid_argument);
+  // The same rows as the old host copy: sliced STRING columns copied to their own rows first.
+  _compacted        = compact_sliced_strings(view, stream, mr);
+  auto const& table = _compacted.view;
+  _rows             = table.num_rows();
+
+  // The schema of `cudf_table_to_arrow` for the same names.
+  std::vector<cudf::column_metadata> metadata;
+  metadata.reserve(column_names.size());
+  for (auto const& name : column_names) {
+    metadata.emplace_back(name);
+  }
+  auto c_schema = cudf::to_arrow_schema(
+    table, cudf::host_span<cudf::column_metadata const>(metadata.data(), metadata.size()));
+  auto schema_result = arrow::ImportSchema(c_schema.get());
+  if (!schema_result.ok()) {
+    throw std::runtime_error(
+      std::format("Failed to import Arrow schema: {}", schema_result.status().ToString()));
+  }
+  _schema = std::move(schema_result).ValueOrDie();
+
+  // The source of each copy, and its place in the pinned allocation.
+  struct copy {
+    void const* source;
+    std::int64_t offset;
+    std::int64_t bytes;
+  };
+  std::vector<copy> copies;
+  std::int64_t total = 0;
+  auto const place   = [&](void const* source, std::int64_t bytes) {
+    auto const offset = total;
+    total += (bytes + pinned_alignment - 1) / pinned_alignment * pinned_alignment;
+    if (bytes > 0) { copies.push_back({source, offset, bytes}); }
+    return offset;
+  };
+  _columns.reserve(static_cast<std::size_t>(table.num_columns()));
+  for (auto const& column : table) {
+    column_layout layout;
+    auto const rows   = static_cast<std::int64_t>(column.size());
+    layout.null_count = column.null_count();
+    if (column.has_nulls()) {
+      // As `to_arrow_host`: the column's own mask, or a copy shifted to the slice's first row.
+      void const* mask = column.null_mask();
+      if (column.offset() > 0) {
+        _temporaries.push_back(cudf::copy_bitmask(column, stream, mr));
+        mask = _temporaries.back().data();
+      }
+      layout.validity = place(mask, bytes_for_bits(rows));
+    }
+    auto const id = column.type().id();
+    if (id == cudf::type_id::STRING) {
+      auto const strings = cudf::strings_column_view(column);
+      auto const offsets = strings.offsets();
+      layout.offsets_width =
+        offsets.type().id() == cudf::type_id::INT64 ? std::int32_t{8} : std::int32_t{4};
+      auto const* first_offset = static_cast<std::uint8_t const*>(offsets.head()) +
+                                 (offsets.offset() + strings.offset()) * layout.offsets_width;
+      layout.data_bytes  = (rows + 1) * layout.offsets_width;
+      layout.data        = place(first_offset, layout.data_bytes);
+      layout.chars_bytes = strings.chars_size(stream);
+      layout.chars       = place(strings.chars_begin(stream), layout.chars_bytes);
+    } else if (id == cudf::type_id::BOOL8) {
+      // As `to_arrow_host`: the values bit-packed on the device (NULL rows as false).
+      auto bits = cudf::bools_to_mask(column, stream, mr);
+      _temporaries.push_back(std::move(*bits.first));
+      layout.data_bytes = bytes_for_bits(rows);
+      layout.data       = place(_temporaries.back().data(), layout.data_bytes);
+    } else {
+      auto const width = static_cast<std::int64_t>(cudf::size_of(column.type()));
+      auto const* values =
+        static_cast<std::uint8_t const*>(column.head()) + column.offset() * width;
+      layout.data_bytes = rows * width;
+      layout.data       = place(values, layout.data_bytes);
+    }
+    _columns.push_back(layout);
+  }
+
+  GQE_CUDA_TRY(cudaEventCreateWithFlags(&_copied.event, cudaEventDisableTiming));
+  // One allocation from cuDF's pinned pool. Its earlier users on this stream are ordered before
+  // these copies, and the host reads it only after the event below.
+  _pinned = std::make_shared<rmm::device_buffer>(
+    static_cast<std::size_t>(std::max<std::int64_t>(total, 1)),
+    stream,
+    rmm::device_async_resource_ref{cudf::get_pinned_memory_resource()});
+  auto* const host = static_cast<std::uint8_t*>(_pinned->data());
+  try {
+    for (auto const& c : copies) {
+      GQE_CUDA_TRY(cudaMemcpyAsync(host + c.offset,
+                                   c.source,
+                                   static_cast<std::size_t>(c.bytes),
+                                   cudaMemcpyDefault,
+                                   stream.get()));
+    }
+    GQE_CUDA_TRY(cudaEventRecord(_copied.event, stream.get()));
+  } catch (...) {
+    // Copies already enqueued must finish before the members free their memory.
+    std::ignore = cudaStreamSynchronize(stream.get());
+    throw;
+  }
+}
+
+pinned_result_slice::copy_event::~copy_event()
+{
+  if (event != nullptr) {
+    // The pinned memory and the device sources must outlive the copies, also after a failure.
+    std::ignore = cudaEventSynchronize(event);
+    std::ignore = cudaEventDestroy(event);
+  }
+}
+
+std::shared_ptr<arrow::RecordBatch> pinned_result_slice::finish()
+{
+  GQE_EXPECTS(!_finished, "pinned_result_slice::finish: called twice", std::logic_error);
+  _finished = true;
+  // Only this slice's copies: a slice staged after this one keeps copying.
+  GQE_CUDA_TRY(cudaEventSynchronize(_copied.event));
+  // The device sources are no longer read (stream-ordered frees on their stream).
+  _temporaries.clear();
+  _compacted.owned.clear();
+
+  auto const buffer = [&](std::int64_t offset,
+                          std::int64_t size) -> std::shared_ptr<arrow::Buffer> {
+    if (offset < 0) { return nullptr; }
+    return std::make_shared<pinned_view_buffer>(_pinned, offset, size);
+  };
+  auto const* const host = static_cast<std::uint8_t const*>(_pinned->data());
+  std::vector<std::shared_ptr<arrow::Array>> arrays;
+  arrays.reserve(_columns.size());
+  for (std::size_t i = 0; i < _columns.size(); ++i) {
+    auto const& layout = _columns[i];
+    auto const& type   = _schema->field(static_cast<int>(i))->type();
+    auto validity      = buffer(layout.validity, bytes_for_bits(_rows));
+    std::vector<std::shared_ptr<arrow::Buffer>> buffers{std::move(validity),
+                                                        buffer(layout.data, layout.data_bytes)};
+    if (layout.offsets_width != 0) {
+      // As Arrow's C-data import: the characters up to the last offset.
+      std::int64_t last       = 0;
+      auto const* last_offset = host + layout.data + _rows * layout.offsets_width;
+      if (layout.offsets_width == 8) {
+        std::int64_t value = 0;
+        std::memcpy(&value, last_offset, sizeof(value));
+        last = value;
+      } else {
+        std::int32_t value = 0;
+        std::memcpy(&value, last_offset, sizeof(value));
+        last = value;
+      }
+      GQE_EXPECTS(last >= 0 && last <= layout.chars_bytes,
+                  "pinned_result_slice: a STRING column's last offset exceeds its characters",
+                  std::logic_error);
+      buffers.push_back(buffer(layout.chars, last));
+    }
+    arrays.push_back(arrow::MakeArray(
+      arrow::ArrayData::Make(type, _rows, std::move(buffers), layout.null_count, /*offset=*/0)));
+  }
+  return arrow::RecordBatch::Make(_schema, _rows, std::move(arrays));
+}
+
 std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                std::int64_t slice_bytes,
                                std::int64_t max_message_bytes,
@@ -410,20 +626,67 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     send_slice, slices_of(pipeline_start_slices), slices_of(pipeline_max_message_slices));
   auto const send = [&](std::string ipc) { pipeline(std::move(ipc)); };
 
+  // P-RESULT v2: the ranges every view is sent in, in order (`send_result_slices` cuts the same
+  // ranges from the same arguments). While range i is encoded and sent, the copies of range i+1
+  // into pinned memory already run (`pinned_result_slice`): at most two staged ranges exist.
+  struct planned_range {
+    std::size_t view;
+    rpc::row_range range;
+    bool operator==(planned_range const&) const = default;
+  };
+  std::vector<std::int64_t> view_bytes(views.size(), 0);
+  std::vector<planned_range> plan;
+  for (std::size_t v = 0; v < views.size(); ++v) {
+    if (views[v].num_rows() == 0) { continue; }
+    view_bytes[v] = device_bytes(views[v], stream);
+    for (auto const range :
+         rpc::result_row_ranges(views[v].num_rows(), view_bytes[v], slice_bytes)) {
+      plan.push_back({v, range});
+    }
+  }
+  auto const slice_of = [&](planned_range const& at) {
+    std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(at.range.begin),
+                                                static_cast<cudf::size_type>(at.range.end)};
+    return cudf::slice(views[at.view], bounds, stream).front();
+  };
+  // Stages @p at, or returns null if its columns need the old host copy.
+  auto const stage = [&](planned_range const& at) -> std::unique_ptr<pinned_result_slice> {
+    auto const slice = slice_of(at);
+    if (!pinned_result_slice::supports(slice)) { return nullptr; }
+    return std::make_unique<pinned_result_slice>(slice, column_names, stream, mr);
+  };
+  std::size_t next_planned = 0;  // The index in `plan` of the next range expected in order.
+  std::unique_ptr<pinned_result_slice> staged;
+  std::optional<planned_range> staged_at;
+  auto const host_copy_of = [&](planned_range const& at) {
+    std::unique_ptr<pinned_result_slice> current;
+    if (staged != nullptr && staged_at == at) {
+      current = std::move(staged);
+      staged_at.reset();
+    }
+    // A range out of order (a halved slice's half) is copied on its own; the staged one waits.
+    bool const in_order = next_planned < plan.size() && plan[next_planned] == at;
+    if (in_order) { ++next_planned; }
+    if (current == nullptr) { current = stage(at); }
+    if (in_order && staged == nullptr && next_planned < plan.size()) {
+      // Enqueued before this range is waited for: its copies overlap this range's encoding.
+      staged = stage(plan[next_planned]);
+      if (staged != nullptr) { staged_at = plan[next_planned]; }
+    }
+    if (current != nullptr) { return current->finish(); }
+    return to_host(slice_of(at));
+  };
+
   std::int64_t sent = 0;
-  for (auto const& view : views) {
+  for (std::size_t v = 0; v < views.size(); ++v) {
+    auto const& view = views[v];
     if (view.num_rows() == 0) { continue; }
     sent += rpc::send_result_slices(
       view.num_rows(),
-      device_bytes(view, stream),
+      view_bytes[v],
       slice_bytes,
       max_message_bytes,
-      [&](rpc::row_range range) {
-        std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(range.begin),
-                                                    static_cast<cudf::size_type>(range.end)};
-        auto const slice = cudf::slice(view, bounds, stream).front();
-        return to_host(slice);
-      },
+      [&](rpc::row_range range) { return host_copy_of({v, range}); },
       send);
   }
   std::ignore = pipeline.finish();
