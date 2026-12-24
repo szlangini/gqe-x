@@ -1841,7 +1841,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
         auto const keys      = sort_rel->keys_unsafe();
         auto const orders    = sort_rel->column_orders();
         auto const nulls     = sort_rel->null_precedences();
-        if (keys.empty() || orders.empty() || nulls.empty() ||
+        if (keys.empty() || keys[0] == nullptr || orders.empty() || nulls.empty() ||
             keys[0]->type() != expression::expression_type::column_reference) {
           continue;
         }

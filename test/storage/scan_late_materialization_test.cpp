@@ -615,10 +615,11 @@ TEST_F(ScanLateMaterializationTest, TopkDescendingReadsOnlyTheBestPartition)
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
 }
 
-// ASC with OFFSET 2 LIMIT 3 (limit 5) under a 1 % filter. CP1 keeps 18 partitions (225 rows of
-// probe budget); three rounds read 3 partitions with 5 survivors, which set the threshold and
-// skip 15 partitions. The read returns exact survivors of the kept partitions, fewer than all,
-// and every one of the first 5.
+// ASC with OFFSET 1 LIMIT 3 (limit 4) under a 1 % filter. CP1 keeps 18 partitions, so the probe
+// budget is 1800 / 8 = 225 rows. Round 0 probes 1 partition (100 rows), round 1 one more (200);
+// a third would exceed the budget. The 4 survivors of those 2 partitions set the threshold, which
+// skips 16 partitions. The read returns exact survivors of the kept partitions, fewer than all,
+// and every one of the first 4.
 TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterEstablishesTheThreshold)
 {
   make_row_groups();
@@ -627,19 +628,19 @@ TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterEstablishesTheThres
   auto const actual = read(projection,
                            filter,
                            std::nullopt,
-                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 5, filter));
+                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 4, filter));
   auto const survivors = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
-  ASSERT_GT(survivors.size(), 5U);
-  std::vector<int> const first(survivors.begin(), survivors.begin() + 5);
+  ASSERT_GT(survivors.size(), 4U);
+  std::vector<int> const first(survivors.begin(), survivors.begin() + 4);
   auto const rows = rows_of_keys(actual->get_column(0).view());
   expect_ordered_superset(rows, survivors, first);
   EXPECT_LT(rows.size(), survivors.size());
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(rows, projection)->view(), actual->view());
 }
 
-// Limit 7 under the same filter: the 225-row budget runs out after 3 partitions with only 5
-// survivors, so no threshold exists and nothing is skipped. The read returns exactly all
-// survivors, byte for byte.
+// Limit 5 under the same filter: the 225-row budget admits only 2 partitions with 4 survivors, so
+// no threshold exists and nothing is skipped. The read returns exactly all survivors, byte for
+// byte.
 TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterRunsOutOfBudget)
 {
   make_row_groups();
@@ -648,7 +649,7 @@ TEST_F(ScanLateMaterializationTest, TopkAscendingUnderAFilterRunsOutOfBudget)
   auto const actual = read(projection,
                            filter,
                            std::nullopt,
-                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 7, filter));
+                           topk_hint(0, cudf::order::ASCENDING, cudf::null_order::AFTER, 5, filter));
   auto const survivors = rows_where([](int row) { return v_valid(row) && v_of(row) >= 990; });
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table(survivors, projection)->view(), actual->view());
 }
@@ -671,8 +672,9 @@ TEST_F(ScanLateMaterializationTest, TopkIgnoresAThrowingFilter)
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
 }
 
-// A nullable key with many ties (v takes ~3 rows per value) and NULLs ranking last: every row whose
-// key ties with or beats the 5th largest survives.
+// A nullable key with many ties (each v value occurs 3 times) and NULLs ranking last, limit 3:
+// the 300 probed rows (budget 375) hold the 3 rows of v = 999, so the threshold 999 skips 27 of 30
+// partitions. Every row whose key ties with or beats the 3rd largest survives.
 TEST_F(ScanLateMaterializationTest, TopkKeepsTiesAndRanksNullsLast)
 {
   make_row_groups();
@@ -681,11 +683,11 @@ TEST_F(ScanLateMaterializationTest, TopkKeepsTiesAndRanksNullsLast)
     read(projection,
          nullptr,
          std::nullopt,
-         topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 5));
+         topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 3));
   auto all = rows_where([](int) { return true; });
   std::vector<int> valid = rows_where([](int row) { return v_valid(row); });
   std::ranges::sort(valid, [](int a, int b) { return v_of(a) > v_of(b); });
-  auto const boundary = v_of(valid[4]);
+  auto const boundary = v_of(valid[2]);
   auto const required = rows_where([&](int row) { return v_valid(row) && v_of(row) >= boundary; });
   auto const rows     = rows_of_keys(actual->get_column(1).view());
   expect_ordered_superset(rows, all, required);
@@ -779,4 +781,103 @@ TEST(ScanLateMaterializationPlanTest, ThrowingConjunctsArePinnedOrDeclined)
     std::make_shared<gqe::add_expression>(col(0), lit<std::int64_t>(1)), lit<std::int64_t>(0));
   EXPECT_FALSE(gqe::storage::detail::conjunct_cannot_throw(*arithmetic));
   EXPECT_TRUE(gqe::storage::detail::conjunct_cannot_throw(*like));
+}
+
+// An all-NULL nullable predicate column: `x >= 0` is NULL on every row, so no row survives. cuDF's
+// SUM of an all-NULL mask runs no reduction, so the survivor count is 0 without a reduction or a
+// read back; with evidence on (its own ctest entry) the count site is skipped and no 8-byte count
+// copy is declared. The read returns an empty table of the projected types.
+TEST_F(ScanLateMaterializationTest, EvidenceAllNullPredicateCountsNoSurvivor)
+{
+  std::deque<gqe::storage::row_group> row_groups;
+  for (int group = 0; group < 2; ++group) {
+    std::vector<std::int64_t> keys(rows_per_group);
+    std::vector<std::int32_t> xs(rows_per_group, 0);
+    std::vector<bool> none(rows_per_group, false);
+    std::vector<double> ds(rows_per_group);
+    for (int i = 0; i < rows_per_group; ++i) {
+      keys[i] = key_of(group * rows_per_group + i);
+      ds[i]   = d_of(group * rows_per_group + i);
+    }
+    std::vector<std::unique_ptr<cudf::column>> device;
+    device.push_back(
+      cudf::test::fixed_width_column_wrapper<std::int64_t>(keys.begin(), keys.end()).release());
+    device.push_back(
+      cudf::test::fixed_width_column_wrapper<std::int32_t>(xs.begin(), xs.end(), none.begin())
+        .release());
+    device.push_back(
+      cudf::test::fixed_width_column_wrapper<double>(ds.begin(), ds.end()).release());
+    ASSERT_EQ(device[1]->null_count(), rows_per_group);
+    std::vector<cudf::column_view> views;
+    for (auto const& column : device) {
+      views.push_back(column->view());
+    }
+    auto zone_map = std::make_unique<gqe::local_zone_map>(cudf::table_view{views}, partition_size);
+    std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
+    for (auto& column : device) {
+      columns.push_back(std::make_unique<gqe::storage::contiguous_column>(std::move(*column)));
+    }
+    row_groups.emplace_back(std::move(columns), std::move(zone_map));
+  }
+  std::vector<gqe::storage::row_group_interface const*> refs;
+  for (auto const& row_group : row_groups) {
+    refs.push_back(&row_group);
+  }
+  // No partition pruning: zone maps would prune every all-NULL partition before the read.
+  get_query_ctx()->parameters.use_partition_pruning = false;
+  auto const filter = std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(0));
+  std::vector<cudf::size_type> const projection{0, 1, 2};
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::INT32},
+                                           cudf::data_type{cudf::type_id::FLOAT64}};
+
+  bool const evidence = gqe::utility::evidence_enabled();
+  if (evidence) {
+    sink_messages().clear();
+    gqe::utility::detail::set_evidence_sink(&record_message);
+  }
+  auto const before = gqe::utility::evidence_counter_snapshot();
+  std::unique_ptr<cudf::table> actual;
+  {
+    std::string const label{"r2.read#0"};
+    gqe::storage::oneshot_in_memory_read_task task{refs, projection, types, filter->clone()};
+    auto const& stream = gqe::query_stream::default_stream();
+    auto mr            = cudf::get_current_device_resource_ref();
+    auto iterator      = [&] {
+      gqe::utility::evidence_task_call const call{label, "initialize", "oneshot_in_memory_read_task"};
+      return task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
+    }();
+    gqe::utility::evidence_task_call const call{label, "next", "oneshot_in_memory_read_task"};
+    auto output = task.next(gqe::qep::state_container_view{iterator}, ctx_ref(), stream, mr);
+    ASSERT_TRUE(output.has_value());
+    auto view = gqe::qep::to_table_view(*output);
+    ASSERT_TRUE(view.has_value());
+    actual = std::make_unique<cudf::table>(*view);
+  }
+  auto const after = gqe::utility::evidence_counter_snapshot();
+  if (evidence) { gqe::utility::detail::set_evidence_sink(nullptr); }
+
+  EXPECT_EQ(actual->num_rows(), 0);
+  ASSERT_EQ(actual->num_columns(), 3);
+  EXPECT_EQ(actual->get_column(0).type().id(), cudf::type_id::INT64);
+  EXPECT_EQ(actual->get_column(1).type().id(), cudf::type_id::INT32);
+  EXPECT_EQ(actual->get_column(2).type().id(), cudf::type_id::FLOAT64);
+  if (!evidence) { return; }
+  EXPECT_EQ(after.lost, before.lost);
+  auto const any = [](auto const& predicate) {
+    return std::ranges::any_of(sink_messages(), predicate);
+  };
+  EXPECT_TRUE(any([](std::string const& m) {
+    return m.starts_with("gqe_evidence:op_outcome:r2.read#0:") &&
+           m.find(":other:count_survivors") != std::string::npos;
+  }));
+  EXPECT_FALSE(any([](std::string const& m) {
+    return m.starts_with("gqe_op:r2.read#0:") && m.ends_with(":other:count_survivors");
+  }));
+  EXPECT_FALSE(any([](std::string const& m) {
+    return m.starts_with("gqe_op:r2.read#0:") && m.find(":copy:dir=d2h:bytes=8:part=counts") != std::string::npos;
+  }));
+  EXPECT_TRUE(any([](std::string const& m) {
+    return m.starts_with("gqe_evidence:scan_lm_step:r2.read#0:0:survivors=0:of=2000");
+  }));
 }

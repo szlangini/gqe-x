@@ -626,8 +626,12 @@ void scan_reader::mark_gather(std::int32_t slot,
         payload.validity +=
           cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(rows));
       }
-      auto const source = source_memory(positions[k]);
-      memory            = std::max(memory, source);
+      // The class of this slot's own source buffers, not the column's aggregate over slots.
+      auto const& stored = (*_all)[static_cast<std::size_t>(slot)].first->get_column(
+        _column_indexes[positions[k]]);
+      auto const source =
+        classify(dynamic_cast<contiguous_column_interface const&>(stored).view());
+      memory = std::max(memory, source);
       if (source == scan_source_memory::host_registered) {
         scattered += rows * scan_planning::gather_bytes_per_row(estimate(space, positions[k]));
       }
@@ -747,16 +751,25 @@ bool scan_reader::any_gather(read_space const& space,
 
 std::int64_t scan_reader::count_survivors(cudf::column_view mask)
 {
+  // An empty or all-NULL mask has no valid row: cuDF's SUM would return an invalid scalar without
+  // reducing, so neither the reduction nor a read back runs (one skipped site, as
+  // `column_materialization.cpp`'s `mask_count`).
+  if (mask.size() == mask.null_count()) {
+    utility::evidence_op_range evidence_count;
+    open_site(evidence_count, "other:count_survivors", /*skipped=*/true);
+    return 0;
+  }
   std::unique_ptr<cudf::scalar> count;
   {
     utility::evidence_op_range evidence_count;
-    open_site(evidence_count, "other:count_survivors", mask.size() == 0);
+    open_site(evidence_count, "other:count_survivors");
     count = cudf::reduce(mask,
                          *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
                          cudf::data_type{cudf::type_id::INT64},
                          _stream,
                          _mr);
   }
+  // At least one valid row: the sum is valid, so only its 8-byte value is read back.
   utility::evidence_op_range evidence_copy;
   utility::evidence_op_inventory_extend(1);
   if (utility::evidence_op_plan_active()) {
@@ -764,9 +777,7 @@ std::int64_t scan_reader::count_survivors(cudf::column_view mask)
                             sizeof(std::int64_t),
                             utility::evidence_copy_part::counts);
   }
-  auto const& typed = static_cast<cudf::numeric_scalar<std::int64_t> const&>(*count);
-  // A sum over no valid TRUE row is NULL.
-  return typed.is_valid(_stream) ? typed.value(_stream) : 0;
+  return static_cast<cudf::numeric_scalar<std::int64_t> const&>(*count).value(_stream);
 }
 
 bool scan_reader::filter(scan_state& state,

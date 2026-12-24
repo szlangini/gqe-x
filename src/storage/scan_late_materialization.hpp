@@ -207,7 +207,9 @@ struct scan_topk_plan {
  * Threshold rounds read the key and filter columns of 1, 2, 4, ... zone-map partitions, best key
  * bound first, and keep the `limit` best non-NULL keys of the filter's survivors. Once there are
  * `limit` of them, every partition whose best bound is strictly worse than the `limit`-th is
- * skipped. The rounds stop when no partition is left or after 1/8 of the candidate rows; the
+ * skipped. The rounds stop when no partition is left or when the next one would exceed 1/8 of the
+ * candidate rows (the very first partition is always probed, so the probe may exceed 1/8 by at
+ * most that partition); the
  * final read then reads the partitions that are not skipped, in row order, with late
  * materialization under a filter. The top-k path does not use the device column cache.
  *

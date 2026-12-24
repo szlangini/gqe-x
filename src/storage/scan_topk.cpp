@@ -474,19 +474,21 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
     while (next < units.size() && states[next] != unit_state::pending) {
       ++next;
     }
-    if (next >= units.size() || (rounds > 0 && rows_read >= budget)) { break; }
-    // At most `wanted` units, and within the remaining row budget; at least one unit, so a single
-    // unit larger than the budget is read alone.
+    if (next >= units.size()) { break; }
+    // At most `wanted` units, and every unit within the row budget, except the read's very first
+    // unit: one unit is always probed, so probe rows <= max(budget, rows of that first unit).
     std::vector<std::size_t> batch;
     std::int64_t batch_rows = 0;
     auto const wanted       = scan_planning::topk_round_units(rounds);
     for (auto u = next; u < units.size() && batch.size() < wanted; ++u) {
       if (states[u] != unit_state::pending) { continue; }
-      auto const rows = unit_rows(u);
-      if (!batch.empty() && rows_read + batch_rows + rows > budget) { break; }
+      auto const rows        = unit_rows(u);
+      bool const first_probe = rounds == 0 && batch.empty();
+      if (!first_probe && rows_read + batch_rows + rows > budget) { break; }
       batch.push_back(u);
       batch_rows += rows;
     }
+    if (batch.empty()) { break; }
     auto const space = units_space(reader, batch, units, unit_partitions);
     auto keys        = round_keys(reader, space, lm_plan, key_position, num_positions);
     update_threshold(reader, threshold, std::move(keys), limit, descending);
@@ -519,7 +521,10 @@ std::unique_ptr<cudf::table> read_topk_pruned(scan_lm_inputs const& inputs,
                              "partitions=" + std::to_string(units.size()),
                              "read=" + std::to_string(kept.size()),
                              "skipped=" + std::to_string(skipped),
-                             "rounds=" + std::to_string(rounds));
+                             "rounds=" + std::to_string(rounds),
+                             "probe_rows=" + std::to_string(rows_read),
+                             "budget=" + std::to_string(budget),
+                             "overshoot=" + std::to_string(std::max<std::int64_t>(0, rows_read - budget)));
     } catch (...) {
       utility::evidence_record_loss();
     }

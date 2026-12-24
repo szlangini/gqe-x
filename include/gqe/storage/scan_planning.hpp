@@ -336,7 +336,10 @@ inline void order_topk_units(std::vector<topk_unit>& units, bool descending)
 /**
  * @brief The share of the candidate rows that threshold rounds may read before the final read
  * takes over: the rounds read the key and filter columns of their units, which the final read
- * reads again, so this bounds the repeated reading to 1/8 of those columns.
+ * reads again. A round admits a unit only while the probed rows stay within 1/8 of the candidate
+ * rows; the only exception is the read's very first unit, which is always probed. So the probed
+ * rows are at most max(candidate_rows / 8, rows of the first unit); `scan_topk` records them and
+ * the overshoot.
  */
 inline constexpr std::uint64_t topk_round_rows_divisor = 8;
 

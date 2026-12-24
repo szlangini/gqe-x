@@ -1615,7 +1615,7 @@ add_test(NAME scan_late_materialization_test COMMAND scan_late_materialization_t
 set_tests_properties(scan_late_materialization_test PROPERTIES ENVIRONMENT_MODIFICATION
                                                                GQE_EVIDENCE=unset:)
 add_test(NAME scan_late_materialization_evidence COMMAND scan_late_materialization_test
-                                                         --gtest_filter=*EvidenceDeclaresEveryStep*)
+                                                         --gtest_filter=*Evidence*)
 set_tests_properties(scan_late_materialization_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                                    GQE_EVIDENCE=set:1)
 
