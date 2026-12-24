@@ -18,6 +18,7 @@
 #include <gqe/storage/oneshot_in_memory_reader.hpp>
 
 #include "in_memory_common.hpp"
+#include "scan_late_materialization.hpp"
 #include "source_work_split.hpp"
 
 #include <gqe/expression/expression.hpp>
@@ -57,6 +58,8 @@ struct oneshot_in_memory_iterator_private : qep::task_private_state {
   cudf::size_type count_only_rows = 0;
   std::vector<cudf::size_type> column_indexes;
   std::unique_ptr<pruning_results_t> pruning_results;
+  std::optional<detail::scan_lm_plan> scan_plan;  ///< Late materialization, if the read qualifies.
+  std::optional<detail::scan_topk_plan> topk_plan;  ///< Top-k threshold feedback, if it applies.
 };
 
 }  // namespace
@@ -233,6 +236,19 @@ qep::state_container oneshot_in_memory_read_task::initialize(
     private_state->pruning_results = std::move(pruning_results);
   }
   private_state->column_indexes = _column_indexes;
+  if (_partial_filter != nullptr && !_column_indexes.empty() &&
+      ctx_ref._query_context->parameters.use_scan_late_materialization) {
+    private_state->scan_plan = detail::make_scan_lm_plan(*_partial_filter, _column_indexes);
+  }
+  if (_scan_topk_hint.has_value() && !_column_indexes.empty() &&
+      ctx_ref._query_context->parameters.use_scan_topk_pruning) {
+    private_state->topk_plan = detail::make_scan_topk_plan(
+      *_scan_topk_hint,
+      _partial_filter.get(),
+      private_state->scan_plan.has_value() ? &*private_state->scan_plan : nullptr,
+      _column_indexes,
+      _output_data_types);
+  }
 
   return qep::state_container_builder()
     .add_state(qep::state_kind::task_private{std::move(private_state)})
@@ -285,8 +301,42 @@ std::optional<qep::state_container> oneshot_in_memory_read_task::next(
     return qep::make_empty_state_container(_output_data_types);
   }
 
+  std::shared_ptr<pruning_results_t> pruning_results = std::move(iter_data->pruning_results);
+  if (iter_data->topk_plan.has_value()) {
+    // Top-k threshold feedback declares its sites step by step. Without a key bound it returns
+    // null before any device work.
+    auto result = detail::read_topk_pruned(
+      {.ctx_ref         = ctx_ref,
+       .column_indexes  = iter_data->column_indexes,
+       .data_types      = _output_data_types,
+       .pruning_results = pruning_results,
+       .cache_identity  = _device_cache_identity},
+      iter_data->scan_plan.has_value() ? &*iter_data->scan_plan : nullptr,
+      *iter_data->topk_plan,
+      stream,
+      mr);
+    if (result != nullptr) {
+      return qep::state_container_builder().add_state(std::move(*result), stream_handle).build();
+    }
+  }
+  if (iter_data->scan_plan.has_value()) {
+    // Scan-level late materialization declares its sites step by step. A read with nothing to
+    // defer returns null and takes the plain path below.
+    auto result = detail::read_late_materialized({.ctx_ref         = ctx_ref,
+                                                  .column_indexes  = iter_data->column_indexes,
+                                                  .data_types      = _output_data_types,
+                                                  .pruning_results = pruning_results,
+                                                  .cache_identity  = _device_cache_identity},
+                                                 *iter_data->scan_plan,
+                                                 stream,
+                                                 mr);
+    if (result != nullptr) {
+      return qep::state_container_builder().add_state(std::move(*result), stream_handle).build();
+    }
+  }
+
   output_table_builder builder{
-    ctx_ref, iter_data->column_indexes, _output_data_types, std::move(iter_data->pruning_results)};
+    ctx_ref, iter_data->column_indexes, _output_data_types, std::move(pruning_results)};
   // Opt-in evidence: the build is this call's only device work, so it declares the inventory.
   builder.set_evidence_inventory_owner();
   builder.set_device_cache_identity(_device_cache_identity);
@@ -309,6 +359,7 @@ std::unique_ptr<qep::iterate_task> oneshot_in_memory_read_task::split(
     _partial_filter ? _partial_filter->clone() : nullptr);
   task->set_device_cache_identity(_device_cache_identity);
   task->_runtime_join_filters = _runtime_join_filters;
+  task->set_scan_topk_hint(_scan_topk_hint);
   return task;
 }
 

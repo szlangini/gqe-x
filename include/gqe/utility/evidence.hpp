@@ -395,6 +395,21 @@ class evidence_op_plan_suspension {
  */
 void evidence_op_inventory(std::size_t count, char const* none_reason = nullptr) noexcept;
 
+/**
+ * @brief Declare `count` further device dispatch sites of the current task call.
+ *
+ * For a call whose sites are only known step by step, such as a scan whose later fetches depend on
+ * the survivors of its predicate. The first call within a task call that has no operator plan yet
+ * starts one, exactly as `evidence_op_inventory(count)` does. Every later call adds `count` sites
+ * to the active plan and emits `gqe_evidence:op_inventory_extend:<task label>:<count>:<total>`.
+ * Site indices continue from the sites declared before. The call's sites must still match the
+ * final total when the call closes. A call that would start a plan with zero sites does nothing,
+ * so a caller can extend unconditionally. Inert when evidence is disabled.
+ *
+ * @param[in] count Number of further dispatch sites.
+ */
+void evidence_op_inventory_extend(std::size_t count) noexcept;
+
 /** @brief Whether the current task call has an active operator plan. */
 [[nodiscard]] bool evidence_op_plan_active() noexcept;
 

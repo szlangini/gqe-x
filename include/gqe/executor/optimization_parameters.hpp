@@ -209,6 +209,25 @@ struct optimization_parameters_data {
                            ///< fill that would leave less is skipped. Overridable via
                            ///< GQE_DEVICE_COLUMN_CACHE_MIN_FREE_BYTES.
   cudf::size_type zone_map_partition_size = 100'000;  ///< Number of rows per zone map partition.
+  bool use_scan_late_materialization =
+    true;  ///< Let a one-shot in-memory read with a partial filter upload the filter's columns
+           ///< first, evaluate the filter on the device, and fetch its other columns only for the
+           ///< surviving rows (`gqe::storage::detail::scan_late_materialization`). The read then
+           ///< returns exactly the filter's survivors in their original order; the filter above the
+           ///< read still runs. Overridable via GQE_USE_SCAN_LATE_MATERIALIZATION.
+  double scan_gather_max_cost_ratio =
+    0.5;  ///< A late-materialized column is gathered for its surviving rows by a device kernel
+          ///< that reads the host row group in place when the estimated scattered PCIe bytes
+          ///< (64 bytes per fixed-width value, see `scan_planning.hpp`) are at most this share of
+          ///< the column's full upload; otherwise it is uploaded in full and compacted on the
+          ///< device. Must be finite and in [0, 1]. Zero disables the gather. Overridable via
+          ///< GQE_SCAN_GATHER_MAX_COST_RATIO.
+  bool use_scan_topk_pruning =
+    true;  ///< Let a one-shot in-memory read below a Top-K (or a Fetch over a Sort) on a signed
+           ///< integer, date or timestamp key visit its zone-map partitions best bound first,
+           ///< keep the running `offset + count`-th key of the filter's survivors, and skip the
+           ///< partitions whose bound cannot reach it. Ties are kept. A read under a filter also
+           ///< needs `use_scan_late_materialization`. Overridable via GQE_USE_SCAN_TOPK_PRUNING.
   bool filter_use_like_shift_and =
     true;  ///< Allow like filter to be optimized for using shift_and in the middle patterns.
            ///< Like_shift_and requires that the max length of middle patterns is <= 64 chars.

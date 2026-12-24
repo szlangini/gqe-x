@@ -22,6 +22,7 @@
 #include <gqe/qep/task.hpp>
 #include <gqe/qep/traits/splittable_source_trait.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
+#include <gqe/storage/scan_topk.hpp>
 
 #include <cudf/types.hpp>
 
@@ -57,6 +58,13 @@ class row_group_interface;
  * Nested LIST and STRUCT columns are not supported because `output_data_types` does not describe
  * their child schemas.
  *
+ * With a partial filter and `use_scan_late_materialization`, the read uploads the filter's columns
+ * first, evaluates the filter on the device, and fetches its other columns only for the surviving
+ * rows (see `src/storage/scan_late_materialization.hpp`). It then emits exactly the filter's
+ * survivors in their original row order. If no remaining column is worth a gather at the first
+ * conjunct's survivor count, it falls back and emits every selected row, as without late
+ * materialization. Both are permitted by the pushdown contract: the filter above the read still
+ * runs and removes the rows it rejects.
  * Row-group references are non-owning. Their pointees must outlive this task and every task
  * returned by `split()` or `clone()`. Splitting copies only the
  * assigned row-group addresses into the returned task and does not modify the source task.
@@ -66,7 +74,8 @@ class row_group_interface;
  */
 class oneshot_in_memory_read_task final : public qep::iterate_task,
                                           public qep::splittable_source_trait,
-                                          public device_cacheable_source {
+                                          public device_cacheable_source,
+                                          public topk_prunable_source {
  public:
   /**
    * @brief Construct a one-shot in-memory read task.
@@ -164,6 +173,23 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
     return _runtime_join_filters;
   }
 
+  /**
+   * @copydoc gqe::storage::topk_prunable_source::set_scan_topk_hint
+   *
+   * With `use_scan_topk_pruning`, the read skips the zone-map partitions that cannot reach the
+   * Top-K above it (see `gqe/storage/scan_topk.hpp`).
+   */
+  void set_scan_topk_hint(std::optional<scan_topk_hint> hint) noexcept override
+  {
+    _scan_topk_hint = std::move(hint);
+  }
+
+  /// The hint set by `set_scan_topk_hint`, if any.
+  [[nodiscard]] std::optional<scan_topk_hint> const& topk_hint() const noexcept
+  {
+    return _scan_topk_hint;
+  }
+
  private:
   std::vector<row_group_interface const*> _row_groups;
   std::vector<cudf::size_type> _column_indexes;
@@ -171,6 +197,7 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
   std::unique_ptr<gqe::expression> _partial_filter;
   std::optional<device_cache_table_identity> _device_cache_identity;  ///< See the setter.
   std::vector<runtime_join_filter_binding> _runtime_join_filters;     ///< See the adder.
+  std::optional<scan_topk_hint> _scan_topk_hint;                      ///< See the setter.
 };
 
 }  // namespace storage

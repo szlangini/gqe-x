@@ -31,6 +31,7 @@
 
 #include <arrow/compute/expression.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <unordered_map>
@@ -355,6 +356,39 @@ class zone_map {
     const arrow::compute::Expression& partial_filter) const = 0;
 
   /**
+   * @brief The partitions of the zone map with the MIN and MAX of one signed integer column.
+   */
+  struct integer_bounds_t {
+    cudf::size_type partition_size{};  ///< The zone map's partition size.
+
+    int value_width = 0;  ///< Bytes of the column's stored integer representation.
+
+    std::vector<partition> partitions;  ///< Every partition, unpruned, with its null counts.
+
+    /// Per partition: the column's MIN over its non-null values, none if unknown or all null.
+    std::vector<std::optional<std::int64_t>> min;
+
+    /// Per partition: the column's MAX over its non-null values, none if unknown or all null.
+    std::vector<std::optional<std::int64_t>> max;
+  };
+
+  /**
+   * @brief The MIN and MAX of `column` per partition, if it is stored as a signed integer, a date
+   * or a timestamp (compared by its integer representation).
+   *
+   * Host metadata only; the caller marks the comparisons it makes with the bounds.
+   *
+   * @param[in] column The source column index.
+   * @return The bounds, or none for another type, an unknown column, or a zone map without them.
+   */
+  [[nodiscard]] virtual std::optional<integer_bounds_t> integer_bounds(
+    cudf::size_type column) const
+  {
+    static_cast<void>(column);
+    return std::nullopt;
+  }
+
+  /**
    * @brief Serialize this zone map to `<zone_map_dir>/zone_map.bin`.
    *
    * Writes the partition size, row count, per-column/partition null counts, and the Arrow IPC
@@ -440,6 +474,9 @@ class basic_zone_map : public zone_map {
 
   [[nodiscard]] std::vector<partition> evaluate(
     const arrow::compute::Expression& partial_filter) const override;
+
+  [[nodiscard]] std::optional<integer_bounds_t> integer_bounds(
+    cudf::size_type column) const override;
 
   void serialize_to_disk(std::filesystem::path const& zone_map_dir) const override;
 

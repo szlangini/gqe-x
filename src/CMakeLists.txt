@@ -260,6 +260,9 @@ add_library(
   storage/parquet_reader.cpp
   storage/parquet_reader.cu
   storage/parquet_reference_iterate.cpp
+  storage/scan_late_materialization.cpp
+  storage/scan_positions.cu
+  storage/scan_topk.cpp
   storage/shared_memory.cpp
   storage/sliced_columns.cpp
   storage/sliced_columns.cu

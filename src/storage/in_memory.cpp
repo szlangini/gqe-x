@@ -2735,6 +2735,20 @@ output_table_builder::output_table_builder(context_reference ctx_ref,
 {
 }
 
+output_table_builder::output_table_builder(context_reference ctx_ref,
+                                           std::vector<cudf::size_type> column_indexes,
+                                           std::vector<cudf::data_type> data_types,
+                                           std::shared_ptr<pruning_results_t> pruning_results)
+  : _ctx_ref(ctx_ref),
+    _column_indexes(std::move(column_indexes)),
+    _data_types(std::move(data_types)),
+    _pruning_results(std::move(pruning_results))
+{
+  GQE_EXPECTS(_pruning_results != nullptr,
+              "output_table_builder: pruning results must not be null",
+              std::invalid_argument);
+}
+
 namespace {
 
 /**
@@ -3036,6 +3050,17 @@ void add_payload(utility::evidence_payload& sum, utility::evidence_payload const
 std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream,
                                                          rmm::device_async_resource_ref mr)
 {
+  GQE_EXPECTS(std::ranges::none_of(_deferrable_positions, [](bool is_deferrable) {
+                return is_deferrable;
+              }),
+              "output_table_builder::build: deferrable positions need build_columns",
+              std::logic_error);
+  return std::make_unique<cudf::table>(build_columns(stream, mr));
+}
+
+std::vector<std::unique_ptr<cudf::column>> output_table_builder::build_columns(
+  cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+{
   // Opt-in evidence: unless this build owns the caller's inventory, its sites stay inert.
   std::optional<utility::evidence_op_plan_suspension> evidence_suspension;
   if (!_evidence_inventory_owner && utility::evidence_op_plan_active()) {
@@ -3085,21 +3110,29 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
     }
   }
 
-  // Output positions that read the host table, and the cache columns of hits by position.
+  // Output positions that read the host table, and the cache columns of hits by position. A
+  // deferrable position reads the host table only when the cache fills it in this call.
   std::vector<std::size_t> host_positions;
   std::vector<cache_read_column*> hit_by_position(_column_indexes.size(), nullptr);
+  std::vector<bool> is_filled(_column_indexes.size(), false);
+  auto const is_deferred = [&](std::size_t i) {
+    return i < _deferrable_positions.size() && _deferrable_positions[i] && !is_filled[i];
+  };
   auto const collect_positions = [&] {
     host_positions.clear();
     std::ranges::fill(hit_by_position, nullptr);
+    std::fill(is_filled.begin(), is_filled.end(), false);
     if (cache_session.has_value()) {
       for (auto& column : cache_session->columns) {
         if (column.lookup.kind == detail::column_cache_lookup_kind::hit) {
           hit_by_position[column.position] = &column;
+        } else if (column.lookup.kind == detail::column_cache_lookup_kind::fill) {
+          is_filled[column.position] = true;
         }
       }
     }
     for (std::size_t i = 0; i < _column_indexes.size(); ++i) {
-      if (hit_by_position[i] == nullptr) { host_positions.push_back(i); }
+      if (hit_by_position[i] == nullptr && !is_deferred(i)) { host_positions.push_back(i); }
     }
   };
 
@@ -3177,11 +3210,15 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
   // batched copy, one `decompress` site per compressed buffer, the `make_cudf_column` sites of
   // the column builders, and one `copy dir=d2d` site for the cache fills.
   if (_evidence_inventory_owner && utility::evidence_enabled()) {
-    utility::evidence_op_inventory(
+    auto const evidence_sites =
       (num_hits > 0 ? 1 : 0) + (c_batch.empty() ? 0 : 1) + d_batch.size() +
-        evidence_column_builder_op_count(_output_columns, *_pruning_results, host_column_indexes) +
-        (num_fills > 0 ? 1 : 0),
-      "no_columns");
+      evidence_column_builder_op_count(_output_columns, *_pruning_results, host_column_indexes) +
+      (num_fills > 0 ? 1 : 0);
+    if (_evidence_inventory_extension) {
+      utility::evidence_op_inventory_extend(evidence_sites);
+    } else {
+      utility::evidence_op_inventory(evidence_sites, "no_columns");
+    }
   }
 
   // Cache hits: copy each pinned entry device to device into its fresh output buffers on
@@ -3380,7 +3417,7 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
 
   if (overlap_mtx_lock.owns_lock()) { overlap_mtx_lock.unlock(); }
 
-  return std::make_unique<cudf::table>(std::move(cudf_columns));
+  return cudf_columns;
 }
 
 namespace detail {
@@ -3422,6 +3459,30 @@ column_layout pick_column_layout(cudf::column_view const& column,
   return chars_size > std::numeric_limits<int32_t>::max()
            ? column_layout::large_string_compressed_sliced
            : column_layout::string_compressed_sliced;
+}
+
+/**
+ * @brief `input_table`'s columns in stored order: input column i becomes column
+ * `column_indexes[i]`. None unless `column_indexes` is a permutation of the input's positions, so
+ * that a zone map can describe every stored column; the row group then has no zone map and is
+ * never pruned.
+ */
+[[nodiscard]] std::optional<cudf::table_view> destination_ordered(
+  cudf::table_view input_table, std::vector<cudf::size_type> const& column_indexes)
+{
+  auto const n = static_cast<std::size_t>(input_table.num_columns());
+  if (column_indexes.size() != n) { return std::nullopt; }
+  std::vector<cudf::column_view> columns(n);
+  std::vector<bool> filled(n, false);
+  for (std::size_t i = 0; i < n; ++i) {
+    auto const destination = column_indexes[i];
+    if (destination < 0 || static_cast<std::size_t>(destination) >= n || filled[destination]) {
+      return std::nullopt;
+    }
+    filled[destination]  = true;
+    columns[destination] = input_table.column(static_cast<cudf::size_type>(i));
+  }
+  return cudf::table_view{columns};
 }
 
 /**
@@ -3489,9 +3550,12 @@ std::optional<table_statistics> write_row_group(
        .compression_stats = columns.at(destination_idx)->get_compression_stats()});
   }
 
-  auto zone_map = partition_size > 0
-                    ? std::make_unique<gqe::local_zone_map>(input_table, partition_size, stream)
-                    : nullptr;
+  // Zone-map column i describes stored column i, so build it over the destination order.
+  auto const zone_map_input = destination_ordered(input_table, column_indexes);
+  auto zone_map             = partition_size > 0 && zone_map_input.has_value()
+                                ? std::make_unique<gqe::local_zone_map>(
+                                    *zone_map_input, partition_size, stream)
+                                : nullptr;
   row_group_appender(
     storage::row_group(input_table.num_rows(), std::move(columns), std::move(zone_map)));
 
@@ -3599,10 +3663,12 @@ std::optional<table_statistics> write_row_group(
     shared_row_group.columns.push_back(*handle);
   }
 
-  if (partition_size > 0) {
+  // Zone-map column i describes stored column i, so build it over the destination order.
+  auto const zone_map_input = destination_ordered(input_table, column_indexes);
+  if (partition_size > 0 && zone_map_input.has_value()) {
     shared_memory_allocator zone_map_alloc(segment.get_segment_manager());
     auto* zone_map_storage = segment.construct<gqe::shared_zone_map_storage>(
-      boost::interprocess::anonymous_instance)(input_table,
+      boost::interprocess::anonymous_instance)(*zone_map_input,
                                                partition_size,
                                                stream,
                                                rmm::mr::get_current_device_resource_ref(),
