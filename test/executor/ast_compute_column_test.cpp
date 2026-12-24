@@ -41,7 +41,7 @@
  * Delegated and failing cases must leave the wrapper's native-result counter unchanged.
  *
  * The expectations follow the operator definitions of cuDF v26.10.02
- * (`cudf/detail/operators/*.cuh`, `cpp/src/ast/expression_parser.cpp`). Inputs avoid undefined
+ * (the `cudf/detail/operators` headers, `cpp/src/ast/expression_parser.cpp`). Inputs avoid undefined
  * behavior. Integer divisors are nonzero, signed values cannot overflow, and float-to-integer casts
  * see only finite, representable, non-negative values. `LIBCUDF_JIT_ENABLED` is unset by the
  * ctest entry.
