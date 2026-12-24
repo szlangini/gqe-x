@@ -694,6 +694,33 @@ TEST_F(ScanLateMaterializationTest, TopkKeepsTiesAndRanksNullsLast)
   EXPECT_LT(rows.size(), all.size());
 }
 
+// The keep-ties path: LIMIT 1 on the same tied key. v = 999 occurs once in each of partitions 3,
+// 13 and 23, the three best bounds. Round 0 probes partition 3 alone, so the threshold is 999
+// while partitions 13 and 23 are still pending with a bound equal to it. They must be kept (only
+// strictly worse bounds are skipped); every other partition (MAX < 999) is skipped. The read
+// returns exactly the rows of partitions 3, 13 and 23, byte for byte.
+TEST_F(ScanLateMaterializationTest, TopkKeepsPendingPartitionsTiedWithTheThreshold)
+{
+  make_row_groups();
+  std::vector<cudf::size_type> const projection{1, 0};
+  auto const actual =
+    read(projection,
+         nullptr,
+         std::nullopt,
+         topk_hint(0, cudf::order::DESCENDING, cudf::null_order::BEFORE, 1));
+  auto const in_tied_partition = [](int row) {
+    auto const partition = row / partition_size;
+    return partition == 3 || partition == 13 || partition == 23;
+  };
+  auto const tied = rows_where([](int row) { return v_valid(row) && v_of(row) == 999; });
+  ASSERT_EQ(tied.size(), 3U);
+  for (auto const row : tied) {
+    ASSERT_TRUE(in_tied_partition(row)) << "row " << row;
+  }
+  auto const expected = expected_table(rows_where(in_tied_partition), projection);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
 // NULLs ranking first in partitions that all hold NULL keys: nothing can be skipped, and the read
 // is the plain read.
 TEST_F(ScanLateMaterializationTest, TopkWithLeadingNullsInEveryPartitionReadsEverything)
