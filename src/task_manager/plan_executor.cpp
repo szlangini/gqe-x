@@ -46,6 +46,7 @@
 #include <cudf/utilities/pinned_memory.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
+#include <rmm/error.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <arrow/api.h>
@@ -60,6 +61,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -396,19 +398,47 @@ class pinned_view_buffer final : public arrow::Buffer {
   std::shared_ptr<rmm::device_buffer> _owner;
 };
 
-/// Whether `pinned_result_slice` copies a column of @p column's type itself.
+/// Whether `pinned_result_slice` copies a column of @p column's type itself: the flat types that
+/// `cudf::to_arrow_schema` maps (cuDF 26.10 interop/to_arrow_schema.cpp). An explicit list, so that
+/// EMPTY (whose `is_fixed_width` dispatch is invalid), DURATION_DAYS (no Arrow duration unit),
+/// DICTIONARY32 and nested types take the old host copy.
 bool is_flat_result_column(cudf::column_view const& column)
 {
-  auto const id = column.type().id();
-  if (id == cudf::type_id::STRING) {
-    // A STRING column with rows has its offsets child (INT32 or INT64 offsets).
-    if (column.num_children() <= cudf::strings_column_view::offsets_column_index) { return false; }
-    auto const offsets_id =
-      column.child(cudf::strings_column_view::offsets_column_index).type().id();
-    return offsets_id == cudf::type_id::INT32 || offsets_id == cudf::type_id::INT64;
+  switch (column.type().id()) {
+    case cudf::type_id::INT8:
+    case cudf::type_id::INT16:
+    case cudf::type_id::INT32:
+    case cudf::type_id::INT64:
+    case cudf::type_id::UINT8:
+    case cudf::type_id::UINT16:
+    case cudf::type_id::UINT32:
+    case cudf::type_id::UINT64:
+    case cudf::type_id::FLOAT32:
+    case cudf::type_id::FLOAT64:
+    case cudf::type_id::BOOL8:
+    case cudf::type_id::DECIMAL32:
+    case cudf::type_id::DECIMAL64:
+    case cudf::type_id::DECIMAL128:
+    case cudf::type_id::TIMESTAMP_DAYS:
+    case cudf::type_id::TIMESTAMP_SECONDS:
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+    case cudf::type_id::DURATION_SECONDS:
+    case cudf::type_id::DURATION_MILLISECONDS:
+    case cudf::type_id::DURATION_MICROSECONDS:
+    case cudf::type_id::DURATION_NANOSECONDS: return true;
+    case cudf::type_id::STRING: {
+      // A STRING column with rows has its offsets child (INT32 or INT64 offsets).
+      if (column.num_children() <= cudf::strings_column_view::offsets_column_index) {
+        return false;
+      }
+      auto const offsets_id =
+        column.child(cudf::strings_column_view::offsets_column_index).type().id();
+      return offsets_id == cudf::type_id::INT32 || offsets_id == cudf::type_id::INT64;
+    }
+    default: return false;
   }
-  // Integers, floats, BOOL8, decimals, timestamps and durations (not DICTIONARY32 or EMPTY).
-  return cudf::is_fixed_width(column.type());
 }
 
 }  // namespace
@@ -655,6 +685,27 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     if (!pinned_result_slice::supports(slice)) { return nullptr; }
     return std::make_unique<pinned_result_slice>(slice, column_names, stream, mr);
   };
+  // Prefetching stages range i+1 while range i still holds its device temporaries and pinned
+  // memory. It is skipped for a range over `prefetch_max_bytes` device bytes (the ranges are
+  // `slice_bytes` on average, a range of long strings can be far larger), and given up for the rest
+  // of the result after an allocation fails: the ranges are then sent one at a time, as each fits
+  // on its own.
+  bool prefetch             = true;
+  auto const prefetch_stage = [&](planned_range const& at) -> std::unique_ptr<pinned_result_slice> {
+    if (!prefetch) { return nullptr; }
+    if (device_bytes(slice_of(at), stream) > prefetch_max_bytes) { return nullptr; }
+    try {
+      return stage(at);
+    } catch (rmm::bad_alloc const& error) {
+      GQE_LOG_DEBUG("send_result_views: prefetch failed ({}); sending one range at a time",
+                    error.what());
+    } catch (std::bad_alloc const& error) {
+      GQE_LOG_DEBUG("send_result_views: prefetch failed ({}); sending one range at a time",
+                    error.what());
+    }
+    prefetch = false;
+    return nullptr;
+  };
   std::size_t next_planned = 0;  // The index in `plan` of the next range expected in order.
   std::unique_ptr<pinned_result_slice> staged;
   std::optional<planned_range> staged_at;
@@ -670,7 +721,7 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     if (current == nullptr) { current = stage(at); }
     if (in_order && staged == nullptr && next_planned < plan.size()) {
       // Enqueued before this range is waited for: its copies overlap this range's encoding.
-      staged = stage(plan[next_planned]);
+      staged = prefetch_stage(plan[next_planned]);
       if (staged != nullptr) { staged_at = plan[next_planned]; }
     }
     if (current != nullptr) { return current->finish(); }

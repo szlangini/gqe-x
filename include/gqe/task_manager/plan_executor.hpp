@@ -208,9 +208,11 @@ struct compacted_result_view {
  *
  * # Supported columns
  *
- * Flat columns: fixed-width types (integers, floats, BOOL8, decimals, timestamps, durations) and
- * STRING. A view with any other column (LIST, STRUCT, DICTIONARY32, EMPTY), without rows or
- * without columns is not supported (@ref supports); the caller copies it the old way.
+ * Flat columns of a type that `cudf::to_arrow_schema` maps: signed and unsigned integers, FLOAT32,
+ * FLOAT64, BOOL8, DECIMAL32/64/128, the five timestamps, the durations in seconds, milliseconds,
+ * microseconds and nanoseconds, and STRING with INT32 or INT64 offsets. A view with any other
+ * column (LIST, STRUCT, DICTIONARY32, EMPTY, DURATION_DAYS), without rows or without columns is
+ * not supported (@ref supports); the caller copies it the old way.
  *
  * # Lifetime
  *
@@ -312,6 +314,13 @@ inline constexpr std::int64_t pipeline_start_slices = 8;
  * has sent everything handed to it.
  */
 inline constexpr std::int64_t pipeline_max_message_slices = 2;
+
+/**
+ * @brief The largest range (device bytes) that @ref send_result_views stages ahead while it still
+ * holds the previous one: twice the default slice size. A larger range is staged only when it is
+ * sent.
+ */
+inline constexpr std::int64_t prefetch_max_bytes = std::int64_t{128} << 20;
 
 /**
  * @brief UC08 E2: sends the result views as slices (gqe/rpc/result_stream.hpp), in order: each

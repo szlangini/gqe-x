@@ -45,12 +45,16 @@
 #include <cudf/wrappers/durations.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
 #include <malloc.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -302,7 +306,7 @@ TEST_F(PlanExecutorTest, SendsResultViewsInSlicesOfExactlyTheirRows)
   constexpr int rows = 61;
   std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59};
   auto const valid = cudf::test::iterators::nulls_at(null_rows);
-  auto const ints  = [](int factor) {
+  auto const ints  = [rows](int factor) {
     std::vector<std::int64_t> values(rows);
     for (int i = 0; i < rows; ++i) {
       values[i] = (i * factor) % 1000 - 500;
@@ -715,22 +719,16 @@ std::unique_ptr<cudf::column> make_large_strings(std::vector<std::string> const&
 
 }  // namespace
 
-// P-RESULT v2: every slice the result path sends is byte for byte the encoding of the old host
-// copy of its rows (compacted, `cudf::to_arrow_host`, `to_arrow_ipc`), so a client decodes the same
-// values, NULLs, types and nullability. Columns: every flat result type (signed and unsigned
-// integers, floats, BOOL8, the three decimals, timestamps, durations, STRING with INT32 and INT64
-// offsets), nullable with NULLs inside null-mask words, nullable without NULLs (the mask is there,
-// the count is 0), all NULL, and without a mask. Views as root tasks deliver them: sliced at row 3,
-// an empty view between two others, and a view sliced in the middle of a null-mask word. Slice
-// sizes from one row per slice to one slice per view, and a message bound that halves slices.
-// A result with a LIST column, which only the old host copy handles, is checked the same way.
-// The test is portable: it compares against the reference encoding, not against the new code.
-TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
+namespace {
+
+/// Columns of every flat result type with @p rows rows, NULL at @p null_rows where nullable
+/// (31 columns): signed and unsigned integers of every width, floats, BOOL8, the three decimals,
+/// timestamps, two durations, STRING with INT32 and INT64 offsets; then nullable columns without
+/// NULLs, all-NULL columns and columns without a null mask.
+void push_every_flat_type(int rows, std::vector<int> const& null_rows, template_columns& columns)
 {
-  constexpr int rows = 77;
-  std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59, 64, 71, 76};
   auto const valid = cudf::test::iterators::nulls_at(null_rows);
-  auto const ints  = [](int factor) {
+  auto const ints  = [rows](int factor) {
     std::vector<std::int64_t> values(rows);
     for (int i = 0; i < rows; ++i) {
       values[i] = (i * factor) % 1000 - 500;
@@ -738,12 +736,12 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
     return values;
   };
 
-  template_columns columns;
   columns.push_fixed<std::int8_t>(ints(3), valid);
   columns.push_fixed<std::int16_t>(ints(11), valid);
   columns.push_fixed<std::int32_t>(ints(13), valid);
   columns.push_fixed<std::int64_t>(ints(7), valid);
   columns.push_fixed<std::uint8_t>(ints(5), valid);
+  columns.push_fixed<std::uint16_t>(ints(27), valid);
   columns.push_fixed<std::uint32_t>(ints(9), valid);
   columns.push_fixed<std::uint64_t>(ints(15), valid);
   columns.push_fixed<float>(ints(17), valid);
@@ -762,6 +760,14 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
     std::vector<cudf::duration_ms::rep> typed(values.begin(), values.end());
     columns.views.push_back(
       columns.own(cudf::test::fixed_width_column_wrapper<cudf::duration_ms, cudf::duration_ms::rep>(
+                    typed.begin(), typed.end(), valid)
+                    .release()));
+  }
+  {
+    auto const values = ints(57);
+    std::vector<cudf::duration_s::rep> typed(values.begin(), values.end());
+    columns.views.push_back(
+      columns.own(cudf::test::fixed_width_column_wrapper<cudf::duration_s, cudf::duration_s::rep>(
                     typed.begin(), typed.end(), valid)
                     .release()));
   }
@@ -798,6 +804,26 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
     columns.views.push_back(columns.own(
       cudf::test::fixed_width_column_wrapper<bool>(flags.begin(), flags.end()).release()));
   }
+}
+
+}  // namespace
+
+// P-RESULT v2: every slice the result path sends is byte for byte the encoding of the old host
+// copy of its rows (compacted, `cudf::to_arrow_host`, `to_arrow_ipc`), so a client decodes the same
+// values, NULLs, types and nullability. Columns: every flat result type (signed and unsigned
+// integers, floats, BOOL8, the three decimals, timestamps, durations, STRING with INT32 and INT64
+// offsets), nullable with NULLs inside null-mask words, nullable without NULLs (the mask is there,
+// the count is 0), all NULL, and without a mask. Views as root tasks deliver them: sliced at row 3,
+// an empty view between two others, and a view sliced in the middle of a null-mask word. Slice
+// sizes from one row per slice to one slice per view, and a message bound that halves slices.
+// A result with a LIST column, which only the old host copy handles, is checked the same way.
+// The test is portable: it compares against the reference encoding, not against the new code.
+TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
+{
+  constexpr int rows = 77;
+  std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59, 64, 71, 76};
+  template_columns columns;
+  push_every_flat_type(rows, null_rows, columns);
   cudf::table_view const whole(columns.views);
   ASSERT_EQ(whole.num_columns(), 31);
 
@@ -825,12 +851,41 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
     EXPECT_GT(slices.size(), 2U);
     expect_reference_bytes(views, slices, "halving");
   }
-  // Many slices of one wide view, so that the pipelined sender takes part (8 slices' worth first).
+  // Many slices of one wide view of 6000 rows, so that the pipelined sender delivers some of them
+  // (it starts after 8 slices' worth of bytes and takes slices of at most 2 slice sizes; the IPC
+  // metadata of 31 fields fits a 32 KiB slice many times over).
   {
-    std::vector<cudf::table_view> const one{whole};
-    auto const slices = send_all(one, 256, gqe::rpc::max_result_message_bytes);
+    constexpr int wide_rows = 6000;
+    std::vector<int> wide_nulls;
+    for (int i = 0; i < wide_rows; ++i) {
+      if (i % 7 == 1 || i % 64 == 63) { wide_nulls.push_back(i); }
+    }
+    template_columns wide_columns;
+    push_every_flat_type(wide_rows, wide_nulls, wide_columns);
+    cudf::table_view const wide(wide_columns.views);
+    ASSERT_EQ(wide.num_columns(), 31);
+    // Sliced at row 5, inside a null-mask word.
+    std::vector<cudf::table_view> const one{cudf::slice(wide, {5, wide_rows}).front()};
+    std::int64_t const slice_bytes = std::int64_t{32} << 10;
+    auto const caller              = std::this_thread::get_id();
+    std::vector<std::string> slices;
+    std::size_t on_sender = 0;
+    auto const sent =
+      gqe::task_manager::send_result_views(one,
+                                           slice_bytes,
+                                           gqe::rpc::max_result_message_bytes,
+                                           cudf::get_default_stream(),
+                                           cudf::get_current_device_resource_ref(),
+                                           [&](std::string ipc) {
+                                             if (std::this_thread::get_id() != caller) {
+                                               ++on_sender;
+                                             }
+                                             slices.push_back(std::move(ipc));
+                                           });
+    ASSERT_EQ(sent, static_cast<std::int64_t>(slices.size()));
     EXPECT_GT(slices.size(), 16U);
-    expect_reference_bytes(one, slices, "one view, 256 bytes");
+    EXPECT_GT(on_sender, 0U) << "no slice was delivered by the sender thread";
+    expect_reference_bytes(one, slices, "one wide view, 32 KiB");
   }
 
   // A LIST column next to flat columns.
@@ -847,6 +902,123 @@ TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
     auto const slices = send_all(list_views, slice_bytes, gqe::rpc::max_result_message_bytes);
     expect_reference_bytes(list_views, slices, "list, slice_bytes " + std::to_string(slice_bytes));
   }
+}
+
+namespace {
+
+/**
+ * @brief A device resource whose `fail_at`-th nonempty allocation (1-based) throws
+ * `rmm::out_of_memory`, as an exhausted pool does; 0 never fails. Counts every nonempty one.
+ */
+class nth_allocation_fails {
+ public:
+  struct state {
+    std::atomic<int> allocations{0};
+    int fail_at{0};
+  };
+
+  nth_allocation_fails(rmm::device_async_resource_ref upstream, std::shared_ptr<state> shared)
+    : _upstream(upstream), _state(std::move(shared))
+  {
+  }
+
+  void* allocate(cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    if (bytes > 0 && ++_state->allocations == _state->fail_at) {
+      throw rmm::out_of_memory("nth_allocation_fails: injected allocation failure");
+    }
+    return _upstream.allocate(stream, bytes, alignment);
+  }
+
+  void deallocate(cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    _upstream.deallocate(stream, ptr, bytes, alignment);
+  }
+
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    return allocate(cuda::stream_ref{cudf::get_default_stream().get()}, bytes, alignment);
+  }
+
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    deallocate(cuda::stream_ref{cudf::get_default_stream().get()}, ptr, bytes, alignment);
+  }
+
+  friend void get_property(nth_allocation_fails const&, cuda::mr::device_accessible) noexcept {}
+
+  [[nodiscard]] bool operator==(nth_allocation_fails const& other) const noexcept
+  {
+    return _state == other._state;
+  }
+  [[nodiscard]] bool operator!=(nth_allocation_fails const& other) const noexcept
+  {
+    return !(*this == other);
+  }
+
+ private:
+  rmm::device_async_resource_ref _upstream;
+  std::shared_ptr<state> _state;
+};
+
+}  // namespace
+
+// P-RESULT v2 under memory pressure: when staging the next range ahead fails to allocate, the
+// result is still sent, one range at a time, byte for byte as before. Every staging of a range
+// allocates from `mr` (BOOL8 values bit-packed on the device; the nullable column's mask shifted
+// for a slice that starts inside a mask word), so failing the n-th allocation hits either the
+// range being sent (the result fails, as before) or a range staged ahead (it must not).
+TEST_F(PlanExecutorTest, SendsTheResultWhenStagingAheadFailsToAllocate)
+{
+  constexpr int rows = 300;
+  std::vector<std::int64_t> values(rows);
+  std::vector<bool> flags(rows);
+  for (int i = 0; i < rows; ++i) {
+    values[i] = i * 7 - 100;
+    flags[i]  = i % 3 == 0;
+  }
+  cudf::test::fixed_width_column_wrapper<bool> flag_column(flags.begin(), flags.end());
+  cudf::test::fixed_width_column_wrapper<std::int64_t> value_column(
+    values.begin(), values.end(), cudf::test::iterators::nulls_at({1, 2, 70, 150, 299}));
+  cudf::table_view const whole({flag_column, value_column});
+  std::vector<cudf::table_view> const views{cudf::slice(whole, {3, rows}).front()};
+  std::int64_t const slice_bytes = 600;  // About 9 bytes a row: 5 ranges.
+
+  auto const reference = send_all(views, slice_bytes, gqe::rpc::max_result_message_bytes);
+  ASSERT_GE(reference.size(), 4U);
+  expect_reference_bytes(views, reference, "no failure");
+
+  int recovered = 0;
+  for (int fail_at = 1; fail_at <= 24; ++fail_at) {
+    auto shared     = std::make_shared<nth_allocation_fails::state>();
+    shared->fail_at = fail_at;
+    cuda::mr::any_resource<cuda::mr::device_accessible> failing{
+      nth_allocation_fails{cudf::get_current_device_resource_ref(), shared}};
+    std::vector<std::string> slices;
+    bool failed = false;
+    try {
+      std::ignore = gqe::task_manager::send_result_views(
+        views,
+        slice_bytes,
+        gqe::rpc::max_result_message_bytes,
+        cudf::get_default_stream(),
+        failing,
+        [&](std::string ipc) { slices.push_back(std::move(ipc)); });
+    } catch (rmm::bad_alloc const&) {
+      failed = true;
+    }
+    if (failed) { continue; }
+    EXPECT_EQ(slices, reference) << "fail_at " << fail_at;
+    if (shared->allocations.load() >= fail_at) { ++recovered; }
+  }
+  EXPECT_GT(recovered, 0) << "no injected failure of a range staged ahead was recovered";
 }
 
 // P-RESULT v2: an empty result (two empty views) is one slice, byte for byte the reference encoding
