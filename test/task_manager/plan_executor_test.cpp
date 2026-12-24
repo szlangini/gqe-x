@@ -35,13 +35,16 @@
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/io/parquet.hpp>
-#include <cudf/wrappers/timestamps.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/wrappers/durations.hpp>
+#include <cudf/wrappers/timestamps.hpp>
+#include <rmm/device_buffer.hpp>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -610,4 +613,252 @@ TEST_F(PlanExecutorTest, SendsSlicesOnAnotherThreadOnlyAfterEnoughBytes)
     }
     EXPECT_TRUE(rows_of(few_slices)->Equals(*rows_at_once(whole)));
   }
+}
+
+namespace {
+
+/// The bytes the result path sent for @p range of @p view before P-RESULT v2: the range compacted
+/// (@ref gqe::task_manager::compact_sliced_strings), copied with `cudf::to_arrow_host`
+/// (`cudf_table_to_arrow`) and encoded (`to_arrow_ipc`). The reference of the byte-identity tests.
+std::string reference_slice_ipc(cudf::table_view const& view, gqe::rpc::row_range range)
+{
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  std::vector<std::string> names;
+  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+    names.push_back("column_" + std::to_string(i));
+  }
+  auto const slice = cudf::slice(view,
+                                 {static_cast<cudf::size_type>(range.begin),
+                                  static_cast<cudf::size_type>(range.end)},
+                                 stream)
+                       .front();
+  auto const compacted = gqe::task_manager::compact_sliced_strings(slice, stream, mr);
+  return gqe::rpc::to_arrow_ipc(*gqe::utility::cudf_table_to_arrow(
+    std::span<cudf::table_view const>(&compacted.view, 1), names, stream, mr));
+}
+
+/// Checks that @p slices, sent for @p views in order, are byte for byte the reference encoding of
+/// their rows: each slice's rows are the next rows of the next view with rows.
+void expect_reference_bytes(std::vector<cudf::table_view> const& views,
+                            std::vector<std::string> const& slices,
+                            std::string const& context)
+{
+  std::size_t view_index = 0;
+  std::int64_t row       = 0;
+  for (std::size_t i = 0; i < slices.size(); ++i) {
+    while (view_index < views.size() && row == views[view_index].num_rows()) {
+      ++view_index;
+      row = 0;
+    }
+    ASSERT_LT(view_index, views.size()) << context << ": slice " << i << " has no rows left";
+    auto const batches = gqe::rpc::read_result_slice(slices[i]);
+    ASSERT_EQ(batches.size(), 1U) << context << ": slice " << i;
+    auto const rows = batches[0]->num_rows();
+    ASSERT_GT(rows, 0) << context << ": slice " << i;
+    gqe::rpc::row_range const range{row, row + rows};
+    ASSERT_LE(range.end, views[view_index].num_rows()) << context << ": slice " << i;
+    EXPECT_EQ(slices[i], reference_slice_ipc(views[view_index], range))
+      << context << ": slice " << i << " rows [" << range.begin << ", " << range.end << ")";
+    row = range.end;
+  }
+  while (view_index < views.size() && row == views[view_index].num_rows()) {
+    ++view_index;
+    row = 0;
+  }
+  EXPECT_EQ(view_index, views.size()) << context << ": rows were not sent";
+}
+
+/// Sends @p views with @p slice_bytes and @p max_message_bytes; returns the slices.
+std::vector<std::string> send_all(std::vector<cudf::table_view> const& views,
+                                  std::int64_t slice_bytes,
+                                  std::int64_t max_message_bytes)
+{
+  std::vector<std::string> slices;
+  auto const sent = gqe::task_manager::send_result_views(
+    views,
+    slice_bytes,
+    max_message_bytes,
+    cudf::get_default_stream(),
+    cudf::get_current_device_resource_ref(),
+    [&](std::string ipc) { slices.push_back(std::move(ipc)); });
+  EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
+  return slices;
+}
+
+/// A STRING column with INT64 offsets (a large-string column) of @p texts, NULL at @p nulls.
+std::unique_ptr<cudf::column> make_large_strings(std::vector<std::string> const& texts,
+                                                 std::vector<int> const& nulls)
+{
+  std::vector<std::int64_t> offsets{0};
+  std::string chars;
+  for (auto const& text : texts) {
+    chars += text;
+    offsets.push_back(static_cast<std::int64_t>(chars.size()));
+  }
+  auto offsets_column =
+    cudf::test::fixed_width_column_wrapper<std::int64_t>(offsets.begin(), offsets.end()).release();
+  auto const stream = cudf::get_default_stream();
+  rmm::device_buffer chars_buffer(chars.data(), chars.size(), stream);
+  stream.sync();  // The characters are copied before `chars` goes away.
+  std::vector<bool> valid(texts.size(), true);
+  for (auto const index : nulls) {
+    valid[static_cast<std::size_t>(index)] = false;
+  }
+  auto [mask, null_count] = cudf::test::detail::make_null_mask(valid.begin(), valid.end());
+  return cudf::make_strings_column(static_cast<cudf::size_type>(texts.size()),
+                                   std::move(offsets_column),
+                                   std::move(chars_buffer),
+                                   null_count,
+                                   std::move(mask));
+}
+
+}  // namespace
+
+// P-RESULT v2: every slice the result path sends is byte for byte the encoding of the old host
+// copy of its rows (compacted, `cudf::to_arrow_host`, `to_arrow_ipc`), so a client decodes the same
+// values, NULLs, types and nullability. Columns: every flat result type (signed and unsigned
+// integers, floats, BOOL8, the three decimals, timestamps, durations, STRING with INT32 and INT64
+// offsets), nullable with NULLs inside null-mask words, nullable without NULLs (the mask is there,
+// the count is 0), all NULL, and without a mask. Views as root tasks deliver them: sliced at row 3,
+// an empty view between two others, and a view sliced in the middle of a null-mask word. Slice
+// sizes from one row per slice to one slice per view, and a message bound that halves slices.
+// A result with a LIST column, which only the old host copy handles, is checked the same way.
+// The test is portable: it compares against the reference encoding, not against the new code.
+TEST_F(PlanExecutorTest, SendsEverySliceByteIdenticalToTheReferenceHostCopy)
+{
+  constexpr int rows = 77;
+  std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59, 64, 71, 76};
+  auto const valid = cudf::test::iterators::nulls_at(null_rows);
+  auto const ints  = [](int factor) {
+    std::vector<std::int64_t> values(rows);
+    for (int i = 0; i < rows; ++i) {
+      values[i] = (i * factor) % 1000 - 500;
+    }
+    return values;
+  };
+
+  template_columns columns;
+  columns.push_fixed<std::int8_t>(ints(3), valid);
+  columns.push_fixed<std::int16_t>(ints(11), valid);
+  columns.push_fixed<std::int32_t>(ints(13), valid);
+  columns.push_fixed<std::int64_t>(ints(7), valid);
+  columns.push_fixed<std::uint8_t>(ints(5), valid);
+  columns.push_fixed<std::uint32_t>(ints(9), valid);
+  columns.push_fixed<std::uint64_t>(ints(15), valid);
+  columns.push_fixed<float>(ints(17), valid);
+  columns.push_fixed<double>(ints(19), valid);
+  columns.push_fixed<bool>(ints(1), valid);
+  columns.push_decimal<numeric::decimal32>(ints(23), valid, -2);
+  columns.push_decimal<numeric::decimal64>(ints(29), valid, -4);
+  columns.push_decimal<numeric::decimal128>(ints(31), valid, -10);
+  columns.push_timestamp<cudf::timestamp_D>(ints(37), valid);
+  columns.push_timestamp<cudf::timestamp_s>(ints(41), valid);
+  columns.push_timestamp<cudf::timestamp_ms>(ints(43), valid);
+  columns.push_timestamp<cudf::timestamp_us>(ints(47), valid);
+  columns.push_timestamp<cudf::timestamp_ns>(ints(53), valid);
+  {
+    auto const values = ints(59);
+    std::vector<cudf::duration_ms::rep> typed(values.begin(), values.end());
+    columns.views.push_back(
+      columns.own(cudf::test::fixed_width_column_wrapper<cudf::duration_ms, cudf::duration_ms::rep>(
+                    typed.begin(), typed.end(), valid)
+                    .release()));
+  }
+  std::vector<std::string> texts(rows);
+  for (int i = 0; i < rows; ++i) {
+    texts[i] = std::string(static_cast<std::size_t>(i % 9), static_cast<char>('a' + i % 26));
+  }
+  columns.views.push_back(
+    columns.own(cudf::test::strings_column_wrapper(texts.begin(), texts.end(), valid).release()));
+  columns.views.push_back(columns.own(make_large_strings(texts, null_rows)));
+  // Nullable without NULLs: the null mask exists, the null count is 0.
+  auto const all_valid = cudf::test::iterators::no_nulls();
+  columns.push_fixed<std::int64_t>(ints(61), all_valid);
+  columns.push_fixed<bool>(ints(3), all_valid);
+  columns.views.push_back(columns.own(
+    cudf::test::strings_column_wrapper(texts.begin(), texts.end(), all_valid).release()));
+  // All NULL.
+  auto const all_null = cudf::test::iterators::all_nulls();
+  columns.push_fixed<std::int32_t>(ints(67), all_null);
+  columns.views.push_back(columns.own(
+    cudf::test::strings_column_wrapper(texts.begin(), texts.end(), all_null).release()));
+  // Without a null mask.
+  {
+    auto const values = ints(71);
+    columns.views.push_back(
+      columns.own(cudf::test::fixed_width_column_wrapper<std::int64_t>(values.begin(), values.end())
+                    .release()));
+    columns.views.push_back(
+      columns.own(cudf::test::strings_column_wrapper(texts.begin(), texts.end()).release()));
+    std::vector<bool> flags;
+    for (auto const value : values) {
+      flags.push_back(value % 3 == 0);
+    }
+    columns.views.push_back(columns.own(
+      cudf::test::fixed_width_column_wrapper<bool>(flags.begin(), flags.end()).release()));
+  }
+  cudf::table_view const whole(columns.views);
+  ASSERT_EQ(whole.num_columns(), 31);
+
+  // Rows [3, 37), none, [37, 77): the second view starts at row 37, inside a null-mask word.
+  auto const parts = cudf::slice(whole, {3, 37, 37, 37, 37, rows});
+  std::vector<cudf::table_view> const views{parts[0], parts[1], parts[2]};
+  for (std::int64_t const slice_bytes : {std::int64_t{1},
+                                         std::int64_t{64},
+                                         std::int64_t{700},
+                                         std::int64_t{4096},
+                                         std::int64_t{1} << 30}) {
+    auto const slices = send_all(views, slice_bytes, gqe::rpc::max_result_message_bytes);
+    if (slice_bytes == 1) { EXPECT_EQ(slices.size(), static_cast<std::size_t>(rows - 3)); }
+    if (slice_bytes == std::int64_t{1} << 30) { EXPECT_EQ(slices.size(), 2U); }
+    expect_reference_bytes(views, slices, "slice_bytes " + std::to_string(slice_bytes));
+  }
+  // Halving: each whole view's slice exceeds the bound and is halved, rows of other slices
+  // follow in order.
+  {
+    auto const whole_slices =
+      send_all(views, std::int64_t{1} << 30, gqe::rpc::max_result_message_bytes);
+    ASSERT_EQ(whole_slices.size(), 2U);
+    auto const bound  = static_cast<std::int64_t>(whole_slices[1].size()) * 2 / 3;
+    auto const slices = send_all(views, std::int64_t{1} << 30, bound);
+    EXPECT_GT(slices.size(), 2U);
+    expect_reference_bytes(views, slices, "halving");
+  }
+  // Many slices of one wide view, so that the pipelined sender takes part (8 slices' worth first).
+  {
+    std::vector<cudf::table_view> const one{whole};
+    auto const slices = send_all(one, 256, gqe::rpc::max_result_message_bytes);
+    EXPECT_GT(slices.size(), 16U);
+    expect_reference_bytes(one, slices, "one view, 256 bytes");
+  }
+
+  // A LIST column next to flat columns.
+  cudf::test::lists_column_wrapper<std::int32_t> lists{
+    {1, 2}, {}, {3}, {4, 5, 6}, {7}, {8, 9}, {10}, {}, {11, 12}, {13}};
+  cudf::test::fixed_width_column_wrapper<std::int64_t> keys({1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+                                                            {1, 0, 1, 1, 0, 1, 1, 1, 0, 1});
+  cudf::test::strings_column_wrapper words({"a", "bb", "", "ccc", "d", "ee", "f", "", "gg", "h"},
+                                           {1, 1, 0, 1, 1, 1, 0, 1, 1, 1});
+  cudf::table_view const with_list({keys, lists, words});
+  auto const list_parts = cudf::slice(with_list, {1, 10});
+  std::vector<cudf::table_view> const list_views{list_parts[0]};
+  for (std::int64_t const slice_bytes : {std::int64_t{1}, std::int64_t{1} << 30}) {
+    auto const slices = send_all(list_views, slice_bytes, gqe::rpc::max_result_message_bytes);
+    expect_reference_bytes(list_views, slices, "list, slice_bytes " + std::to_string(slice_bytes));
+  }
+}
+
+// P-RESULT v2: an empty result (two empty views) is one slice, byte for byte the reference encoding
+// of its schema without rows.
+TEST_F(PlanExecutorTest, SendsAnEmptyResultByteIdenticalToTheReferenceHostCopy)
+{
+  cudf::test::fixed_width_column_wrapper<std::int64_t> key_column{};
+  cudf::test::fixed_width_column_wrapper<bool> flag_column{};
+  cudf::test::strings_column_wrapper text_column{};
+  cudf::table_view const empty({key_column, flag_column, text_column});
+  std::vector<cudf::table_view> const views{empty, empty};
+  auto const slices = send_all(views, 1, gqe::rpc::max_result_message_bytes);
+  ASSERT_EQ(slices.size(), 1U);
+  EXPECT_EQ(slices[0], reference_slice_ipc(empty, {0, 0}));
 }
