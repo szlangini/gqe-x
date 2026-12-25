@@ -73,6 +73,7 @@
 #pragma once
 
 #include <gqe/node_manager/exit_code.hpp>
+#include <gqe/node_manager/result_region.hpp>
 #include <gqe/storage/shared_memory_poison.hpp>
 
 #include <grpcpp/grpcpp.h>
@@ -270,13 +271,24 @@ struct execute_plan_result : rank_result<proto::ExecutePlanResponse> {
  */
 class execute_plan_stream {
  public:
-  /** @param rank The task manager's rank, used in messages. */
-  explicit execute_plan_stream(int rank);
+  /**
+   * @param rank The task manager's rank, used in messages.
+   * @param region CP7: the result region the request carried, or null if it carried none.
+   * @param query The query id for the `result_handoff` evidence mark; empty for none.
+   */
+  explicit execute_plan_stream(int rank,
+                               std::shared_ptr<result_region> region = nullptr,
+                               std::string query                     = {});
 
   /**
-   * @brief Takes the next message: a slice (a non-empty `arrow_ipc_result`, decoded at once) or
-   * the status message (the first without a slice). A message after the status message, or a
-   * slice that does not decode, makes the outcome an error.
+   * @brief Takes the next message: a slice (a non-empty `arrow_ipc_result`, decoded at once; or,
+   * CP7, a `shared_slice` in the request's result region, validated and built over the region
+   * without a copy, rpc::read_shared_slice) or the status message (the first with neither). A
+   * message after the status message, a message with both kinds of slice, a slice that does not
+   * decode or validate, or a shared slice without a region makes the outcome an error.
+   *
+   * A shared slice's bytes are read only after its descriptor arrived: the descriptor publishes
+   * them (`result_region::publish`), and the region refuses every read beyond.
    */
   void add(proto::ExecutePlanResponse message);
 
@@ -284,11 +296,19 @@ class execute_plan_stream {
   [[nodiscard]] execute_plan_result finish(grpc::Status const& status) &&;
 
  private:
+  void add_shared_slice(proto::SharedResultSlice const& slice);
+  [[nodiscard]] execute_plan_result classify_stream(grpc::Status const& status) &&;
+
   int _rank;
+  std::shared_ptr<result_region> _region;
+  std::string _query;
   std::vector<std::shared_ptr<arrow::RecordBatch>> _batches;
   std::optional<proto::ExecutePlanResponse> _status;
   std::string _protocol_error;  ///< The first malformed message; empty if none.
-  std::int64_t _slices = 0;
+  std::int64_t _slices        = 0;
+  std::int64_t _shared_slices = 0;  ///< CP7: the shared slices among `_slices`.
+  std::int64_t _shared_bytes  = 0;  ///< CP7: their extents' bytes.
+  std::int64_t _shared_end    = 0;  ///< CP7: the end of the last shared slice in the region.
 };
 
 /**
@@ -309,9 +329,14 @@ class task_manager_client {
    */
   task_manager_client(std::shared_ptr<grpc::Channel> channel, int rank);
 
-  /** @brief Execute a plan, reading its result stream (see @ref execute_plan_stream). */
+  /**
+   * @brief Execute a plan, reading its result stream (see @ref execute_plan_stream).
+   *
+   * @param region CP7: the result region that @p request carries, or null if it carries none.
+   */
   [[nodiscard]] execute_plan_result execute_plan(grpc::ClientContext& context,
-                                                 proto::ExecutePlanRequest const& request);
+                                                 proto::ExecutePlanRequest const& request,
+                                                 std::shared_ptr<result_region> region = nullptr);
 
   /** @brief Refresh the statistics tables. */
   [[nodiscard]] rank_result<proto::RefreshStatsResponse> refresh_stats(

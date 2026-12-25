@@ -17,11 +17,16 @@
 
 #include <gqe/rpc/result_stream.hpp>
 
+#include <proto/node_task_manager.pb.h>
+
+#include <arrow/array/data.h>
+#include <arrow/array/util.h>
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/ipc/writer.h>
 #include <arrow/record_batch.h>
+#include <arrow/type.h>
 
 #include <algorithm>
 #include <charconv>
@@ -30,6 +35,7 @@
 #include <cstring>
 #include <exception>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -334,6 +340,239 @@ std::int64_t result_slice_pipeline::finish()
 {
   if (_sender.has_value()) { _sent_by_sender = _sender->finish(); }
   return _sent_here + _sent_by_sender;
+}
+
+namespace {
+
+/// The bytes of @p bits bits (Arrow's `BytesForBits`).
+constexpr std::int64_t bytes_for_bits(std::int64_t bits) { return (bits + 7) / 8; }
+
+/// The value of the string offset at @p at, of @p width (4 or 8) bytes.
+std::int64_t read_offset(std::uint8_t const* at, std::int32_t width)
+{
+  if (width == 8) {
+    std::int64_t value = 0;
+    std::memcpy(&value, at, sizeof(value));
+    return value;
+  }
+  std::int32_t value = 0;
+  std::memcpy(&value, at, sizeof(value));
+  return value;
+}
+
+/// The data bytes per row of a fixed-width shared-slice type, or 0 for BOOL and strings.
+std::int64_t fixed_width_bytes(arrow::DataType const& type)
+{
+  if (type.id() == arrow::Type::BOOL || type.id() == arrow::Type::STRING ||
+      type.id() == arrow::Type::LARGE_STRING) {
+    return 0;
+  }
+  return type.byte_width();
+}
+
+}  // namespace
+
+std::shared_ptr<arrow::RecordBatch> make_flat_batch(std::shared_ptr<arrow::Schema> schema,
+                                                    std::int64_t rows,
+                                                    std::span<flat_column_layout const> columns,
+                                                    flat_buffer_factory const& buffer_at)
+{
+  auto const buffer = [&](std::int64_t offset,
+                          std::int64_t size) -> std::shared_ptr<arrow::Buffer> {
+    if (offset < 0) { return nullptr; }
+    return buffer_at(offset, size);
+  };
+  std::vector<std::shared_ptr<arrow::Array>> arrays;
+  arrays.reserve(columns.size());
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    auto const& layout = columns[i];
+    auto const& type   = schema->field(static_cast<int>(i))->type();
+    auto validity      = buffer(layout.validity, bytes_for_bits(rows));
+    auto data          = buffer(layout.data, layout.data_bytes);
+    std::shared_ptr<arrow::Buffer> chars;
+    if (layout.offsets_width != 0) {
+      // As Arrow's C-data import: the characters up to the last offset.
+      auto const last =
+        read_offset(data->data() + rows * layout.offsets_width, layout.offsets_width);
+      if (last < 0 || last > layout.chars_bytes) {
+        throw std::logic_error(
+          "make_flat_batch: a STRING column's last offset exceeds its characters");
+      }
+      chars = buffer(layout.chars, last);
+    }
+    std::vector<std::shared_ptr<arrow::Buffer>> buffers{std::move(validity), std::move(data)};
+    if (layout.offsets_width != 0) { buffers.push_back(std::move(chars)); }
+    arrays.push_back(arrow::MakeArray(
+      arrow::ArrayData::Make(type, rows, std::move(buffers), layout.null_count, /*offset=*/0)));
+  }
+  return arrow::RecordBatch::Make(std::move(schema), rows, std::move(arrays));
+}
+
+bool is_shared_slice_type(arrow::DataType const& type)
+{
+  switch (type.id()) {
+    case arrow::Type::INT8:
+    case arrow::Type::INT16:
+    case arrow::Type::INT32:
+    case arrow::Type::INT64:
+    case arrow::Type::UINT8:
+    case arrow::Type::UINT16:
+    case arrow::Type::UINT32:
+    case arrow::Type::UINT64:
+    case arrow::Type::FLOAT:
+    case arrow::Type::DOUBLE:
+    case arrow::Type::BOOL:
+    case arrow::Type::DECIMAL32:
+    case arrow::Type::DECIMAL64:
+    case arrow::Type::DECIMAL128:
+    case arrow::Type::DATE32:
+    case arrow::Type::TIMESTAMP:
+    case arrow::Type::DURATION:
+    case arrow::Type::STRING:
+    case arrow::Type::LARGE_STRING: return true;
+    default: return false;
+  }
+}
+
+proto::SharedResultSlice describe_shared_slice(std::int64_t offset,
+                                               std::int64_t bytes,
+                                               std::int64_t rows,
+                                               arrow::Schema const& schema,
+                                               std::span<flat_column_layout const> columns)
+{
+  proto::SharedResultSlice slice;
+  slice.set_offset(offset);
+  slice.set_bytes(bytes);
+  slice.set_num_rows(rows);
+  auto serialized = arrow::ipc::SerializeSchema(schema);
+  if (!serialized.ok()) {
+    throw std::runtime_error(std::format("Failed to serialize a shared slice's schema: {}",
+                                         serialized.status().ToString()));
+  }
+  auto const& schema_bytes = *serialized;
+  slice.set_schema(schema_bytes->data(), static_cast<std::size_t>(schema_bytes->size()));
+  for (auto const& layout : columns) {
+    auto& column = *slice.add_columns();
+    column.set_null_count(layout.null_count);
+    column.set_validity_offset(layout.validity);
+    column.set_data_offset(layout.data);
+    column.set_data_bytes(layout.data_bytes);
+    if (layout.offsets_width != 0) {
+      column.set_chars_offset(layout.chars);
+      column.set_chars_bytes(layout.chars_bytes);
+    }
+    column.set_offsets_width(layout.offsets_width);
+  }
+  return slice;
+}
+
+std::shared_ptr<arrow::RecordBatch> read_shared_slice(proto::SharedResultSlice const& slice,
+                                                      std::int64_t min_offset,
+                                                      std::int64_t region_bytes,
+                                                      flat_buffer_factory const& buffer_at)
+{
+  auto const reject = [](std::string_view why) {
+    throw std::runtime_error(std::format("shared result slice rejected: {}", why));
+  };
+  auto const begin = slice.offset();
+  auto const bytes = slice.bytes();
+  auto const rows  = slice.num_rows();
+  if (min_offset < 0 || region_bytes < 0) { reject("negative region bounds"); }
+  if (begin < min_offset) { reject("it starts before the end of the previous shared slice"); }
+  if (bytes <= 0 || bytes > region_bytes || begin > region_bytes - bytes) {
+    reject("it does not lie in the result region");
+  }
+  auto const end = begin + bytes;
+  // Every column takes at least one bit per row, so rows <= 8 * bytes. That bound keeps
+  // (rows + 1) * 8 and rows * 16 below from overflowing, since a region is below 2^56 bytes.
+  if (bytes > (std::int64_t{1} << 56)) { reject("it is larger than any result region"); }
+  if (rows <= 0 || rows > bytes * 8) {
+    reject("its row count is not positive or exceeds a bit per byte");
+  }
+  // Whether [offset, offset + size) lies within the slice.
+  auto const within = [&](std::int64_t offset, std::int64_t size) {
+    return offset >= begin && size >= 0 && size <= end - offset;
+  };
+
+  auto schema_buffer =
+    std::make_shared<arrow::Buffer>(reinterpret_cast<std::uint8_t const*>(slice.schema().data()),
+                                    static_cast<std::int64_t>(slice.schema().size()));
+  arrow::io::BufferReader schema_reader(schema_buffer);
+  arrow::ipc::DictionaryMemo memo;
+  auto schema_result = arrow::ipc::ReadSchema(&schema_reader, &memo);
+  if (!schema_result.ok()) { reject(schema_result.status().ToString()); }
+  auto schema = std::move(schema_result).ValueOrDie();
+  if (slice.columns_size() == 0) { reject("it has no columns"); }
+  if (schema->num_fields() != slice.columns_size()) {
+    reject("its column count differs from its schema's fields");
+  }
+
+  std::vector<flat_column_layout> layouts;
+  layouts.reserve(static_cast<std::size_t>(slice.columns_size()));
+  for (int i = 0; i < slice.columns_size(); ++i) {
+    auto const& column = slice.columns(i);
+    auto const& type   = *schema->field(i)->type();
+    if (!is_shared_slice_type(type)) {
+      reject(std::format("column {} has type {}", i, type.ToString()));
+    }
+    flat_column_layout layout;
+    layout.null_count    = column.null_count();
+    layout.validity      = column.validity_offset();
+    layout.data          = column.data_offset();
+    layout.data_bytes    = column.data_bytes();
+    layout.offsets_width = column.offsets_width();
+    if (layout.null_count < 0 || layout.null_count > rows) {
+      reject(std::format("column {} has a null count outside [0, rows]", i));
+    }
+    if ((layout.null_count > 0) != (layout.validity != -1)) {
+      reject(std::format("column {} has a validity bitmap without NULLs or NULLs without one", i));
+    }
+    if (layout.validity != -1 && !within(layout.validity, bytes_for_bits(rows))) {
+      reject(std::format("column {}'s validity bitmap is not within the slice", i));
+    }
+    bool const is_string =
+      type.id() == arrow::Type::STRING || type.id() == arrow::Type::LARGE_STRING;
+    std::int64_t expected_data = 0;
+    if (is_string) {
+      std::int32_t const width = type.id() == arrow::Type::LARGE_STRING ? 8 : 4;
+      if (layout.offsets_width != width) {
+        reject(std::format("column {}'s offsets width does not match its type", i));
+      }
+      expected_data      = (rows + 1) * width;
+      layout.chars       = column.chars_offset();
+      layout.chars_bytes = column.chars_bytes();
+      if (!within(layout.chars, layout.chars_bytes)) {
+        reject(std::format("column {}'s characters are not within the slice", i));
+      }
+    } else {
+      if (layout.offsets_width != 0 || column.chars_offset() != 0 || column.chars_bytes() != 0) {
+        reject(std::format("fixed-width column {} has string buffers", i));
+      }
+      expected_data =
+        type.id() == arrow::Type::BOOL ? bytes_for_bits(rows) : rows * fixed_width_bytes(type);
+    }
+    if (layout.data_bytes != expected_data || !within(layout.data, layout.data_bytes)) {
+      reject(
+        std::format("column {}'s data buffer has the wrong size or is not within the slice", i));
+    }
+    if (is_string) {
+      auto const offsets = buffer_at(layout.data, layout.data_bytes);
+      if (offsets == nullptr || offsets->size() != layout.data_bytes) {
+        reject(std::format("column {}'s offsets cannot be read", i));
+      }
+      auto const first = read_offset(offsets->data(), layout.offsets_width);
+      auto const last =
+        read_offset(offsets->data() + rows * layout.offsets_width, layout.offsets_width);
+      if (first < 0 || first > last || last > layout.chars_bytes) {
+        reject(std::format("column {}'s first or last offset is outside its characters", i));
+      }
+    }
+    layouts.push_back(layout);
+  }
+
+  auto batch = make_flat_batch(schema, rows, layouts, buffer_at);
+  if (auto const status = batch->Validate(); !status.ok()) { reject(status.ToString()); }
+  return batch;
 }
 
 std::vector<std::shared_ptr<arrow::RecordBatch>> read_result_slice(std::string ipc)

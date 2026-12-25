@@ -1033,4 +1033,192 @@ TEST_P(FlightSqlLifecycleTest, CopyTearsDownNodeOnPoisonedSharedMemory)
     std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_));
 }
 
+// ----- CP7 result path v3: result regions return to the segment on every path -----
+
+namespace {
+
+/// The free bytes of the node manager's segment, seen from this process (no CUDA registration).
+std::int64_t segment_free_memory()
+{
+  gqe::shared_segment segment(
+    gqe::open_only, "gqe_shared_memory", gqe::shared_segment::registration_policy::none);
+  return static_cast<std::int64_t>(segment.get_free_memory());
+}
+
+/**
+ * Waits until the segment's free memory is @p baseline again (a result's region is released when
+ * DoGet's stream object goes, which may follow the client's last batch by a moment), or 20 s.
+ */
+std::int64_t wait_for_free_memory(std::int64_t baseline)
+{
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  auto free           = segment_free_memory();
+  while (free != baseline && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    free = segment_free_memory();
+  }
+  return free;
+}
+
+constexpr char result_region_create[] =
+  "CREATE TABLE region (r_regionkey BIGINT NOT NULL, r_name VARCHAR NOT NULL, "
+  "r_comment VARCHAR NOT NULL);";
+constexpr char result_region_select[] =
+  "SELECT r_regionkey, r_name, r_comment FROM region ORDER BY r_regionkey";
+
+}  // namespace
+
+/**
+ * A result's region returns to the segment once the client fetched the result, on the shared path
+ * (default) and the gRPC path alike, and both print the same. The task managers' slices are cut to
+ * about one row (GQE_TEST_TASK_RESULT_SLICE_BYTES), so the five rows of `region` travel as several
+ * shared slices. Needs TPCH_DATA_PATH.
+ */
+TEST_P(FlightSqlLifecycleTest, ResultRegionsReturnToTheSegment)
+{
+  if (!data_path_) { GTEST_SKIP() << "TPCH_DATA_PATH must be set"; }
+  scoped_env slice_bytes("GQE_TEST_TASK_RESULT_SLICE_BYTES", "64");
+  launch_node_manager();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
+  ASSERT_NO_FATAL_FAILURE(
+    run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
+  ASSERT_EQ(first_code, 0) << expected;
+  ASSERT_NE(expected.find("5 rows"), std::string::npos) << expected;
+  auto const baseline = wait_for_free_memory(segment_free_memory());
+
+  for (int i = 0; i < 3; ++i) {
+    auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+    EXPECT_EQ(exit_code, 0) << output;
+    EXPECT_EQ(output, expected);
+    EXPECT_EQ(wait_for_free_memory(baseline), baseline) << "after result " << i;
+  }
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
+  auto [off_code, off_output] = run_sql(client_bin_, port_, result_region_select);
+  EXPECT_EQ(off_code, 0) << off_output;
+  EXPECT_EQ(off_output, expected) << "the gRPC path printed something else";
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline);
+}
+
+/**
+ * A rank that fails after it sent some slices (`GQE_TEST_FAIL_RESULT_SLICE_FILE`, after two): the
+ * query fails, the slices are discarded and the region returns to the segment; the next query is
+ * served normally. Needs `GQE_ENABLE_FAULT_INJECTION` and TPCH_DATA_PATH.
+ */
+TEST_P(FlightSqlLifecycleTest, ResultErrorMidStreamReleasesRegion)
+{
+#ifndef GQE_ENABLE_FAULT_INJECTION
+  GTEST_SKIP() << "Needs a build configured with -DGQE_ENABLE_FAULT_INJECTION=ON";
+#endif
+  if (!data_path_) { GTEST_SKIP() << "TPCH_DATA_PATH must be set"; }
+  auto const fail_file =
+    std::filesystem::temp_directory_path() / std::format("gqe_fail_result_slice_{}", getpid());
+  std::filesystem::remove(fail_file);
+  scoped_file_removal remove_fail_file(fail_file);
+  scoped_env fail_hook("GQE_TEST_FAIL_RESULT_SLICE_FILE", fail_file.c_str());
+  scoped_env slice_bytes("GQE_TEST_TASK_RESULT_SLICE_BYTES", "64");
+  launch_node_manager();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
+  ASSERT_NO_FATAL_FAILURE(
+    run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
+  ASSERT_EQ(first_code, 0) << expected;
+  auto const baseline = wait_for_free_memory(segment_free_memory());
+
+  std::ofstream(fail_file) << "0 2\n";
+  {
+    auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+    EXPECT_NE(exit_code, 0) << "The query succeeded although rank 0 failed mid-stream:\n" << output;
+    EXPECT_NE(output.find("injected failure after 2 result slices"), std::string::npos) << output;
+    EXPECT_EQ(output.find("Results ("), std::string::npos) << output;
+  }
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline) << "the failed result's region was kept";
+  std::filesystem::remove(fail_file);
+  auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_EQ(output, expected);
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline);
+}
+
+/**
+ * A rank without a region (`GQE_TEST_FAIL_RESULT_REGION_FILE`, as if the segment had no room)
+ * sends its whole result over gRPC: the output is the same. Needs `GQE_ENABLE_FAULT_INJECTION`
+ * and TPCH_DATA_PATH.
+ */
+TEST_P(FlightSqlLifecycleTest, ResultRegionAllocationFailureFallsBack)
+{
+#ifndef GQE_ENABLE_FAULT_INJECTION
+  GTEST_SKIP() << "Needs a build configured with -DGQE_ENABLE_FAULT_INJECTION=ON";
+#endif
+  if (!data_path_) { GTEST_SKIP() << "TPCH_DATA_PATH must be set"; }
+  auto const fail_file =
+    std::filesystem::temp_directory_path() / std::format("gqe_fail_result_region_{}", getpid());
+  std::filesystem::remove(fail_file);
+  scoped_file_removal remove_fail_file(fail_file);
+  scoped_env fail_hook("GQE_TEST_FAIL_RESULT_REGION_FILE", fail_file.c_str());
+  scoped_env slice_bytes("GQE_TEST_TASK_RESULT_SLICE_BYTES", "64");
+  launch_node_manager();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
+  ASSERT_NO_FATAL_FAILURE(
+    run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
+  ASSERT_EQ(first_code, 0) << expected;
+  auto const baseline = wait_for_free_memory(segment_free_memory());
+
+  {
+    std::ofstream file(fail_file);
+    for (int rank = 0; rank < num_gpus_; ++rank) {
+      file << rank << '\n';
+    }
+  }
+  auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_EQ(output, expected) << "the gRPC fallback printed something else";
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline);
+}
+
+/**
+ * A rank that stalls past the deadline never confirms its request, so it may still write its
+ * region: the region is quarantined and released only once the group was terminated. The query
+ * fails as Unavailable; after the restart, the segment's free memory is the baseline again and
+ * the next query is served. Needs `GQE_ENABLE_FAULT_INJECTION` and TPCH_DATA_PATH.
+ */
+TEST_P(FlightSqlLifecycleTest, CancelledResultRegionReleasedAfterTermination)
+{
+#ifndef GQE_ENABLE_FAULT_INJECTION
+  GTEST_SKIP() << "Needs a build configured with -DGQE_ENABLE_FAULT_INJECTION=ON";
+#endif
+  if (!data_path_) { GTEST_SKIP() << "TPCH_DATA_PATH must be set"; }
+  auto const stall_file =
+    std::filesystem::temp_directory_path() / std::format("gqe_stall_execute_plan_{}", getpid());
+  std::filesystem::remove(stall_file);
+  scoped_file_removal remove_stall_file(stall_file);
+  scoped_env stall_hook("GQE_TEST_STALL_EXECUTE_PLAN_FILE", stall_file.c_str());
+  scoped_env slice_bytes("GQE_TEST_TASK_RESULT_SLICE_BYTES", "64");
+  constexpr auto query_timeout = std::chrono::seconds(5);
+  constexpr auto stall         = std::chrono::seconds(15);
+  launch_node_manager({"--query-timeout", std::to_string(query_timeout.count())});
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
+  ASSERT_NO_FATAL_FAILURE(
+    run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
+  ASSERT_EQ(first_code, 0) << expected;
+  auto const baseline = wait_for_free_memory(segment_free_memory());
+
+  std::ofstream(stall_file) << "0 " << stall.count() << '\n';
+  {
+    auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+    EXPECT_NE(exit_code, 0) << "The query succeeded although rank 0 stalled:\n" << output;
+    EXPECT_NE(output.find("Unavailable"), std::string::npos) << output;
+  }
+  std::filesystem::remove(stall_file);
+  // The group was terminated before the error was reported, so its regions are back.
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline) << "the quarantined region was kept";
+  auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+  EXPECT_EQ(exit_code, 0) << output;
+  EXPECT_EQ(output, expected);
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline);
+}
+
 }  // namespace gqe_test

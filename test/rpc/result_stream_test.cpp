@@ -27,16 +27,26 @@
 
 #include <gtest/gtest.h>
 
+#include <proto/node_task_manager.pb.h>
+
 #include <arrow/api.h>
 #include <arrow/io/memory.h>
+#include <arrow/ipc/reader.h>
 #include <arrow/ipc/writer.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <format>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -469,4 +479,345 @@ TEST(TaskResultSliceBytes, DefaultsTo64MiB)
 }
 
 }  // namespace
+// ----- CP7 result path v3: shared slices -----
+
+namespace {
+
+constexpr std::int64_t bits_bytes(std::int64_t bits) { return (bits + 7) / 8; }
+
+/// A host stand-in for a result region: 64-byte aligned, filled with a marker byte.
+struct region_storage {
+  explicit region_storage(std::int64_t bytes)
+    : data(static_cast<std::byte*>(
+        ::operator new(static_cast<std::size_t>(bytes), std::align_val_t{64}))),
+      size(bytes)
+  {
+    std::memset(data, 0xCD, static_cast<std::size_t>(bytes));
+  }
+  ~region_storage() { ::operator delete(data, std::align_val_t{64}); }
+  region_storage(region_storage const&)            = delete;
+  region_storage& operator=(region_storage const&) = delete;
+
+  [[nodiscard]] flat_buffer_factory buffers() const
+  {
+    return [this](std::int64_t offset, std::int64_t bytes) {
+      return std::make_shared<arrow::Buffer>(reinterpret_cast<std::uint8_t const*>(data) + offset,
+                                             bytes);
+    };
+  }
+
+  std::byte* data;
+  std::int64_t size;
+};
+
+/**
+ * Lays @p batch out at byte @p at of @p region as the task manager's `pinned_result_slice` does
+ * (each buffer at a 64-byte boundary: validity only with NULLs, the values, a string's offsets
+ * and its characters up to the last offset) and returns its descriptor.
+ */
+gqe::proto::SharedResultSlice lay_out(arrow::RecordBatch const& batch,
+                                      region_storage& region,
+                                      std::int64_t at)
+{
+  std::int64_t total = 0;
+  auto const place   = [&](void const* source, std::int64_t bytes) {
+    auto const offset = total;
+    total += (bytes + 63) / 64 * 64;
+    EXPECT_LE(at + total, region.size);
+    if (bytes > 0) {
+      std::memcpy(region.data + at + offset, source, static_cast<std::size_t>(bytes));
+    }
+    return at + offset;
+  };
+  auto const rows = batch.num_rows();
+  std::vector<flat_column_layout> columns;
+  for (int i = 0; i < batch.num_columns(); ++i) {
+    auto const& data = *batch.column(i)->data();
+    EXPECT_EQ(data.offset, 0);
+    flat_column_layout layout;
+    layout.null_count = data.GetNullCount();
+    if (layout.null_count > 0) {
+      layout.validity = place(data.buffers[0]->data(), bits_bytes(rows));
+    }
+    auto const id = data.type->id();
+    if (id == arrow::Type::STRING || id == arrow::Type::LARGE_STRING) {
+      layout.offsets_width = id == arrow::Type::LARGE_STRING ? 8 : 4;
+      layout.data_bytes    = (rows + 1) * layout.offsets_width;
+      layout.data          = place(data.buffers[1]->data(), layout.data_bytes);
+      std::int64_t last    = 0;
+      auto const* end      = data.buffers[1]->data() + rows * layout.offsets_width;
+      if (layout.offsets_width == 8) {
+        std::memcpy(&last, end, 8);
+      } else {
+        std::int32_t value = 0;
+        std::memcpy(&value, end, 4);
+        last = value;
+      }
+      layout.chars_bytes = last;
+      layout.chars =
+        place(data.buffers[2] != nullptr ? data.buffers[2]->data() : nullptr, layout.chars_bytes);
+    } else if (id == arrow::Type::BOOL) {
+      layout.data_bytes = bits_bytes(rows);
+      layout.data       = place(data.buffers[1]->data(), layout.data_bytes);
+    } else {
+      layout.data_bytes = rows * data.type->byte_width();
+      layout.data       = place(data.buffers[1]->data(), layout.data_bytes);
+    }
+    columns.push_back(layout);
+  }
+  return describe_shared_slice(
+    at, std::max<std::int64_t>(total, 1), rows, *batch.schema(), columns);
+}
+
+/// A fixed-width array of @p type with deterministic values; every @p null_every-th row NULL
+/// (0: none, 1: all).
+std::shared_ptr<arrow::Array> fixed_array(std::shared_ptr<arrow::DataType> type,
+                                          std::int64_t rows,
+                                          int null_every)
+{
+  auto const width = type->id() == arrow::Type::BOOL ? 0 : type->byte_width();
+  auto const bytes = type->id() == arrow::Type::BOOL ? bits_bytes(rows) : rows * width;
+  auto values      = arrow::AllocateBuffer(bytes).ValueOrDie();
+  for (std::int64_t b = 0; b < bytes; ++b) {
+    values->mutable_data()[b] = static_cast<std::uint8_t>((b * 131 + 7) & 0xFF);
+  }
+  std::shared_ptr<arrow::Buffer> validity;
+  std::int64_t nulls = 0;
+  if (null_every > 0) {
+    auto bitmap = arrow::AllocateBuffer(bits_bytes(rows)).ValueOrDie();
+    std::memset(bitmap->mutable_data(), 0, static_cast<std::size_t>(bits_bytes(rows)));
+    for (std::int64_t r = 0; r < rows; ++r) {
+      if (r % null_every == null_every - 1) {
+        ++nulls;
+      } else {
+        arrow::bit_util::SetBit(bitmap->mutable_data(), r);
+      }
+    }
+    validity = std::move(bitmap);
+  }
+  return arrow::MakeArray(
+    arrow::ArrayData::Make(std::move(type), rows, {std::move(validity), std::move(values)}, nulls));
+}
+
+/// A string array of @p rows rows: empty strings, bytes over 0x7F, NULLs every @p null_every-th.
+template <typename Builder>
+std::shared_ptr<arrow::Array> string_array(std::int64_t rows, int null_every)
+{
+  Builder builder;
+  for (std::int64_t r = 0; r < rows; ++r) {
+    if (null_every > 0 && r % null_every == null_every - 1) {
+      EXPECT_TRUE(builder.AppendNull().ok());
+    } else if (r % 3 == 0) {
+      EXPECT_TRUE(builder.Append("").ok());
+    } else {
+      std::string value(static_cast<std::size_t>(r % 11), static_cast<char>(0x80 + r % 0x7F));
+      value += "x";
+      EXPECT_TRUE(builder.Append(value).ok());
+    }
+  }
+  return builder.Finish().ValueOrDie();
+}
+
+/// A batch of every flat type a task manager's result can have.
+std::shared_ptr<arrow::RecordBatch> every_flat_type(std::int64_t rows)
+{
+  std::vector<std::shared_ptr<arrow::DataType>> const fixed{
+    arrow::int8(),
+    arrow::int16(),
+    arrow::int32(),
+    arrow::int64(),
+    arrow::uint8(),
+    arrow::uint16(),
+    arrow::uint32(),
+    arrow::uint64(),
+    arrow::float32(),
+    arrow::float64(),
+    arrow::boolean(),
+    arrow::decimal32(9, 2),
+    arrow::decimal64(18, 3),
+    arrow::decimal128(38, 4),
+    arrow::date32(),
+    arrow::timestamp(arrow::TimeUnit::SECOND),
+    arrow::timestamp(arrow::TimeUnit::MILLI),
+    arrow::timestamp(arrow::TimeUnit::MICRO),
+    arrow::timestamp(arrow::TimeUnit::NANO),
+    arrow::duration(arrow::TimeUnit::SECOND),
+    arrow::duration(arrow::TimeUnit::MILLI),
+    arrow::duration(arrow::TimeUnit::MICRO),
+    arrow::duration(arrow::TimeUnit::NANO)};
+  arrow::FieldVector fields;
+  arrow::ArrayVector arrays;
+  for (std::size_t i = 0; i < fixed.size(); ++i) {
+    fields.push_back(arrow::field(std::format("column_{}", fields.size()), fixed[i]));
+    arrays.push_back(fixed_array(fixed[i], rows, static_cast<int>(i % 4)));  // none, all, 1/2, 1/3
+  }
+  fields.push_back(arrow::field(std::format("column_{}", fields.size()), arrow::utf8()));
+  arrays.push_back(string_array<arrow::StringBuilder>(rows, 5));
+  fields.push_back(arrow::field(std::format("column_{}", fields.size()), arrow::large_utf8()));
+  arrays.push_back(string_array<arrow::LargeStringBuilder>(rows, 0));
+  fields.push_back(arrow::field(std::format("column_{}", fields.size()), arrow::utf8()));
+  arrays.push_back(string_array<arrow::StringBuilder>(rows, 1));  // all NULL
+  return arrow::RecordBatch::Make(arrow::schema(fields), rows, arrays);
+}
+
+std::shared_ptr<arrow::Buffer> serialized(arrow::RecordBatch const& batch)
+{
+  return arrow::ipc::SerializeRecordBatch(batch, arrow::ipc::IpcWriteOptions::Defaults())
+    .ValueOrDie();
+}
+
+/// The batch that the IPC round trip of @p batch gives, as the node manager decoded it before.
+std::shared_ptr<arrow::RecordBatch> ipc_round_trip(arrow::RecordBatch const& batch)
+{
+  auto batches = read_result_slice(to_arrow_ipc(batch));
+  EXPECT_EQ(batches.size(), 1U);
+  return batches.front();
+}
+
+void expect_same_buffers(arrow::RecordBatch const& shared, arrow::RecordBatch const& ipc)
+{
+  ASSERT_EQ(shared.num_columns(), ipc.num_columns());
+  for (int i = 0; i < shared.num_columns(); ++i) {
+    auto const& a = shared.column(i)->data()->buffers;
+    auto const& b = ipc.column(i)->data()->buffers;
+    ASSERT_EQ(a.size(), b.size()) << "column " << i;
+    for (std::size_t k = 0; k < a.size(); ++k) {
+      ASSERT_EQ(a[k] == nullptr, b[k] == nullptr) << "column " << i << " buffer " << k;
+      if (a[k] != nullptr) {
+        EXPECT_EQ(a[k]->size(), b[k]->size()) << "column " << i << " buffer " << k;
+      }
+    }
+    EXPECT_EQ(shared.column(i)->null_count(), ipc.column(i)->null_count()) << "column " << i;
+  }
+}
+
+}  // namespace
+
+// The node manager's batch over the region equals the IPC round trip of the same rows, buffer by
+// buffer, and its Arrow IPC encoding (what Flight writes to the client) is byte-identical.
+TEST(SharedSlice, ByteIdenticalToIpcRoundTrip)
+{
+  region_storage region(std::int64_t{4} << 20);
+  std::int64_t at = 0;
+  for (std::int64_t const rows : {1, 7, 8, 9, 1000}) {
+    SCOPED_TRACE(std::format("rows {}", rows));
+    auto const batch      = every_flat_type(rows);
+    auto const descriptor = lay_out(*batch, region, at);
+    auto const shared     = read_shared_slice(descriptor, at, region.size, region.buffers());
+    auto const ipc        = ipc_round_trip(*batch);
+    ASSERT_TRUE(shared->schema()->Equals(*ipc->schema(), /*check_metadata=*/true));
+    EXPECT_TRUE(shared->Equals(*ipc, /*check_metadata=*/true));
+    expect_same_buffers(*shared, *ipc);
+    EXPECT_TRUE(serialized(*shared)->Equals(*serialized(*ipc)));
+    // The next slice of the stream starts after this one.
+    at = (descriptor.offset() + descriptor.bytes() + 63) / 64 * 64;
+  }
+}
+
+// Fail closed: every malformed descriptor is rejected before a batch is built.
+TEST(SharedSlice, RejectsMalformedDescriptors)
+{
+  region_storage region(std::int64_t{1} << 20);
+  auto const batch = every_flat_type(100);
+  auto const valid = lay_out(*batch, region, 4096);
+  ASSERT_NO_THROW(std::ignore = read_shared_slice(valid, 4096, region.size, region.buffers()));
+
+  auto const rejects = [&](std::string const& what,
+                           std::function<void(gqe::proto::SharedResultSlice&)> const& change,
+                           std::int64_t min_offset = 4096) {
+    auto slice = valid;
+    change(slice);
+    EXPECT_THROW(std::ignore = read_shared_slice(slice, min_offset, region.size, region.buffers()),
+                 std::runtime_error)
+      << what;
+  };
+  // Where the slice lies.
+  rejects("before the previous slice's end", [](auto&) {}, 4097);
+  rejects("beyond the region", [&](auto& s) { s.set_offset(region.size - s.bytes() + 64); });
+  rejects("no bytes", [](auto& s) { s.set_bytes(0); });
+  rejects("negative bytes", [](auto& s) { s.set_bytes(-64); });
+  rejects("an overflowing extent",
+          [](auto& s) { s.set_bytes(std::numeric_limits<std::int64_t>::max()); });
+  rejects("no rows", [](auto& s) { s.set_num_rows(0); });
+  rejects("more rows than bits", [](auto& s) { s.set_num_rows(s.bytes() * 8 + 1); });
+  // The schema.
+  rejects("an unreadable schema", [](auto& s) { s.set_schema("not a schema"); });
+  rejects("a column too few", [](auto& s) { s.mutable_columns()->RemoveLast(); });
+  rejects("no columns", [](auto& s) { s.clear_columns(); });
+  rejects("an unsupported type", [](auto& s) {
+    auto const schema = arrow::schema({arrow::field("column_0", arrow::list(arrow::int32()))});
+    auto bytes        = arrow::ipc::SerializeSchema(*schema).ValueOrDie();
+    s.set_schema(bytes->ToString());
+    auto const first = s.columns(0);
+    s.clear_columns();
+    *s.add_columns() = first;
+  });
+  // Column 0 is INT8 without NULLs, column 2 INT32 with NULLs every other row, column 3 INT64
+  // (800 data bytes) with NULLs every third row (see `every_flat_type`).
+  rejects("a short data buffer", [](auto& s) { s.mutable_columns(3)->set_data_bytes(799); });
+  rejects("a long data buffer", [](auto& s) { s.mutable_columns(3)->set_data_bytes(808); });
+  rejects("data outside the slice", [](auto& s) { s.mutable_columns(3)->set_data_offset(0); });
+  rejects("data past the slice",
+          [](auto& s) { s.mutable_columns(3)->set_data_offset(s.offset() + s.bytes() - 64); });
+  rejects("a validity bitmap without NULLs", [&](auto& s) {
+    s.mutable_columns(0)->set_validity_offset(s.columns(2).validity_offset());
+  });
+  rejects("NULLs without a bitmap", [](auto& s) { s.mutable_columns(2)->set_validity_offset(-1); });
+  rejects("more NULLs than rows", [](auto& s) { s.mutable_columns(2)->set_null_count(101); });
+  rejects("a negative null count", [](auto& s) { s.mutable_columns(2)->set_null_count(-1); });
+  rejects("a bitmap outside the slice",
+          [](auto& s) { s.mutable_columns(2)->set_validity_offset(0); });
+  rejects("string buffers on a fixed-width column",
+          [](auto& s) { s.mutable_columns(3)->set_chars_bytes(8); });
+  rejects("an offsets width on a fixed-width column",
+          [](auto& s) { s.mutable_columns(3)->set_offsets_width(4); });
+  // The string columns follow the 23 fixed-width ones: 23 is utf8, 24 large_utf8.
+  rejects("a wrong offsets width", [](auto& s) { s.mutable_columns(23)->set_offsets_width(8); });
+  rejects("characters shorter than the last offset",
+          [](auto& s) { s.mutable_columns(24)->set_chars_bytes(s.columns(24).chars_bytes() - 1); });
+  rejects("characters outside the slice",
+          [](auto& s) { s.mutable_columns(24)->set_chars_offset(0); });
+  rejects("offsets of the wrong length",
+          [](auto& s) { s.mutable_columns(23)->set_data_bytes(s.columns(23).data_bytes() + 4); });
+
+  // A last offset beyond the characters, written into the region itself.
+  {
+    auto slice              = valid;
+    auto const& strings     = slice.columns(23);
+    auto* const last_offset = region.data + strings.data_offset() + 100 * 4;
+    std::int32_t original   = 0;
+    std::memcpy(&original, last_offset, 4);
+    std::int32_t const beyond = static_cast<std::int32_t>(strings.chars_bytes()) + 1;
+    std::memcpy(last_offset, &beyond, 4);
+    EXPECT_THROW(std::ignore = read_shared_slice(slice, 4096, region.size, region.buffers()),
+                 std::runtime_error);
+    std::memcpy(last_offset, &original, 4);
+  }
+  ASSERT_NO_THROW(std::ignore = read_shared_slice(valid, 4096, region.size, region.buffers()));
+}
+
+// `pinned_result_slice::finish` and the node manager build their batches with one function; it
+// exposes a string column's characters up to its last offset and rejects one beyond them.
+TEST(SharedSlice, MakeFlatBatchRejectsLastOffsetBeyondCharacters)
+{
+  region_storage region(4096);
+  std::int32_t const offsets[] = {0, 2, 5};
+  std::memcpy(region.data, offsets, sizeof(offsets));
+  std::memcpy(region.data + 64, "abcde", 5);
+  auto const schema = arrow::schema({arrow::field("column_0", arrow::utf8())});
+  flat_column_layout layout{.null_count    = 0,
+                            .validity      = -1,
+                            .data          = 0,
+                            .data_bytes    = 12,
+                            .chars         = 64,
+                            .chars_bytes   = 8,
+                            .offsets_width = 4};
+  auto const batch = make_flat_batch(schema, 2, std::span(&layout, 1), region.buffers());
+  ASSERT_TRUE(batch->Validate().ok());
+  EXPECT_EQ(batch->column(0)->data()->buffers[2]->size(), 5);
+  layout.chars_bytes = 4;
+  EXPECT_THROW(std::ignore = make_flat_batch(schema, 2, std::span(&layout, 1), region.buffers()),
+               std::logic_error);
+}
+
 }  // namespace gqe::rpc

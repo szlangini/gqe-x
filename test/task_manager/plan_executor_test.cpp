@@ -1172,3 +1172,217 @@ TEST_F(PlanExecutorTest, PinnedResultSliceIsTheHostCopyOfItsRows)
     EXPECT_THROW(std::ignore = staging.finish(), std::logic_error);
   }
 }
+
+// ----- CP7 result path v3: send_result_views through a result region -----
+
+namespace {
+
+/// A result region in page-locked host memory, as the task manager's registered segment mapping.
+struct pinned_region {
+  explicit pinned_region(std::int64_t bytes) : bytes(bytes)
+  {
+    void* memory = nullptr;
+    EXPECT_EQ(cudaMallocHost(&memory, static_cast<std::size_t>(bytes)), cudaSuccess);
+    data = static_cast<std::byte*>(memory);
+  }
+  ~pinned_region() { std::ignore = cudaFreeHost(data); }
+  pinned_region(pinned_region const&)            = delete;
+  pinned_region& operator=(pinned_region const&) = delete;
+
+  std::byte* data = nullptr;
+  std::int64_t bytes;
+};
+
+/// What a v3 send delivered: the transports in stream order, and the rows decoded as the node
+/// manager decodes them.
+struct shared_delivery {
+  std::string kinds;  ///< One letter per slice: 's' shared, 'g' gRPC.
+  std::int64_t sent = 0;
+  std::int64_t used = 0;  ///< The region's bytes in use afterwards.
+  std::shared_ptr<arrow::RecordBatch> rows;
+};
+
+shared_delivery send_shared(std::vector<cudf::table_view> const& views,
+                            std::int64_t slice_bytes,
+                            pinned_region& region)
+{
+  shared_delivery delivery;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  std::int64_t shared_end = 0;
+  gqe::task_manager::service::result_transport transport;
+  transport.send_ipc = [&](std::string ipc) {
+    delivery.kinds += 'g';
+    for (auto& batch : gqe::rpc::read_result_slice(std::move(ipc))) {
+      batches.push_back(all_nullable(batch));
+    }
+  };
+  transport.send_shared = [&](gqe::proto::SharedResultSlice slice) {
+    delivery.kinds += 's';
+    // As the node manager: validated against the region, built over it without a copy.
+    batches.push_back(all_nullable(gqe::rpc::read_shared_slice(
+      slice, shared_end, region.bytes, [&](std::int64_t offset, std::int64_t size) {
+        return std::make_shared<arrow::Buffer>(
+          reinterpret_cast<std::uint8_t const*>(region.data) + offset, size);
+      })));
+    shared_end = slice.offset() + slice.bytes();
+  };
+  transport.region_bytes = region.bytes;
+  gqe::task_manager::result_region_writer writer(region.data, region.bytes);
+  delivery.sent = gqe::task_manager::send_result_views(views,
+                                                       slice_bytes,
+                                                       gqe::rpc::max_result_message_bytes,
+                                                       cudf::get_default_stream(),
+                                                       cudf::get_current_device_resource_ref(),
+                                                       writer,
+                                                       transport,
+                                                       "test-query");
+  delivery.used = writer.used();
+  if (!batches.empty()) {
+    delivery.rows =
+      arrow::Table::FromRecordBatches(batches).ValueOrDie()->CombineChunksToBatch().ValueOrDie();
+  }
+  return delivery;
+}
+
+/// The rows of the v2 path (off switch): the reference.
+std::shared_ptr<arrow::RecordBatch> send_v2(std::vector<cudf::table_view> const& views,
+                                            std::int64_t slice_bytes)
+{
+  std::vector<std::string> slices;
+  std::ignore = gqe::task_manager::send_result_views(
+    views,
+    slice_bytes,
+    gqe::rpc::max_result_message_bytes,
+    cudf::get_default_stream(),
+    cudf::get_current_device_resource_ref(),
+    [&](std::string ipc) { slices.push_back(std::move(ipc)); });
+  return rows_of(slices);
+}
+
+/// A wide flat result of @p rows rows: INT64 keys, nullable INT32, BOOL, DECIMAL128, strings.
+struct flat_result {
+  explicit flat_result(int rows)
+  {
+    std::vector<std::int64_t> values(static_cast<std::size_t>(rows));
+    std::vector<std::string> texts(static_cast<std::size_t>(rows));
+    for (int i = 0; i < rows; ++i) {
+      values[i] = i * 7 - 3000;
+      texts[i]  = std::string(static_cast<std::size_t>(i % 13), static_cast<char>(0x61 + i % 26));
+      if (i % 17 == 0) { texts[i] = "\xc3\xa9\xe2\x82\xac"; }  // Bytes over 0x7F.
+    }
+    auto const valid = cudf::test::iterators::nulls_at({1, 9, 64, 65, 1000, rows - 1});
+    auto const none  = cudf::test::iterators::no_nulls();
+    columns.push_fixed<std::int64_t>(values, none);
+    columns.push_fixed<std::int32_t>(values, valid);
+    columns.push_fixed<bool>(values, valid);
+    columns.push_decimal<numeric::decimal128>(values, valid, -6);
+    columns.views.push_back(
+      columns.own(cudf::test::strings_column_wrapper(texts.begin(), texts.end(), valid).release()));
+    whole = cudf::table_view(columns.views);
+  }
+  template_columns columns;
+  cudf::table_view whole;
+};
+
+}  // namespace
+
+// Many slices of a large result all go through the region, in order, and decode to exactly the
+// rows of the v2 path; the views are sliced and an empty view lies between them.
+TEST_F(PlanExecutorTest, SendResultViewsSharedRegionLargeManySlices)
+{
+  constexpr int rows = 200'000;
+  flat_result const result(rows);
+  auto const parts = cudf::slice(result.whole, {5, 90'000, 90'000, 90'000, 90'000, rows});
+  std::vector<cudf::table_view> const views{parts[0], parts[1], parts[2]};
+  pinned_region region(std::int64_t{64} << 20);
+  for (std::int64_t const slice_bytes : {std::int64_t{64} << 10, std::int64_t{1} << 20}) {
+    auto const delivery = send_shared(views, slice_bytes, region);
+    EXPECT_GT(delivery.kinds.size(), 4U) << "slice_bytes " << slice_bytes;
+    EXPECT_EQ(delivery.kinds, std::string(delivery.kinds.size(), 's'));
+    EXPECT_EQ(delivery.sent, static_cast<std::int64_t>(delivery.kinds.size()));
+    ASSERT_NE(delivery.rows, nullptr);
+    ASSERT_EQ(delivery.rows->num_rows(), rows - 5);
+    EXPECT_TRUE(delivery.rows->Equals(*send_v2(views, slice_bytes)))
+      << "slice_bytes " << slice_bytes;
+    EXPECT_GT(delivery.used, 0);
+  }
+}
+
+// An empty result is the schema-only IPC slice of v2; the region is not used.
+TEST_F(PlanExecutorTest, SendResultViewsSharedRegionEmptyResult)
+{
+  cudf::test::fixed_width_column_wrapper<std::int64_t> key_column{};
+  cudf::test::strings_column_wrapper text_column{};
+  cudf::table_view const empty({key_column, text_column});
+  std::vector<cudf::table_view> const views{empty, empty};
+  pinned_region region(std::int64_t{1} << 20);
+  auto const delivery = send_shared(views, 1, region);
+  EXPECT_EQ(delivery.kinds, "g");
+  EXPECT_EQ(delivery.sent, 1);
+  EXPECT_EQ(delivery.used, 0);
+  ASSERT_NE(delivery.rows, nullptr);
+  EXPECT_EQ(delivery.rows->num_rows(), 0);
+  EXPECT_EQ(delivery.rows->num_columns(), 2);
+}
+
+// A region too small for the result: the slices that fit go through it, then every later slice
+// takes the gRPC path (never shared after gRPC), with exactly the rows of v2.
+TEST_F(PlanExecutorTest, SendResultViewsSharedRegionOverflowFallsBackMidResult)
+{
+  constexpr int rows = 50'000;
+  flat_result const result(rows);
+  std::vector<cudf::table_view> const views{result.whole};
+  constexpr std::int64_t slice_bytes = std::int64_t{64} << 10;
+  pinned_region region(std::int64_t{256} << 10);  // About three slices.
+  auto const delivery   = send_shared(views, slice_bytes, region);
+  auto const first_grpc = delivery.kinds.find('g');
+  ASSERT_NE(first_grpc, std::string::npos) << delivery.kinds;
+  EXPECT_GT(first_grpc, 0U) << "no slice went through the region: " << delivery.kinds;
+  EXPECT_EQ(delivery.kinds.find('s', first_grpc), std::string::npos) << delivery.kinds;
+  EXPECT_LE(delivery.used, region.bytes);
+  ASSERT_NE(delivery.rows, nullptr);
+  ASSERT_EQ(delivery.rows->num_rows(), rows);
+  EXPECT_TRUE(delivery.rows->Equals(*send_v2(views, slice_bytes)));
+}
+
+// Without a region (GQE_RESULT_SHARED_MEMORY off, a write plan, no room) the executor's transport
+// has no shared path, and the v3 overload refuses a transport without one.
+TEST_F(PlanExecutorTest, SendResultViewsSharedRegionNoRegion)
+{
+  std::vector<std::string> slices;
+  gqe::task_manager::service::result_transport const transport(
+    [&](std::string ipc) { slices.push_back(std::move(ipc)); });
+  EXPECT_FALSE(transport.has_region());
+  flat_result const result(100);
+  std::vector<cudf::table_view> const views{result.whole};
+  pinned_region region(std::int64_t{1} << 20);
+  gqe::task_manager::result_region_writer writer(region.data, region.bytes);
+  EXPECT_THROW(
+    std::ignore = gqe::task_manager::send_result_views(views,
+                                                       1024,
+                                                       gqe::rpc::max_result_message_bytes,
+                                                       cudf::get_default_stream(),
+                                                       cudf::get_current_device_resource_ref(),
+                                                       writer,
+                                                       transport),
+    std::invalid_argument);
+  EXPECT_TRUE(slices.empty());
+}
+
+// A result with a column outside the flat types (LIST) takes the gRPC path from its first slice.
+TEST_F(PlanExecutorTest, SendResultViewsSharedRegionNonFlatTypesFallBack)
+{
+  cudf::test::lists_column_wrapper<std::int32_t> lists{
+    {1, 2}, {}, {3}, {4, 5, 6}, {7}, {8, 9}, {10}, {}, {11, 12}, {13}};
+  cudf::test::fixed_width_column_wrapper<std::int64_t> keys({1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+                                                            {1, 0, 1, 1, 0, 1, 1, 1, 0, 1});
+  cudf::table_view const with_list({keys, lists});
+  std::vector<cudf::table_view> const views{with_list};
+  pinned_region region(std::int64_t{1} << 20);
+  auto const delivery = send_shared(views, 32, region);
+  EXPECT_FALSE(delivery.kinds.empty());
+  EXPECT_EQ(delivery.kinds, std::string(delivery.kinds.size(), 'g'));
+  EXPECT_EQ(delivery.used, 0);
+  ASSERT_NE(delivery.rows, nullptr);
+  EXPECT_TRUE(delivery.rows->Equals(*send_v2(views, 32)));
+}

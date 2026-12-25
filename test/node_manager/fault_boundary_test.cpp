@@ -36,10 +36,14 @@
 #include <arrow/ipc/writer.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <memory>
+#include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -780,6 +784,235 @@ TEST_F(FaultBoundaryPoisoningTest, GateBeginsTeardownOnPoisonedSegment)
   gqe::mark_shared_memory_poisoned("in test");
   EXPECT_FALSE(gate.StartCall(info, context, &middleware).ok());
   EXPECT_TRUE(teardown.has_begun());
+}
+
+// ----- CP7 result path v3: shared slices in the request's result region -----
+
+namespace {
+
+/// Counts the releases and shrinks of a region over host memory.
+class counting_owner final : public gqe::node_manager::result_region::owner {
+ public:
+  void release(std::byte*, std::int64_t) noexcept override { ++releases; }
+  std::int64_t shrink(std::byte*, std::int64_t, std::int64_t used) noexcept override
+  {
+    shrunk_to = used;
+    return used;
+  }
+  int releases           = 0;
+  std::int64_t shrunk_to = -1;
+};
+
+/// A result region over 64-byte aligned host memory.
+struct host_region {
+  static constexpr std::int64_t bytes = 1 << 20;
+  host_region()
+    : memory(static_cast<std::byte*>(::operator new(bytes, std::align_val_t{64}))),
+      owner(std::make_shared<counting_owner>()),
+      region(std::make_shared<gqe::node_manager::result_region>(owner, memory, bytes, 4096))
+  {
+  }
+  ~host_region()
+  {
+    region.reset();
+    ::operator delete(memory, std::align_val_t{64});
+  }
+  host_region(host_region const&)            = delete;
+  host_region& operator=(host_region const&) = delete;
+
+  /// Writes @p values at byte @p at as a task manager would and returns the slice's message.
+  gqe::proto::ExecutePlanResponse shared_slice(std::int64_t at,
+                                               std::vector<std::int64_t> const& values)
+  {
+    auto const data_bytes = static_cast<std::int64_t>(values.size() * sizeof(std::int64_t));
+    std::memcpy(memory + at, values.data(), static_cast<std::size_t>(data_bytes));
+    gqe::rpc::flat_column_layout layout{
+      .null_count = 0, .validity = -1, .data = at, .data_bytes = data_bytes};
+    auto const schema = arrow::schema({arrow::field("column_0", arrow::int64())});
+    gqe::proto::ExecutePlanResponse message;
+    *message.mutable_shared_slice() =
+      gqe::rpc::describe_shared_slice(at,
+                                      (data_bytes + 63) / 64 * 64,
+                                      static_cast<std::int64_t>(values.size()),
+                                      *schema,
+                                      std::span(&layout, 1));
+    return message;
+  }
+
+  std::byte* memory;
+  std::shared_ptr<counting_owner> owner;
+  std::shared_ptr<gqe::node_manager::result_region> region;
+};
+
+gqe::node_manager::execute_plan_result run_shared_stream(
+  std::shared_ptr<gqe::node_manager::result_region> region,
+  std::vector<gqe::proto::ExecutePlanResponse> const& messages,
+  grpc::Status const& status = grpc::Status())
+{
+  gqe::node_manager::execute_plan_stream stream(4, std::move(region));
+  for (auto const& message : messages) {
+    stream.add(message);
+  }
+  return std::move(stream).finish(status);
+}
+
+gqe::proto::ExecutePlanResponse ipc_message(std::vector<std::int64_t> const& values)
+{
+  gqe::proto::ExecutePlanResponse message;
+  message.set_arrow_ipc_result(int64_slice(values));
+  return message;
+}
+
+gqe::proto::ExecutePlanResponse status_of(std::int64_t slices, bool success = true)
+{
+  gqe::proto::ExecutePlanResponse message;
+  message.set_success(success);
+  if (!success) { message.set_error_message("scripted failure"); }
+  message.set_result_slices(slices);
+  return message;
+}
+
+class ExecutePlanStream : public FaultBoundaryTest {};
+
+}  // namespace
+
+// The shared slices come first, then the IPC slices (the region filled up); the status counts both.
+// The batches hold the region, which is shrunk to its used bytes and released once, after them.
+TEST_F(ExecutePlanStream, MixedSharedThenIpcSlices)
+{
+  host_region host;
+  auto const owner = host.owner;
+  {
+    auto result = run_shared_stream(host.region,
+                                    {host.shared_slice(0, {1, 2}),
+                                     host.shared_slice(64, {3}),
+                                     ipc_message({4, 5}),
+                                     status_of(3)});
+    ASSERT_EQ(result.outcome, rank_outcome::success) << result.message;
+    EXPECT_EQ(values_of(result.batches), (std::vector<std::int64_t>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(owner->shrunk_to, 128);
+    EXPECT_EQ(host.region->bytes(), 128);
+    host.region.reset();
+    EXPECT_EQ(owner->releases, 0) << "The region was released while its batches live";
+  }
+  EXPECT_EQ(owner->releases, 1);
+}
+
+// A shared slice counts for the status like an IPC slice: one too few is a protocol error.
+TEST_F(ExecutePlanStream, SharedSlicesCountInTheStatus)
+{
+  host_region host;
+  auto const result =
+    run_shared_stream(host.region, {host.shared_slice(0, {1}), ipc_message({2}), status_of(1)});
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_NE(result.message.find("reports 1 result slices, 2 arrived"), std::string::npos)
+    << result.message;
+}
+
+TEST_F(ExecutePlanStream, SharedSliceWithoutRegionIsProtocolError)
+{
+  host_region host;
+  auto const result = run_shared_stream(nullptr, {host.shared_slice(0, {1}), status_of(1)});
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_NE(result.message.find("no result region"), std::string::npos) << result.message;
+}
+
+TEST_F(ExecutePlanStream, BothSliceKindsInOneMessageIsProtocolError)
+{
+  host_region host;
+  auto message = host.shared_slice(0, {1});
+  message.set_arrow_ipc_result(int64_slice({1}));
+  auto const result = run_shared_stream(host.region, {message, status_of(1)});
+  EXPECT_EQ(result.outcome, rank_outcome::error);
+  EXPECT_NE(result.message.find("both"), std::string::npos) << result.message;
+}
+
+// A failure after shared slices discards them; the region is not shrunk and is released once,
+// when the stream's result and the caller's handle are gone (the rank confirmed: it is fenced).
+TEST_F(ExecutePlanStream, FailureStatusReleasesRegion)
+{
+  host_region host;
+  auto const owner = host.owner;
+  {
+    auto const result =
+      run_shared_stream(host.region, {host.shared_slice(0, {1, 2}), status_of(1, false)});
+    EXPECT_EQ(result.outcome, rank_outcome::error);
+    EXPECT_TRUE(result.batches.empty());
+  }
+  EXPECT_EQ(owner->shrunk_to, -1);
+  EXPECT_EQ(owner->releases, 0);
+  host.region.reset();
+  EXPECT_EQ(owner->releases, 1);
+}
+
+// Descriptors outside the region, or overlapping an earlier slice, are protocol errors; the
+// region is released once all the same.
+TEST_F(ExecutePlanStream, MalformedReleasesRegion)
+{
+  host_region host;
+  auto const owner = host.owner;
+  for (auto const& messages :
+       {std::vector{host.shared_slice(0, {1}), host.shared_slice(32, {2}), status_of(2)},
+        std::vector{host.shared_slice(64, {1}), host.shared_slice(0, {2}), status_of(2)}}) {
+    auto const result = run_shared_stream(host.region, messages);
+    EXPECT_EQ(result.outcome, rank_outcome::error);
+    EXPECT_TRUE(result.batches.empty());
+    EXPECT_NE(result.message.find("malformed"), std::string::npos) << result.message;
+  }
+  {
+    auto beyond = host.shared_slice(0, {1});
+    beyond.mutable_shared_slice()->set_offset(host_region::bytes - 32);
+    auto const result = run_shared_stream(host.region, {beyond, status_of(1)});
+    EXPECT_EQ(result.outcome, rank_outcome::error);
+  }
+  EXPECT_EQ(owner->releases, 0);
+  host.region.reset();
+  EXPECT_EQ(owner->releases, 1);
+}
+
+// The node manager reads a region's bytes only after the task manager's descriptor of the slice
+// that holds them arrived: the region refuses any read beyond the published extent.
+TEST_F(ExecutePlanStream, ReadsRegionOnlyAfterSliceDescriptor)
+{
+  host_region host;
+  auto& region = *host.region;
+  EXPECT_EQ(region.published(), 0);
+  EXPECT_THROW(std::ignore = region.view(0, 8), std::logic_error);
+
+  gqe::node_manager::execute_plan_stream stream(4, host.region);
+  stream.add(host.shared_slice(0, {1, 2}));
+  EXPECT_EQ(region.published(), 64);
+  EXPECT_NO_THROW(std::ignore = region.view(0, 64));
+  EXPECT_THROW(std::ignore = region.view(64, 1), std::logic_error);
+  EXPECT_THROW(std::ignore = region.view(60, 8), std::logic_error);
+  EXPECT_THROW(std::ignore = region.view(-1, 1), std::logic_error);
+  EXPECT_THROW(region.publish(32), std::logic_error) << "the extent never shrinks";
+  EXPECT_THROW(region.publish(host_region::bytes + 1), std::logic_error);
+
+  stream.add(host.shared_slice(128, {3}));
+  EXPECT_EQ(region.published(), 192);
+  EXPECT_NO_THROW(std::ignore = region.view(64, 128));
+  stream.add(status_of(2));
+  auto const result = std::move(stream).finish(grpc::Status());
+  ASSERT_EQ(result.outcome, rank_outcome::success) << result.message;
+  EXPECT_EQ(values_of(result.batches), (std::vector<std::int64_t>{1, 2, 3}));
+}
+
+// A broken stream (cancelled, deadline, crash) leaves the rank unconfirmed: no batches, and the
+// region stays with the caller, which hands it to the group's quarantine.
+TEST_F(ExecutePlanStream, BrokenStreamKeepsRegionForQuarantine)
+{
+  host_region host;
+  auto const owner  = host.owner;
+  auto const result = run_shared_stream(
+    host.region, {host.shared_slice(0, {1})}, grpc::Status(grpc::StatusCode::CANCELLED, "gone"));
+  EXPECT_EQ(result.outcome, rank_outcome::transport_failure);
+  EXPECT_FALSE(result.is_confirmed());
+  EXPECT_TRUE(result.batches.empty());
+  EXPECT_EQ(owner->shrunk_to, -1);
+  EXPECT_EQ(owner->releases, 0);
 }
 
 }  // namespace

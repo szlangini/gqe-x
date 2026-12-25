@@ -155,13 +155,28 @@ class task_manager_group {
    */
   void terminate(std::chrono::seconds timeout = std::chrono::seconds(5));
 
+  /**
+   * @brief CP7: keep @p resource alive until this group's processes were stopped.
+   *
+   * For memory that a rank may still write, such as the result region of a request the rank did
+   * not confirm (gqe/node_manager/result_region.hpp). @ref terminate, also from the destructor,
+   * releases it after the processes were reaped; after @ref terminate it is released at once.
+   */
+  void quarantine(std::shared_ptr<void> resource);
+
+  /** @brief The number of resources in quarantine, for tests. */
+  [[nodiscard]] std::size_t quarantined() const;
+
  private:
   std::uint64_t _generation;
   std::vector<std::shared_ptr<grpc::Channel>> _channels;
   std::atomic<state> _state{state::starting};
 
-  std::mutex _processes_mutex;
-  process_group _processes;  ///< Guarded by @c _processes_mutex.
+  mutable std::mutex _processes_mutex;
+  /// Released after `_processes` was terminated. Guarded by @c _processes_mutex.
+  std::vector<std::shared_ptr<void>> _quarantine;
+  bool _is_terminated = false;  ///< Whether terminate() reaped the processes. Guarded likewise.
+  process_group _processes;     ///< Guarded by @c _processes_mutex.
 };
 
 }  // namespace gqe::node_manager

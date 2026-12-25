@@ -34,6 +34,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace gqe {
@@ -126,13 +128,52 @@ class service final : public proto::TaskManagerService::Service {
    */
   using result_sink = std::function<void(std::string arrow_ipc)>;
 
+  /**
+   * @brief CP7: where an execution's result slices go (gqe/rpc/result_stream.hpp).
+   *
+   * Every slice goes to @ref send_ipc unless the node manager granted a result region: then a
+   * slice of flat columns that fits is copied into the region and its descriptor goes to
+   * @ref send_shared (result path v3). The region is given as the request carried it; the
+   * executor resolves and checks it against its own mapping of the segment.
+   *
+   * Constructible from a @ref result_sink alone (no region), so that a caller without a region
+   * passes its IPC sink as before.
+   */
+  struct result_transport {
+    /// Takes one serialized slice. Throws if the node manager no longer reads.
+    result_sink send_ipc;
+    /// Takes one shared slice's descriptor. Throws if the node manager no longer reads.
+    std::function<void(proto::SharedResultSlice)> send_shared;
+    /// The region's handle in the segment, as `ExecutePlanRequest.result_region` carried it.
+    std::int64_t region_handle = 0;
+    /// The region's bytes; 0 if the request carried no region.
+    std::int64_t region_bytes = 0;
+
+    result_transport() = default;
+
+    /** @brief A transport without a region that sends every slice to @p send. */
+    template <typename Sink>
+      requires(!std::is_same_v<std::remove_cvref_t<Sink>, result_transport> &&
+               std::is_constructible_v<result_sink, Sink &&>)
+    result_transport(Sink&& send)  // NOLINT(google-explicit-constructor): a sink is a transport
+      : send_ipc(std::forward<Sink>(send))
+    {
+    }
+
+    /** @brief Whether the request carried a region and shared slices can be sent. */
+    [[nodiscard]] bool has_region() const noexcept
+    {
+      return region_bytes > 0 && static_cast<bool>(send_shared);
+    }
+  };
+
   /** @brief Callback invoked to execute a deserialized physical plan. */
   using execute_callback =
     std::function<execution_result(physical::identified_plan plan,
                                    utility::uuid query_id,
                                    std::vector<storage::descriptor> descriptors,
                                    gqe::optimization_parameters opt_params,
-                                   result_sink const& send_slice,
+                                   result_transport const& results,
                                    std::optional<storage::device_cache_scope> cache_scope)>;
 
   /** @brief One statistics table's freshly-projected contents to materialize. */

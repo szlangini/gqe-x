@@ -414,6 +414,12 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
       "GQE_DEVICE_COLUMN_CACHE_MIN_FREE_BYTES", p.device_column_cache_min_free_bytes);
     p.recursive_invariant_max_bytes =
       parse_env_byte_count("GQE_RECURSIVE_INVARIANT_MAX_BYTES", p.recursive_invariant_max_bytes);
+    p.use_shared_memory_results =
+      parse_env_variable("GQE_RESULT_SHARED_MEMORY", p.use_shared_memory_results);
+    p.result_region_max_bytes =
+      parse_env_byte_count("GQE_RESULT_REGION_MAX_BYTES", p.result_region_max_bytes);
+    p.result_region_budget_bytes =
+      parse_env_byte_count("GQE_RESULT_REGION_BUDGET_BYTES", p.result_region_budget_bytes);
 
     p.serialize_tables_to_disk =
       parse_env_variable("GQE_SERIALIZE_TABLES_TO_DISK", p.serialize_tables_to_disk);

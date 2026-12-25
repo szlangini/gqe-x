@@ -1760,6 +1760,19 @@ target_link_libraries(result_stream_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                  GTest::gtest_main)
 add_test(NAME result_stream_test COMMAND result_stream_test)
 
+# CP7 result path v3: the node manager's result regions over a real shared-memory segment
+# (result_region.cpp is in libgqe), and the task-manager group's quarantine. CPU only.
+add_executable(
+  result_region_test
+  node_manager/result_region_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/node_manager/task_manager_group.cpp
+  ${CMAKE_SOURCE_DIR}/src/node_manager/spawn.cpp)
+target_include_directories(result_region_test BEFORE
+                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
+target_link_libraries(result_region_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
+                                                 GTest::gtest_main)
+add_test(NAME result_region_test COMMAND result_region_test)
+
 add_executable(
   process_group_test node_manager/process_group_test.cpp
                      ${CMAKE_SOURCE_DIR}/src/node_manager/spawn.cpp)

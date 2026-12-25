@@ -207,15 +207,40 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
     // slices only if that status is success, so a failure after some slices discards them.
     proto::ExecutePlanResponse response;
     std::int64_t slices_sent = 0;
-    auto const send_slice = [&](std::string arrow_ipc) {
-      proto::ExecutePlanResponse slice;
-      slice.set_arrow_ipc_result(std::move(arrow_ipc));
+    auto const write_slice   = [&](proto::ExecutePlanResponse const& slice) {
+#ifdef GQE_ENABLE_FAULT_INJECTION
+      // Test hook: the listed rank fails once it sent as many slices as the line's second field.
+      if (auto const trigger =
+            utility::fault_injection::find_trigger("GQE_TEST_FAIL_RESULT_SLICE_FILE", _rank);
+          trigger.has_value() && slices_sent >= trigger->delay.count()) {
+        throw std::runtime_error(std::format(
+          "ExecutePlan: injected failure after {} result slices (GQE_TEST_FAIL_RESULT_SLICE_FILE)",
+          slices_sent));
+      }
+#endif
       if (!writer->Write(slice)) {
         throw std::runtime_error(
           "ExecutePlan: the node manager stopped reading the result (cancelled or disconnected)");
       }
       ++slices_sent;
     };
+    // CP7: the slices travel in the request's result region where they can (result path v3),
+    // otherwise as Arrow IPC streams; either way one message per slice, before the status.
+    service::result_transport results;
+    results.send_ipc = [&](std::string arrow_ipc) {
+      proto::ExecutePlanResponse slice;
+      slice.set_arrow_ipc_result(std::move(arrow_ipc));
+      write_slice(slice);
+    };
+    if (request->has_result_region() && request->result_region().bytes() > 0) {
+      results.send_shared = [&](proto::SharedResultSlice shared) {
+        proto::ExecutePlanResponse slice;
+        *slice.mutable_shared_slice() = std::move(shared);
+        write_slice(slice);
+      };
+      results.region_handle = request->result_region().handle();
+      results.region_bytes  = request->result_region().bytes();
+    }
     node_manager::respond_to_operation(response, _rank, "ExecutePlan", [&] {
       auto const query_id = rpc::deserialize_uuid(request->query_id());
       GQE_LOG_TRACE("Task manager rank {}: received request (query {})", _rank, query_id);
@@ -263,7 +288,7 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
                                 query_id,
                                 std::move(descriptors),
                                 std::move(opt_params),
-                                send_slice,
+                                results,
                                 cache_scope);
       if (result.has_write_stats) {
         *response.mutable_write_statistics() = std::move(result.write_stats);
@@ -273,6 +298,7 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
     // The status message: no slice (respond_to_operation sets none; a node-fatal response is
     // cleared anyway).
     response.clear_arrow_ipc_result();
+    response.clear_shared_slice();
     response.set_result_slices(slices_sent);
     if (!writer->Write(response)) {
       GQE_LOG_ERROR("Task manager rank {}: the node manager did not take the ExecutePlan status",

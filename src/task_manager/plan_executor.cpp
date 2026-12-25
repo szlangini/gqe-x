@@ -454,6 +454,16 @@ pinned_result_slice::pinned_result_slice(cudf::table_view view,
                                          std::span<std::string const> column_names,
                                          cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr)
+  : pinned_result_slice(view, column_names, stream, mr, nullptr, {})
+{
+}
+
+pinned_result_slice::pinned_result_slice(cudf::table_view view,
+                                         std::span<std::string const> column_names,
+                                         cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr,
+                                         result_region_writer* region,
+                                         std::string_view evidence_slice)
 {
   GQE_EXPECTS(supports(view), "pinned_result_slice: unsupported view", std::invalid_argument);
   GQE_EXPECTS(static_cast<cudf::size_type>(column_names.size()) == view.num_columns(),
@@ -534,16 +544,42 @@ pinned_result_slice::pinned_result_slice(cudf::table_view view,
     }
     _columns.push_back(layout);
   }
+  _total = std::max<std::int64_t>(total, 1);
+  for (auto const& c : copies) {
+    _payload += c.bytes;
+  }
 
+  std::uint8_t* host = nullptr;
+  if (region != nullptr) {
+    // CP7: straight into the result region, or not at all (the caller falls back).
+    auto const offset = region->reserve(_total);
+    if (!offset.has_value()) { return; }
+    _region_offset = *offset;
+    host           = reinterpret_cast<std::uint8_t*>(region->base()) + *offset;
+  }
   GQE_CUDA_TRY(cudaEventCreateWithFlags(&_copied.event, cudaEventDisableTiming));
-  // One allocation from cuDF's pinned pool. Its earlier users on this stream are ordered before
-  // these copies, and the host reads it only after the event below.
-  _pinned = std::make_shared<rmm::device_buffer>(
-    static_cast<std::size_t>(std::max<std::int64_t>(total, 1)),
-    stream,
-    rmm::device_async_resource_ref{cudf::get_pinned_memory_resource()});
-  auto* const host = static_cast<std::uint8_t*>(_pinned->data());
+  if (host == nullptr) {
+    // One allocation from cuDF's pinned pool. Its earlier users on this stream are ordered before
+    // these copies, and the host reads it only after the event below.
+    _pinned = std::make_shared<rmm::device_buffer>(
+      static_cast<std::size_t>(_total),
+      stream,
+      rmm::device_async_resource_ref{cudf::get_pinned_memory_resource()});
+    host = static_cast<std::uint8_t*>(_pinned->data());
+  }
   try {
+    // CP7 E2: every copy in the range is from device memory to the host, `bytes` in total.
+    utility::evidence_range copy_range;
+    if (!evidence_slice.empty() && utility::evidence_enabled()) {
+      std::string bytes_field{"bytes="};
+      bytes_field +=
+        std::string_view(utility::evidence_number(static_cast<std::uint64_t>(_payload)));
+      copy_range.open("gqe_result_copy",
+                      evidence_slice,
+                      "dir=d2h",
+                      bytes_field,
+                      _region_offset >= 0 ? "dst=shm" : "dst=pinned");
+    }
     for (auto const& c : copies) {
       GQE_CUDA_TRY(cudaMemcpyAsync(host + c.offset,
                                    c.source,
@@ -553,7 +589,8 @@ pinned_result_slice::pinned_result_slice(cudf::table_view view,
     }
     GQE_CUDA_TRY(cudaEventRecord(_copied.event, stream.get()));
   } catch (...) {
-    // Copies already enqueued must finish before the members free their memory.
+    // Copies already enqueued must finish before the members free their memory, and before the
+    // region's bytes can be given up.
     std::ignore = cudaStreamSynchronize(stream.get());
     throw;
   }
@@ -568,79 +605,203 @@ pinned_result_slice::copy_event::~copy_event()
   }
 }
 
-std::shared_ptr<arrow::RecordBatch> pinned_result_slice::finish()
+void pinned_result_slice::wait_for_copies()
 {
   GQE_EXPECTS(!_finished, "pinned_result_slice::finish: called twice", std::logic_error);
+  GQE_EXPECTS(is_staged(), "pinned_result_slice::finish: nothing was staged", std::logic_error);
   _finished = true;
   // Only this slice's copies: a slice staged after this one keeps copying.
   GQE_CUDA_TRY(cudaEventSynchronize(_copied.event));
   // The device sources are no longer read (stream-ordered frees on their stream).
   _temporaries.clear();
   _compacted.owned.clear();
-
-  auto const buffer = [&](std::int64_t offset,
-                          std::int64_t size) -> std::shared_ptr<arrow::Buffer> {
-    if (offset < 0) { return nullptr; }
-    return std::make_shared<pinned_view_buffer>(_pinned, offset, size);
-  };
-  auto const* const host = static_cast<std::uint8_t const*>(_pinned->data());
-  std::vector<std::shared_ptr<arrow::Array>> arrays;
-  arrays.reserve(_columns.size());
-  for (std::size_t i = 0; i < _columns.size(); ++i) {
-    auto const& layout = _columns[i];
-    auto const& type   = _schema->field(static_cast<int>(i))->type();
-    auto validity      = buffer(layout.validity, bytes_for_bits(_rows));
-    std::vector<std::shared_ptr<arrow::Buffer>> buffers{std::move(validity),
-                                                        buffer(layout.data, layout.data_bytes)};
-    if (layout.offsets_width != 0) {
-      // As Arrow's C-data import: the characters up to the last offset.
-      std::int64_t last       = 0;
-      auto const* last_offset = host + layout.data + _rows * layout.offsets_width;
-      if (layout.offsets_width == 8) {
-        std::int64_t value = 0;
-        std::memcpy(&value, last_offset, sizeof(value));
-        last = value;
-      } else {
-        std::int32_t value = 0;
-        std::memcpy(&value, last_offset, sizeof(value));
-        last = value;
-      }
-      GQE_EXPECTS(last >= 0 && last <= layout.chars_bytes,
-                  "pinned_result_slice: a STRING column's last offset exceeds its characters",
-                  std::logic_error);
-      buffers.push_back(buffer(layout.chars, last));
-    }
-    arrays.push_back(arrow::MakeArray(
-      arrow::ArrayData::Make(type, _rows, std::move(buffers), layout.null_count, /*offset=*/0)));
-  }
-  return arrow::RecordBatch::Make(_schema, _rows, std::move(arrays));
 }
 
-std::int64_t send_result_views(std::span<cudf::table_view const> views,
-                               std::int64_t slice_bytes,
-                               std::int64_t max_message_bytes,
-                               cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr,
-                               service::result_sink const& send_slice)
+std::shared_ptr<arrow::RecordBatch> pinned_result_slice::finish()
 {
-  GQE_EXPECTS(!views.empty(), "send_result_views: no result view", std::invalid_argument);
+  GQE_EXPECTS(!is_in_region(),
+              "pinned_result_slice::finish: the slice is in a result region",
+              std::logic_error);
+  wait_for_copies();
+  auto pinned = _pinned;
+  return rpc::make_flat_batch(
+    _schema, _rows, _columns, [&](std::int64_t offset, std::int64_t size) {
+      return std::make_shared<pinned_view_buffer>(pinned, offset, size);
+    });
+}
+
+shared_result_slice_layout pinned_result_slice::finish_shared()
+{
+  GQE_EXPECTS(is_in_region(),
+              "pinned_result_slice::finish_shared: the slice is not in a result region",
+              std::logic_error);
+  wait_for_copies();
+  shared_result_slice_layout layout{.offset        = _region_offset,
+                                    .bytes         = _total,
+                                    .rows          = _rows,
+                                    .schema        = _schema,
+                                    .columns       = _columns,
+                                    .payload_bytes = _payload};
+  // Relative to the region's first byte.
+  for (auto& column : layout.columns) {
+    for (auto* offset : {&column.validity, &column.data, &column.chars}) {
+      if (*offset >= 0) { *offset += _region_offset; }
+    }
+  }
+  return layout;
+}
+
+result_region_writer::result_region_writer(std::byte* base, std::int64_t bytes)
+  : _base(base), _bytes(bytes)
+{
+  GQE_EXPECTS(
+    base != nullptr && bytes > 0 && reinterpret_cast<std::uintptr_t>(base) % slice_alignment == 0,
+    "result_region_writer: needs a non-empty region on a 64-byte boundary",
+    std::invalid_argument);
+}
+
+std::optional<std::int64_t> result_region_writer::reserve(std::int64_t bytes) noexcept
+{
+  if (!_is_open || bytes <= 0) { return std::nullopt; }
+  auto const offset = (_used + slice_alignment - 1) / slice_alignment * slice_alignment;
+  if (offset > _bytes || bytes > _bytes - offset) {
+    // Sticky: every later slice of the result takes the gRPC path, after this one.
+    _is_open = false;
+    return std::nullopt;
+  }
+  _used = offset + bytes;
+  return offset;
+}
+
+namespace {
+
+/**
+ * @brief CP7: the evidence of one result's slices (experiment/design/PERF-CP7-RESULTPATH.md
+ * section 1.7) and their totals for `result_end`.
+ */
+struct result_evidence {
+  std::string_view query;       ///< Empty: no marks (counters only).
+  std::int64_t slice_base = 0;  ///< The planned-range index of the IPC path's first range.
+  std::int64_t slices     = 0;  ///< Slices sent, of both kinds.
+  std::int64_t shm_slices = 0;
+  std::int64_t rows       = 0;
+  std::string current_id;         ///< The slice id of the IPC path's last host copy.
+  std::int64_t current_rows = 0;  ///< Its rows.
+  std::string range_id;           ///< The id of the IPC path's last in-order range.
+  std::int64_t halves = 0;        ///< The halves of that range copied so far.
+
+  [[nodiscard]] bool enabled() const noexcept
+  {
+    return !query.empty() && utility::evidence_enabled();
+  }
+
+  /// E4 for one slice handed to the transport.
+  void sent(std::string_view id, char const* transport, std::int64_t num_rows, std::int64_t bytes)
+  {
+    ++slices;
+    rows += num_rows;
+    if (!enabled()) { return; }
+    utility::evidence_mark("result_slice",
+                           query,
+                           id,
+                           transport,
+                           utility::evidence_number(static_cast<std::uint64_t>(num_rows)),
+                           utility::evidence_number(static_cast<std::uint64_t>(bytes)));
+  }
+
+  /// E5 after the last slice.
+  void end() const noexcept
+  {
+    if (!enabled()) { return; }
+    utility::evidence_mark("result_end",
+                           query,
+                           utility::evidence_number(static_cast<std::uint64_t>(slices)),
+                           utility::evidence_number(static_cast<std::uint64_t>(shm_slices)),
+                           utility::evidence_number(static_cast<std::uint64_t>(rows)));
+  }
+};
+
+/// The Arrow field names of a result's columns, as before.
+std::vector<std::string> result_column_names(cudf::table_view const& view)
+{
   std::vector<std::string> column_names;
-  auto const num_cols = views[0].num_columns();
+  auto const num_cols = view.num_columns();
   column_names.reserve(num_cols);
   for (cudf::size_type i = 0; i < num_cols; ++i) {
     column_names.push_back(std::format("column_{}", i));
   }
-  auto const to_host = [&](cudf::table_view const& view) {
+  return column_names;
+}
+
+/// One range of one result view, in the order the ranges are sent.
+struct planned_range {
+  std::size_t view;
+  rpc::row_range range;
+  bool operator==(planned_range const&) const = default;
+};
+
+/// The ranges every view is sent in, in order, and each view's estimated device bytes.
+struct result_plan {
+  std::vector<std::int64_t> view_bytes;
+  std::vector<planned_range> ranges;
+};
+
+result_plan plan_result_ranges(std::span<cudf::table_view const> views,
+                               std::int64_t slice_bytes,
+                               cuda::stream_ref stream)
+{
+  result_plan plan;
+  plan.view_bytes.assign(views.size(), 0);
+  for (std::size_t v = 0; v < views.size(); ++v) {
+    if (views[v].num_rows() == 0) { continue; }
+    plan.view_bytes[v] = device_bytes(views[v], stream);
+    for (auto const range :
+         rpc::result_row_ranges(views[v].num_rows(), plan.view_bytes[v], slice_bytes)) {
+      plan.ranges.push_back({v, range});
+    }
+  }
+  return plan;
+}
+
+/**
+ * @brief The v2 result path (@ref send_result_views without a region). With @p evidence, also
+ * the CP7 evidence of its slices; without, exactly the v2 path.
+ */
+std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
+                                   std::int64_t slice_bytes,
+                                   std::int64_t max_message_bytes,
+                                   cuda::stream_ref stream,
+                                   rmm::device_async_resource_ref mr,
+                                   service::result_sink const& send_slice,
+                                   result_evidence* evidence)
+{
+  GQE_EXPECTS(!views.empty(), "send_result_views: no result view", std::invalid_argument);
+  auto const column_names = result_column_names(views[0]);
+  auto const to_host      = [&](cudf::table_view const& view, std::string_view id) {
+    // CP7 E3: cuDF decides the copies.
+    utility::evidence_range copy_range;
+    if (evidence != nullptr && evidence->enabled()) {
+      copy_range.open("gqe_result_copy", id, "dir=d2h", "bytes=0", "dst=cudf");
+    }
     // The copies of sliced STRING columns live until the host copy is complete.
     auto const compacted = compact_sliced_strings(view, stream, mr);
     return gqe::utility::cudf_table_to_arrow(
       std::span<cudf::table_view const>(&compacted.view, 1), column_names, stream, mr);
   };
+  auto const id_of = [&](std::size_t planned) {
+    return evidence == nullptr
+             ? std::string{}
+             : std::to_string(evidence->slice_base + static_cast<std::int64_t>(planned));
+  };
   bool const all_empty =
     std::ranges::all_of(views, [](auto const& view) { return view.num_rows() == 0; });
   if (all_empty) {
     // The schema of an empty result, as before (the node manager answers it as empty).
-    send_slice(rpc::to_arrow_ipc(*to_host(views[0])));
+    auto const id    = id_of(0);
+    auto ipc         = rpc::to_arrow_ipc(*to_host(views[0], id));
+    auto const bytes = static_cast<std::int64_t>(ipc.size());
+    send_slice(std::move(ipc));
+    if (evidence != nullptr) { evidence->sent(id, "grpc", 0, bytes); }
     return 1;
   }
 
@@ -654,38 +815,36 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
   };
   rpc::result_slice_pipeline pipeline(
     send_slice, slices_of(pipeline_start_slices), slices_of(pipeline_max_message_slices));
-  auto const send = [&](std::string ipc) { pipeline(std::move(ipc)); };
+  auto const send = [&](std::string ipc) {
+    if (evidence == nullptr) {
+      pipeline(std::move(ipc));
+      return;
+    }
+    auto const bytes = static_cast<std::int64_t>(ipc.size());
+    pipeline(std::move(ipc));
+    evidence->sent(evidence->current_id, "grpc", evidence->current_rows, bytes);
+  };
 
   // P-RESULT v2: the ranges every view is sent in, in order (`send_result_slices` cuts the same
   // ranges from the same arguments). While range i is encoded and sent, the copies of range i+1
   // into pinned memory already run (`pinned_result_slice`): at most two staged ranges exist.
-  struct planned_range {
-    std::size_t view;
-    rpc::row_range range;
-    bool operator==(planned_range const&) const = default;
-  };
-  std::vector<std::int64_t> view_bytes(views.size(), 0);
-  std::vector<planned_range> plan;
-  for (std::size_t v = 0; v < views.size(); ++v) {
-    if (views[v].num_rows() == 0) { continue; }
-    view_bytes[v] = device_bytes(views[v], stream);
-    for (auto const range :
-         rpc::result_row_ranges(views[v].num_rows(), view_bytes[v], slice_bytes)) {
-      plan.push_back({v, range});
-    }
-  }
-  auto const slice_of = [&](planned_range const& at) {
+  auto const planned     = plan_result_ranges(views, slice_bytes, stream);
+  auto const& view_bytes = planned.view_bytes;
+  auto const& plan       = planned.ranges;
+  auto const slice_of    = [&](planned_range const& at) {
     std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(at.range.begin),
                                                 static_cast<cudf::size_type>(at.range.end)};
     return cudf::slice(views[at.view], bounds, stream).front();
   };
   // Stages @p slice, or returns null if its columns need the old host copy.
-  auto const stage_slice =
-    [&](cudf::table_view const& slice) -> std::unique_ptr<pinned_result_slice> {
+  auto const stage_slice = [&](cudf::table_view const& slice,
+                               std::string_view id) -> std::unique_ptr<pinned_result_slice> {
     if (!pinned_result_slice::supports(slice)) { return nullptr; }
-    return std::make_unique<pinned_result_slice>(slice, column_names, stream, mr);
+    return std::make_unique<pinned_result_slice>(slice, column_names, stream, mr, nullptr, id);
   };
-  auto const stage = [&](planned_range const& at) { return stage_slice(slice_of(at)); };
+  auto const stage = [&](planned_range const& at, std::string_view id) {
+    return stage_slice(slice_of(at), id);
+  };
   // Prefetching stages range i+1 while range i still holds its device temporaries and pinned
   // memory. It is skipped for a range over `prefetch_max_bytes` device bytes (the ranges are
   // `slice_bytes` on average, a range of long strings can be far larger), and given up for the rest
@@ -693,12 +852,13 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
   // on its own. Slicing (null counts) and sizing (string offsets read back) are part of the
   // speculative work, so they are inside the recovery too; the slice is reused for staging.
   bool prefetch             = true;
-  auto const prefetch_stage = [&](planned_range const& at) -> std::unique_ptr<pinned_result_slice> {
+  auto const prefetch_stage = [&](planned_range const& at,
+                                  std::string_view id) -> std::unique_ptr<pinned_result_slice> {
     if (!prefetch) { return nullptr; }
     try {
       auto const slice = slice_of(at);
       if (device_bytes(slice, stream) > prefetch_max_bytes) { return nullptr; }
-      return stage_slice(slice);
+      return stage_slice(slice, id);
     } catch (rmm::bad_alloc const& error) {
       GQE_LOG_DEBUG("send_result_views: prefetch failed ({}); sending one range at a time",
                     error.what());
@@ -720,15 +880,30 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     }
     // A range out of order (a halved slice's half) is copied on its own; the staged one waits.
     bool const in_order = next_planned < plan.size() && plan[next_planned] == at;
+    std::string id;
+    if (evidence != nullptr) {
+      // CP7: a range's id is its planned index; a half's is the range's id and its number.
+      if (in_order) {
+        id                 = id_of(next_planned);
+        evidence->range_id = id;
+        evidence->halves   = 0;
+      } else {
+        id = std::format("{}.{}", evidence->range_id, ++evidence->halves);
+      }
+    }
     if (in_order) { ++next_planned; }
-    if (current == nullptr) { current = stage(at); }
+    if (current == nullptr) { current = stage(at, id); }
     if (in_order && staged == nullptr && next_planned < plan.size()) {
       // Enqueued before this range is waited for: its copies overlap this range's encoding.
-      staged = prefetch_stage(plan[next_planned]);
+      staged = prefetch_stage(plan[next_planned], id_of(next_planned));
       if (staged != nullptr) { staged_at = plan[next_planned]; }
     }
-    if (current != nullptr) { return current->finish(); }
-    return to_host(slice_of(at));
+    auto batch = current != nullptr ? current->finish() : to_host(slice_of(at), id);
+    if (evidence != nullptr) {
+      evidence->current_id   = std::move(id);
+      evidence->current_rows = batch->num_rows();
+    }
+    return batch;
   };
 
   std::int64_t sent = 0;
@@ -747,12 +922,155 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
   return sent;
 }
 
+}  // namespace
+
+std::int64_t send_result_views(std::span<cudf::table_view const> views,
+                               std::int64_t slice_bytes,
+                               std::int64_t max_message_bytes,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr,
+                               service::result_sink const& send_slice)
+{
+  return send_ipc_result_views(
+    views, slice_bytes, max_message_bytes, stream, mr, send_slice, /*evidence=*/nullptr);
+}
+
+std::int64_t send_result_views(std::span<cudf::table_view const> views,
+                               std::int64_t slice_bytes,
+                               std::int64_t max_message_bytes,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr,
+                               result_region_writer& region,
+                               service::result_transport const& transport,
+                               std::string_view evidence_query)
+{
+  GQE_EXPECTS(!views.empty(), "send_result_views: no result view", std::invalid_argument);
+  GQE_EXPECTS(static_cast<bool>(transport.send_ipc) && static_cast<bool>(transport.send_shared),
+              "send_result_views: a region needs both transports",
+              std::invalid_argument);
+  result_evidence evidence{.query = evidence_query};
+  bool const all_empty =
+    std::ranges::all_of(views, [](auto const& view) { return view.num_rows() == 0; });
+  if (all_empty) {
+    region.close();
+    auto const sent = send_ipc_result_views(
+      views, slice_bytes, max_message_bytes, stream, mr, transport.send_ipc, &evidence);
+    evidence.end();
+    return sent;
+  }
+
+  auto const column_names = result_column_names(views[0]);
+  auto const planned      = plan_result_ranges(views, slice_bytes, stream);
+  auto const& plan        = planned.ranges;
+  auto const slice_of     = [&](planned_range const& at) {
+    std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(at.range.begin),
+                                                static_cast<cudf::size_type>(at.range.end)};
+    return cudf::slice(views[at.view], bounds, stream).front();
+  };
+  // Stages @p slice in the region, or returns null (and closes the region) if its columns are not
+  // flat or it does not fit: from there on, every row takes the gRPC path.
+  auto const stage = [&](cudf::table_view const& slice,
+                         std::string_view id) -> std::unique_ptr<pinned_result_slice> {
+    if (!region.is_open()) { return nullptr; }
+    if (!pinned_result_slice::supports(slice)) {
+      region.close();
+      return nullptr;
+    }
+    auto staged =
+      std::make_unique<pinned_result_slice>(slice, column_names, stream, mr, &region, id);
+    if (!staged->is_staged()) { return nullptr; }
+    return staged;
+  };
+  // As in v2: range i+1 is staged before range i is waited for, unless it is large or an
+  // allocation failed before.
+  bool prefetch             = true;
+  auto const prefetch_stage = [&](planned_range const& at,
+                                  std::string_view id) -> std::unique_ptr<pinned_result_slice> {
+    if (!prefetch) { return nullptr; }
+    try {
+      auto const slice = slice_of(at);
+      if (device_bytes(slice, stream) > prefetch_max_bytes) { return nullptr; }
+      return stage(slice, id);
+    } catch (rmm::bad_alloc const& error) {
+      GQE_LOG_DEBUG("send_result_views: prefetch failed ({}); sending one range at a time",
+                    error.what());
+    } catch (std::bad_alloc const& error) {
+      GQE_LOG_DEBUG("send_result_views: prefetch failed ({}); sending one range at a time",
+                    error.what());
+    }
+    prefetch = false;
+    return nullptr;
+  };
+
+  std::int64_t sent = 0;
+  std::size_t next  = 0;                        // The planned range to send next.
+  std::unique_ptr<pinned_result_slice> staged;  // Range `next`, if staged ahead.
+  for (; next < plan.size(); ++next) {
+    auto const id = std::to_string(next);
+    auto current  = std::move(staged);
+    if (current == nullptr) { current = stage(slice_of(plan[next]), id); }
+    if (current == nullptr) { break; }
+    if (next + 1 < plan.size()) {
+      staged = prefetch_stage(plan[next + 1], std::to_string(next + 1));
+    }
+    // The descriptor goes out only once the slice's copies completed: the node manager may read
+    // the bytes as soon as it arrives.
+    auto const layout = current->finish_shared();
+    current.reset();
+    transport.send_shared(rpc::describe_shared_slice(
+      layout.offset, layout.bytes, layout.rows, *layout.schema, layout.columns));
+    ++sent;
+    ++evidence.shm_slices;
+    evidence.sent(id, "shm", layout.rows, layout.bytes);
+  }
+  if (next < plan.size()) {
+    // The rest, from the first range that did not go through the region, exactly as v2 sends it.
+    region.close();
+    auto const& first = plan[next];
+    std::vector<cudf::table_view> rest;
+    auto const first_rows = views[first.view].num_rows();
+    std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(first.range.begin),
+                                                first_rows};
+    rest.push_back(cudf::slice(views[first.view], bounds, stream).front());
+    for (auto v = first.view + 1; v < views.size(); ++v) {
+      rest.push_back(views[v]);
+    }
+    evidence.slice_base = static_cast<std::int64_t>(next);
+    sent += send_ipc_result_views(
+      rest, slice_bytes, max_message_bytes, stream, mr, transport.send_ipc, &evidence);
+  }
+  evidence.end();
+  return sent;
+}
+
+std::optional<result_region_writer> plan_executor::resolve_result_region(
+  service::result_transport const& results)
+{
+  if (!results.has_region()) { return std::nullopt; }
+  auto& segment      = _ctx->shared_memory_segment();
+  auto const mapping = reinterpret_cast<std::uintptr_t>(segment.get_address());
+  auto const size    = static_cast<std::uintptr_t>(segment.get_size());
+  auto* const base   = static_cast<std::byte*>(
+    results.region_handle < 0 ? nullptr : segment.get_address_from_handle(results.region_handle));
+  auto const address = reinterpret_cast<std::uintptr_t>(base);
+  auto const bytes   = static_cast<std::uintptr_t>(results.region_bytes);
+  // Fail closed: a region outside this process's mapping of the segment is a protocol error.
+  if (base == nullptr || address < mapping || address - mapping > size ||
+      bytes > size - (address - mapping) || address % result_region_writer::slice_alignment != 0) {
+    throw std::runtime_error(std::format(
+      "ExecutePlan: the result region (handle {}, {} bytes) does not lie in the shared segment",
+      results.region_handle,
+      results.region_bytes));
+  }
+  return result_region_writer(base, results.region_bytes);
+}
+
 service::execution_result plan_executor::operator()(
   physical::identified_plan physical_plan,
   utility::uuid query_id,
   std::vector<storage::descriptor> descriptors,
   gqe::optimization_parameters opt_params,
-  service::result_sink const& send_slice,
+  service::result_transport const& results,
   std::optional<storage::device_cache_scope> cache_scope)
 {
   GQE_LOG_INFO("Task manager rank {} executing query {}", _rank, query_id);
@@ -919,13 +1237,34 @@ service::execution_result plan_executor::operator()(
       }
 
       if (!result_views.empty()) {
-        // UC08 E2: in slices, one host copy at a time (gqe/rpc/result_stream.hpp).
-        auto const slices = send_result_views(result_views,
-                                              rpc::task_result_slice_bytes(),
-                                              rpc::max_result_message_bytes,
-                                              result_stream,
-                                              result_mr,
-                                              send_slice);
+        // CP7 result path v3: the node manager's result region, if the request carried one.
+        auto region = resolve_result_region(results);
+        std::string evidence_query;
+        if (utility::evidence_enabled()) {
+          evidence_query = query_id.to_string();
+          // CP7 E1: the region's bytes; 0 for none.
+          utility::evidence_mark("result_region",
+                                 evidence_query,
+                                 utility::evidence_number(static_cast<std::uint64_t>(_rank)),
+                                 utility::evidence_number(static_cast<std::uint64_t>(
+                                   region.has_value() ? region->bytes() : 0)));
+        }
+        // UC08 E2: in slices, one host copy at a time (gqe/rpc/result_stream.hpp). Without a
+        // region, exactly the v2 path.
+        auto const slices = region.has_value() ? send_result_views(result_views,
+                                                                   rpc::task_result_slice_bytes(),
+                                                                   rpc::max_result_message_bytes,
+                                                                   result_stream,
+                                                                   result_mr,
+                                                                   *region,
+                                                                   results,
+                                                                   evidence_query)
+                                               : send_result_views(result_views,
+                                                                   rpc::task_result_slice_bytes(),
+                                                                   rpc::max_result_message_bytes,
+                                                                   result_stream,
+                                                                   result_mr,
+                                                                   results.send_ipc);
         GQE_LOG_DEBUG("Task manager rank {}: sent the result of query {} in {} slices",
                       _rank,
                       query_id,

@@ -18,7 +18,9 @@
 #include <gqe/node_manager/fault_boundary.hpp>
 
 #include <gqe/rpc/result_stream.hpp>
+#include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/utility/cuda.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <cuda_runtime_api.h>
@@ -106,7 +108,41 @@ task_manager_client::task_manager_client(std::shared_ptr<grpc::Channel> channel,
 {
 }
 
-execute_plan_stream::execute_plan_stream(int rank) : _rank(rank) {}
+execute_plan_stream::execute_plan_stream(int rank,
+                                         std::shared_ptr<result_region> region,
+                                         std::string query)
+  : _rank(rank), _region(std::move(region)), _query(std::move(query))
+{
+}
+
+void execute_plan_stream::add_shared_slice(proto::SharedResultSlice const& slice)
+{
+  if (_region == nullptr) {
+    throw std::runtime_error("a shared slice, but the request carried no result region");
+  }
+  auto const offset = slice.offset();
+  auto const bytes  = slice.bytes();
+  if (offset < _shared_end || bytes <= 0 || bytes > _region->bytes() ||
+      offset > _region->bytes() - bytes) {
+    throw std::runtime_error(std::format(
+      "a shared slice at [{}, {} + {}) outside the result region's unused bytes [{}, {})",
+      offset,
+      offset,
+      bytes,
+      _shared_end,
+      _region->bytes()));
+  }
+  // The descriptor is the task manager's statement that the slice's copies completed: only now
+  // may its bytes be read (result_region::view refuses anything beyond).
+  _region->publish(offset + bytes);
+  _shared_end = offset + bytes;
+  _batches.push_back(rpc::read_shared_slice(
+    slice, offset, _region->bytes(), [&](std::int64_t at, std::int64_t size) {
+      return _region->view(at, size);
+    }));
+  ++_shared_slices;
+  _shared_bytes += bytes;
+}
 
 void execute_plan_stream::add(proto::ExecutePlanResponse message)
 {
@@ -117,6 +153,20 @@ void execute_plan_stream::add(proto::ExecutePlanResponse message)
   if (_status.has_value()) {
     // Nothing may follow the status message, neither a slice nor a second status.
     fail("a message after the status message");
+    return;
+  }
+  if (message.has_shared_slice()) {
+    ++_slices;
+    if (!_protocol_error.empty()) { return; }  // Already rejected; only count and drain.
+    if (!message.arrow_ipc_result().empty()) {
+      fail(std::format("result slice {} carries both an IPC and a shared slice", _slices));
+      return;
+    }
+    try {
+      add_shared_slice(message.shared_slice());
+    } catch (std::exception const& error) {
+      fail(std::format("result slice {} is malformed: {}", _slices, error.what()));
+    }
     return;
   }
   if (message.arrow_ipc_result().empty()) {
@@ -137,6 +187,31 @@ void execute_plan_stream::add(proto::ExecutePlanResponse message)
 }
 
 execute_plan_result execute_plan_stream::finish(grpc::Status const& status) &&
+{
+  auto result = std::move(*this).classify_stream(status);
+  if (!_query.empty() && utility::evidence_enabled()) {
+    // CP7 E6: whether the node manager kept (ok) or discarded the rank's slices.
+    auto const rank          = utility::evidence_number(static_cast<std::uint64_t>(_rank));
+    auto const shared_slices = utility::evidence_number(static_cast<std::uint64_t>(_shared_slices));
+    auto const ipc_slices =
+      utility::evidence_number(static_cast<std::uint64_t>(_slices - _shared_slices));
+    auto const shared_bytes = utility::evidence_number(static_cast<std::uint64_t>(_shared_bytes));
+    utility::evidence_mark("result_handoff",
+                           _query,
+                           rank,
+                           result.outcome == rank_outcome::success ? "ok" : "discarded",
+                           shared_slices,
+                           ipc_slices,
+                           shared_bytes);
+  }
+  if (result.outcome == rank_outcome::success && _region != nullptr) {
+    // Confirmed: the rank no longer writes the region, so its unused bytes go back.
+    _region->shrink_to_published();
+  }
+  return result;
+}
+
+execute_plan_result execute_plan_stream::classify_stream(grpc::Status const& status) &&
 {
   auto const prefix = std::format("Task manager rank {} failed", _rank);
   if (!status.ok()) {
@@ -171,9 +246,18 @@ execute_plan_result execute_plan_stream::finish(grpc::Status const& status) &&
 }
 
 execute_plan_result task_manager_client::execute_plan(grpc::ClientContext& context,
-                                                      proto::ExecutePlanRequest const& request)
+                                                      proto::ExecutePlanRequest const& request,
+                                                      std::shared_ptr<result_region> region)
 {
-  execute_plan_stream stream(_rank);
+  std::string query;
+  if (utility::evidence_enabled() && request.has_query_id()) {
+    try {
+      query = rpc::deserialize_uuid(request.query_id()).to_string();
+    } catch (...) {
+      query.clear();  // Without the id, the evidence mark is not emitted.
+    }
+  }
+  execute_plan_stream stream(_rank, std::move(region), std::move(query));
   auto reader = _stub->ExecutePlan(&context, request);
   proto::ExecutePlanResponse message;
   while (reader->Read(&message)) {

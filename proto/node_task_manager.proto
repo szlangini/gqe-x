@@ -102,6 +102,45 @@ message ExecutePlanRequest {
   // tables of recursive CTEs, which are never named again). The task manager forgets them before
   // the plan runs, so that its remote table cache does not grow with every such table.
   repeated string       evicted_tables          = 9;
+  // CP7 result path v3: a region of the node's shared-memory segment that the node manager
+  // allocated for this execution's result. Unset when the node manager allocated none (write
+  // plans, GQE_RESULT_SHARED_MEMORY off, or no room); the task manager then sends every slice as
+  // arrow_ipc_result, exactly as before.
+  ResultRegion          result_region           = 10;
+}
+
+// CP7: a request-scoped region of the node's shared-memory segment, owned by the node manager.
+message ResultRegion {
+  // Handle of the region's first byte (gqe::shared_segment::get_handle_from_address).
+  int64 handle = 1;
+  // Usable bytes from the first byte.
+  int64 bytes  = 2;
+}
+
+// CP7: one column of a shared result slice. Offsets are relative to the region's first byte.
+message SharedResultColumn {
+  int64 null_count      = 1;
+  // Offset of the validity bitmap, or -1 if the column has none (null_count is then 0).
+  int64 validity_offset = 2;
+  // The fixed-width values, or a string column's offsets.
+  int64 data_offset     = 3;
+  int64 data_bytes      = 4;
+  // A string column's characters; unused (0, 0) otherwise.
+  int64 chars_offset    = 5;
+  int64 chars_bytes     = 6;
+  // Width of a string column's offsets (4 or 8); 0 otherwise.
+  int32 offsets_width   = 7;
+}
+
+// CP7: a result slice that the task manager wrote into the request's result region. Its bytes
+// lie in [offset, offset + bytes) of the region, after every earlier shared slice of the stream.
+message SharedResultSlice {
+  int64 offset   = 1;
+  int64 bytes    = 2;
+  int64 num_rows = 3;
+  // The slice's Arrow schema (arrow::ipc::SerializeSchema).
+  bytes schema   = 4;
+  repeated SharedResultColumn columns = 5;
 }
 
 // P-CACHE: ends a request's device column cache scope on a task manager. The node manager sends
@@ -141,6 +180,10 @@ message ExecutePlanResponse {
   // UC08 E2: in the status message, the number of slice messages this task manager sent before it.
   // The node manager rejects the rank's answer if another number arrived.
   int64 result_slices = 8;
+  // CP7: a slice message that carries its slice in the request's result region instead of in
+  // arrow_ipc_result. A slice message sets exactly one of the two; the status message neither.
+  // result_slices counts both kinds.
+  SharedResultSlice shared_slice = 9;
 }
 
 message HealthCheckRequest {}

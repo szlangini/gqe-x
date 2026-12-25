@@ -45,6 +45,16 @@
  *
  * The rows of the slices, concatenated, are exactly the rows of the result views in order. A
  * result without rows is one slice without rows (its schema), as before.
+ *
+ * # CP7: shared slices (result path v3)
+ *
+ * The node manager may give an execution a region of the node's shared-memory segment
+ * (`ExecutePlanRequest.result_region`). The task manager then copies a slice of flat columns from
+ * the device straight into the region and sends only its descriptor (`ExecutePlanResponse.
+ * shared_slice`, @ref describe_shared_slice). The node manager builds the slice's batch over the
+ * region without a copy (@ref read_shared_slice), with the same buffers as the IPC round trip of
+ * the same slice (@ref make_flat_batch). The shared slices of a stream precede its IPC slices, and
+ * `result_slices` counts both kinds.
  */
 
 #pragma once
@@ -58,9 +68,14 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace gqe::proto {
+class SharedResultSlice;
+}  // namespace gqe::proto
 
 namespace gqe::rpc {
 
@@ -269,6 +284,86 @@ class result_slice_pipeline {
   std::int64_t _sent_by_sender = 0;  ///< The slices the sender sent, as of its last `finish`.
   std::optional<pipelined_slice_sender> _sender;  ///< Started at the first pipelined slice.
 };
+
+/**
+ * @brief Where one flat column's Arrow buffers lie in an allocation: byte offsets from its start,
+ * -1 for no buffer.
+ *
+ * The buffers are those of Arrow's C-data import of `cudf::to_arrow_host` (see
+ * `task_manager::pinned_result_slice`): a validity bitmap of `ceil(rows / 8)` bytes only if the
+ * column has NULLs, `rows * width` data bytes (BOOL: `ceil(rows / 8)` bytes of bit-packed values),
+ * and for strings `rows + 1` offsets of `offsets_width` bytes and the characters.
+ */
+struct flat_column_layout {
+  std::int64_t null_count    = 0;
+  std::int64_t validity      = -1;
+  std::int64_t data          = -1;
+  std::int64_t data_bytes    = 0;
+  std::int64_t chars         = -1;
+  std::int64_t chars_bytes   = 0;
+  std::int32_t offsets_width = 0;  ///< Strings: 4 or 8; 0 for fixed-width columns.
+};
+
+/// Returns a buffer of @p size bytes at byte @p offset of an allocation.
+using flat_buffer_factory =
+  std::function<std::shared_ptr<arrow::Buffer>(std::int64_t offset, std::int64_t size)>;
+
+/**
+ * @brief The batch of @p rows rows whose columns lie in an allocation as @p columns says, one per
+ * field of @p schema, with buffers from @p buffer_at. A string column's characters are exposed up
+ * to its last offset, as Arrow's C-data import does. Copies nothing.
+ *
+ * @throws std::logic_error if a string column's last offset is negative or exceeds its characters.
+ */
+[[nodiscard]] std::shared_ptr<arrow::RecordBatch> make_flat_batch(
+  std::shared_ptr<arrow::Schema> schema,
+  std::int64_t rows,
+  std::span<flat_column_layout const> columns,
+  flat_buffer_factory const& buffer_at);
+
+/**
+ * @brief Whether a field of type @p type can travel as a shared slice: the Arrow types that
+ * `cudf::to_arrow_schema` gives the flat cuDF types (integers, FLOAT, DOUBLE, BOOL, DECIMAL32/64/
+ * 128, DATE32, TIMESTAMP, DURATION, STRING and LARGE_STRING).
+ */
+[[nodiscard]] bool is_shared_slice_type(arrow::DataType const& type);
+
+/**
+ * @brief The descriptor of a slice that lies at [@p offset, @p offset + @p bytes) of a result
+ * region. The column offsets in @p columns are relative to the region's first byte.
+ *
+ * @throws std::runtime_error if Arrow cannot serialize @p schema.
+ */
+[[nodiscard]] proto::SharedResultSlice describe_shared_slice(
+  std::int64_t offset,
+  std::int64_t bytes,
+  std::int64_t rows,
+  arrow::Schema const& schema,
+  std::span<flat_column_layout const> columns);
+
+/**
+ * @brief The node manager's side of a shared slice: validates @p slice against its region and
+ * builds its batch over the region without a copy (@ref make_flat_batch).
+ *
+ * Fail closed: the slice must lie in [@p min_offset, @p region_bytes) with at least one row; its
+ * schema must parse and have one supported field (@ref is_shared_slice_type) per column; each
+ * column's buffers must lie within the slice and have exactly the sizes above (a validity bitmap
+ * exactly when the null count is positive, at most the rows); a string column's offsets width
+ * must match its type, and its first and last offsets must satisfy 0 <= first <= last <= its
+ * characters; and the batch must pass `arrow::RecordBatch::Validate`.
+ *
+ * @param slice The descriptor.
+ * @param min_offset The end of the previous shared slice of the stream (0 for the first).
+ * @param region_bytes The region's usable bytes.
+ * @param buffer_at Returns the region's bytes [offset, offset + size). Called only for ranges
+ * within the slice, after these checks of the descriptor; the string offsets are read through it.
+ * @throws std::runtime_error if any check fails.
+ */
+[[nodiscard]] std::shared_ptr<arrow::RecordBatch> read_shared_slice(
+  proto::SharedResultSlice const& slice,
+  std::int64_t min_offset,
+  std::int64_t region_bytes,
+  flat_buffer_factory const& buffer_at);
 
 /**
  * @brief Decodes one slice that a task manager sent: every record batch of its Arrow IPC stream,
