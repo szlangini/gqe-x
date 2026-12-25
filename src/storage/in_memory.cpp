@@ -31,6 +31,7 @@
 #include <gqe/storage/compression.hpp>
 #include <gqe/storage/device_column_cache.hpp>
 #include <gqe/storage/in_memory_readable_view.hpp>
+#include <gqe/storage/lightweight_column.hpp>
 #include <gqe/storage/oneshot_in_memory_reader.hpp>
 #include <gqe/storage/readable_view.hpp>
 #include <gqe/storage/shared_memory.hpp>
@@ -146,6 +147,7 @@ const char* format_as(const column_layout layout)
     case column_layout::compressed_sliced: return "compressed_sliced";
     case column_layout::string_compressed_sliced: return "string_compressed_sliced";
     case column_layout::large_string_compressed_sliced: return "large_string_compressed_sliced";
+    case column_layout::lightweight: return "lightweight";
   }
   // Throw an exception so this will get fixed quickly when we add a new type.
   throw std::runtime_error("column_layout not supported for log formatting");
@@ -649,6 +651,25 @@ void shared_in_memory_table::row_group_appender::operator()(shared_row_group_sto
   table_storage->append(*_non_owning_segment, std::move(row_group));
 }
 
+bool shared_in_memory_table::row_group_appender::lightweight_encoding() const
+{
+  if (_non_owning_segment == nullptr || _table_handle == shared_memory_handle_t{}) {
+    throw std::logic_error("Shared row-group appender is not initialized");
+  }
+  return resolve_shared_in_memory_table_storage(*_non_owning_segment, _table_handle)
+    ->lightweight_encoding();
+}
+
+void shared_in_memory_table::set_lightweight_encoding(bool enabled)
+{
+  storage().set_lightweight_encoding(enabled);
+}
+
+bool shared_in_memory_table::lightweight_encoding() const
+{
+  return storage().lightweight_encoding();
+}
+
 shared_segment& shared_in_memory_table::row_group_appender::segment() const
 {
   if (_non_owning_segment == nullptr) {
@@ -751,6 +772,10 @@ shared_row_group::shared_row_group(shared_segment& segment,
       case column_layout::large_string_compressed_sliced:
         _columns.push_back(std::make_unique<shared_string_compressed_sliced_column<true>>(
           *_segment, column.storage_handle));
+        break;
+      case column_layout::lightweight:
+        _columns.push_back(
+          std::make_unique<shared_lightweight_column>(*_segment, column.storage_handle));
         break;
       default: throw std::logic_error("Unsupported shared column storage layout");
     }
@@ -1184,6 +1209,15 @@ namespace {
     auto const ncols                     = static_cast<size_t>(row_group.num_columns());
     for (size_t col_idx = 0; col_idx < ncols; ++col_idx) {
       column_base const& col = row_group.get_column(static_cast<cudf::size_type>(col_idx));
+      if (col.layout() == column_layout::lightweight) {
+        // CP6: lightweight columns have no on-disk format. Fail closed before anything is written.
+        throw std::runtime_error(
+          "serialize: column index " + std::to_string(col_idx) + " in row group " +
+          std::to_string(rg_idx) + " of table '" + table_name +
+          "' is stored in the lightweight layout, which does not support serialization; write "
+          "the table with use_lightweight_compression=false (GQE_USE_LIGHTWEIGHT_COMPRESSION=0) "
+          "to serialize it");
+      }
       if (dynamic_cast<compressed_sliced_column_interface const*>(&col) == nullptr) {
         // deserialize requires a `.bin` for every column, so only compressed-sliced columns are
         // supported.
@@ -1516,7 +1550,7 @@ std::shared_mutex& in_memory_table::row_group_latch() const { return _row_group_
 
 in_memory_table::row_group_appender in_memory_table::get_row_group_appender()
 {
-  return {&_row_groups, &_row_group_latch};
+  return {&_row_groups, &_row_group_latch, _lightweight_encoding};
 }
 
 bool shared_in_memory_table::is_readable() const { return true; }
@@ -1627,6 +1661,8 @@ std::unique_ptr<column_base> make_shared_column_wrapper(shared_segment& segment,
     case column_layout::large_string_compressed_sliced:
       return std::make_unique<shared_string_compressed_sliced_column<true>>(segment,
                                                                             handle.storage_handle);
+    case column_layout::lightweight:
+      return std::make_unique<shared_lightweight_column>(segment, handle.storage_handle);
   }
   throw std::logic_error("make_shared_column_wrapper: unsupported column layout");
 }
@@ -1704,7 +1740,8 @@ template <typename StorageT>
       return recompress_shared_column_if_better<
         shared_string_compressed_sliced_column_storage<true>>(
         segment, handle, compression_config, memory_kind, stream, mr);
-    case column_layout::contiguous: return handle;
+    case column_layout::contiguous:
+    case column_layout::lightweight: return handle;
   }
   return handle;
 }
@@ -1932,9 +1969,12 @@ void shared_in_memory_table::deserialize_table_from_disk(
 }
 
 in_memory_table::row_group_appender::row_group_appender(
-  std::deque<row_group>* non_owning_row_groups, std::shared_mutex* non_owning_row_group_latch)
+  std::deque<row_group>* non_owning_row_groups,
+  std::shared_mutex* non_owning_row_group_latch,
+  bool lightweight_encoding)
   : _non_owning_row_groups(non_owning_row_groups),
-    _non_owning_row_group_latch(non_owning_row_group_latch)
+    _non_owning_row_group_latch(non_owning_row_group_latch),
+    _lightweight_encoding(lightweight_encoding)
 {
 }
 
@@ -2086,6 +2126,13 @@ namespace {
                                                         pruning_results_t const& pruning_results,
                                                         cudf::size_type column_idx)
 {
+  // CP6: a column with any lightweight row group uses the lightweight builder, which also copies
+  // contiguous row groups.
+  for (auto const& [row_group, pruning_result] : pruning_results) {
+    if (row_group->get_column(column_idx).layout() == column_layout::lightweight) {
+      return column_layout::lightweight;
+    }
+  }
   auto const first_layout = pruning_results.front().first->get_column(column_idx).layout();
   if (cudf_type != cudf::data_type(cudf::type_id::STRING) ||
       !detail::is_compressed_string_layout(first_layout)) {
@@ -2125,6 +2172,10 @@ std::unique_ptr<output_column_builder> make_output_column_builder(
   std::shared_ptr<pruning_results_t> pruning_results,
   cudf::size_type column_idx)
 {
+  if (layout == column_layout::lightweight) {
+    return std::make_unique<lightweight_output_column_builder>(
+      cudf_type, pruning_results, column_idx);
+  }
   if (layout == column_layout::contiguous && cudf_type != cudf::data_type(cudf::type_id::STRING)) {
     return std::make_unique<contiguous_output_column_builder<contiguous_column_interface>>(
       cudf_type, pruning_results, column_idx);
@@ -2306,8 +2357,8 @@ namespace {
  * `cudf::copy_bitmask` launches no kernel for a view without a mask and copies the padded mask
  * with one memcpy when the offset is zero. Only a nonzero offset launches the copy kernel.
  */
-void evidence_open_copy_bitmask(utility::evidence_op_range& range,
-                                cudf::column_view const& view) noexcept
+void open_copy_bitmask_site(utility::evidence_op_range& range,
+                            cudf::column_view const& view) noexcept
 {
   if (!view.nullable()) {
     range.open("other:copy_bitmask", true);
@@ -2329,6 +2380,12 @@ void evidence_open_copy_bitmask(utility::evidence_op_range& range,
 }
 
 }  // namespace
+
+void detail::evidence_open_copy_bitmask(utility::evidence_op_range& range,
+                                        cudf::column_view const& view) noexcept
+{
+  open_copy_bitmask_site(range, view);
+}
 
 template <typename T>
 std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_column(
@@ -2369,7 +2426,7 @@ std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_col
     if (sliced_views.size() > 1) {
       evidence_masks.open("concatenate", _num_rows == 0);
     } else {
-      evidence_open_copy_bitmask(evidence_masks, sliced_views.front());
+      open_copy_bitmask_site(evidence_masks, sliced_views.front());
     }
   }
   rmm::device_buffer null_mask =
@@ -2699,6 +2756,10 @@ namespace {
       auto const* builder = output_columns[i].get();
       if (dynamic_cast<concatenating_output_column_builder const*>(builder) != nullptr) {
         ++sites;
+      } else if (auto const* lightweight_builder =
+                   dynamic_cast<lightweight_output_column_builder const*>(builder);
+                 lightweight_builder != nullptr) {
+        sites += lightweight_builder->evidence_op_count();
       } else if (dynamic_cast<contiguous_output_column_builder<contiguous_column_interface> const*>(
                    builder) != nullptr &&
                  count_nulls(pruning_results, column_indexes[i]) > 0) {
@@ -2956,7 +3017,10 @@ class cache_read_session {
       return std::nullopt;
     }
     auto const& stored = row_group->get_column(column_idx);
-    if (stored.layout() != column_layout::contiguous) { return std::nullopt; }
+    if (stored.layout() != column_layout::contiguous &&
+        stored.layout() != column_layout::lightweight) {
+      return std::nullopt;
+    }
     key.row_groups.push_back(*id);
     rows += row_group->size();
     if (is_string) {
@@ -3043,6 +3107,7 @@ void add_payload(utility::evidence_payload& sum, utility::evidence_payload const
   sum.chars += part.chars;
   sum.validity += part.validity;
   sum.counts += part.counts;
+  sum.encoded += part.encoded;
 }
 
 }  // namespace
@@ -3161,6 +3226,11 @@ std::vector<std::unique_ptr<cudf::column>> output_table_builder::build_columns(
       const auto layout     = select_output_column_layout(cudf_type, *_pruning_results, column_idx);
       _output_columns.push_back(
         make_output_column_builder(cudf_type, layout, _pruning_results, column_idx));
+      if (auto* lightweight_builder =
+            dynamic_cast<lightweight_output_column_builder*>(_output_columns.back().get());
+          lightweight_builder != nullptr) {
+        lightweight_builder->set_evidence_position(i);
+      }
       host_column_indexes.push_back(column_idx);
     }
     for (auto& output_column : _output_columns) {
@@ -3345,6 +3415,9 @@ std::vector<std::unique_ptr<cudf::column>> output_table_builder::build_columns(
       if (dynamic_cast<concatenating_output_column_builder const*>(_output_columns[k].get()) !=
           nullptr) {
         sources[host_positions[k]] = "concatenate";
+      } else if (dynamic_cast<lightweight_output_column_builder const*>(
+                   _output_columns[k].get()) != nullptr) {
+        sources[host_positions[k]] = "decode";
       }
     }
 
@@ -3461,6 +3534,20 @@ column_layout pick_column_layout(cudf::column_view const& column,
            : column_layout::string_compressed_sliced;
 }
 
+column_layout pick_write_layout(cudf::column_view const& column,
+                                compression_format configured_format,
+                                bool lightweight,
+                                cudf::size_type partition_size,
+                                cuda::stream_ref stream)
+{
+  // The layout depends on the type and the policy only, so every row group of a column agrees.
+  if (lightweight && configured_format == compression_format::none && partition_size > 0 &&
+      lightweight_supported_type(column.type())) {
+    return column_layout::lightweight;
+  }
+  return pick_column_layout(column, configured_format, stream);
+}
+
 /**
  * @brief `input_table`'s columns in stored order: input column i becomes column
  * `column_indexes[i]`. None unless `column_indexes` is a permutation of the input's positions, so
@@ -3571,6 +3658,10 @@ class unpublished_shared_row_group {
         shared_string_compressed_sliced_column<true>(_segment, column.storage_handle)
           .deallocate(_stream, _memory_resource);
         return;
+      case column_layout::lightweight:
+        shared_lightweight_column(_segment, column.storage_handle)
+          .deallocate(_stream, _memory_resource);
+        return;
     }
     throw std::logic_error("Unsupported shared column storage layout");
   }
@@ -3596,8 +3687,11 @@ std::optional<table_statistics> write_row_group(
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
+  bool use_lightweight_compression,
   cuda::stream_ref stream)
 {
+  bool const lightweight =
+    use_lightweight_compression && row_group_appender.lightweight_encoding();
   table_statistics row_group_statistics(input_table.num_rows(), data_types);
   // One row group per call. `append_table_statistics` sums this field.
   row_group_statistics.num_row_groups = 1;
@@ -3623,10 +3717,24 @@ std::optional<table_statistics> write_row_group(
   for (cudf::size_type column_idx = 0; column_idx < input_table.num_columns(); ++column_idx) {
     auto const& input_column   = input_table.column(column_idx);
     auto const destination_idx = column_indexes.at(column_idx);
-    auto cudf_column           = cudf::column(input_column, stream, memory_resource);
+    auto const layout          = pick_write_layout(input_column,
+                                          compression_config.primary_compression_format,
+                                          lightweight,
+                                          partition_size,
+                                          stream);
+    if (layout == column_layout::lightweight) {
+      // Encoded on the host from the device column; no plain host copy is kept.
+      columns.at(destination_idx) = std::make_unique<lightweight_column>(
+        input_column, partition_size, stream, memory_resource);
+      row_group_statistics.add_column_statistics(
+        {.column_id         = static_cast<size_t>(destination_idx),
+         .compression_stats = columns.at(destination_idx)->get_compression_stats()});
+      continue;
+    }
+    auto cudf_column = cudf::column(input_column, stream, memory_resource);
 
-    switch (
-      pick_column_layout(input_column, compression_config.primary_compression_format, stream)) {
+    switch (layout) {
+      case column_layout::lightweight: break;
       case column_layout::contiguous:
         GQE_LOG_TRACE("Uncompressed column size {}", cudf_column.size());
         columns.at(destination_idx) =
@@ -3705,6 +3813,7 @@ std::optional<table_statistics> write_row_group(
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
+  bool use_lightweight_compression,
   cuda::stream_ref stream)
 {
   // TODO: Fix multi-rank write statistics before allowing every rank to publish.
@@ -3720,14 +3829,29 @@ std::optional<table_statistics> write_row_group(
   // Frees every storage constructed below unless the row group is published.
   unpublished_shared_row_group unpublished(segment, column_indexes.size(), stream, memory_resource);
   std::vector<std::optional<column_storage_handle>> column_handles(column_indexes.size());
+  bool const lightweight =
+    use_lightweight_compression && row_group_appender.lightweight_encoding();
   for (cudf::size_type column_idx = 0; column_idx < input_table.num_columns(); ++column_idx) {
     auto const& input_column   = input_table.column(column_idx);
     auto const destination_idx = column_indexes.at(column_idx);
-    auto const layout =
-      pick_column_layout(input_column, compression_config.primary_compression_format, stream);
+    auto const layout          = pick_write_layout(input_column,
+                                          compression_config.primary_compression_format,
+                                          lightweight,
+                                          partition_size,
+                                          stream);
     column_compression_statistics compression_statistics;
 
     switch (layout) {
+      case column_layout::lightweight: {
+        auto* storage = segment.construct<lightweight_column_storage>(
+          boost::interprocess::anonymous_instance)(
+          input_column, partition_size, stream, memory_resource);
+        auto const handle = segment.get_handle_from_address(storage);
+        unpublished.add_column(column_storage_handle(layout, handle));
+        column_handles.at(destination_idx).emplace(layout, handle);
+        compression_statistics = shared_lightweight_column(segment, handle).get_compression_stats();
+        break;
+      }
       case column_layout::contiguous: {
         using storage_t = shared_contiguous_column_storage;
         auto* storage   = segment.construct<storage_t>(boost::interprocess::anonymous_instance)(
@@ -3878,15 +4002,17 @@ void in_memory_write_task::execute()
 
   auto row_group_statistics = std::visit(
     [&](auto& row_group_appender) {
-      return detail::write_row_group(row_group_appender,
-                                     input_table,
-                                     _non_owned_memory_resource,
-                                     _memory_kind,
-                                     _column_indexes,
-                                     _data_types,
-                                     compression_config,
-                                     partition_size,
-                                     stream);
+      return detail::write_row_group(
+        row_group_appender,
+        input_table,
+        _non_owned_memory_resource,
+        _memory_kind,
+        _column_indexes,
+        _data_types,
+        compression_config,
+        partition_size,
+        get_query_context()->parameters.use_lightweight_compression,
+        stream);
     },
     _row_group_appender);
   if (row_group_statistics) { _statistics->append_table_statistics(*row_group_statistics); }

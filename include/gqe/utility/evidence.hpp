@@ -427,6 +427,7 @@ enum class evidence_copy_part : std::uint8_t {
   chars,     ///< Characters of string data.
   validity,  ///< Null masks.
   counts,    ///< Row counts or other per-row integer bookkeeping.
+  encoded,   ///< CP6: lightweight-compressed column payloads (decoded on the device).
 };
 
 /** @brief Payload bytes per part of one operator. */
@@ -436,11 +437,12 @@ struct evidence_payload {
   std::uint64_t chars    = 0;  ///< Character bytes.
   std::uint64_t validity = 0;  ///< Null-mask bytes.
   std::uint64_t counts   = 0;  ///< Count bytes.
+  std::uint64_t encoded  = 0;  ///< Lightweight-compressed payload bytes.
 
   /** @brief Sum of all parts. */
   [[nodiscard]] std::uint64_t total() const noexcept
   {
-    return values + offsets + chars + validity + counts;
+    return values + offsets + chars + validity + counts + encoded;
   }
 };
 

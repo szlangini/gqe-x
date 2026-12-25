@@ -53,6 +53,7 @@ namespace gqe::storage::detail {
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
+  bool use_lightweight_compression,
   cuda::stream_ref stream);
 
 /**
@@ -69,6 +70,7 @@ namespace gqe::storage::detail {
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
+  bool use_lightweight_compression,
   cuda::stream_ref stream);
 
 /**
@@ -84,6 +86,13 @@ namespace gqe::storage::detail {
  */
 [[nodiscard]] bool is_compressed_string_layout(column_layout layout);
 
+/// CP6: whether `layout` is contiguous or lightweight (one column may mix the two across row
+/// groups; the lightweight builder reads both).
+[[nodiscard]] inline bool is_plain_or_lightweight_layout(column_layout layout) noexcept
+{
+  return layout == column_layout::contiguous || layout == column_layout::lightweight;
+}
+
 /**
  * @brief Return the aggregate selected row count after validating that it fits in cuDF.
  */
@@ -92,6 +101,20 @@ namespace gqe::storage::detail {
 /**
  * @brief Create a column view slice.
  */
+/// Opt-in evidence: open the site of `cudf::copy_bitmask(view)` for one partition's mask.
+void evidence_open_copy_bitmask(utility::evidence_op_range& range,
+                                cudf::column_view const& view) noexcept;
+
+/**
+ * @brief CP6: the layout of a written column. Lightweight if `lightweight` (the table and the
+ * parameters admit it) and the type is supported, else as `pick_column_layout`.
+ */
+[[nodiscard]] column_layout pick_write_layout(cudf::column_view const& column,
+                                              compression_format configured_format,
+                                              bool lightweight,
+                                              cudf::size_type partition_size,
+                                              cuda::stream_ref stream);
+
 [[nodiscard]] cudf::column_view slice_column(const cudf::column_view& full_column,
                                              const cudf::size_type size,
                                              const cudf::size_type offset,

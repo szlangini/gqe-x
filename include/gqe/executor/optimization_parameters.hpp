@@ -240,6 +240,14 @@ struct optimization_parameters_data {
            ///< keep the running `offset + count`-th key of the filter's survivors, and skip the
            ///< partitions whose bound cannot reach it. Ties are kept. A read under a filter also
            ///< needs `use_scan_late_materialization`. Overridable via GQE_USE_SCAN_TOPK_PRUNING.
+  bool use_lightweight_compression =
+    true;  ///< CP6: writes into a catalog (non-internal) in-memory table in host memory store each
+           ///< zone-map partition of a column in the smallest lightweight scheme its data allows
+           ///< (`gqe::storage::lwc`: PLAIN, CONST, FOR, DICT, ALP, S_DICT, S_FOR), chosen on the
+           ///< host when the table is loaded, and reads decode it on the device. The decoded
+           ///< columns are byte-identical to the uncompressed ones. Needs
+           ///< `zone_map_partition_size > 0`; ignored when `compression_format` is not `none`.
+           ///< Only writes look at it. Overridable via GQE_USE_LIGHTWEIGHT_COMPRESSION.
   bool filter_use_like_shift_and =
     true;  ///< Allow like filter to be optimized for using shift_and in the middle patterns.
            ///< Like_shift_and requires that the max length of middle patterns is <= 64 chars.

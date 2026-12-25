@@ -17,6 +17,8 @@
 
 #include "scan_late_materialization.hpp"
 
+#include "lightweight_decode.hpp"
+
 #include "scan_positions.hpp"
 #include "scan_reader.hpp"
 
@@ -27,6 +29,7 @@
 #include <gqe/expression/utility.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/lightweight_column.hpp>
 #include <gqe/storage/scan_planning.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
@@ -42,6 +45,8 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/strings/utilities.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <rmm/device_buffer.hpp>
 
@@ -50,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -242,12 +248,26 @@ scan_planning::column_estimate scan_reader::estimate(read_space const& space,
   estimate.rows        = static_cast<std::uint64_t>(space.rows);
   long double full     = 0;
   long double chars    = 0;
+  long double upload   = 0;  // CP6: the encoded bytes of lightweight row groups
+  bool any_lightweight = false;
+  bool any_dictionary  = false;
   for (auto const& [row_group, result] : *space.pruning) {
     auto const& stored = row_group->get_column(column);
     auto const size    = row_group->size();
     if (size <= 0) { continue; }
     auto const share = static_cast<long double>(result.num_rows()) / static_cast<long double>(size);
     full += share * static_cast<long double>(stored.get_uncompressed_size());
+    if (stored.layout() == column_layout::lightweight) {
+      auto const& lightweight = dynamic_cast<lightweight_column_interface const&>(stored).storage();
+      any_lightweight         = true;
+      upload += share * static_cast<long double>(lightweight.payload_bytes());
+      auto const& schemes = lightweight.scheme_counts();
+      any_dictionary      = any_dictionary ||
+                       schemes[static_cast<std::size_t>(lwc::scheme::dict)] > 0 ||
+                       schemes[static_cast<std::size_t>(lwc::scheme::s_dict)] > 0;
+    } else {
+      upload += share * static_cast<long double>(stored.get_uncompressed_size());
+    }
     if (estimate.is_string) {
       auto const stats = stored.get_compression_stats();
       if (auto const* parts = std::get_if<string_compression_statistics>(&stats); parts != nullptr) {
@@ -257,12 +277,19 @@ scan_planning::column_estimate scan_reader::estimate(read_space const& space,
     if (stored.null_count() > 0) {
       // The upload also moves the null mask, which `get_uncompressed_size` does not count.
       estimate.is_nullable = true;
-      full += share * static_cast<long double>(
-                        cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(size)));
+      auto const mask = share * static_cast<long double>(
+                                  cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(size)));
+      full += mask;
+      upload += mask;
     }
   }
   estimate.full_bytes  = static_cast<std::uint64_t>(full);
   estimate.chars_bytes = static_cast<std::uint64_t>(chars);
+  if (any_lightweight) {
+    // At least one byte, so that an all-constant column still has an upload to compare with.
+    estimate.upload_bytes = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(upload));
+    if (any_dictionary) { estimate.extra_scattered_bytes = scan_planning::scattered_value_bytes; }
+  }
   return estimate;
 }
 
@@ -327,8 +354,18 @@ scan_source_memory scan_reader::source_memory(std::size_t position)
   auto& known = _source_memory[position];
   if (known.has_value()) { return *known; }
   auto memory = scan_source_memory::device;
+  bool const lightweight = is_lightweight(position);
   for (std::size_t slot = 0; slot < _all->size(); ++slot) {
     auto const& stored = (*_all)[slot].first->get_column(_column_indexes[position]);
+    if (lightweight) {
+      // CP6: the device reads the payloads and the mask in place; the directory is uploaded.
+      auto const& storage = dynamic_cast<lightweight_column_interface const&>(stored).storage();
+      memory              = combine(memory, classify(static_cast<void const*>(storage.payload())));
+      memory = combine(memory, classify(static_cast<void const*>(storage.null_mask())));
+      // Device memory is never lightweight: a device class means an empty buffer.
+      if (memory == scan_source_memory::unaddressable) { break; }
+      continue;
+    }
     if (stored.layout() != column_layout::contiguous) {
       memory = scan_source_memory::unaddressable;
       break;
@@ -712,7 +749,220 @@ void scan_reader::ensure_compact(scan_state& state, std::span<std::size_t const>
       state.full[from_full[k]].reset();
     }
   }
-  gather_from_host(state, to_gather);
+  // CP6: lightweight columns are gathered by their own kernels, the others by `cudf::gather`.
+  std::vector<std::size_t> to_gather_lightweight;
+  std::vector<std::size_t> to_gather_contiguous;
+  for (auto const position : to_gather) {
+    (is_lightweight(position) ? to_gather_lightweight : to_gather_contiguous).push_back(position);
+  }
+  gather_from_host(state, to_gather_contiguous);
+  gather_lightweight(state, to_gather_lightweight);
+}
+
+bool scan_reader::is_lightweight(std::size_t position) const
+{
+  if (_all->empty()) { return false; }
+  for (auto const& [row_group, result] : *_all) {
+    if (row_group->get_column(_column_indexes[position]).layout() != column_layout::lightweight) {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+
+/// Upload `values` to a new device buffer.
+template <typename T>
+[[nodiscard]] rmm::device_buffer upload(std::vector<T> const& values,
+                                        cuda::stream_ref stream,
+                                        rmm::device_async_resource_ref mr)
+{
+  rmm::device_buffer device(std::max<std::size_t>(1, values.size() * sizeof(T)), stream, mr);
+  if (!values.empty()) {
+    GQE_CUDA_TRY(cudaMemcpyAsync(device.data(),
+                                 values.data(),
+                                 values.size() * sizeof(T),
+                                 cudaMemcpyHostToDevice,
+                                 stream.get()));
+  }
+  return device;
+}
+
+/// Read one device value of `bytes` bytes (4 or 8) back, under a `copy dir=d2h part=counts` site.
+[[nodiscard]] std::uint64_t read_count(void const* device, std::size_t bytes, cuda::stream_ref stream)
+{
+  utility::evidence_op_range evidence_copy;
+  utility::evidence_op_inventory_extend(1);
+  if (utility::evidence_op_plan_active()) {
+    evidence_copy.open_copy(
+      utility::evidence_copy_direction::d2h, bytes, utility::evidence_copy_part::counts);
+  }
+  std::uint64_t value = 0;
+  GQE_CUDA_TRY(cudaMemcpyAsync(&value, device, bytes, cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  return value;
+}
+
+}  // namespace
+
+void scan_reader::gather_lightweight(scan_state& state, std::span<std::size_t const> positions)
+{
+  if (positions.empty()) { return; }
+  auto const survivors = static_cast<std::uint64_t>(state.row_ids->size());
+  auto const* row_ids  = state.row_ids->view().data<std::int64_t>();
+  for (auto const position : positions) {
+    auto const type      = _data_types[position];
+    bool const is_string = type.id() == cudf::type_id::STRING;
+
+    // Descriptors of every partition of every slot; payloads stay in registered host memory.
+    std::vector<lwc::device_partition> partitions;
+    std::vector<lwc::gather_slot> slots(_all->size());
+    bool nullable              = false;
+    std::uint64_t chars_bound  = 0;
+    for (std::size_t slot = 0; slot < _all->size(); ++slot) {
+      auto const& stored  = (*_all)[slot].first->get_column(_column_indexes[position]);
+      auto const& storage = dynamic_cast<lightweight_column_interface const&>(stored).storage();
+      slots[slot]         = {partitions.size(),
+                             storage.partition_size(),
+                             reinterpret_cast<std::uint32_t const*>(storage.null_mask())};
+      nullable            = nullable || storage.null_mask() != nullptr;
+      chars_bound += storage.chars_bytes();
+      for (std::uint64_t p = 0; p < storage.num_partitions(); ++p) {
+        auto const& h = storage.headers()[p];
+        partitions.push_back({h, storage.payload() + h.payload_offset, 0, h.num_rows, 0});
+      }
+    }
+    // The slots are followed by the zeroed null counter, so that one upload initializes both.
+    std::vector<std::byte> slot_bytes(slots.size() * sizeof(lwc::gather_slot) +
+                                        sizeof(unsigned long long),
+                                      std::byte{0});
+    std::memcpy(slot_bytes.data(), slots.data(), slots.size() * sizeof(lwc::gather_slot));
+    auto const device_partitions = upload(partitions, _stream, _mr);
+    auto device_slots            = upload(slot_bytes, _stream, _mr);
+    auto const* d_partitions = static_cast<lwc::device_partition const*>(device_partitions.data());
+    auto const* d_slots      = static_cast<lwc::gather_slot const*>(device_slots.data());
+    auto* null_counter       = reinterpret_cast<unsigned long long*>(
+      static_cast<std::byte*>(device_slots.data()) + slots.size() * sizeof(lwc::gather_slot));
+
+    rmm::device_buffer null_mask;
+    auto const gather_validity = [&] {
+      if (!nullable) { return; }
+      null_mask = rmm::device_buffer(
+        cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(survivors)), _stream, _mr);
+      lwc::gather_validity(row_ids,
+                           survivors,
+                           d_slots,
+                           static_cast<std::uint32_t*>(null_mask.data()),
+                           null_counter,
+                           _stream.get());
+    };
+
+    utility::evidence_payload out;
+    std::unique_ptr<cudf::column> result;
+    if (!is_string) {
+      auto const width = static_cast<unsigned>(cudf::size_of(type));
+      rmm::device_buffer values(survivors * width, _stream, _mr);
+      {
+        utility::evidence_op_range evidence_gather;
+        open_site(evidence_gather, "other:lwc_gather");
+        lwc::gather_fixed(
+          row_ids, survivors, d_partitions, d_slots, width, values.data(), _stream.get());
+        gather_validity();
+      }
+      out.values = survivors * width;
+      cudf::size_type nulls = 0;
+      if (nullable) {
+        nulls = static_cast<cudf::size_type>(
+          read_count(null_counter, sizeof(unsigned long long), _stream));
+      }
+      result = std::make_unique<cudf::column>(type,
+                                              static_cast<cudf::size_type>(survivors),
+                                              std::move(values),
+                                              std::move(null_mask),
+                                              nulls);
+    } else {
+      // The offsets are as wide as cuDF makes them for the gathered characters. Their bound
+      // decides the scan's width; a wide scan whose total turns out narrow is cast back.
+      bool const wide_scan =
+        static_cast<std::int64_t>(chars_bound) >= cudf::strings::get_offset64_threshold();
+      auto const offset_width = wide_scan ? 8 : 4;
+      rmm::device_buffer offsets((survivors + 1) * offset_width, _stream, _mr);
+      {
+        utility::evidence_op_range evidence_gather;
+        open_site(evidence_gather, "other:lwc_gather");
+        lwc::gather_string_lengths(
+          row_ids, survivors, d_partitions, d_slots, wide_scan, offsets.data(), _stream.get());
+        lwc::exclusive_scan_offsets(offsets.data(), survivors + 1, wide_scan, _stream.get(), _mr);
+      }
+      auto const total = read_count(
+        static_cast<std::byte const*>(offsets.data()) + survivors * offset_width, offset_width, _stream);
+      rmm::device_buffer chars(total, _stream, _mr);
+      std::unique_ptr<cudf::column> offsets_column = std::make_unique<cudf::column>(
+        cudf::data_type{wide_scan ? cudf::type_id::INT64 : cudf::type_id::INT32},
+        static_cast<cudf::size_type>(survivors + 1),
+        std::move(offsets),
+        rmm::device_buffer{},
+        0);
+      bool const wide = static_cast<std::int64_t>(total) >= cudf::strings::get_offset64_threshold();
+      GQE_EXPECTS(!wide || cudf::strings::is_large_strings_enabled(),
+                  "scan_reader: size of output exceeds the column size limit",
+                  std::overflow_error);
+      {
+        utility::evidence_op_range evidence_gather;
+        open_site(evidence_gather, "other:lwc_gather");
+        lwc::gather_string_chars(row_ids,
+                                 survivors,
+                                 d_partitions,
+                                 d_slots,
+                                 wide_scan,
+                                 offsets_column->view().head(),
+                                 static_cast<std::byte*>(chars.data()),
+                                 _stream.get());
+        gather_validity();
+        if (wide_scan && !wide) {
+          offsets_column =
+            cudf::cast(offsets_column->view(), cudf::data_type{cudf::type_id::INT32}, _stream, _mr);
+        }
+      }
+      out.offsets = (survivors + 1) * (wide ? 8 : 4);
+      out.chars   = total;
+      cudf::size_type nulls = 0;
+      if (nullable) {
+        nulls = static_cast<cudf::size_type>(
+          read_count(null_counter, sizeof(unsigned long long), _stream));
+      }
+      result = cudf::make_strings_column(static_cast<cudf::size_type>(survivors),
+                                         std::move(offsets_column),
+                                         std::move(chars),
+                                         nulls,
+                                         std::move(null_mask));
+    }
+    if (nullable) {
+      out.validity = cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(survivors));
+    }
+    if (utility::evidence_enabled()) {
+      try {
+        auto const estimate_bytes =
+          survivors * scan_planning::gather_bytes_per_row(estimate(*state.space, position));
+        utility::evidence_mark("scan_lwc_gather_bytes",
+                               label(),
+                               "pos=" + std::to_string(position),
+                               "rows=" + std::to_string(survivors),
+                               "slots=" + std::to_string(_all->size()),
+                               "source=host_registered",
+                               "out_values=" + std::to_string(out.values),
+                               "out_offsets=" + std::to_string(out.offsets),
+                               "out_chars=" + std::to_string(out.chars),
+                               "out_validity=" + std::to_string(out.validity),
+                               "est_scattered=" + std::to_string(estimate_bytes));
+      } catch (...) {
+        utility::evidence_record_loss();
+      }
+    }
+    state.compact[position] = std::move(result);
+    mark_fetch(position, "gather", static_cast<std::int64_t>(survivors));
+  }
 }
 
 std::vector<cudf::column_view> scan_reader::conjunct_inputs(scan_state const& state,

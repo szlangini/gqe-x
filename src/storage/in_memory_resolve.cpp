@@ -209,7 +209,7 @@ qep::state_container in_memory_resolve_task::resolve(in_memory_reference const& 
                 "type",
                 std::invalid_argument);
 
-    auto const nulls_supported = column.layout() == column_layout::contiguous &&
+    auto const nulls_supported = detail::is_plain_or_lightweight_layout(column.layout()) &&
                                  _output_data_types[i].id() == cudf::type_id::STRING;
     GQE_EXPECTS(column.null_count() == 0 || nulls_supported,
                 "in_memory_resolve_task: projected column materialization does not support null "

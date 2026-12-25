@@ -80,6 +80,20 @@ TEST(ScanPlanningTest, FixedWidthThresholdsAtTheDefaultRatio)
   EXPECT_EQ(largest_gathered(fixed(8, rows, true), 0.5), 31'250U);
 }
 
+// CP6: a lightweight column compares the gather with its encoded upload, and a dictionary read
+// adds a scattered access per row. Without `upload_bytes` the rule is unchanged.
+TEST(ScanPlanningTest, LightweightUploadBytesBoundTheGather)
+{
+  constexpr std::uint64_t rows = 1'000'000;
+  auto column                  = fixed(8, rows);
+  EXPECT_EQ(largest_gathered(column, 0.5), 62'500U);
+  column.upload_bytes = rows;  // 8x compression: one byte per row
+  EXPECT_EQ(largest_gathered(column, 0.5), 7'812U);
+  column.extra_scattered_bytes = sp::scattered_value_bytes;
+  EXPECT_EQ(largest_gathered(column, 0.5), 3'906U);
+  EXPECT_EQ(sp::gather_bytes_per_row(column), 2 * sp::scattered_value_bytes);
+}
+
 // Zero survivors always gather (nothing to read); a zero ratio and an empty column never do.
 TEST(ScanPlanningTest, DegenerateInputs)
 {

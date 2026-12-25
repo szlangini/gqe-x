@@ -672,9 +672,11 @@ class SharedWriteFailureTest : public SharedChunkedInMemoryWriterTest {
                                     std::vector<std::string> const& column_names,
                                     std::vector<cudf::data_type> const& data_types,
                                     cudf::table_view input,
-                                    gqe::compression_format format)
+                                    gqe::compression_format format,
+                                    bool lightweight = false)
   {
     get_query_ctx()->parameters.compression_format = format;
+    table.set_lightweight_encoding(lightweight);
     auto& segment     = get_task_manager_ctx()->shared_memory_segment();
     auto const config = gqe::storage::detail::make_compression_configuration(*get_query_ctx());
     auto const partition_size = get_query_ctx()->parameters.zone_map_partition_size;
@@ -698,6 +700,7 @@ class SharedWriteFailureTest : public SharedChunkedInMemoryWriterTest {
                                                             data_types,
                                                             config,
                                                             partition_size,
+                                                            lightweight,
                                                             stream);
         is_written = true;
         EXPECT_LT(segment.get_free_memory(), free_before) << at;
@@ -735,6 +738,35 @@ TEST_F(SharedWriteFailureTest, UncompressedWriteReleasesUnpublishedAllocations)
   ASSERT_EQ(attached->num_row_groups(), 1U);
   auto output = read_table(*attached, data_types, ctx_ref());
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input->view(), output->view());
+}
+
+/// CP6: lightweight, an INT64 column with nulls and a string column: each failing point in turn
+/// (directory, payload and mask of each column, the zone map); the written row group reads back.
+TEST_F(SharedWriteFailureTest, LightweightWriteReleasesUnpublishedAllocations)
+{
+  std::vector<std::string> const column_names{"a", "s"};
+  std::vector<cudf::data_type> const data_types{cudf::data_type{cudf::type_id::INT64},
+                                                cudf::data_type{cudf::type_id::STRING}};
+  auto table = register_table(column_names, data_types);
+  cudf::test::fixed_width_column_wrapper<int64_t> a({1, 2, 3, 4}, {true, false, true, true});
+  cudf::test::strings_column_wrapper s({"x", "", "yz", "x"}, {true, false, true, true});
+  auto input = make_table_from_columns(a.release(), s.release());
+  EXPECT_GE(write_failing_each_allocation(*table,
+                                          column_names,
+                                          data_types,
+                                          input->view(),
+                                          gqe::compression_format::none,
+                                          /*lightweight=*/true),
+            3);
+
+  auto attached = reattach(*table, column_names, data_types);
+  ASSERT_EQ(attached->num_row_groups(), 1U);
+  EXPECT_EQ(attached->row_group_at(0)->get_column(0).layout(),
+            gqe::storage::column_layout::lightweight);
+  EXPECT_EQ(attached->row_group_at(0)->get_column(1).layout(),
+            gqe::storage::column_layout::lightweight);
+  auto output = read_table(*attached, data_types, ctx_ref());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(input->view(), output->view());
 }
 
 /// ANS-compressed with null masks: each failing point in turn. No readback, since the one-shot

@@ -204,6 +204,7 @@ void chunked_in_memory_write_task::next(qep::state_container_view inputs,
                                      _data_types,
                                      compression_config,
                                      partition_size,
+                                     ctx_ref._query_context->parameters.use_lightweight_compression,
                                      stream);
     },
     row_group_appender);

@@ -145,7 +145,8 @@ qep::state_container in_memory_reference_iterate_task::initialize(
                   std::invalid_argument);
 
       auto const nulls_supported =
-        column.layout() == column_layout::contiguous && column_type.id() == cudf::type_id::STRING;
+        detail::is_plain_or_lightweight_layout(column.layout()) &&
+        column_type.id() == cudf::type_id::STRING;
       GQE_EXPECTS(column.null_count() == 0 || nulls_supported,
                   "in_memory_reference_iterate_task: projected column materialization does not "
                   "support null values",

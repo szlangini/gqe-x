@@ -244,6 +244,9 @@ add_library(
   storage/in_memory_resolve.cpp
   storage/in_memory_readable_view.cpp
   storage/in_memory_read_task.cpp
+  storage/lightweight_codec.cpp
+  storage/lightweight_column.cpp
+  storage/lightweight_decode.cu
   storage/in_memory_reference_iterate.cpp
   storage/pruning.cpp
   storage/source_references.cpp

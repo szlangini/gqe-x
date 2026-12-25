@@ -16,6 +16,7 @@
  */
 
 #include <gqe/storage/oneshot_in_memory_reader.hpp>
+#include <gqe/storage/lightweight_column.hpp>
 
 #include "in_memory_common.hpp"
 #include "scan_late_materialization.hpp"
@@ -76,6 +77,8 @@ cudf::data_type detail::cudf_type_of(column_base const& column)
     case column_layout::string_compressed_sliced:
     case column_layout::large_string_compressed_sliced:
       return cudf::data_type{cudf::type_id::STRING};
+    case column_layout::lightweight:
+      return dynamic_cast<lightweight_column_interface const&>(column).type();
   }
   throw std::logic_error("unknown in-memory column type");
 }
@@ -147,7 +150,8 @@ qep::state_container oneshot_in_memory_read_task::initialize(
                   "oneshot_in_memory_read_task: requested output type must match the stored column "
                   "type",
                   std::invalid_argument);
-      auto const nulls_supported = column.layout() == column_layout::contiguous;
+      auto const nulls_supported = column.layout() == column_layout::contiguous ||
+                                   column.layout() == column_layout::lightweight;
       GQE_EXPECTS(column.null_count() == 0 || nulls_supported,
                   "oneshot_in_memory_read_task: projected column materialization does not support "
                   "null values",
@@ -156,7 +160,9 @@ qep::state_container oneshot_in_memory_read_task::initialize(
         GQE_EXPECTS(
           column.layout() == *expected_layouts[i] ||
             (detail::is_compressed_string_layout(column.layout()) &&
-             detail::is_compressed_string_layout(*expected_layouts[i])),
+             detail::is_compressed_string_layout(*expected_layouts[i])) ||
+            (detail::is_plain_or_lightweight_layout(column.layout()) &&
+             detail::is_plain_or_lightweight_layout(*expected_layouts[i])),
           "oneshot_in_memory_read_task: projected column storage layouts must match across row "
           "groups",
           std::invalid_argument);

@@ -136,7 +136,7 @@ qep::state_container chunked_in_memory_read_task::initialize(
                   "type",
                   std::invalid_argument);
 
-      auto const nulls_supported = column.layout() == column_layout::contiguous;
+      auto const nulls_supported = detail::is_plain_or_lightweight_layout(column.layout());
       GQE_EXPECTS(column.null_count() == 0 || nulls_supported,
                   "chunked_in_memory_read_task: projected column materialization does not support "
                   "null values",

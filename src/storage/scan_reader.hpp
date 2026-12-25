@@ -242,6 +242,11 @@ class scan_reader {
   void start_survivors(scan_state& state, cudf::column_view mask);
   void narrow(scan_state& state, cudf::column_view mask);
   void gather_from_host(scan_state& state, std::span<std::size_t const> positions);
+  /// CP6: whether the column is stored in the lightweight layout in every row group.
+  [[nodiscard]] bool is_lightweight(std::size_t position) const;
+  /// CP6: gather lightweight columns from registered host memory, decoding each row in place
+  /// (`lwc::gather_*` kernels), one `other:lwc_gather` site per column.
+  void gather_lightweight(scan_state& state, std::span<std::size_t const> positions);
   void mark_gather(std::int32_t slot,
                    cudf::table_view const& gathered,
                    std::span<std::size_t const> positions,

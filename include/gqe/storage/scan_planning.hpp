@@ -82,6 +82,13 @@ struct column_estimate {
   std::uint64_t chars_bytes = 0;  ///< Characters of a string column over the read space.
 
   bool is_nullable = false;  ///< Whether the column has a null mask.
+
+  /// CP6: bytes an upload of a lightweight column copies (its encoded payloads), or 0 for the
+  /// plain `full_bytes`. Only the gather decision reads it; the conjunct order keeps `full_bytes`.
+  std::uint64_t upload_bytes = 0;
+
+  /// CP6: further scattered bytes per gathered row of a lightweight column (a dictionary read).
+  std::uint64_t extra_scattered_bytes = 0;
 };
 
 /**
@@ -102,7 +109,7 @@ struct column_estimate {
     bytes = scattered_value_bytes;
   }
   if (column.is_nullable) { bytes += scattered_mask_bytes; }
-  return bytes;
+  return bytes + column.extra_scattered_bytes;
 }
 
 /**
@@ -124,8 +131,9 @@ struct column_estimate {
   if (!(max_cost_ratio > 0.0) || column.full_bytes == 0) { return false; }
   auto const gather = static_cast<long double>(survivors) *
                       static_cast<long double>(gather_bytes_per_row(column));
+  auto const upload = column.upload_bytes > 0 ? column.upload_bytes : column.full_bytes;
   auto const budget =
-    static_cast<long double>(max_cost_ratio) * static_cast<long double>(column.full_bytes);
+    static_cast<long double>(max_cost_ratio) * static_cast<long double>(upload);
   return gather <= budget;
 }
 

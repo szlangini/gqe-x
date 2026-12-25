@@ -1684,6 +1684,36 @@ add_test(NAME scan_late_materialization_evidence COMMAND scan_late_materializati
 set_tests_properties(scan_late_materialization_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                                    GQE_EVIDENCE=set:1)
 
+# CP6: the lightweight codec on the host (format, encoder, scheme choice, reference decoder,
+# random access, incompressible fallback). Host-only: it needs neither a GPU nor libgqe.
+add_executable(lightweight_codec_test storage/lightweight_codec_test.cpp
+                                      ${CMAKE_SOURCE_DIR}/src/storage/lightweight_codec.cpp)
+target_include_directories(lightweight_codec_test PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(lightweight_codec_test PUBLIC GTest::gtest_main)
+add_test(NAME lightweight_codec_test COMMAND lightweight_codec_test)
+
+# CP6: lightweight columns on the GPU: byte identity with the contiguous layout through the real
+# write and read paths (every scheme, NULLs, strings of both offset widths, fixed point, empty
+# tables, several row groups and partitions, pruning, mixed layouts, device cache, late
+# materialization gather, COUNT(*)), the serialization refusal, and the evidence marks.
+add_executable(lightweight_column_test storage/lightweight_column_test.cpp)
+target_include_directories(lightweight_column_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(lightweight_column_test PUBLIC gqe)
+target_link_libraries(lightweight_column_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(lightweight_column_test PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
+add_test(NAME lightweight_column_test COMMAND lightweight_column_test)
+set_tests_properties(lightweight_column_test PROPERTIES ENVIRONMENT_MODIFICATION
+                                                        GQE_EVIDENCE=unset:)
+add_test(NAME lightweight_column_evidence COMMAND lightweight_column_test
+                                                  --gtest_filter=*Evidence*)
+set_tests_properties(lightweight_column_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                            GQE_EVIDENCE=set:1)
+add_test(NAME lightweight_column_large_strings COMMAND lightweight_column_test
+                                                       --gtest_filter=*LargeOffsets*)
+set_tests_properties(lightweight_column_large_strings PROPERTIES ENVIRONMENT_MODIFICATION
+                     "GQE_EVIDENCE=unset:;LIBCUDF_LARGE_STRINGS_THRESHOLD=set:1000")
+
 add_executable(
   executor_next_test
   executor_next/utilities/signal_barrier_test.cpp

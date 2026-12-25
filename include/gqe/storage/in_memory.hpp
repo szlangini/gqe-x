@@ -81,7 +81,8 @@ enum class column_layout {
   contiguous,
   compressed_sliced,
   string_compressed_sliced,
-  large_string_compressed_sliced
+  large_string_compressed_sliced,
+  lightweight  ///< CP6: lightweight-compressed zone-map partitions (`lightweight_column.hpp`).
 };
 
 /**
@@ -190,6 +191,11 @@ class shared_in_memory_table_storage {
 
   shared_memory_handle_t append(shared_segment& segment, shared_row_group_storage&& row_group);
 
+  /// CP6: whether writes into this table may use the lightweight layout (set by the catalog when
+  /// the table is created; read by the writers of every process).
+  [[nodiscard]] bool lightweight_encoding() const noexcept { return _lightweight_encoding; }
+  void set_lightweight_encoding(bool enabled) noexcept { _lightweight_encoding = enabled; }
+
  private:
   friend class shared_in_memory_table;
 
@@ -210,6 +216,7 @@ class shared_in_memory_table_storage {
   mutable boost::interprocess::interprocess_mutex _mutex;
   vector_type<shared_memory_handle_t> _row_group_storage_handles;
   std::uint64_t _storage_revision{};
+  bool _lightweight_encoding{false};
 };
 
 /**
@@ -1711,6 +1718,16 @@ class in_memory_table_interface : public table {
   [[nodiscard]] virtual std::shared_mutex& row_group_latch() const                             = 0;
 
   /**
+   * @brief CP6: let writes into this table use the lightweight layout (when
+   * `use_lightweight_compression` is on). The catalog sets it for client tables in host memory;
+   * internal (`_gqe_*`, `__gqe_*`) and request-scoped tables keep the contiguous layout.
+   */
+  virtual void set_lightweight_encoding(bool enabled) = 0;
+
+  /// CP6: whether writes into this table may use the lightweight layout.
+  [[nodiscard]] virtual bool lightweight_encoding() const = 0;
+
+  /**
    * @brief Serialize all row groups (columns and zone maps) to disk under @p
    * table_serialized_data_root. Implemented for both local and shared in-memory tables.
    *
@@ -1808,12 +1825,17 @@ class in_memory_table : public in_memory_table_interface {
      */
     void operator()(std::vector<row_group>&& new_row_groups);
 
+    /// CP6: whether the destination table admits the lightweight layout.
+    [[nodiscard]] bool lightweight_encoding() const noexcept { return _lightweight_encoding; }
+
    private:
     row_group_appender(std::deque<row_group>* non_owning_row_groups,
-                       std::shared_mutex* non_owning_row_group_latch);
+                       std::shared_mutex* non_owning_row_group_latch,
+                       bool lightweight_encoding);
 
     std::deque<row_group>* _non_owning_row_groups;
     std::shared_mutex* _non_owning_row_group_latch;
+    bool _lightweight_encoding = false;
   };
 
   in_memory_table()                             = delete;
@@ -1921,10 +1943,13 @@ class in_memory_table : public in_memory_table_interface {
   [[nodiscard]] std::size_t num_row_groups() const override;
   [[nodiscard]] row_group_interface const* row_group_at(std::size_t index) const override;
   [[nodiscard]] std::shared_mutex& row_group_latch() const override;
+  void set_lightweight_encoding(bool enabled) override { _lightweight_encoding = enabled; }
+  [[nodiscard]] bool lightweight_encoding() const override { return _lightweight_encoding; }
 
   row_group_appender get_row_group_appender();
 
  private:
+  bool _lightweight_encoding = false; /**< CP6: writes may use the lightweight layout. */
   task_manager_context* _task_manager_context; /**< Non-owning pointer to the task manager context.
                                                     Used to access memory resources. */
   memory_kind::type _memory_kind;              /**< Memory kind of this table. */
@@ -1969,6 +1994,8 @@ class shared_in_memory_table : public in_memory_table_interface {
    public:
     void operator()(shared_row_group_storage&& row_group);
     [[nodiscard]] shared_segment& segment() const;
+    /// CP6: whether the destination table admits the lightweight layout.
+    [[nodiscard]] bool lightweight_encoding() const;
 
    private:
     row_group_appender(shared_segment* non_owning_segment, shared_memory_handle_t table_handle);
@@ -1996,6 +2023,9 @@ class shared_in_memory_table : public in_memory_table_interface {
   [[nodiscard]] std::size_t num_row_groups() const override;
   [[nodiscard]] row_group_interface const* row_group_at(std::size_t index) const override;
   [[nodiscard]] std::shared_mutex& row_group_latch() const override;
+  /// The policy lives in the shared table storage, so every process's writers see it.
+  void set_lightweight_encoding(bool enabled) override;
+  [[nodiscard]] bool lightweight_encoding() const override;
 
   /// @copydoc in_memory_table_interface::serialize_table_to_disk
   void serialize_table_to_disk(std::string const& table_serialized_data_root,

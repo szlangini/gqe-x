@@ -283,6 +283,7 @@ namespace {
     case evidence_copy_part::chars: return "chars";
     case evidence_copy_part::validity: return "validity";
     case evidence_copy_part::counts: return "counts";
+    case evidence_copy_part::encoded: return "encoded";
   }
   return "unknown";
 }
@@ -312,14 +313,15 @@ class evidence_prefixed_number {
 };
 
 /** @brief The nonzero parts of a payload with their bytes, in a fixed order. */
-[[nodiscard]] std::array<std::pair<evidence_copy_part, std::uint64_t>, 5> payload_parts(
+[[nodiscard]] std::array<std::pair<evidence_copy_part, std::uint64_t>, 6> payload_parts(
   evidence_payload const& payload) noexcept
 {
   return {{{evidence_copy_part::values, payload.values},
            {evidence_copy_part::offsets, payload.offsets},
            {evidence_copy_part::chars, payload.chars},
            {evidence_copy_part::validity, payload.validity},
-           {evidence_copy_part::counts, payload.counts}}};
+           {evidence_copy_part::counts, payload.counts},
+           {evidence_copy_part::encoded, payload.encoded}}};
 }
 
 /** @brief Emit a dispatch mark in `context` and advance its count. */

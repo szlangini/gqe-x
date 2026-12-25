@@ -403,6 +403,8 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
       parse_env_variable("GQE_SCAN_GATHER_MAX_COST_RATIO", p.scan_gather_max_cost_ratio);
     p.use_scan_topk_pruning =
       parse_env_variable("GQE_USE_SCAN_TOPK_PRUNING", p.use_scan_topk_pruning);
+    p.use_lightweight_compression =
+      parse_env_variable("GQE_USE_LIGHTWEIGHT_COMPRESSION", p.use_lightweight_compression);
 
     p.use_device_column_cache =
       parse_env_variable("GQE_USE_DEVICE_COLUMN_CACHE", p.use_device_column_cache);

@@ -564,6 +564,7 @@ utility::evidence_payload evidence_table_payload(cudf::table_view const& table,
     payload.chars += part.chars;
     payload.validity += part.validity;
     payload.counts += part.counts;
+    payload.encoded += part.encoded;
   }
   return payload;
 }

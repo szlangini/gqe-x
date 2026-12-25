@@ -188,6 +188,21 @@ void catalog::register_table_impl(std::string const& table_name,
       }},
     storage);
 
+  // CP6: client tables in host memory admit the lightweight layout. Internal and request-scoped
+  // tables (`_gqe_*`, `__gqe_*`) and system tables keep the contiguous layout.
+  if (auto* in_memory = dynamic_cast<storage::in_memory_table_interface*>(table.get())) {
+    bool const host_memory = std::visit(
+      utility::overloaded{[](storage_kind::system_memory) { return true; },
+                          [](storage_kind::numa_memory const&) { return true; },
+                          [](storage_kind::numa_pinned_memory const&) { return true; },
+                          [](storage_kind::pinned_memory) { return true; },
+                          [](storage_kind::shared_segment_memory) { return true; },
+                          [](auto const&) { return false; }},
+      storage);
+    bool const internal_name = table_name.starts_with("_gqe_") || table_name.starts_with("__gqe_");
+    in_memory->set_lightweight_encoding(host_memory && allow_user_writes && !internal_name);
+  }
+
   table_entry entry = {std::move(table_info),
                        std::move(table),
                        std::move(stats),
