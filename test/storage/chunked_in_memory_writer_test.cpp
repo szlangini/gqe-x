@@ -17,9 +17,11 @@
 
 #include <gqe/storage/chunked_in_memory_writer.hpp>
 
+#include "../../src/storage/in_memory_common.hpp"
 #include "../utility.hpp"
 
 #include <gqe/catalog.hpp>
+#include <gqe/memory_resource/shared_memory_resource.hpp>
 #include <gqe/node_manager/context.hpp>
 #include <gqe/qep/shapes/write_statistics.hpp>
 #include <gqe/qep/state.hpp>
@@ -41,10 +43,13 @@
 
 #include <barrier>
 #include <future>
+#include <exception>
+#include <format>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -105,6 +110,73 @@ std::vector<gqe::qep::state_container> make_single_value_inputs(int count)
   gqe::query_stream::default_stream().ref().sync();
   return inputs;
 }
+
+/**
+ * @brief The shared-memory resource of a segment, whose allocation number `fail_at` (from 1) and
+ * every later one throw `std::bad_alloc`, as an exhausted segment does.
+ */
+class failing_shared_memory_resource {
+ public:
+  failing_shared_memory_resource(gqe::shared_segment* segment, int fail_at)
+    : _resource(std::make_shared<gqe::memory_resource::shared_memory_resource>(segment)),
+      _fail_at(fail_at)
+  {
+  }
+
+  void* allocate(cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    if (++*_allocations >= _fail_at) { throw std::bad_alloc(); }
+    return _resource->allocate(stream, bytes, alignment);
+  }
+
+  void deallocate(cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    _resource->deallocate(stream, ptr, bytes, alignment);
+  }
+
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    return allocate(cuda::stream_ref{cudf::get_default_stream().value()}, bytes, alignment);
+  }
+
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    deallocate(cuda::stream_ref{cudf::get_default_stream().value()}, ptr, bytes, alignment);
+  }
+
+  friend void get_property(failing_shared_memory_resource const&,
+                           cuda::mr::host_accessible) noexcept
+  {
+  }
+  friend void get_property(failing_shared_memory_resource const&,
+                           cuda::mr::device_accessible) noexcept
+  {
+  }
+
+  [[nodiscard]] bool operator==(failing_shared_memory_resource const& other) const noexcept
+  {
+    return _resource == other._resource;
+  }
+  [[nodiscard]] bool operator!=(failing_shared_memory_resource const& other) const noexcept
+  {
+    return !(*this == other);
+  }
+
+  /// The allocations asked for so far, the failed ones included.
+  [[nodiscard]] int allocations() const noexcept { return *_allocations; }
+
+ private:
+  std::shared_ptr<gqe::memory_resource::shared_memory_resource> _resource;
+  std::shared_ptr<int> _allocations = std::make_shared<int>(0);
+  int _fail_at;
+};
 
 gqe::table_statistics get_write_statistics(gqe::qep::state_container_view result)
 {
@@ -581,3 +653,71 @@ TEST_F(SharedChunkedInMemoryWriterTest, SharedTableConcurrentNextWritesAllRows)
   auto sorted_output = cudf::sort(output->view());
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), sorted_output->view());
 }
+
+/**
+ * @brief CP5a / F27: a shared write that fails after some of its allocations (an exhausted
+ * segment) leaves none of them behind: neither the columns' buffers and null masks already
+ * stored, nor a partly built column or zone map. Every allocation point is tried in turn, until
+ * the write succeeds, uncompressed and compressed; the shared segment's free memory is back at
+ * its value before each failed write, and the table has no new row group.
+ */
+TEST_F(SharedChunkedInMemoryWriterTest, FailedSharedWriteReleasesUnpublishedAllocations)
+{
+  std::vector<std::string> const column_names{"a", "b", "c"};
+  std::vector<cudf::data_type> const data_types(3, cudf::data_type{cudf::type_id::INT64});
+  auto table    = register_table(column_names, data_types);
+  auto& segment = get_task_manager_ctx()->shared_memory_segment();
+  std::vector<cudf::size_type> const column_indexes{0, 1, 2};
+  auto const stream = cuda::stream_ref{cudf::get_default_stream().value()};
+
+  // Columns a and c have null masks: each stores a data buffer and a mask, b a data buffer.
+  cudf::test::fixed_width_column_wrapper<int64_t> a({1, 2, 3, 4}, {true, false, true, true});
+  cudf::test::fixed_width_column_wrapper<int64_t> b({5, 6, 7, 8});
+  cudf::test::fixed_width_column_wrapper<int64_t> c({9, 10, 11, 12}, {false, true, true, true});
+  auto input = make_table_from_columns(a.release(), b.release(), c.release());
+
+  std::size_t published = 0;
+  for (auto const format : {gqe::compression_format::none, gqe::compression_format::ans}) {
+    get_query_ctx()->parameters.compression_format = format;
+    auto const config = gqe::storage::detail::make_compression_configuration(*get_query_ctx());
+    auto const partition_size = get_query_ctx()->parameters.zone_map_partition_size;
+    int failed_writes         = 0;
+    bool is_written           = false;
+    for (int fail_at = 1; fail_at <= 256 && !is_written; ++fail_at) {
+      auto const at          = std::format("format {}, failing allocation {}",
+                                  format == gqe::compression_format::none ? "none" : "ans",
+                                  fail_at);
+      auto appender          = table->get_row_group_appender();
+      auto const free_before = segment.get_free_memory();
+      failing_shared_memory_resource failing(&segment, fail_at);
+      rmm::device_async_resource_ref const failing_ref{failing};
+      try {
+        std::ignore = gqe::storage::detail::write_row_group(appender,
+                                                            input->view(),
+                                                            failing_ref,
+                                                            gqe::memory_kind::shared_segment{},
+                                                            column_indexes,
+                                                            data_types,
+                                                            config,
+                                                            partition_size,
+                                                            stream);
+        is_written = true;
+        ++published;
+        EXPECT_LT(segment.get_free_memory(), free_before) << at;
+      } catch (std::exception const& error) {
+        ++failed_writes;
+        EXPECT_EQ(segment.get_free_memory(), free_before) << at << ": " << error.what();
+      }
+      EXPECT_EQ(reattach(*table, column_names, data_types)->num_row_groups(), published) << at;
+    }
+    EXPECT_TRUE(is_written) << "No write succeeded";
+    // At least one failure after the first column's buffer and mask were stored.
+    EXPECT_GE(failed_writes, 3);
+  }
+  // The published row groups read back.
+  auto attached = reattach(*table, column_names, data_types);
+  ASSERT_EQ(attached->num_row_groups(), 2U);
+  auto output = read_table(*attached, data_types, ctx_ref());
+  EXPECT_EQ(output->num_rows(), 8);
+}
+

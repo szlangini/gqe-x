@@ -3485,6 +3485,105 @@ column_layout pick_column_layout(cudf::column_view const& column,
   return cudf::table_view{columns};
 }
 
+namespace {
+
+/**
+ * @brief Owner of the shared column storages and the zone map of a row group until it is
+ * published (CP5a / F27).
+ *
+ * A write that fails before its row group is published leaves allocations that no table refers
+ * to, so no drop can find them. This guard frees them on every exit unless @ref publish was
+ * called: it waits for the stream (the shared-memory resource frees at once, ignoring the stream),
+ * then deallocates each column storage and the zone map through its facade, with the memory
+ * resource that allocated their payloads.
+ */
+class unpublished_shared_row_group {
+ public:
+  unpublished_shared_row_group(shared_segment& segment,
+                               std::size_t num_columns,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref memory_resource)
+    : _segment(segment), _stream(stream), _memory_resource(memory_resource)
+  {
+    // Reserved up front, so that recording a constructed storage cannot fail.
+    _columns.reserve(num_columns);
+  }
+
+  unpublished_shared_row_group(unpublished_shared_row_group const&)            = delete;
+  unpublished_shared_row_group& operator=(unpublished_shared_row_group const&) = delete;
+
+  ~unpublished_shared_row_group()
+  {
+    if (_columns.empty() && !_zone_map) { return; }
+    try {
+      _stream.sync();
+    } catch (std::exception const& error) {
+      GQE_LOG_ERROR("Cannot wait for an unpublished row group's copies, leaking it: {}",
+                    error.what());
+      return;
+    }
+    for (auto const& column : _columns) {
+      try {
+        release_column(column);
+      } catch (std::exception const& error) {
+        GQE_LOG_ERROR("Cannot release an unpublished shared column: {}", error.what());
+      }
+    }
+    if (_zone_map) {
+      try {
+        gqe::shared_zone_map(_segment, *_zone_map).deallocate(_stream, _memory_resource);
+      } catch (std::exception const& error) {
+        GQE_LOG_ERROR("Cannot release an unpublished shared zone map: {}", error.what());
+      }
+    }
+  }
+
+  /// Own the constructed column storage `column`.
+  void add_column(column_storage_handle column) { _columns.push_back(column); }
+
+  /// Own the constructed zone map storage `handle`.
+  void set_zone_map(shared_memory_handle_t handle) noexcept { _zone_map = handle; }
+
+  /// The row group is published: its table owns the storages from now on.
+  void publish() noexcept
+  {
+    _columns.clear();
+    _zone_map.reset();
+  }
+
+ private:
+  void release_column(column_storage_handle const& column)
+  {
+    switch (column.layout) {
+      case column_layout::contiguous:
+        shared_contiguous_column(_segment, column.storage_handle)
+          .deallocate(_stream, _memory_resource);
+        return;
+      case column_layout::compressed_sliced:
+        shared_compressed_sliced_column(_segment, column.storage_handle)
+          .deallocate(_stream, _memory_resource);
+        return;
+      case column_layout::string_compressed_sliced:
+        shared_string_compressed_sliced_column<false>(_segment, column.storage_handle)
+          .deallocate(_stream, _memory_resource);
+        return;
+      case column_layout::large_string_compressed_sliced:
+        shared_string_compressed_sliced_column<true>(_segment, column.storage_handle)
+          .deallocate(_stream, _memory_resource);
+        return;
+    }
+    throw std::logic_error("Unsupported shared column storage layout");
+  }
+
+  shared_segment& _segment;
+  cuda::stream_ref _stream;
+  rmm::device_async_resource_ref _memory_resource;
+  std::vector<column_storage_handle> _columns;
+  std::optional<shared_memory_handle_t> _zone_map;
+};
+
+}  // namespace
+
 /**
  * @brief Materialize and append one process-local row group.
  */
@@ -3503,6 +3602,24 @@ std::optional<table_statistics> write_row_group(
   // One row group per call. `append_table_statistics` sums this field.
   row_group_statistics.num_row_groups = 1;
   std::vector<std::unique_ptr<column_base>> columns(column_indexes.size());
+  // Columns do not free their buffers when destroyed: a failure before the append frees them here.
+  struct unappended_columns {
+    std::vector<std::unique_ptr<column_base>>& columns;
+    cuda::stream_ref stream;
+    rmm::device_async_resource_ref memory_resource;
+    ~unappended_columns()
+    {
+      for (auto& column : columns) {
+        if (!column) { continue; }
+        try {
+          stream.sync();
+          column->deallocate(stream, memory_resource);
+        } catch (std::exception const& error) {
+          GQE_LOG_ERROR("Cannot release an unappended column: {}", error.what());
+        }
+      }
+    }
+  } unappended{columns, stream, memory_resource};
   for (cudf::size_type column_idx = 0; column_idx < input_table.num_columns(); ++column_idx) {
     auto const& input_column   = input_table.column(column_idx);
     auto const destination_idx = column_indexes.at(column_idx);
@@ -3556,8 +3673,9 @@ std::optional<table_statistics> write_row_group(
                                 ? std::make_unique<gqe::local_zone_map>(
                                     *zone_map_input, partition_size, stream)
                                 : nullptr;
-  row_group_appender(
-    storage::row_group(input_table.num_rows(), std::move(columns), std::move(zone_map)));
+  storage::row_group appended(input_table.num_rows(), std::move(columns), std::move(zone_map));
+  // The row group owns the columns from here (`columns` is empty).
+  row_group_appender(std::move(appended));
 
   return row_group_statistics;
 }
@@ -3588,6 +3706,8 @@ std::optional<table_statistics> write_row_group(
   shared_memory_allocator alloc(segment.get_segment_manager());
   shared_row_group_storage shared_row_group(input_table.num_rows(), alloc);
   shared_row_group.columns.reserve(column_indexes.size());
+  // Frees every storage constructed below unless the row group is published.
+  unpublished_shared_row_group unpublished(segment, column_indexes.size(), stream, memory_resource);
   std::vector<std::optional<column_storage_handle>> column_handles(column_indexes.size());
   for (cudf::size_type column_idx = 0; column_idx < input_table.num_columns(); ++column_idx) {
     auto const& input_column   = input_table.column(column_idx);
@@ -3602,6 +3722,7 @@ std::optional<table_statistics> write_row_group(
         auto* storage   = segment.construct<storage_t>(boost::interprocess::anonymous_instance)(
           input_column, stream, memory_resource, alloc);
         auto const handle = segment.get_handle_from_address(storage);
+        unpublished.add_column(column_storage_handle(layout, handle));
         column_handles.at(destination_idx).emplace(layout, handle);
         compression_statistics = shared_contiguous_column(segment, handle).get_compression_stats();
         break;
@@ -3617,6 +3738,7 @@ std::optional<table_statistics> write_row_group(
           memory_resource,
           alloc);
         auto const handle = segment.get_handle_from_address(storage);
+        unpublished.add_column(column_storage_handle(layout, handle));
         column_handles.at(destination_idx).emplace(layout, handle);
         compression_statistics = storage->get_compression_stats();
         break;
@@ -3632,6 +3754,7 @@ std::optional<table_statistics> write_row_group(
           memory_resource,
           alloc);
         auto const handle = segment.get_handle_from_address(storage);
+        unpublished.add_column(column_storage_handle(layout, handle));
         column_handles.at(destination_idx).emplace(layout, handle);
         compression_statistics = storage->get_compression_stats();
         break;
@@ -3647,6 +3770,7 @@ std::optional<table_statistics> write_row_group(
           memory_resource,
           alloc);
         auto const handle = segment.get_handle_from_address(storage);
+        unpublished.add_column(column_storage_handle(layout, handle));
         column_handles.at(destination_idx).emplace(layout, handle);
         compression_statistics = storage->get_compression_stats();
         break;
@@ -3675,11 +3799,13 @@ std::optional<table_statistics> write_row_group(
                                                memory_resource,
                                                zone_map_alloc);
     shared_row_group.zone_map = segment.get_handle_from_address(zone_map_storage);
+    unpublished.set_zone_map(*shared_row_group.zone_map);
   }
 
   // Ensure all asynchronous copies into the shared segment have completed before publishing it.
   stream.sync();
   row_group_appender(std::move(shared_row_group));
+  unpublished.publish();
 
   return row_group_statistics;
 }

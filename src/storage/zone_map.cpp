@@ -776,18 +776,25 @@ gqe::zone_map_storage<Allocator>::zone_map_storage(cudf::table_view const& table
   auto buffer = sink->Finish().ValueOrDie();
 
   _ipc_record_batch.allocate(static_cast<std::size_t>(buffer->size()), stream, storage_mr);
-  if (buffer->size() > 0) {
-    std::memcpy(_ipc_record_batch.data(), buffer->data(), static_cast<std::size_t>(buffer->size()));
-  }
+  // A buffer does not free itself when destroyed: a later failure frees the record batch.
+  try {
+    if (buffer->size() > 0) {
+      std::memcpy(
+        _ipc_record_batch.data(), buffer->data(), static_cast<std::size_t>(buffer->size()));
+    }
 
-  auto std_null_counts = compute_null_counts(table, partition_size, stream);
-  _null_counts.reserve(std_null_counts.size());
-  for (auto const& each_null_count : std_null_counts) {
-    null_count_vector each_null_count_storage(
-      each_null_count.begin(),
-      each_null_count.end(),
-      gqe::storage_rebind_allocator_t<Allocator, cudf::size_type>(alloc));
-    _null_counts.push_back(std::move(each_null_count_storage));
+    auto std_null_counts = compute_null_counts(table, partition_size, stream);
+    _null_counts.reserve(std_null_counts.size());
+    for (auto const& each_null_count : std_null_counts) {
+      null_count_vector each_null_count_storage(
+        each_null_count.begin(),
+        each_null_count.end(),
+        gqe::storage_rebind_allocator_t<Allocator, cudf::size_type>(alloc));
+      _null_counts.push_back(std::move(each_null_count_storage));
+    }
+  } catch (...) {
+    _ipc_record_batch.deallocate(stream, storage_mr);
+    throw;
   }
 }
 
@@ -805,17 +812,23 @@ gqe::zone_map_storage<Allocator>::zone_map_storage(
     _null_counts(gqe::storage_rebind_allocator_t<Allocator, null_count_vector>(alloc))
 {
   _ipc_record_batch.allocate(ipc_record_batch.size(), stream, storage_mr);
-  if (!ipc_record_batch.empty()) {
-    std::memcpy(_ipc_record_batch.data(), ipc_record_batch.data(), ipc_record_batch.size());
-  }
+  // A buffer does not free itself when destroyed: a later failure frees the record batch.
+  try {
+    if (!ipc_record_batch.empty()) {
+      std::memcpy(_ipc_record_batch.data(), ipc_record_batch.data(), ipc_record_batch.size());
+    }
 
-  _null_counts.reserve(null_counts.size());
-  for (auto const& column_counts : null_counts) {
-    null_count_vector column_counts_storage(
-      column_counts.begin(),
-      column_counts.end(),
-      gqe::storage_rebind_allocator_t<Allocator, cudf::size_type>(alloc));
-    _null_counts.push_back(std::move(column_counts_storage));
+    _null_counts.reserve(null_counts.size());
+    for (auto const& column_counts : null_counts) {
+      null_count_vector column_counts_storage(
+        column_counts.begin(),
+        column_counts.end(),
+        gqe::storage_rebind_allocator_t<Allocator, cudf::size_type>(alloc));
+      _null_counts.push_back(std::move(column_counts_storage));
+    }
+  } catch (...) {
+    _ipc_record_batch.deallocate(stream, storage_mr);
+    throw;
   }
 }
 

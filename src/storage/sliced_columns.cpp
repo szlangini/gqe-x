@@ -166,7 +166,13 @@ compressed_sliced_column_storage<Allocator>::compressed_sliced_column_storage(
   : compressed_sliced_column_storage(
       cudf_column, partition_size, std::move(compression_config), alloc)
 {
-  compress(std::move(cudf_column), memory_kind, stream, mr);
+  // A buffer does not free itself when destroyed: a failed compression frees the partitions stored.
+  try {
+    compress(std::move(cudf_column), memory_kind, stream, mr);
+  } catch (...) {
+    deallocate(stream, mr);
+    throw;
+  }
 }
 
 template <class Allocator>
@@ -384,7 +390,13 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::
     _offset_buffer(offset_element_type, alloc),
     _partition_char_array_sizes(gqe::storage_rebind_allocator_t<Allocator, cudf::size_type>(alloc))
 {
-  compress(std::move(cudf_column), memory_kind, stream, mr);
+  // A buffer does not free itself when destroyed: a failed compression frees the partitions stored.
+  try {
+    compress(std::move(cudf_column), memory_kind, stream, mr);
+  } catch (...) {
+    deallocate(stream, mr);
+    throw;
+  }
 }
 
 template <bool large_string_mode, class Allocator>
