@@ -723,6 +723,11 @@ target_link_libraries(qep_join_integration_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_join_integration_test PUBLIC cudf::cudftestutil
                                                        cudf::cudftestutil_impl)
 add_test(NAME qep_join_integration COMMAND qep_join_integration_test)
+# CP8: the hash-table-once sites are observable only with evidence enabled.
+add_test(NAME qep_join_integration_evidence COMMAND qep_join_integration_test
+         --gtest_filter=*DefaultHashJoinBuildsHashTableOncePerJoin)
+set_tests_properties(qep_join_integration_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                            GQE_EVIDENCE=set:1)
 
 add_executable(qep_runtime_join_filter_integration_test
                executor/qep_runtime_join_filter_integration_test.cpp)
