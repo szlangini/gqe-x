@@ -945,6 +945,47 @@ add_test(NAME eval_expressions_evidence
 set_tests_properties(eval_expressions_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                          GQE_EVIDENCE=set:1)
 
+# CP5b: GQE's AST evaluation must not build cuDF's JIT context. One process per
+# test, because the context is a process-wide static; GTest::gtest_main, not
+# CUDF_TEST_PROGRAM_MAIN, which would build the context itself.
+add_executable(ast_no_jit_init_test executor/ast_no_jit_init_test.cpp)
+target_include_directories(ast_no_jit_init_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ast_no_jit_init_test PUBLIC gqe GTest::gtest_main
+                                                  GTest::gmock)
+target_link_libraries(ast_no_jit_init_test PUBLIC cudf::cudftestutil
+                                                  cudf::cudftestutil_impl)
+add_test(
+  NAME ast_no_jit_init
+  COMMAND
+    ast_no_jit_init_test
+    --gtest_filter=AstNoJitInitTest.GqeAstEvaluationDoesNotInitializeCudfJitContext)
+set_tests_properties(
+  ast_no_jit_init PROPERTIES ENVIRONMENT_MODIFICATION
+                             "LIBCUDF_JIT_ENABLED=unset:;GQE_EVIDENCE=unset:")
+# Optional: needs cuDF's NVRTC JIT on the runner (exclude with -LE nvrtc).
+add_test(
+  NAME ast_no_jit_init_jit_enabled
+  COMMAND ast_no_jit_init_test
+          --gtest_filter=AstNoJitInitTest.JitEnabledEnvironmentDelegatesToCudf)
+set_tests_properties(
+  ast_no_jit_init_jit_enabled
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "LIBCUDF_JIT_ENABLED=set:1;GQE_EVIDENCE=unset:" LABELS nvrtc)
+
+# CP5b: gqe::detail::compute_ast_column is byte-identical to cudf::compute_column.
+add_executable(ast_compute_column_test executor/ast_compute_column_test.cpp)
+target_include_directories(ast_compute_column_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ast_compute_column_test PUBLIC gqe GTest::gtest_main
+                                                     GTest::gmock)
+target_link_libraries(ast_compute_column_test PUBLIC cudf::cudftestutil
+                                                     cudf::cudftestutil_impl)
+add_test(NAME ast_compute_column COMMAND ast_compute_column_test)
+set_tests_properties(
+  ast_compute_column PROPERTIES ENVIRONMENT_MODIFICATION
+                                "LIBCUDF_JIT_ENABLED=unset:;GQE_EVIDENCE=unset:")
+
 # Spatial S0/S1: the L3 point decoder and the point kernels against DuckDB 1.5.6.
 # -ffp-contract=off: the host reference must not fuse a multiply and an add.
 add_executable(spatial_points_test executor/spatial_points_test.cpp)
