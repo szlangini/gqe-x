@@ -1056,9 +1056,9 @@ TEST(AstComputeColumnTest, ApproximateOperatorsDelegate)
   tree.push(cudf::ast::operation(ast_operator::POW, value, value));
   check(table, tree.back(), "POW", delegated());
   cudf::ast::tree nested;
-  auto const& x       = nested.push(cudf::ast::column_reference(0));
-  auto const& sine    = nested.push(cudf::ast::operation(ast_operator::SIN, x));
-  auto const& sum     = nested.push(cudf::ast::operation(ast_operator::ADD, x, sine));
+  auto const& x_ref   = nested.push(cudf::ast::column_reference(0));
+  auto const& sine    = nested.push(cudf::ast::operation(ast_operator::SIN, x_ref));
+  auto const& sum     = nested.push(cudf::ast::operation(ast_operator::ADD, x_ref, sine));
   auto const& is_null = nested.push(cudf::ast::operation(ast_operator::IS_NULL, sum));
   nested.push(cudf::ast::operation(ast_operator::NOT, is_null));
   check(table, nested.back(), "SIN nested below ADD, IS_NULL and NOT", delegated());
