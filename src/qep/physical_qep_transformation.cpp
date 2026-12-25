@@ -1221,6 +1221,14 @@ class qep_lowering_visitor : public physical::relation_visitor {
       rel->unique_keys_policy() ==
         (materialized_is_right ? gqe::unique_keys_policy::right : gqe::unique_keys_policy::left);
 
+    // CP8: a join whose plan does not request a cached hash table builds it once per join when
+    // its estimate fits `join_hash_table_once_max_bytes` (decided by the build's finalize).
+    bool const is_hash_map_cache_requested =
+      _parameters.join_use_hash_map_cache || rel->use_hash_map_cache();
+    auto const hash_table_once_max_bytes =
+      _parameters.join_hash_table_once
+        ? std::optional<std::size_t>{_parameters.join_hash_table_once_max_bytes}
+        : std::nullopt;
     std::unique_ptr<fold_task> build_task;
     if (is_semi_anti) {
       build_task = std::make_unique<equality_semi_anti_join_build_task>(
@@ -1240,15 +1248,17 @@ class qep_lowering_visitor : public physical::relation_visitor {
         std::move(materialized_key_indices),
         std::move(build_projected_payload_indices),
         keys.null_equality,
-        (_parameters.join_use_hash_map_cache || rel->use_hash_map_cache()),
-        std::move(build_key_types));
+        is_hash_map_cache_requested,
+        std::move(build_key_types),
+        hash_table_once_max_bytes);
     } else {
       build_task = std::make_unique<hash_join_build_task>(
         build_logical_column_count,
         std::move(materialized_key_indices),
         std::move(build_projected_payload_indices),
         keys.null_equality,
-        (_parameters.join_use_hash_map_cache || rel->use_hash_map_cache()));
+        is_hash_map_cache_requested,
+        hash_table_once_max_bytes);
     }
     auto* build_ptr = add_task(
       std::move(build_task), rel, std::span<cudf::data_type const>{}, lowering_role::join_build);

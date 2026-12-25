@@ -24,7 +24,9 @@
 
 #include <cudf/types.hpp>
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace gqe {
@@ -73,16 +75,21 @@ class unique_key_inner_join_build_task : public fold_task, public runtime_join_f
    * @param[in] is_hash_map_cache_enabled Whether to build one reusable hash map during finalize.
    * @param[in] build_key_types Equality-key types in key-index order. Each type must be supported
    * by `gqe::unique_key_join_supported`. Actual input types are checked by `next`.
+   * @param[in] hash_table_once_max_bytes CP8: as for `hash_join_build_task`; when
+   * `is_hash_map_cache_enabled` is false and this is set, `finalize` builds the one reusable hash
+   * set if `hash_table_once_applies` holds for the build's row count and this bound.
    *
    * @throws std::invalid_argument If keys or layout indices are invalid, the type count differs
    * from the key count, or a key type is unsupported.
    */
-  unique_key_inner_join_build_task(cudf::size_type build_logical_column_count,
-                                   std::vector<cudf::size_type> build_key_indices,
-                                   std::vector<cudf::size_type> projected_payload_indices,
-                                   cudf::null_equality null_equality,
-                                   bool is_hash_map_cache_enabled,
-                                   std::vector<cudf::data_type> build_key_types);
+  unique_key_inner_join_build_task(
+    cudf::size_type build_logical_column_count,
+    std::vector<cudf::size_type> build_key_indices,
+    std::vector<cudf::size_type> projected_payload_indices,
+    cudf::null_equality null_equality,
+    bool is_hash_map_cache_enabled,
+    std::vector<cudf::data_type> build_key_types,
+    std::optional<std::size_t> hash_table_once_max_bytes = std::nullopt);
 
   /** @copydoc fold_task::initialize */
   [[nodiscard]] state_container initialize(
@@ -110,6 +117,12 @@ class unique_key_inner_join_build_task : public fold_task, public runtime_join_f
     query_stream const& stream_handle = query_stream::default_stream(),
     rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const override;
 
+  /** @brief CP8: the build-once bound passed at construction; unset keeps the per-batch build. */
+  [[nodiscard]] std::optional<std::size_t> hash_table_once_max_bytes() const noexcept
+  {
+    return _hash_table_once_max_bytes;
+  }
+
   /** @copydoc task::clone */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
@@ -119,6 +132,7 @@ class unique_key_inner_join_build_task : public fold_task, public runtime_join_f
   cudf::null_equality _null_equality;
   bool _is_hash_map_cache_enabled;
   std::vector<cudf::data_type> _build_key_types;
+  std::optional<std::size_t> _hash_table_once_max_bytes;
 };
 
 /**

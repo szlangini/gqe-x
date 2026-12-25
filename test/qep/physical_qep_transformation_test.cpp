@@ -383,6 +383,65 @@ void verify_hash_join_lowering(
   EXPECT_EQ(lowered.physical_relations.at(probe), &join);
 }
 
+// CP8: the lowering passes `join_hash_table_once_max_bytes` to the general and unique-key build
+// tasks while `join_hash_table_once` is set (the default), and no bound when it is cleared. The
+// plan's own cache request is passed unchanged either way.
+void verify_hash_table_once_lowering(bool use_hash_map_cache, bool unique)
+{
+  SCOPED_TRACE(::testing::Message() << "use_hash_map_cache=" << use_hash_map_cache
+                                    << " unique=" << unique);
+  auto const provider = make_provider_with_parquet_table("t");
+  auto const left     = make_read("t", 3, nullptr);
+  auto const right    = make_read("t", 3, nullptr);
+  physical::broadcast_join_relation join{left,
+                                         right,
+                                         {},
+                                         gqe::join_type_type::inner,
+                                         equal_condition(1, 5),
+                                         {4, 0, 4, 2},
+                                         physical::broadcast_policy::right,
+                                         unique ? gqe::unique_keys_policy::right
+                                                : gqe::unique_keys_policy::none,
+                                         /*perfect_hashing=*/false,
+                                         /*left_filter_condition=*/nullptr,
+                                         /*right_filter_condition=*/nullptr,
+                                         use_hash_map_cache};
+  auto const defaults = gqe::make_optimization_parameters(/*only_defaults=*/true);
+  EXPECT_TRUE(defaults.join_hash_table_once);
+  EXPECT_EQ(defaults.join_hash_table_once_max_bytes, std::size_t{4} << 30);
+  EXPECT_FALSE(defaults.join_use_hash_map_cache);
+  for (bool const once : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "join_hash_table_once=" << once);
+    auto parameters                           = defaults;
+    parameters.join_use_perfect_hash          = false;
+    parameters.join_use_unique_keys           = unique;
+    parameters.join_hash_table_once           = once;
+    parameters.join_hash_table_once_max_bytes = 12345;
+    auto lowered = make_physical_qep_transformation(&join, &provider, parameters);
+    auto const expected = once ? std::optional<std::size_t>{12345} : std::nullopt;
+    if (unique) {
+      auto const* build = dynamic_cast<qep::unique_key_inner_join_build_task const*>(
+        single_task_of_type<qep::unique_key_inner_join_build_task>(lowered.plan));
+      ASSERT_NE(build, nullptr);
+      EXPECT_EQ(build->hash_table_once_max_bytes(), expected);
+    } else {
+      auto const* build = dynamic_cast<qep::hash_join_build_task const*>(
+        single_task_of_type<qep::hash_join_build_task>(lowered.plan));
+      ASSERT_NE(build, nullptr);
+      EXPECT_EQ(build->hash_table_once_max_bytes(), expected);
+    }
+  }
+}
+
+TEST(PhysicalQepTransformationTest, HashJoinBuildReceivesHashTableOnceBound)
+{
+  for (bool const cache : {false, true}) {
+    for (bool const unique : {false, true}) {
+      verify_hash_table_once_lowering(cache, unique);
+    }
+  }
+}
+
 void verify_unique_key_join_lowering(physical::broadcast_join_relation& join,
                                      storage::table_provider const& provider,
                                      bool enabled,

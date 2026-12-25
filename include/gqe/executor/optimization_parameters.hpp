@@ -91,6 +91,20 @@ struct optimization_parameters_data {
     false;  ///< Allow multiple join tasks to reuse the same hash map. Enabling this option may
             ///< increase device-memory usage in some circumstances. Either this option or
             ///< the physical plan can enable caching. False does not override the plan.
+  bool join_hash_table_once =
+    true;  ///< CP8: let a QEP equality hash join (general or unique-key build) whose plan does
+           ///< not request a cached hash table build its table once, in the build finalize, and
+           ///< share it with every probe batch, when the table's estimate
+           ///< (`qep::hash_table_once_bytes_per_row` bytes per build row) is at most
+           ///< `join_hash_table_once_max_bytes`. Otherwise each probe batch builds its own table,
+           ///< as before. Results are identical either way; only where and how often the table
+           ///< is built changes. Overridable via GQE_JOIN_HASH_TABLE_ONCE.
+  std::size_t join_hash_table_once_max_bytes =
+    std::size_t{4} << 30;  ///< CP8: bound on the estimated bytes of one hash table built once per
+                           ///< join (`join_hash_table_once`); a larger build keeps the per-batch
+                           ///< table. 0 disables building once. Overridable via
+                           ///< GQE_JOIN_HASH_TABLE_ONCE_MAX_BYTES (an unsigned decimal of at most
+                           ///< INT64_MAX; another value is ignored with a warning).
   bool join_use_unique_keys = true;  ///< Allow inner join to be optimized for unique build-side
                                      ///< keys with a hashset instead of a hash multiset. Joins on
                                      ///< non-unique keys will always deactivate this optimization.

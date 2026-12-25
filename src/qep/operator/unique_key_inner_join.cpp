@@ -23,6 +23,7 @@
 #include <gqe/executor/unique_key_inner_join.hpp>
 #include <gqe/qep/column_materialization.hpp>
 #include <gqe/qep/indirect_gather.hpp>
+#include <gqe/qep/operator/hash_join.hpp>
 #include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/qep/state.hpp>
@@ -161,12 +162,14 @@ unique_key_inner_join_build_task::unique_key_inner_join_build_task(
   std::vector<cudf::size_type> projected_payload_indices,
   cudf::null_equality null_equality,
   bool is_hash_map_cache_enabled,
-  std::vector<cudf::data_type> build_key_types)
+  std::vector<cudf::data_type> build_key_types,
+  std::optional<std::size_t> hash_table_once_max_bytes)
   : _build_key_indices{std::move(build_key_indices)},
     _column_layout{build_logical_column_count, _build_key_indices, projected_payload_indices},
     _null_equality{null_equality},
     _is_hash_map_cache_enabled{is_hash_map_cache_enabled},
-    _build_key_types{std::move(build_key_types)}
+    _build_key_types{std::move(build_key_types)},
+    _hash_table_once_max_bytes{hash_table_once_max_bytes}
 {
   GQE_EXPECTS(_build_key_types.size() == _build_key_indices.size(),
               "unique_key_inner_join_build_task: one type is required per key",
@@ -245,12 +248,19 @@ state_container unique_key_inner_join_build_task::finalize(state_container&& acc
               "unique_key_inner_join_build_task::finalize: expected exactly one accumulator state");
   auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
 
+  // CP8: the plan's cache request, or one hash set per join when its estimate fits the bound.
+  bool const cache_hash_table =
+    _is_hash_map_cache_enabled ||
+    (_hash_table_once_max_bytes.has_value() &&
+     hash_table_once_applies(detail::materialized_chunks_row_count(state.chunks),
+                             *_hash_table_once_max_bytes));
+
   // Opt-in evidence: the concatenation sites, then the cached `hash_build` site.
   if (utility::evidence_enabled()) {
     utility::evidence_op_inventory(state.chunks.empty()
                                      ? 0
                                      : detail::evidence_materialized_chunks_op_count(state.chunks) +
-                                         (_is_hash_map_cache_enabled ? 1 : 0) +
+                                         (cache_hash_table ? 1 : 0) +
                                          (runtime_join_filter_binding() != nullptr ? 1 : 0),
                                    "empty_input");
   }
@@ -266,7 +276,7 @@ state_container unique_key_inner_join_build_task::finalize(state_container&& acc
                                                  _column_layout,
                                                  _build_key_indices,
                                                  _null_equality,
-                                                 _is_hash_map_cache_enabled,
+                                                 cache_hash_table,
                                                  stream_handle,
                                                  mr);
   // CP3 runtime join filter: the bounds of the complete build's key, after the existing sites.

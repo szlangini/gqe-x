@@ -478,7 +478,7 @@ target_link_libraries(qep_hash_join_task_test PUBLIC cudf::cudftestutil
                                                      cudf::cudftestutil_impl)
 add_test(NAME qep_hash_join COMMAND qep_hash_join_task_test)
 add_test(NAME qep_hash_join_evidence COMMAND qep_hash_join_task_test
-         --gtest_filter=*UniqueKeyProbeMarksEmptySidesSkipped:*HashJoinMarksEmptyBuildSitesSkipped:*HashJoinMarksEmptyProbeSkipped)
+         --gtest_filter=*UniqueKeyProbeMarksEmptySidesSkipped:*HashJoinMarksEmptyBuildSitesSkipped:*HashJoinMarksEmptyProbeSkipped:*HashTableOnceMovesHashBuildSiteToFinalize)
 set_tests_properties(qep_hash_join_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                      GQE_EVIDENCE=set:1)
 
