@@ -110,6 +110,10 @@ std::vector<gqe::parsed_query> gqe::substrait_parser::from_plan(substrait::Plan&
   // Atomic counter for unique temporary table names
   static std::atomic<uint64_t> temp_table_counter{0};
 
+  // CP5a: a request that reads a statistics or temporary table anywhere could observe the
+  // temporary tables of hoisted subplans (their rows enter the statistics): it hoists nothing.
+  _hoisting_allowed = !recursive_invariance::reads_internal_table(query_plan);
+
   // Parse relation trees, each paired with its output column names.
   std::vector<gqe::parsed_query> queries;
 
@@ -1619,6 +1623,22 @@ bool gqe::recursive_invariance::is_deterministic_function(std::string_view name)
   return std::ranges::binary_search(deterministic_function_names, base);
 }
 
+bool gqe::recursive_invariance::accumulates_in_floating_point(
+  substrait::AggregateFunction const& aggregate, function_names const& functions)
+{
+  auto const name = functions.find(aggregate.function_reference());
+  if (name == functions.end()) { return true; }
+  std::string_view const base = std::string_view(name->second).substr(0, name->second.find(':'));
+  // STDDEV and VARIANCE accumulate in DOUBLE, also over integers.
+  if (base == "stddev" || base == "variance") { return true; }
+  if (base != "sum" && base != "avg") { return false; }
+  // SUM and AVG of floating-point values. The plan names no argument types and gqe-cli declares
+  // no result type, so the node manager checks the parsed relation as well; here a declared
+  // floating-point result counts (also AVG of integers, which is conservative).
+  return aggregate.has_output_type() &&
+         (aggregate.output_type().has_fp32() || aggregate.output_type().has_fp64());
+}
+
 bool gqe::recursive_invariance::is_internal_table(std::string_view name)
 {
   return name.starts_with("_gqe_") || name.starts_with("__gqe_");
@@ -1673,6 +1693,11 @@ void gqe::recursive_invariance::visit_fields(google::protobuf::Message const& me
   }
   // A field that this Substrait version does not define: its meaning is unknown.
   if (!reflection->GetUnknownFields(message).empty()) { into.is_known = false; }
+  // An aggregate that accumulates in floating point depends on the order of its rows.
+  if (auto const* aggregate = dynamic_cast<substrait::AggregateFunction const*>(&message);
+      aggregate != nullptr && accumulates_in_floating_point(*aggregate, functions)) {
+    into.is_known = false;
+  }
   std::vector<google::protobuf::FieldDescriptor const*> fields;
   reflection->ListFields(message, &fields);
   for (auto const* field : fields) {
@@ -1719,6 +1744,7 @@ gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
       auto const& leaf = relation.extension_leaf();
       gqe::proto::WorkTableExtension extension;
       if (leaf.has_detail() && leaf.detail().type_url() == "gqe_work_table" &&
+          leaf.detail().GetReflection()->GetUnknownFields(leaf.detail()).empty() &&
           extension.ParseFromString(leaf.detail().value()) &&
           extension.GetReflection()->GetUnknownFields(extension).empty()) {
         visit_fields(relation, functions, result);
@@ -1732,6 +1758,7 @@ gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
       auto const& multi = relation.extension_multi();
       gqe::proto::RecursiveQueryExtension extension;
       if (multi.has_detail() && multi.detail().type_url() == "gqe_recursive_query" &&
+          multi.detail().GetReflection()->GetUnknownFields(multi.detail()).empty() &&
           extension.ParseFromString(multi.detail().value()) &&
           extension.GetReflection()->GetUnknownFields(extension).empty() &&
           multi.inputs_size() == 2) {
@@ -1763,11 +1790,25 @@ gqe::recursive_invariance::facts const& gqe::recursive_invariance::analyze(
     case substrait::Rel::kProject:
     case substrait::Rel::kFilter:
     case substrait::Rel::kSort: visit_fields(relation, functions, result); break;
-    case substrait::Rel::kFetch:
+    case substrait::Rel::kFetch: {
       // Without a total order below it, two evaluations may keep other rows.
       visit_fields(relation, functions, result);
       result.is_known = false;
+      // The ORDER BY stays with its LIMIT: the Sort below it, and the projections and filters in
+      // between (which keep the order), are no hoist points; their inputs may be.
+      std::vector<substrait::Rel const*> chain;
+      for (auto const* below = &relation.fetch().input(); below != nullptr;) {
+        chain.push_back(below);
+        if (below->has_sort()) {
+          _pinned.insert(chain.begin(), chain.end());
+          break;
+        }
+        below = below->has_project() ? &below->project().input()
+                : below->has_filter() ? &below->filter().input()
+                                      : nullptr;
+      }
       break;
+    }
     case substrait::Rel::kJoin:
     case substrait::Rel::kAggregate:
     case substrait::Rel::kSet:
@@ -1792,7 +1833,35 @@ bool gqe::recursive_invariance::is_invariant(substrait::Rel const& relation,
 bool gqe::recursive_invariance::is_hoist_point(substrait::Rel const& relation,
                                                function_names const& functions)
 {
-  return is_invariant(relation, functions) && analyze(relation, functions).is_heavy;
+  return is_invariant(relation, functions) && analyze(relation, functions).is_heavy &&
+         !_pinned.contains(&relation);
+}
+
+bool gqe::recursive_invariance::reads_internal_table(google::protobuf::Message const& message)
+{
+  if (auto const* named = dynamic_cast<substrait::ReadRel_NamedTable const*>(&message);
+      named != nullptr) {
+    for (auto const& name : named->names()) {
+      if (is_internal_table(name)) { return true; }
+    }
+    return false;
+  }
+  auto const* reflection = message.GetReflection();
+  std::vector<google::protobuf::FieldDescriptor const*> fields;
+  reflection->ListFields(message, &fields);
+  for (auto const* field : fields) {
+    if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
+    if (field->is_repeated()) {
+      for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
+        if (reads_internal_table(reflection->GetRepeatedMessage(message, field, i))) {
+          return true;
+        }
+      }
+    } else if (reads_internal_table(reflection->GetMessage(message, field))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_relation(
@@ -1800,7 +1869,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_relation(
 {
   // CP5a: inside a recursive term, a relation that reads no work table is computed once per
   // request by the handler, which returns a read of its rows.
-  if (_hoist_invariants && _invariant_subplan_handler &&
+  if (_hoist_invariants && _hoisting_allowed && _invariant_subplan_handler &&
       _invariance.is_hoist_point(relation, function_reference_to_name)) {
     return _invariant_subplan_handler(relation, recursive_invariance::canonical_bytes(relation));
   }

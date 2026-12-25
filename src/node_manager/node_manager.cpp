@@ -1166,6 +1166,46 @@ std::uint64_t payload_bytes(gqe::table_statistics const& statistics)
   return bytes;
 }
 
+/**
+ * @brief CP5a: whether `root` aggregates in floating point (SUM, AVG or SUM_OF_SQUARES of a FLOAT
+ * or DOUBLE value, or any STD or VARIANCE), whose result depends on the order of its rows. The
+ * Substrait plan does not carry the argument types, so the parsed relation is checked.
+ */
+bool accumulates_in_floating_point(gqe::logical::relation const& root)
+{
+  std::unordered_set<gqe::logical::relation const*> seen;
+  std::vector<gqe::logical::relation const*> pending{&root};
+  while (!pending.empty()) {
+    auto const* relation = pending.back();
+    pending.pop_back();
+    if (!seen.insert(relation).second) { continue; }
+    if (auto const* aggregate = dynamic_cast<gqe::logical::aggregate_relation const*>(relation);
+        aggregate != nullptr) {
+      auto const inputs      = aggregate->children_unsafe();
+      auto const input_types = inputs.empty() ? std::vector<cudf::data_type>{}
+                                              : inputs.front()->data_types();
+      for (auto const& [kind, expression] : aggregate->measures_unsafe()) {
+        if (kind == cudf::aggregation::Kind::STD || kind == cudf::aggregation::Kind::VARIANCE) {
+          return true;
+        }
+        if (kind != cudf::aggregation::Kind::SUM && kind != cudf::aggregation::Kind::MEAN &&
+            kind != cudf::aggregation::Kind::SUM_OF_SQUARES) {
+          continue;
+        }
+        auto const type = expression->data_type(input_types).id();
+        if (type == cudf::type_id::FLOAT32 || type == cudf::type_id::FLOAT64) { return true; }
+      }
+    }
+    for (auto* child : relation->children_unsafe()) {
+      pending.push_back(child);
+    }
+    for (auto* subquery : relation->subqueries_unsafe()) {
+      pending.push_back(subquery);
+    }
+  }
+  return false;
+}
+
 /// CP5a: `a - b`, or 0 if `b` is larger.
 constexpr std::uint64_t saturating_sub(std::uint64_t a, std::uint64_t b) noexcept
 {
@@ -1186,6 +1226,9 @@ struct invariant_subplan {
   std::uint64_t bytes = 0;  ///< Retained shared-segment bytes (also of a dropped table).
   std::uint64_t reads = 0;  ///< Occurrences that read `table`.
   char const* fallback = nullptr;  ///< Why it is computed inline: disabled, budget, segment, bytes.
+  /// It aggregates in floating point (`accumulates_in_floating_point`): not invariant after all,
+  /// computed inline at each occurrence, and no mark.
+  bool is_floating_point = false;
 };
 
 /**
@@ -1473,8 +1516,6 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
           reason);
         return parsed ? std::move(parsed) : parse_inline();
       };
-      if (_config.opt_params.recursive_invariant_max_bytes == 0) { return fall_back("disabled"); }
-      if (invariant_bytes_left == 0) { return fall_back("budget"); }
       // A recursive CTE computed for the subplan is only read by its write: its own level.
       recursive_results.emplace_back();
       auto const release_level = [&] {
@@ -1495,8 +1536,17 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
         }
       };
       auto body = parse_inline();
-      // Checked again after parsing: the recursive CTEs computed meanwhile hold shared memory,
-      // and their own invariant subplans may have used the bound.
+      if (accumulates_in_floating_point(*body)) {
+        invariant_subplans[index].is_floating_point = true;
+        merge_level();
+        return body;
+      }
+      if (_config.opt_params.recursive_invariant_max_bytes == 0) {
+        merge_level();
+        return fall_back("disabled", std::move(body));
+      }
+      // Checked after parsing: the recursive CTEs computed meanwhile hold shared memory, and their
+      // own invariant subplans may have used the bound.
       if (invariant_bytes_left == 0) {
         merge_level();
         return fall_back("budget", std::move(body));
@@ -1617,6 +1667,7 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
   }
   // CP5a: every subplan computed once per request, or computed inline after a fallback.
   for (auto const& subplan : invariant_subplans) {
+    if (subplan.is_floating_point) { continue; }
     auto const parent = final_id ? final_id->to_string() : std::string("none");
     auto const id     = std::to_string(subplan.cte_id);
     auto const k      = std::to_string(subplan.iteration);

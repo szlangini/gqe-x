@@ -169,6 +169,9 @@ substrait::Expression subquery_over(substrait::Rel input)
 /// The invariant join-and-aggregate of nation with itself.
 substrait::Rel heavy() { return aggregate(join(read_nation(), read_nation())); }
 
+/// The invariant `nation UNION ALL nation`, with the columns of nation.
+substrait::Rel heavy_union() { return union_all({read_nation(), read_nation()}); }
+
 }  // namespace
 
 TEST(RecursiveInvarianceTest, JoinsAndAggregatesOfBaseTablesAreHoistPoints)
@@ -335,7 +338,25 @@ TEST(RecursiveInvarianceTest, WindowsFetchesAndSortComparatorsFailClosed)
   ordered.mutable_fetch()->mutable_count_expr()->mutable_literal()->set_i64(1);
   auto const top = aggregate(ordered);
   EXPECT_FALSE(invariance.is_invariant(top, functions));
+  // The ORDER BY stays with its LIMIT: the Sort below the Fetch is invariant but no hoist point;
+  // its input is one.
+  auto const& kept_sort = top.aggregate().input().fetch().input();
+  EXPECT_TRUE(invariance.is_invariant(kept_sort, functions));
+  EXPECT_FALSE(invariance.is_hoist_point(kept_sort, functions));
+  EXPECT_TRUE(invariance.is_hoist_point(kept_sort.sort().input(), functions));
+  // The same alone (not below a Fetch) is a hoist point.
   EXPECT_TRUE(invariance.is_hoist_point(sorted, functions));
+  // Also with a projection between the Fetch and the Sort.
+  substrait::Rel projected_fetch;
+  *projected_fetch.mutable_fetch()->mutable_input() = project(sorted);
+  projected_fetch.mutable_fetch()->mutable_count_expr()->mutable_literal()->set_i64(1);
+  auto const projected_top = projected_fetch;
+  EXPECT_FALSE(invariance.is_invariant(projected_top, functions));
+  auto const& kept_project = projected_top.fetch().input();
+  EXPECT_FALSE(invariance.is_hoist_point(kept_project, functions));
+  EXPECT_FALSE(invariance.is_hoist_point(kept_project.project().input(), functions));
+  EXPECT_TRUE(
+    invariance.is_hoist_point(kept_project.project().input().sort().input(), functions));
   // A sort by a custom comparison function.
   substrait::Rel custom;
   *custom.mutable_sort()->mutable_input() = heavy();
@@ -440,6 +461,96 @@ TEST(RecursiveInvariantMaxBytesTest, ParsesOnlyAFullUnsignedByteCount)
   } else {
     unsetenv(name);
   }
+}
+
+namespace {
+
+/// An aggregate over heavy() with one measure: function `anchor` with result type `fp64` or I64.
+substrait::Rel measured(uint32_t anchor, bool fp64, bool declare_type = true)
+{
+  substrait::Rel rel = heavy();
+  auto* measure      = rel.mutable_aggregate()->add_measures()->mutable_measure();
+  measure->set_function_reference(anchor);
+  if (declare_type) {
+    if (fp64) {
+      measure->mutable_output_type()->mutable_fp64();
+    } else {
+      measure->mutable_output_type()->mutable_i64();
+    }
+  }
+  return rel;
+}
+
+}  // namespace
+
+TEST(RecursiveInvarianceTest, FloatingPointAccumulationsAreNotInvariant)
+{
+  gqe::recursive_invariance invariance;
+  functions_type const functions{{1, "sum:i64"},
+                                 {2, "avg:fp64"},
+                                 {3, "stddev:i64"},
+                                 {4, "variance:i64"},
+                                 {5, "min:fp64"},
+                                 {6, "count"}};
+  auto const integer_sum = measured(1, false);
+  auto const float_sum   = measured(1, true);
+  auto const untyped_sum = measured(1, false, /*declare_type=*/false);
+  auto const float_avg   = measured(2, true);
+  auto const integer_avg = measured(2, false);
+  auto const stddev      = measured(3, true);
+  auto const variance    = measured(4, true);
+  auto const float_min   = measured(5, true);
+  auto const count       = measured(6, false);
+  EXPECT_TRUE(invariance.is_hoist_point(integer_sum, functions));
+  EXPECT_FALSE(invariance.is_invariant(float_sum, functions));
+  // No declared result type: the node manager checks the parsed relation's argument types.
+  EXPECT_TRUE(invariance.is_hoist_point(untyped_sum, functions));
+  EXPECT_FALSE(invariance.is_invariant(float_avg, functions));
+  EXPECT_TRUE(invariance.is_hoist_point(integer_avg, functions));
+  EXPECT_FALSE(invariance.is_invariant(stddev, functions));
+  EXPECT_FALSE(invariance.is_invariant(variance, functions));
+  // MIN and MAX of floating point, and COUNT, do not accumulate.
+  EXPECT_TRUE(invariance.is_hoist_point(float_min, functions));
+  EXPECT_TRUE(invariance.is_hoist_point(count, functions));
+}
+
+TEST(RecursiveInvarianceTest, UnknownFieldsInTheExtensionWrapperFailClosed)
+{
+  gqe::recursive_invariance invariance;
+  functions_type const functions;
+  auto in_multi_any = recursive_query(2, read_nation(), join(work_table(2), read_nation()));
+  in_multi_any.mutable_extension_multi()
+    ->mutable_detail()
+    ->GetReflection()
+    ->MutableUnknownFields(in_multi_any.mutable_extension_multi()->mutable_detail())
+    ->AddVarint(999, 1);
+  auto const unknown_multi_any = in_multi_any;
+  EXPECT_FALSE(invariance.is_invariant(unknown_multi_any, functions));
+  auto in_leaf_any = work_table(2);
+  in_leaf_any.mutable_extension_leaf()
+    ->mutable_detail()
+    ->GetReflection()
+    ->MutableUnknownFields(in_leaf_any.mutable_extension_leaf()->mutable_detail())
+    ->AddVarint(999, 1);
+  auto const unknown_leaf_any =
+    recursive_query(2, read_nation(), join(std::move(in_leaf_any), read_nation()));
+  EXPECT_FALSE(invariance.is_invariant(unknown_leaf_any, functions));
+}
+
+TEST(RecursiveInvarianceTest, FindsInternalTableReadsAnywhere)
+{
+  using gqe::recursive_invariance;
+  substrait::Plan plain;
+  *plain.add_relations()->mutable_root()->mutable_input() = heavy();
+  EXPECT_FALSE(recursive_invariance::reads_internal_table(plain));
+  // Deep in an expression subquery of another relation tree.
+  auto stats = read_nation();
+  stats.mutable_read()->mutable_named_table()->set_names(0, "_gqe_table_stats");
+  substrait::Plan reading;
+  *reading.add_relations()->mutable_root()->mutable_input() = heavy();
+  *reading.add_relations()->mutable_root()->mutable_input() =
+    aggregate(filter(read_nation(), subquery_over(project(stats))));
+  EXPECT_TRUE(recursive_invariance::reads_internal_table(reading));
 }
 
 TEST(RecursiveInvarianceTest, EqualRelationsHaveEqualBytes)
@@ -554,3 +665,73 @@ TEST_F(SubstraitRecursiveInvariantTest, OffersMaximalInvariantSubplansOnlyWhileH
   EXPECT_EQ(offered_without_work_table, 4U);
   EXPECT_EQ(std::set<std::string>(offered.begin(), offered.end()).size(), 1U);
 }
+
+/**
+ * @brief A plan that reads an internal table anywhere (here `_gqe_table_stats`, in another
+ * relation tree) hoists nothing: the read could see the temporary tables of hoisted subplans. The
+ * same plan without that read offers its hoist point.
+ */
+TEST_F(SubstraitRecursiveInvariantTest, HoistsNothingInAPlanThatReadsAnInternalTable)
+{
+  catalog_.register_table(
+    "_gqe_table_stats",
+    {gqe::column_traits("n_nationkey", cudf::data_type(cudf::type_id::INT64)),
+     gqe::column_traits("n_regionkey", cudf::data_type(cudf::type_id::INT64))},
+    gqe::storage_kind::parquet_file{{"/stats"}},
+    gqe::partitioning_schema_kind::automatic{});
+  for (bool const reads_stats : {false, true}) {
+    substrait::Plan plan;
+    auto* root = plan.add_relations()->mutable_root();
+    *root->mutable_input() =
+      recursive_query(1, read_nation(), union_all({work_table(1), heavy_union()}));
+    root->add_names("k");
+    root->add_names("r");
+    if (reads_stats) {
+      auto stats = read_nation();
+      stats.mutable_read()->mutable_named_table()->set_names(0, "_gqe_table_stats");
+      auto* stats_root             = plan.add_relations()->mutable_root();
+      *stats_root->mutable_input() = std::move(stats);
+      stats_root->add_names("k");
+      stats_root->add_names("r");
+    }
+    std::size_t offered = 0;
+    parser.set_invariant_subplan_handler(
+      [&](substrait::Rel const& rel,
+          std::string const&) -> std::unique_ptr<gqe::logical::relation> {
+        ++offered;
+        bool const was_hoisting = parser.set_hoist_invariants(false);
+        std::shared_ptr<gqe::logical::relation> body = parser.parse_relation(rel);
+        parser.set_hoist_invariants(was_hoisting);
+        return std::make_unique<gqe::logical::read_relation>(
+          std::vector<std::shared_ptr<gqe::logical::relation>>{},
+          std::vector<std::string>{"c0", "c1"},
+          body->data_types(),
+          "__hoisted",
+          nullptr);
+      });
+    parser.set_recursive_query_handler(
+      [&](gqe::recursive_query_command const& command) -> std::unique_ptr<gqe::logical::relation> {
+        std::shared_ptr<gqe::logical::relation> static_term =
+          parser.parse_relation(*command.static_term);
+        auto const types = static_term->data_types();
+        parser.bind_work_table(command.id, {"__work", {"n_nationkey", "n_regionkey"}, types});
+        bool const was_hoisting = parser.set_hoist_invariants(true);
+        std::shared_ptr<gqe::logical::relation> term =
+          parser.parse_relation(*command.recursive_term);
+        parser.set_hoist_invariants(was_hoisting);
+        parser.unbind_work_table(command.id);
+        return std::make_unique<gqe::logical::read_relation>(
+          std::vector<std::shared_ptr<gqe::logical::relation>>{},
+          std::vector<std::string>{"n_nationkey", "n_regionkey"},
+          types,
+          "__result",
+          nullptr);
+      });
+    std::string binary;
+    ASSERT_TRUE(plan.SerializeToString(&binary));
+    auto const queries = parser.from_binary(binary.data(), binary.size());
+    EXPECT_EQ(queries.size(), reads_stats ? 2U : 1U);
+    EXPECT_EQ(offered, reads_stats ? 0U : 1U) << "reads_stats " << reads_stats;
+  }
+}
+

@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -100,7 +101,8 @@ struct work_table_binding {
  * same rows in every evaluation. The analysis fails closed: every extension relation in it must be
  * a well-formed `gqe_recursive_query` or `gqe_work_table`; every relation kind one that the parser
  * reads, except `Fetch` (without a total order, two evaluations may keep other rows); every
- * function one of a fixed list of deterministic functions (@ref is_deterministic_function); every
+ * function one of a fixed list of deterministic functions (@ref is_deterministic_function), and no
+ * aggregate one that accumulates in floating point (@ref accumulates_in_floating_point); every
  * named table read a client table, not an internal one (`_gqe_*` statistics, `__gqe_*` temporary
  * tables, which change during a request); and no message holds an outer reference, an advanced
  * extension, an extension-table read, a sort's custom comparison function or a field that this
@@ -113,6 +115,10 @@ struct work_table_binding {
  *
  * A *hoist point* is an invariant relation that joins, aggregates, combines sets or computes a
  * nested recursive CTE; a read, filter or projection of one table is not worth a temporary table.
+ * The Sort below a Fetch (and the projections and filters between them) is no hoist point, so that
+ * the ORDER BY stays with its LIMIT; the Sort's input may be one. The parser hoists nothing in a
+ * plan that reads an internal table anywhere (@ref reads_internal_table): such a read could see
+ * the temporary tables of hoisted subplans.
  *
  * The analysis is memoized by the relation's address, so the plan must outlive it, or @ref clear
  * must be called before another plan is analyzed. Callers must pass relations of the plan itself,
@@ -142,7 +148,11 @@ class recursive_invariance {
                                     function_names const& functions);
 
   /// Forget every memoized relation.
-  void clear() noexcept { _memo.clear(); }
+  void clear() noexcept
+  {
+    _memo.clear();
+    _pinned.clear();
+  }
 
   /**
    * @brief Whether the base name of a Substrait function (before any `:`) is one that GQE parses
@@ -155,6 +165,18 @@ class recursive_invariance {
 
   /// Whether `name` is an internal table of GQE (`_gqe_*` or `__gqe_*`), whose rows change.
   [[nodiscard]] static bool is_internal_table(std::string_view name);
+
+  /// Whether `message` or any message in it reads an internal table (@ref is_internal_table).
+  [[nodiscard]] static bool reads_internal_table(google::protobuf::Message const& message);
+
+  /**
+   * @brief Whether `aggregate` accumulates in floating point, so that its result depends on the
+   * order of its rows: STDDEV and VARIANCE, SUM and AVG with a declared floating-point result, or
+   * an undeclared function. Argument types are not in the plan: the node manager checks the
+   * parsed relation of a hoist point too (SUM or AVG of a FLOAT or DOUBLE value).
+   */
+  [[nodiscard]] static bool accumulates_in_floating_point(
+    substrait::AggregateFunction const& aggregate, function_names const& functions);
 
   /// The deterministic serialization of `relation`: its key within one plan.
   [[nodiscard]] static std::string canonical_bytes(substrait::Rel const& relation);
@@ -169,6 +191,9 @@ class recursive_invariance {
   static void merge(facts& into, facts const& from);
 
   std::unordered_map<substrait::Rel const*, facts> _memo;
+  /// Relations that are no hoist points: a Fetch's Sort and what lies between them. Recorded when
+  /// the Fetch is analyzed, which the parser does before it parses the Fetch's input (top-down).
+  std::unordered_set<substrait::Rel const*> _pinned;
 };
 
 class substrait_parser {
@@ -592,6 +617,8 @@ class substrait_parser {
   one_row_handler _one_row_handler;
   invariant_subplan_handler _invariant_subplan_handler;
   mutable bool _hoist_invariants = false;
+  /// CP5a: false for a plan that reads an internal table anywhere (see from_plan).
+  bool _hoisting_allowed = true;
   mutable recursive_invariance _invariance;
   mutable std::unordered_map<uint32_t, work_table_binding> _work_tables;
   std::unordered_map<uint32_t, std::string> function_reference_to_name;
