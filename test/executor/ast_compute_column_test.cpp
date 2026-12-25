@@ -91,6 +91,22 @@ namespace {
 
 using cudf::ast::ast_operator;
 
+/**
+ * @brief Make the device's primary context current before the first test.
+ *
+ * The first case of the numeric matrix builds empty columns. An empty cuDF test column allocates
+ * nothing, so its `stream.sync()` reaches the driver API before any runtime call has made the
+ * primary context current, and fails with `CUDA_ERROR_INVALID_CONTEXT` (201). `cudaFree(nullptr)`
+ * initializes the runtime and binds the primary context to the test thread.
+ */
+class cuda_context_environment final : public ::testing::Environment {
+ public:
+  void SetUp() override { ASSERT_EQ(cudaFree(nullptr), cudaSuccess); }
+};
+
+[[maybe_unused]] ::testing::Environment* const cuda_context =
+  ::testing::AddGlobalTestEnvironment(new cuda_context_environment);
+
 /** @brief Row counts below, at and above a warp and a block, and a grid-stride count. */
 constexpr std::array<cudf::size_type, 4> matrix_row_counts{0, 1, 33, 389};
 constexpr std::array<cudf::size_type, 6> geometry_row_counts{
