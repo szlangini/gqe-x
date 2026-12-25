@@ -3674,8 +3674,19 @@ std::optional<table_statistics> write_row_group(
                                     *zone_map_input, partition_size, stream)
                                 : nullptr;
   storage::row_group appended(input_table.num_rows(), std::move(columns), std::move(zone_map));
-  // The row group owns the columns from here (`columns` is empty).
-  row_group_appender(std::move(appended));
+  // The row group owns the columns from here (`columns` is empty). The append (a deque
+  // `push_back`) leaves it unchanged if it throws: it is freed then.
+  try {
+    row_group_appender(std::move(appended));
+  } catch (...) {
+    try {
+      stream.sync();
+      appended.deallocate(stream, memory_resource);
+    } catch (std::exception const& error) {
+      GQE_LOG_ERROR("Cannot release an unappended row group: {}", error.what());
+    }
+    throw;
+  }
 
   return row_group_statistics;
 }
