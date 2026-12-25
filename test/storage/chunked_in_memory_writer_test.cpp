@@ -141,14 +141,14 @@ class failing_shared_memory_resource {
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
-    return allocate(cuda::stream_ref{cudf::get_default_stream().value()}, bytes, alignment);
+    return allocate(cuda::stream_ref{cudf::get_default_stream().get()}, bytes, alignment);
   }
 
   void deallocate_sync(void* ptr,
                        std::size_t bytes,
                        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    deallocate(cuda::stream_ref{cudf::get_default_stream().value()}, ptr, bytes, alignment);
+    deallocate(cuda::stream_ref{cudf::get_default_stream().get()}, ptr, bytes, alignment);
   }
 
   friend void get_property(failing_shared_memory_resource const&,
@@ -657,43 +657,41 @@ TEST_F(SharedChunkedInMemoryWriterTest, SharedTableConcurrentNextWritesAllRows)
 /**
  * @brief CP5a / F27: a shared write that fails after some of its allocations (an exhausted
  * segment) leaves none of them behind: neither the columns' buffers and null masks already
- * stored, nor a partly built column or zone map. Every allocation point is tried in turn, until
- * the write succeeds, uncompressed and compressed; the shared segment's free memory is back at
- * its value before each failed write, and the table has no new row group.
+ * stored, nor a partly built column or zone map.
  */
-TEST_F(SharedChunkedInMemoryWriterTest, FailedSharedWriteReleasesUnpublishedAllocations)
-{
-  std::vector<std::string> const column_names{"a", "b", "c"};
-  std::vector<cudf::data_type> const data_types(3, cudf::data_type{cudf::type_id::INT64});
-  auto table    = register_table(column_names, data_types);
-  auto& segment = get_task_manager_ctx()->shared_memory_segment();
-  std::vector<cudf::size_type> const column_indexes{0, 1, 2};
-  auto const stream = cuda::stream_ref{cudf::get_default_stream().value()};
-
-  // Columns a and c have null masks: each stores a data buffer and a mask, b a data buffer.
-  cudf::test::fixed_width_column_wrapper<int64_t> a({1, 2, 3, 4}, {true, false, true, true});
-  cudf::test::fixed_width_column_wrapper<int64_t> b({5, 6, 7, 8});
-  cudf::test::fixed_width_column_wrapper<int64_t> c({9, 10, 11, 12}, {false, true, true, true});
-  auto input = make_table_from_columns(a.release(), b.release(), c.release());
-
-  std::size_t published = 0;
-  for (auto const format : {gqe::compression_format::none, gqe::compression_format::ans}) {
+class SharedWriteFailureTest : public SharedChunkedInMemoryWriterTest {
+ protected:
+  /**
+   * @brief Writes `input` into `table` once per allocation point, failing that allocation, until a
+   * write succeeds. After each failure the segment's free memory is back at its value before the
+   * write, and the table has no new row group.
+   *
+   * @return The number of failed writes.
+   */
+  int write_failing_each_allocation(gqe::storage::shared_in_memory_table& table,
+                                    std::vector<std::string> const& column_names,
+                                    std::vector<cudf::data_type> const& data_types,
+                                    cudf::table_view input,
+                                    gqe::compression_format format)
+  {
     get_query_ctx()->parameters.compression_format = format;
+    auto& segment     = get_task_manager_ctx()->shared_memory_segment();
     auto const config = gqe::storage::detail::make_compression_configuration(*get_query_ctx());
     auto const partition_size = get_query_ctx()->parameters.zone_map_partition_size;
-    int failed_writes         = 0;
-    bool is_written           = false;
+    std::vector<cudf::size_type> column_indexes(data_types.size());
+    std::iota(column_indexes.begin(), column_indexes.end(), cudf::size_type{0});
+    auto const stream = cuda::stream_ref{cudf::get_default_stream().get()};
+    int failed_writes = 0;
+    bool is_written   = false;
     for (int fail_at = 1; fail_at <= 256 && !is_written; ++fail_at) {
-      auto const at          = std::format("format {}, failing allocation {}",
-                                  format == gqe::compression_format::none ? "none" : "ans",
-                                  fail_at);
-      auto appender          = table->get_row_group_appender();
+      auto const at          = std::format("failing allocation {}", fail_at);
+      auto appender          = table.get_row_group_appender();
       auto const free_before = segment.get_free_memory();
       failing_shared_memory_resource failing(&segment, fail_at);
       rmm::device_async_resource_ref const failing_ref{failing};
       try {
         std::ignore = gqe::storage::detail::write_row_group(appender,
-                                                            input->view(),
+                                                            input,
                                                             failing_ref,
                                                             gqe::memory_kind::shared_segment{},
                                                             column_indexes,
@@ -702,22 +700,73 @@ TEST_F(SharedChunkedInMemoryWriterTest, FailedSharedWriteReleasesUnpublishedAllo
                                                             partition_size,
                                                             stream);
         is_written = true;
-        ++published;
         EXPECT_LT(segment.get_free_memory(), free_before) << at;
       } catch (std::exception const& error) {
         ++failed_writes;
         EXPECT_EQ(segment.get_free_memory(), free_before) << at << ": " << error.what();
       }
-      EXPECT_EQ(reattach(*table, column_names, data_types)->num_row_groups(), published) << at;
+      EXPECT_EQ(reattach(table, column_names, data_types)->num_row_groups(), is_written ? 1U : 0U)
+        << at;
     }
     EXPECT_TRUE(is_written) << "No write succeeded";
-    // At least one failure after the first column's buffer and mask were stored.
-    EXPECT_GE(failed_writes, 3);
+    return failed_writes;
   }
-  // The published row groups read back.
+};
+
+/// Uncompressed, three INT64 columns, a and c with null masks: each failing point in turn; the
+/// written row group reads back with its nulls.
+TEST_F(SharedWriteFailureTest, UncompressedWriteReleasesUnpublishedAllocations)
+{
+  std::vector<std::string> const column_names{"a", "b", "c"};
+  std::vector<cudf::data_type> const data_types(3, cudf::data_type{cudf::type_id::INT64});
+  auto table = register_table(column_names, data_types);
+  cudf::test::fixed_width_column_wrapper<int64_t> a({1, 2, 3, 4}, {true, false, true, true});
+  cudf::test::fixed_width_column_wrapper<int64_t> b({5, 6, 7, 8});
+  cudf::test::fixed_width_column_wrapper<int64_t> c({9, 10, 11, 12}, {false, true, true, true});
+  auto input = make_table_from_columns(a.release(), b.release(), c.release());
+
+  // Data buffer and mask of a, data of b, data and mask of c, the zone map: at least the failures
+  // after the first column's buffer and mask were stored.
+  EXPECT_GE(write_failing_each_allocation(
+              *table, column_names, data_types, input->view(), gqe::compression_format::none),
+            3);
+
   auto attached = reattach(*table, column_names, data_types);
-  ASSERT_EQ(attached->num_row_groups(), 2U);
+  ASSERT_EQ(attached->num_row_groups(), 1U);
   auto output = read_table(*attached, data_types, ctx_ref());
-  EXPECT_EQ(output->num_rows(), 8);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input->view(), output->view());
 }
 
+/// ANS-compressed with null masks: each failing point in turn. No readback, since the one-shot
+/// reader does not read compressed nulls.
+TEST_F(SharedWriteFailureTest, CompressedNullableWriteReleasesUnpublishedAllocations)
+{
+  std::vector<std::string> const column_names{"a", "b"};
+  std::vector<cudf::data_type> const data_types(2, cudf::data_type{cudf::type_id::INT64});
+  auto table = register_table(column_names, data_types);
+  cudf::test::fixed_width_column_wrapper<int64_t> a({1, 2, 3, 4}, {true, false, true, true});
+  cudf::test::fixed_width_column_wrapper<int64_t> b({5, 6, 7, 8}, {false, true, true, true});
+  auto input = make_table_from_columns(a.release(), b.release());
+  EXPECT_GE(write_failing_each_allocation(
+              *table, column_names, data_types, input->view(), gqe::compression_format::ans),
+            2);
+}
+
+/// ANS-compressed without nulls: each failing point in turn; the written row group reads back.
+TEST_F(SharedWriteFailureTest, CompressedWriteReleasesUnpublishedAllocations)
+{
+  std::vector<std::string> const column_names{"a", "b"};
+  std::vector<cudf::data_type> const data_types(2, cudf::data_type{cudf::type_id::INT64});
+  auto table = register_table(column_names, data_types);
+  cudf::test::fixed_width_column_wrapper<int64_t> a({1, 2, 3, 4});
+  cudf::test::fixed_width_column_wrapper<int64_t> b({5, 6, 7, 8});
+  auto input = make_table_from_columns(a.release(), b.release());
+  EXPECT_GE(write_failing_each_allocation(
+              *table, column_names, data_types, input->view(), gqe::compression_format::ans),
+            2);
+
+  auto attached = reattach(*table, column_names, data_types);
+  ASSERT_EQ(attached->num_row_groups(), 1U);
+  auto output = read_table(*attached, data_types, ctx_ref());
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input->view(), output->view());
+}
