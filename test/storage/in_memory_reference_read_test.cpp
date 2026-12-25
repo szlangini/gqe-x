@@ -109,6 +109,8 @@ class fake_in_memory_table final : public gqe::storage::in_memory_table_interfac
     throw std::logic_error{"fake_in_memory_table: deserialize_table_from_disk is unused"};
   }
   void deallocate(cuda::stream_ref, rmm::device_async_resource_ref) override {}
+  void set_lightweight_encoding(bool) override {}
+  [[nodiscard]] bool lightweight_encoding() const override { return false; }
 
  private:
   std::deque<gqe::storage::row_group> const* _row_groups;
