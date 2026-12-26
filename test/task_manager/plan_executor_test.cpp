@@ -1370,6 +1370,59 @@ TEST_F(PlanExecutorTest, SendResultViewsSharedRegionNoRegion)
 }
 
 // A result with a column outside the flat types (LIST) takes the gRPC path from its first slice.
+// CP7 (build-115): every slice of a sliced LIST column, and of a STRUCT holding one, is a valid
+// Arrow batch and the slices concatenate to the rows. Before, `cudf::to_arrow_host` kept a slice's
+// list offsets unshifted (first offset > 0) and Arrow's IPC writer cut the child without rebasing
+// them, so the slice read back failed validation ("Offset invariant failure") and concatenating
+// the slices aborted ("array slice would exceed array length").
+TEST_F(PlanExecutorTest, SlicedNestedColumnsGiveValidSlices)
+{
+  cudf::test::lists_column_wrapper<std::int32_t> lists{
+    {1, 2}, {}, {3}, {4, 5, 6}, {7}, {8, 9}, {10}, {}, {11, 12}, {13}};
+  cudf::test::fixed_width_column_wrapper<std::int64_t> keys({1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+                                                            {1, 0, 1, 1, 0, 1, 1, 1, 0, 1});
+  cudf::test::lists_column_wrapper<std::int32_t> struct_lists{
+    {1}, {2, 3}, {}, {4}, {5, 6, 7}, {8}, {}, {9}, {10, 11}, {12}};
+  cudf::test::fixed_width_column_wrapper<std::int32_t> struct_ints({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  cudf::test::structs_column_wrapper pairs({struct_ints, struct_lists});
+  for (bool const with_struct : {false, true}) {
+    SCOPED_TRACE(with_struct ? "STRUCT holding a LIST" : "LIST");
+    cudf::table_view const table =
+      with_struct ? cudf::table_view({keys, pairs}) : cudf::table_view({keys, lists});
+    // A view at a non-zero offset, as a result view cut from a larger column.
+    std::vector<cudf::table_view> const views{cudf::slice(table, {2, 10}).front()};
+    for (std::int64_t const slice_bytes :
+         {std::int64_t{1}, std::int64_t{32}, std::int64_t{1} << 30}) {
+      SCOPED_TRACE(slice_bytes);
+      std::vector<std::string> slices;
+      std::ignore = gqe::task_manager::send_result_views(
+        views,
+        slice_bytes,
+        gqe::rpc::max_result_message_bytes,
+        cudf::get_default_stream(),
+        cudf::get_current_device_resource_ref(),
+        [&](std::string ipc) { slices.push_back(std::move(ipc)); });
+      ASSERT_FALSE(slices.empty());
+      std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+      for (std::size_t i = 0; i < slices.size(); ++i) {
+        for (auto const& batch : gqe::rpc::read_result_slice(slices[i])) {
+          auto const valid = batch->ValidateFull();
+          ASSERT_TRUE(valid.ok()) << "slice " << i << ": " << valid.ToString();
+          batches.push_back(all_nullable(batch));
+        }
+      }
+      auto const table_result = arrow::Table::FromRecordBatches(batches);
+      ASSERT_TRUE(table_result.ok()) << table_result.status().ToString();
+      auto const combined = (*table_result)->CombineChunksToBatch();
+      ASSERT_TRUE(combined.ok()) << combined.status().ToString();
+      auto const whole = all_nullable(rows_at_once(views.front()));
+      ASSERT_TRUE(whole->ValidateFull().ok());
+      EXPECT_TRUE((*combined)->Equals(*whole)) << (*combined)->ToString() << "\n"
+                                               << whole->ToString();
+    }
+  }
+}
+
 TEST_F(PlanExecutorTest, SendResultViewsSharedRegionNonFlatTypesFallBack)
 {
   cudf::test::lists_column_wrapper<std::int32_t> lists{
