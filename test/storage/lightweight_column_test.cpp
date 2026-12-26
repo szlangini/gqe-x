@@ -442,12 +442,51 @@ TEST_F(LightweightColumnTest, CascadeAndEmptySurvivorsMatchContiguous)
 }
 
 // One column may mix contiguous and lightweight row groups (a table written under both settings).
+// With a filter, late materialization gathers no column of a mixed table (a column gathers only
+// if all its row groups are contiguous or all lightweight), so the read is the plain read of the
+// candidate partitions, as with `use_scan_late_materialization` off; the filter is applied above.
 TEST_F(LightweightColumnTest, MixedLayoutsMatchContiguous)
 {
   expect_same_read(all_positions(), nullptr, layout::mixed);
   auto const filter =
     std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
-  expect_same_read(all_positions(), filter, layout::mixed);
+  auto const plain = make_row_groups(layout::contiguous);
+  auto const mixed = make_row_groups(layout::mixed);
+  get_query_ctx()->parameters.use_scan_late_materialization = false;
+  auto const expected = read(plain, all_positions(), filter);
+  get_query_ctx()->parameters.use_scan_late_materialization = true;
+  auto const actual = read(mixed, all_positions(), filter);
+  EXPECT_EQ(actual->num_rows(), 1800);  // the 18 candidate partitions
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+}
+
+// CP6 cost rule: the gather is compared with the encoded upload. With `v >= 990` (29 survivors of
+// 1800 candidate rows) the contiguous string column `s` is gathered (29 x 192 B <= 0.5 x 13.7 KB
+// plain), the lightweight one is not (> 0.5 x 8.7 KB encoded), and neither is the dictionary
+// column `g`; so the lightweight read falls back to the plain read. With `v >= 995` (15 survivors)
+// both gather `s` and return the same survivors.
+TEST_F(LightweightColumnTest, GatherDecisionUsesTheEncodedUpload)
+{
+  auto const plain       = make_row_groups(layout::contiguous);
+  auto const lightweight = make_row_groups(layout::lightweight);
+  std::vector<cudf::size_type> const projection{1, 2, 5};
+  auto const at_990 =
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  auto const gathered = read(plain, projection, at_990);
+  EXPECT_EQ(gathered->num_rows(), 29);
+  auto const fallback = read(lightweight, projection, at_990);
+  get_query_ctx()->parameters.use_scan_late_materialization = false;
+  auto const plain_read = read(plain, projection, at_990);
+  get_query_ctx()->parameters.use_scan_late_materialization = true;
+  EXPECT_EQ(fallback->num_rows(), 1800);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(plain_read->view(), fallback->view());
+
+  auto const at_995 =
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(995));
+  auto const expected = read(plain, projection, at_995);
+  auto const actual   = read(lightweight, projection, at_995);
+  EXPECT_EQ(actual->num_rows(), 15);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
 }
 
 // The builder over partitions that start and end inside storage partitions.
@@ -727,10 +766,11 @@ TEST_F(LightweightColumnTest, LargeOffsetsMatchContiguous)
   EXPECT_EQ(cudf::strings_column_view(actual->get_column(0).view()).offsets().type(),
             cudf::strings_column_view(expected->get_column(0).view()).offsets().type());
   auto const filter =
-    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(995));
   get_query_ctx()->parameters.use_scan_late_materialization = true;
   auto const gathered_expected = read(plain, {1, 2, 5}, filter);
   auto const gathered_actual   = read(lightweight, {1, 2, 5}, filter);
+  EXPECT_EQ(gathered_actual->num_rows(), 15);
   CUDF_TEST_EXPECT_TABLES_EQUAL(gathered_expected->view(), gathered_actual->view());
 }
 
@@ -739,8 +779,9 @@ TEST_F(LightweightColumnTest, EvidenceMarksDecodeAndGather)
 {
   if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "needs GQE_EVIDENCE=1"; }
   auto const row_groups = make_row_groups(layout::lightweight);
+  // 15 survivors: the strings column `s` (position 2) is gathered (see the cost-rule test).
   auto const filter =
-    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(995));
   auto const projection = all_positions();
   sink_messages().clear();
   gqe::utility::detail::set_evidence_sink(&record_message);
