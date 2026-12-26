@@ -25,6 +25,7 @@
  */
 
 #include <gqe/context_reference.hpp>
+#include <gqe/device_properties.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
@@ -622,6 +623,14 @@ TEST_F(QepIndirectConsumptionSwitchTest, AggregateMatchesForEveryReadColumn)
   };
   for (auto const& aggregate : cases) {
     SCOPED_TRACE(static_cast<int>(aggregate.kind));
+    // ARGMIN/ARGMAX accumulate a 16-byte pair with a 128-bit CAS, which needs compute capability
+    // 9.0, as in `bounded_hash_aggregate_task_test` (`supports_128_bit_cas`).
+    bool const carries_payload =
+      aggregate.kind == cudf::aggregation::ARGMIN || aggregate.kind == cudf::aggregation::ARGMAX;
+    if (carries_payload && gqe::device_properties::instance()
+                               .get<gqe::device_properties::computeCapabilityMajor>() < 9) {
+      continue;
+    }
     qep::bounded_hash_aggregate_build_task const build{
       0,
       {aggregate.kind, aggregate.value, aggregate.argument, gqe::nullability::nullable},

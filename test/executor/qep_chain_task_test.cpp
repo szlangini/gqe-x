@@ -419,6 +419,45 @@ struct test_plan {
   gqe::qep::task_output_data_types output_types;
 };
 
+/**
+ * @brief Assign stable keys in dataflow order: relation id 1 to the source, 2 to its successor,
+ *        and so on.
+ *
+ * `gqe_test::make_test_task_stable_keys` follows `plan.tasks()`, whose order comes from the
+ * builder's pointer-hashed set and so differs between runs. Evidence labels are built from the
+ * stable keys, so this test, which compares the labels of two runs, needs keys that do not
+ * depend on task addresses. Production keys come from the physical plan's node ids
+ * (`physical_qep_transformation`), not from the task order. The test plans are linear, so the
+ * depth of a task identifies it.
+ */
+[[nodiscard]] gqe::qep::task_stable_keys make_dataflow_stable_keys(
+  gqe::qep::query_execution_plan const& plan)
+{
+  std::vector<std::pair<std::size_t, gqe::qep::task const*>> by_depth;
+  for (auto const* task : plan.tasks()) {
+    std::size_t depth = 0;
+    for (auto predecessors = plan.predecessors(task); !predecessors.empty();
+         predecessors      = plan.predecessors(predecessors.front())) {
+      GQE_EXPECTS(predecessors.size() == 1, "make_dataflow_stable_keys: plan must be linear");
+      ++depth;
+    }
+    by_depth.emplace_back(depth, task);
+  }
+  std::sort(by_depth.begin(), by_depth.end(), [](auto const& left, auto const& right) {
+    return left.first < right.first;
+  });
+  gqe::qep::task_stable_keys stable_keys;
+  for (std::size_t index = 0; index < by_depth.size(); ++index) {
+    GQE_EXPECTS(index == 0 || by_depth[index - 1].first != by_depth[index].first,
+                "make_dataflow_stable_keys: plan must be linear");
+    stable_keys.emplace(
+      by_depth[index].second,
+      gqe::qep::stable_task_key{.relation_id = static_cast<gqe::physical::plan_node_id>(index + 1),
+                                .role        = gqe::qep::lowering_role::read});
+  }
+  return stable_keys;
+}
+
 // ----- Comparison -----
 
 /** @brief Expect `actual` to equal `expected` row by row, with DOUBLE columns bit for bit. */
@@ -465,7 +504,7 @@ class QepChainTaskTest : public gqe::test::BaseFixture {
     run_result result;
     evidence_capture capture;
     auto normalized = gqe::qep::pipeline_normalization(
-      plan.plan, plan.output_types, gqe_test::make_test_task_stable_keys(plan.plan), {});
+      plan.plan, plan.output_types, make_dataflow_stable_keys(plan.plan), {});
     auto graph = gqe::qep_task_graph_transform(ctx_ref, normalized);
     EXPECT_NE(graph, nullptr);
     if (graph == nullptr) { return result; }
