@@ -23,10 +23,12 @@
 
 #include <gqe/utility/cudf_to_arrow.hpp>
 
+#include <cudf_test/column_wrapper.hpp>
 #include <gtest/gtest.h>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -202,6 +204,57 @@ TEST(CudfToArrowTest, ViewsWithMixedNullMasksAreConverted)
                {true, false},
                {int64_array({1, 2, 3, 4, 0}, {true, true, true, true, false}),
                 string_array({"a", "b", "c", "d", "e"})});
+}
+
+// CP7: a STRUCT column, a STRUCT holding a LIST and a LIST of STRUCTs convert (cuDF needs one
+// metadata entry per STRUCT child: build-117 failed "Number of field names and number of children
+// doesn't match"). STRUCT children are named by their index, LIST elements "element"; a LIST
+// without a STRUCT keeps cuDF's default schema.
+TEST(CudfToArrowTest, NestedColumnsWithStructsAreConverted)
+{
+  cudf::test::fixed_width_column_wrapper<std::int32_t> ints({1, 2, 3});
+  cudf::test::lists_column_wrapper<std::int32_t> lists{{1, 2}, {}, {3}};
+  cudf::test::structs_column_wrapper pairs({ints, lists});
+  cudf::test::fixed_width_column_wrapper<std::int64_t> inner({7, 8, 9, 10});
+  cudf::test::structs_column_wrapper inner_structs({inner});
+  auto offsets = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 2, 2, 4}).release();
+  auto const list_of_structs = cudf::make_lists_column(
+    3, std::move(offsets), inner_structs.release(), 0, rmm::device_buffer{});
+  cudf::test::lists_column_wrapper<std::int32_t> plain_lists{{4}, {5, 6}, {}};
+
+  cudf::table_view const table({pairs, list_of_structs->view(), plain_lists});
+  std::vector<std::string> const names{"pairs", "list_of_structs", "plain"};
+  std::array<cudf::table_view, 1> const views{table};
+  auto const batch = gqe::utility::cudf_table_to_arrow(views, names);
+  ASSERT_NE(batch, nullptr);
+  ASSERT_TRUE(batch->ValidateFull().ok());
+  EXPECT_EQ(batch->num_rows(), 3);
+  // Names and types (cuDF marks a field without NULLs as not nullable, which is not checked here).
+  auto const& schema     = *batch->schema();
+  auto const& pairs_type = *schema.field(0)->type();
+  ASSERT_EQ(pairs_type.id(), arrow::Type::STRUCT) << schema.ToString();
+  ASSERT_EQ(pairs_type.num_fields(), 2) << schema.ToString();
+  EXPECT_EQ(pairs_type.field(0)->name(), "0");
+  EXPECT_EQ(pairs_type.field(0)->type()->id(), arrow::Type::INT32);
+  EXPECT_EQ(pairs_type.field(1)->name(), "1");
+  ASSERT_EQ(pairs_type.field(1)->type()->id(), arrow::Type::LIST);
+  EXPECT_EQ(pairs_type.field(1)->type()->field(0)->name(), "element");
+  auto const& nested_type = *schema.field(1)->type();
+  ASSERT_EQ(nested_type.id(), arrow::Type::LIST) << schema.ToString();
+  EXPECT_EQ(nested_type.field(0)->name(), "element");
+  ASSERT_EQ(nested_type.field(0)->type()->id(), arrow::Type::STRUCT);
+  EXPECT_EQ(nested_type.field(0)->type()->field(0)->name(), "0");
+  EXPECT_EQ(nested_type.field(0)->type()->field(0)->type()->id(), arrow::Type::INT64);
+  auto const& plain_type = *schema.field(2)->type();
+  ASSERT_EQ(plain_type.id(), arrow::Type::LIST) << schema.ToString();
+  EXPECT_EQ(plain_type.field(0)->name(), "element");
+  auto const values = std::static_pointer_cast<arrow::StructArray>(batch->column(0));
+  auto const second = std::static_pointer_cast<arrow::ListArray>(values->field(1));
+  EXPECT_EQ(second->value_length(0), 2);
+  EXPECT_EQ(second->value_length(1), 0);
+  auto const nested = std::static_pointer_cast<arrow::ListArray>(batch->column(1));
+  EXPECT_EQ(nested->value_length(0), 2);
+  EXPECT_EQ(nested->value_length(2), 2);
 }
 
 }  // namespace

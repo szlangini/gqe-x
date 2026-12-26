@@ -61,6 +61,8 @@ endif()
 # Codex F15 r1: cudf_table_to_arrow converts every result view (needs a GPU).
 add_executable(cudf_to_arrow_test utility/cudf_to_arrow_test.cpp)
 target_link_libraries(cudf_to_arrow_test PRIVATE gqe GTest::gtest_main)
+# CP7: the nested-column case builds its columns with cuDF's test wrappers.
+target_link_libraries(cudf_to_arrow_test PRIVATE cudf::cudftestutil cudf::cudftestutil_impl)
 add_test(NAME cudf_to_arrow_test COMMAND cudf_to_arrow_test)
 
 add_executable(uuid_test utility/uuid_test.cpp)
