@@ -19,6 +19,7 @@
 
 #include <gqe/executor/eval.hpp>
 #include <gqe/expression/expression.hpp>
+#include <gqe/qep/shapes/logical_table.hpp>
 #include <gqe/qep/task.hpp>
 
 #include <cudf/types.hpp>
@@ -98,6 +99,30 @@ class project_task : public stateless_transform_task {
     context_reference ctx_ref,
     query_stream const& stream_handle,
     rmm::device_async_resource_ref mr) const;
+
+  /**
+   * @brief CP9 B-G3: evaluate the computed roots at the positions of the input's gather source.
+   *
+   * Applies when `use_indirect_consumption` is set, the input has rows and no valid mask, every
+   * computed operand is an indirect column of one gather source without bounds checks, and every
+   * computed root may be evaluated indirectly (`expression_evaluator::can_try_evaluate_indirect`).
+   * The output is the one `next` builds after gathering the operands. A root whose indirect
+   * evaluation declines gathers the operands once and is evaluated as before.
+   *
+   * @return The output, or `std::nullopt` when the path does not apply and nothing ran.
+   */
+  [[nodiscard]] std::optional<state_container> try_next_over_indirect(
+    state_container_view inputs,
+    logical_table_view const& logical,
+    context_reference ctx_ref,
+    query_stream const& stream_handle,
+    rmm::device_async_resource_ref mr) const;
+
+  /** @brief Build the output from the computed results, in output order. */
+  [[nodiscard]] state_container build_output(
+    logical_table_view const& logical,
+    std::vector<std::unique_ptr<cudf::column>>&& computed_results,
+    query_stream const& stream_handle) const;
 
   std::vector<std::unique_ptr<gqe::expression>> _output_expressions;
   std::vector<cudf::size_type> _all_column_indices;

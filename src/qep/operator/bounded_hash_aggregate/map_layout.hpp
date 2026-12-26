@@ -446,6 +446,29 @@ struct insert_column_args {
   uint8_t const* row_valid;
 
   int32_t num_rows;
+
+  /**
+   * CP9 B-G3: gather positions of the key column, or `nullptr` for a column that is read at the
+   * row index. Row `i` then reads source row `key_positions[i]`, or that plus `key_source_rows`
+   * when negative, as `cudf::gather` without bounds checks resolves it. `keys`, the key mask and
+   * its offset then describe the source column.
+   */
+  int32_t const* key_positions;
+
+  /** Source row count of the key column, for negative `key_positions`. */
+  int32_t key_source_rows;
+
+  /** CP9 B-G3: gather positions of the value column, or `nullptr` (see `key_positions`). */
+  int32_t const* value_positions;
+
+  /** Source row count of the value column, for negative `value_positions`. */
+  int32_t value_source_rows;
+
+  /** CP9 B-G3: gather positions of the payload column, or `nullptr` (see `key_positions`). */
+  int32_t const* payload_positions;
+
+  /** Source row count of the payload column, for negative `payload_positions`. */
+  int32_t payload_source_rows;
 };
 
 }  // namespace bounded_hash_aggregate::detail

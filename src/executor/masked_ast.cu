@@ -34,6 +34,9 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <rmm/exec_policy.hpp>
+#include <thrust/count.h>
+#include <thrust/iterator/counting_iterator.h>
 
 #include <algorithm>
 #include <atomic>
@@ -609,5 +612,216 @@ std::unique_ptr<cudf::column> masked_projection_ast(cudf::table_view table,
 {
   return masked_ast<masked_ast_mode::projection>(
     table, expression, selection, expected_type, stream, mr);
+}
+
+// ----- AST evaluation at gather positions (CP9 B-G3) -----
+//
+// The kernel is `gqe_ast_compute_column_kernel` with the input row read through the position
+// list, and the host body is `try_compute_ast_column` with the output sized by the positions.
+// Both follow the same cuDF v26.10.02 sources; re-diff them together.
+
+/**
+ * @brief Evaluate an AST for every gather position into an output column.
+ *
+ * Output row `i` is evaluated at input row `positions[i]`, or `positions[i] + source_rows` for a
+ * negative position, as `cudf::gather` resolves a signed map. Each thread uses
+ * `num_intermediates` dynamic shared-memory slots.
+ *
+ * @tparam has_nulls Whether the output column may contain nulls.
+ * @tparam has_complex_type Whether the plan references strings or fixed-point types.
+ */
+template <bool has_nulls, bool has_complex_type>
+__launch_bounds__(ast_compute_column_max_block_size) __global__ void gqe_ast_indirect_kernel(
+  cudf::table_device_view const table,
+  cudf::ast::detail::expression_device_view device_expression_data,
+  cudf::size_type const* positions,
+  cudf::size_type num_positions,
+  cudf::mutable_column_device_view output_column)
+{
+  // A char array avoids conflicting extern shared declarations between template instances.
+  extern __shared__ char raw_intermediate_storage[];
+  auto* const intermediate_storage =
+    reinterpret_cast<cudf::ast::detail::IntermediateDataType<has_nulls>*>(raw_intermediate_storage);
+  auto* const thread_intermediate_storage =
+    &intermediate_storage[threadIdx.x * device_expression_data.num_intermediates];
+  auto const start_idx   = cudf::detail::grid_1d::global_thread_id();
+  auto const stride      = cudf::detail::grid_1d::grid_stride();
+  auto const source_rows = table.num_rows();
+  auto evaluator         = cudf::ast::detail::expression_evaluator<has_nulls, has_complex_type>(
+    table, device_expression_data);
+  for (cudf::thread_index_type row_index = start_idx; row_index < num_positions;
+       row_index += stride) {
+    auto position = positions[row_index];
+    if (position < 0) { position += source_rows; }
+    auto output_dest =
+      cudf::ast::detail::mutable_column_expression_result<has_nulls>(output_column);
+    evaluator.evaluate(output_dest,
+                       position,
+                       position,
+                       static_cast<cudf::size_type>(row_index),
+                       thread_intermediate_storage);
+  }
+}
+
+namespace {
+
+/** @brief Launch one specialization of the indirect AST kernel. */
+template <bool has_nulls, bool has_complex_type>
+void launch_ast_indirect(cudf::table_device_view const& table,
+                         cudf::ast::detail::expression_device_view device_expression_data,
+                         cudf::column_view const& positions,
+                         cudf::mutable_column_device_view& output,
+                         cudf::detail::grid_1d const& config,
+                         size_t shmem_per_block,
+                         cuda::stream_ref stream)
+{
+  gqe_ast_indirect_kernel<has_nulls, has_complex_type>
+    <<<config.num_blocks, config.num_threads_per_block, shmem_per_block, stream.get()>>>(
+      table,
+      device_expression_data,
+      positions.data<cudf::size_type>(),
+      positions.size(),
+      output);
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+/** @brief Whether the source row at a gather position is null. */
+struct is_null_at_position {
+  cudf::bitmask_type const* null_mask;  ///< Source null mask.
+  cudf::size_type offset;               ///< Source offset in bits.
+  cudf::size_type const* positions;     ///< Gather positions.
+  cudf::size_type source_rows;          ///< Source row count, for negative positions.
+
+  __device__ bool operator()(cudf::size_type index) const
+  {
+    auto position = positions[index];
+    if (position < 0) { position += source_rows; }
+    return !cudf::bit_is_set(null_mask, offset + position);
+  }
+};
+
+}  // namespace
+
+cudf::size_type count_nulls_at_positions(cudf::column_view const& source,
+                                         cudf::column_view const& positions,
+                                         cuda::stream_ref stream)
+{
+  GQE_EXPECTS(positions.type().id() == cudf::type_to_id<cudf::size_type>() && !positions.has_nulls(),
+              "count_nulls_at_positions: positions must be INT32 without nulls");
+  if (!source.has_nulls() || positions.is_empty()) { return 0; }
+  auto const count = thrust::count_if(
+    rmm::exec_policy_nosync(stream),
+    thrust::make_counting_iterator<cudf::size_type>(0),
+    thrust::make_counting_iterator<cudf::size_type>(positions.size()),
+    is_null_at_position{
+      source.null_mask(), source.offset(), positions.data<cudf::size_type>(), source.size()});
+  return static_cast<cudf::size_type>(count);
+}
+
+std::unique_ptr<cudf::column> try_compute_ast_column_indirect(
+  cudf::table_view const& source,
+  cudf::column_view const& positions,
+  cudf::ast::expression const& expression,
+  cudf::data_type expected_type,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  GQE_EXPECTS(positions.type().id() == cudf::type_to_id<cudf::size_type>() &&
+                !positions.has_nulls() && !positions.is_empty(),
+              "try_compute_ast_column_indirect: positions must be nonempty INT32 without nulls");
+  // The cases in which `try_compute_ast_column` declines decline here, too.
+  if (is_cudf_jit_enabled()) { return nullptr; }
+  if (!cudf::is_fixed_width(expected_type)) { return nullptr; }
+
+  // The source columns carry the gathered null counts, so the null analysis sees the gathered
+  // table's nullability.
+  bool has_nulls = false;
+  std::optional<cudf::ast::detail::expression_parser> parser;
+  try {
+    if (has_approximate_operator(expression)) { return nullptr; }
+    has_nulls = expression.may_evaluate_null(source, stream);
+    parser.emplace(expression, source, has_nulls, stream, mr);
+  } catch (std::logic_error const&) {
+    // The general evaluator rethrows the same exception over the gathered table.
+    return nullptr;
+  }
+  if (parser->output_type() != expected_type || parser->device_expression_data.operators.empty()) {
+    return nullptr;
+  }
+  auto const has_complex_type = parser->has_complex_type();
+  auto const num_rows         = positions.size();
+
+  int block_size = ast_compute_column_max_block_size;
+  int device_id;
+  CUDF_CUDA_TRY(cudaGetDevice(&device_id));
+  int shmem_limit_per_block;
+  CUDF_CUDA_TRY(
+    cudaDeviceGetAttribute(&shmem_limit_per_block, cudaDevAttrMaxSharedMemoryPerBlock, device_id));
+  if (parser->shmem_per_thread != 0) {
+    block_size =
+      std::min(ast_compute_column_max_block_size, shmem_limit_per_block / parser->shmem_per_thread);
+  }
+  if (block_size <= 0) { return nullptr; }
+
+  auto const output_column_mask_state =
+    has_nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
+  auto output_column = cudf::make_fixed_width_column(
+    parser->output_type(), num_rows, output_column_mask_state, stream, mr);
+  auto mutable_output_device =
+    cudf::mutable_column_device_view::create(output_column->mutable_view(), stream, mr);
+
+  auto const& device_expression_data = parser->device_expression_data;
+  // The grid of the gathered table, which has one row per position.
+  auto const config          = cudf::detail::grid_1d{num_rows, block_size};
+  auto const shmem_per_block = static_cast<size_t>(parser->shmem_per_thread) *
+                               static_cast<size_t>(config.num_threads_per_block);
+
+  auto table_device = cudf::table_device_view::create(source, stream, mr);
+
+  // Opt-in evidence: one dispatch for the kernel and the null count of its output, as the
+  // `compute_column` dispatch of `try_compute_ast_column` covers both.
+  gqe::utility::evidence_expr_dispatch("indirect_ast");
+  if (has_nulls) {
+    if (has_complex_type) {
+      launch_ast_indirect<true, true>(*table_device,
+                                      device_expression_data,
+                                      positions,
+                                      *mutable_output_device,
+                                      config,
+                                      shmem_per_block,
+                                      stream);
+    } else {
+      launch_ast_indirect<true, false>(*table_device,
+                                       device_expression_data,
+                                       positions,
+                                       *mutable_output_device,
+                                       config,
+                                       shmem_per_block,
+                                       stream);
+    }
+  } else {
+    if (has_complex_type) {
+      launch_ast_indirect<false, true>(*table_device,
+                                       device_expression_data,
+                                       positions,
+                                       *mutable_output_device,
+                                       config,
+                                       shmem_per_block,
+                                       stream);
+    } else {
+      launch_ast_indirect<false, false>(*table_device,
+                                        device_expression_data,
+                                        positions,
+                                        *mutable_output_device,
+                                        config,
+                                        shmem_per_block,
+                                        stream);
+    }
+  }
+
+  CUDF_CHECK_CUDA(stream.get());
+  output_column->set_null_count(
+    cudf::null_count(mutable_output_device->null_mask(), 0, output_column->size(), stream));
+  return output_column;
 }
 }  // namespace gqe::detail

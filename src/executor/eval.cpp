@@ -3150,6 +3150,57 @@ std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_masked(
   return result;
 }
 
+bool expression_evaluator::can_try_evaluate_indirect() const noexcept
+{
+  return !_use_ast_jit && _tasks.size() == 1 && _root_context != nullptr &&
+         _root_context->cudf_ast_expression.has_value() &&
+         _root_expression->type() != expression::expression_type::column_reference &&
+         cudf::is_fixed_width(_root_context->data_type()) && _table.num_columns() > 0;
+}
+
+std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_indirect(
+  cudf::table_view source, cudf::column_view positions) const
+{
+  if (source.num_columns() != _table.num_columns() || !cudf::have_same_types(source, _table)) {
+    throw std::invalid_argument(
+      "expression_evaluator::try_evaluate_indirect: source must match the input column types");
+  }
+  if (!can_try_evaluate_indirect()) {
+    // Opt-in evidence: as a declined masked attempt, a short range shares its ordinal with the
+    // caller's fallback.
+    if (utility::evidence_enabled()) {
+      utility::evidence_range declined;
+      open_expression_evidence(
+        declined, _evidence_ordinal, _root_expression->type(), "indirect_projection", "declined");
+    }
+    return nullptr;
+  }
+  // Opt-in evidence: one `indirect_ast` dispatch (`masked_ast.cu`) for the kernel and its null
+  // count. A decline is explained by an `expr_outcome` instead.
+  utility::evidence_range evidence;
+  std::optional<utility::evidence_expr_dispatch_scope> evidence_dispatches;
+  if (utility::evidence_enabled()) {
+    open_expression_evidence(
+      evidence, _evidence_ordinal, _root_expression->type(), "indirect_projection", nullptr);
+    if (_evidence_ordinal.has_value()) {
+      std::array<char const*, 1> const plan{"indirect_ast"};
+      utility::evidence_expr_plan(*_evidence_ordinal, std::span<char const* const>{plan});
+      evidence_dispatches.emplace(*_evidence_ordinal);
+    }
+  }
+  auto result = detail::try_compute_ast_column_indirect(source,
+                                                        positions,
+                                                        **_root_context->cudf_ast_expression,
+                                                        _root_context->data_type(),
+                                                        _stream,
+                                                        _result_mr);
+  if (result == nullptr) {
+    mark_expression_outcome_in_range(
+      _evidence_ordinal, _root_expression->type(), "indirect_projection", "declined");
+  }
+  return result;
+}
+
 void expression_evaluator::visit(column_reference_expression const* expression)
 {
   auto const column_id = _input.physical_column_index(expression->column_idx());
@@ -3756,6 +3807,21 @@ evaluated_expressions evaluate_expressions(gqe::optimization_parameters const& p
   }
 
   return results;
+}
+
+cudf::column_view make_gathered_nullability_view(cudf::column_view const& source,
+                                                  cudf::column_view const& positions,
+                                                  cuda::stream_ref stream)
+{
+  auto const gathered_nulls = detail::count_nulls_at_positions(source, positions, stream);
+  std::vector<cudf::column_view> const children(source.child_begin(), source.child_end());
+  return cudf::column_view(source.type(),
+                           source.size(),
+                           source.head(),
+                           source.null_mask(),
+                           gathered_nulls > 0 ? source.null_count() : 0,
+                           source.offset(),
+                           children);
 }
 
 }  // namespace gqe

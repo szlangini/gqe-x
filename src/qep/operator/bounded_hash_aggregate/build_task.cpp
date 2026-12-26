@@ -230,7 +230,62 @@ struct insert_columns {
 
   /** @brief Number of rows in the chunk. */
   cudf::size_type num_rows;
+
+  /** @brief CP9 B-G3: gather positions of a column read through them, or none. */
+  struct positions {
+    int32_t const* data         = nullptr;  ///< Positions, or null for a column read directly.
+    cudf::size_type source_rows = 0;        ///< Row count of the source column.
+  };
+
+  positions key_positions{};      ///< Of `key`, which is then the source column.
+  positions value_positions{};    ///< Of `value`, which is then the source column.
+  positions payload_positions{};  ///< Of `payload`, which is then the source column.
 };
+
+/**
+ * @brief CP9 B-G3: one materialized column as the insert kernel reads it.
+ *
+ * A direct column is read at the row index. An indirect column whose positions need no bounds
+ * check is read through its positions from its source column, which gives the bytes and the
+ * validity bit of the gathered column.
+ */
+struct insert_column_source {
+  cudf::column_view column;              ///< The column, or the source column.
+  insert_columns::positions positions{};  ///< Its positions, or none.
+};
+
+/**
+ * @brief CP9 B-G3: resolve every materialized column for the insert without a gather, or fail.
+ *
+ * @return The columns in materialized order, or `std::nullopt` if a column is neither direct nor
+ *         an indirect column without bounds checks, or if no column is indirect.
+ */
+[[nodiscard]] std::optional<std::vector<insert_column_source>> resolve_indirect_insert_columns(
+  logical_table_view const& logical, std::span<cudf::size_type const> materialized_indices)
+{
+  std::vector<insert_column_source> columns;
+  columns.reserve(materialized_indices.size());
+  bool any_indirect = false;
+  for (auto const index : materialized_indices) {
+    auto const& state = logical.column_state(index);
+    if (auto const direct = to_column_view(state); direct.has_value()) {
+      columns.push_back(insert_column_source{*direct, {}});
+      continue;
+    }
+    auto const* indirect = try_get_indirect_column(state);
+    if (indirect == nullptr) { return std::nullopt; }
+    auto const& source = *indirect->gather_source();
+    if (source.bounds_policy() != cudf::out_of_bounds_policy::DONT_CHECK) { return std::nullopt; }
+    auto const positions = source.position_list()->column().view();
+    if (positions.size() != logical.row_count()) { return std::nullopt; }
+    auto const column = source.relation_source()->column(indirect->source_column_index());
+    columns.push_back(insert_column_source{
+      column, insert_columns::positions{positions.data<int32_t>(), column.size()}});
+    any_indirect = true;
+  }
+  if (!any_indirect) { return std::nullopt; }
+  return columns;
+}
 
 /** @brief Zero-length view used as a declared-type token for `cudf::have_same_types`. */
 [[nodiscard]] cudf::column_view declared_type_token(cudf::data_type type)
@@ -472,6 +527,17 @@ void run_insert(keyed_accumulator_state& map,
   }
   args.row_valid = columns.row_valid;
   args.num_rows  = columns.num_rows;
+  // CP9 B-G3: columns read through their gather positions.
+  args.key_positions   = columns.key_positions.data;
+  args.key_source_rows = columns.key_positions.source_rows;
+  if (columns.value.has_value()) {
+    args.value_positions   = columns.value_positions.data;
+    args.value_source_rows = columns.value_positions.source_rows;
+  }
+  if (columns.payload.has_value()) {
+    args.payload_positions   = columns.payload_positions.data;
+    args.payload_source_rows = columns.payload_positions.source_rows;
+  }
 
   if constexpr (is_count) {
     bha::launch_insert<Key, Input, Value, K, nullability::nullable>(map, args, stream);
@@ -749,7 +815,7 @@ state_container bounded_hash_aggregate_build_task::initialize(
 
 void bounded_hash_aggregate_build_task::next(state_container_view inputs,
                                              state_container_view accumulator,
-                                             context_reference /* ctx_ref */,
+                                             context_reference ctx_ref,
                                              query_stream const& stream_handle,
                                              rmm::device_async_resource_ref mr) const
 {
@@ -761,11 +827,32 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
   GQE_EXPECTS(logical.has_value(),
               "bounded_hash_aggregate_build_task: input is not a logical relation",
               std::logic_error);
-  // Opt-in evidence: the gather sites; for rows, a mask normalization for masked input, one
-  // `other:null_check` per present NOT NULL value or payload column, then the `groupby` insert.
+
+  // CP9 B-G3: read indirect columns through their positions instead of gathering them. A value or
+  // payload column declared NOT NULL is checked for NULLs, which needs it gathered.
+  std::optional<std::vector<insert_column_source>> indirect_columns;
+  if (ctx_ref._query_context != nullptr &&
+      ctx_ref._query_context->parameters.use_indirect_consumption && logical->row_count() > 0) {
+    indirect_columns = resolve_indirect_insert_columns(*logical, _materialized_indices);
+    if (indirect_columns.has_value() &&
+        _aggregation.value_nullability == nullability::not_null) {
+      auto const reads_positions = [&](std::optional<cudf::size_type> const& index) {
+        return index.has_value() && (*indirect_columns)[*index].positions.data != nullptr;
+      };
+      if (reads_positions(_materialized_aggregation.value_index) ||
+          reads_positions(_materialized_aggregation.argument_index)) {
+        indirect_columns.reset();
+      }
+    }
+  }
+  // Opt-in evidence: the gather sites (none when the insert reads the indirect columns through
+  // their positions); for rows, a mask normalization for masked input, one `other:null_check` per
+  // present NOT NULL value or payload column, then the `groupby` insert.
   if (utility::evidence_enabled()) {
     std::size_t evidence_count =
-      evidence_materialization_op_count(*logical, _materialized_indices, /*compacted=*/false);
+      indirect_columns.has_value()
+        ? 0
+        : evidence_materialization_op_count(*logical, _materialized_indices, /*compacted=*/false);
     if (logical->row_count() > 0) {
       evidence_count += (logical->valid_mask().has_value() ? 1 : 0) + 1;
       if (_aggregation.value_nullability == nullability::not_null) {
@@ -775,12 +862,33 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
     }
     utility::evidence_op_inventory(evidence_count, "empty_input");
   }
-  auto materialized     = materialize_columns(*logical, _materialized_indices, stream_handle, mr);
-  auto const table      = materialized.table_view();
-  auto const valid_mask = logical->valid_mask();
-  validate_chunk_schema(table, 0, _materialized_aggregation, _output_data_types);
 
-  auto const num_rows = table.num_rows();
+  // The materialized columns in materialized order, each with its gather positions or none.
+  std::optional<column_materialization> materialized;
+  std::vector<insert_column_source> resolved;
+  cudf::size_type num_rows = 0;
+  if (indirect_columns.has_value()) {
+    resolved = std::move(*indirect_columns);
+    // The columns' row counts differ, so validate their types on zero-row tokens.
+    std::vector<cudf::column_view> tokens;
+    tokens.reserve(resolved.size());
+    for (auto const& column : resolved) {
+      tokens.push_back(declared_type_token(column.column.type()));
+    }
+    validate_chunk_schema(cudf::table_view{tokens}, 0, _materialized_aggregation, _output_data_types);
+    num_rows = logical->row_count();
+  } else {
+    materialized     = materialize_columns(*logical, _materialized_indices, stream_handle, mr);
+    auto const table = materialized->table_view();
+    validate_chunk_schema(table, 0, _materialized_aggregation, _output_data_types);
+    resolved.reserve(static_cast<std::size_t>(table.num_columns()));
+    for (auto const& column : table) {
+      resolved.push_back(insert_column_source{column, {}});
+    }
+    num_rows = table.num_rows();
+  }
+  auto const valid_mask = logical->valid_mask();
+
   if (num_rows == 0) { return; }
 
   // Normalize a nullable QEP valid mask into plain BOOL8 bytes, because the kernel reads
@@ -795,12 +903,18 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
       ? static_cast<uint8_t const*>(normalized.view.head()) + normalized.view.offset()
       : nullptr;
 
-  insert_columns columns{table.column(0), {}, {}, row_valid, num_rows};
+  insert_columns columns{resolved[0].column, {}, {}, row_valid, num_rows};
+  columns.key_positions = resolved[0].positions;
   if (_materialized_aggregation.value_index.has_value()) {
-    columns.value = table.column(*_materialized_aggregation.value_index);
+    auto const& value       = resolved[static_cast<std::size_t>(*_materialized_aggregation.value_index)];
+    columns.value           = value.column;
+    columns.value_positions = value.positions;
   }
   if (_materialized_aggregation.argument_index.has_value()) {
-    columns.payload = table.column(*_materialized_aggregation.argument_index);
+    auto const& payload =
+      resolved[static_cast<std::size_t>(*_materialized_aggregation.argument_index)];
+    columns.payload           = payload.column;
+    columns.payload_positions = payload.positions;
   }
   if (_aggregation.value_nullability == nullability::not_null) {
     flag_not_null_violation(columns, map, stream);
@@ -809,6 +923,10 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
   auto const kind = _aggregation.kind;
   utility::evidence_op_range evidence_insert;
   if (utility::evidence_op_plan_active()) { evidence_insert.open("groupby"); }
+  if (indirect_columns.has_value()) {
+    // Opt-in evidence: CP9 B-G3, the insert reads columns through their gather positions.
+    utility::evidence_op_dispatch("insert_indirect");
+  }
   bha::dispatch_map_types(_output_data_types[0],
                           carries_payload(kind) ? _output_data_types[2] : _output_data_types[1],
                           insert_fn{},

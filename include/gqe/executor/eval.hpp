@@ -260,6 +260,37 @@ class expression_evaluator : public expression_visitor {
     cudf::column_view selection) const;
 
   /**
+   * @brief Whether `try_evaluate_indirect` may evaluate this expression (CP9 B-G3).
+   *
+   * Host-side only. True for a single-task, non-JIT AST root that is not a column reference and
+   * has a fixed-width type, over at least one input column. `try_evaluate_indirect` can still
+   * decline such an expression; see there.
+   */
+  [[nodiscard]] bool can_try_evaluate_indirect() const noexcept;
+
+  /**
+   * @brief Try evaluating a single-task, non-JIT fixed-width AST at gather positions (CP9 B-G3).
+   *
+   * The result is byte-identical to `evaluate` over the evaluator's input when that input is
+   * `source` gathered at `positions` with `out_of_bounds_policy::DONT_CHECK`. The evaluator must
+   * have been built over `source`, or over a table with the same column types.
+   *
+   * @param source The ungathered input columns, in the evaluator's physical column order. Each
+   * column carries the null count of its gathered column (`detail::count_nulls_at_positions`), so
+   * the result has the nullability of the gathered evaluation.
+   * @param positions Nonempty INT32 gather positions without nulls, each in `[-n, n)` for the `n`
+   * source rows.
+   *
+   * @return An owning column with one row per position, or `nullptr` when the caller must gather
+   * and call `evaluate`. `can_try_evaluate_indirect()` false, an expression the AST kernel cannot
+   * evaluate without a cast, and the cases in which cuDF's own evaluation would run decline.
+   *
+   * @throws std::invalid_argument If `source` differs from the input in column count or types.
+   */
+  [[nodiscard]] std::unique_ptr<cudf::column> try_evaluate_indirect(
+    cudf::table_view source, cudf::column_view positions) const;
+
+  /**
    * @brief Opt-in evidence: set the ordinal of the root expression to its root index.
    *
    * Entry points that emit `expr_inventory` call this before evaluating. Without it, the first
@@ -544,5 +575,25 @@ struct evaluated_expressions {
   std::span<expression const* const> exprs,
   cuda::stream_ref stream                  = cudf::get_default_stream(),
   rmm::device_async_resource_ref result_mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief CP9 B-G3: a view of `source` with the nullability of `source` gathered at `positions`.
+ *
+ * The view shares the data, null mask, offset and children of `source`. Its null count is nonzero
+ * exactly when the column `cudf::gather` gives with `out_of_bounds_policy::DONT_CHECK` has a null
+ * row, so cuDF's AST null analysis (`may_evaluate_null`, which reads `has_nulls`) decides as for
+ * the gathered column. Only that decision may use the count: it is `source.null_count()` then, not
+ * the gathered count. Counting launches a kernel only when `source` has nulls.
+ *
+ * @param[in] source The column that would be gathered.
+ * @param[in] positions INT32 positions without nulls, each in `[-n, n)` for the `n` rows of
+ * `source`.
+ * @param[in] stream CUDA stream used for the count. The call waits for the count.
+ *
+ * @return The view.
+ */
+[[nodiscard]] cudf::column_view make_gathered_nullability_view(cudf::column_view const& source,
+                                                              cudf::column_view const& positions,
+                                                              cuda::stream_ref stream);
 
 }  // namespace gqe

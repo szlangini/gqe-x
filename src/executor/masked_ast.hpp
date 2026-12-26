@@ -141,4 +141,54 @@ namespace gqe::detail {
   cudf::ast::expression const& expression,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
+/**
+ * @brief Count the nulls of `source` at `positions`, which `cudf::gather` with
+ *        `out_of_bounds_policy::DONT_CHECK` would give the gathered column (CP9 B-G3).
+ *
+ * A negative position `p` reads row `p + source.size()`, as `cudf::gather` does for a signed
+ * gather map. Launches no kernel and returns zero when `source` has no nulls or `positions` is
+ * empty.
+ *
+ * @param source The column that would be gathered.
+ * @param positions INT32 positions without nulls, each in `[-source.size(), source.size())`.
+ * @param stream CUDA stream used for the count.
+ *
+ * @return The number of null rows of `source` at `positions`, counted with repeats.
+ */
+[[nodiscard]] cudf::size_type count_nulls_at_positions(cudf::column_view const& source,
+                                                       cudf::column_view const& positions,
+                                                       cuda::stream_ref stream);
+/**
+ * @brief Evaluate an AST at gather positions with GQE's indirect kernel, or decline (CP9 B-G3).
+ *
+ * The result is byte-identical to `compute_ast_column(gather(source, positions), expression)`
+ * with `out_of_bounds_policy::DONT_CHECK`, when the columns of `source` carry the null counts of
+ * the gathered columns (see `count_nulls_at_positions`): the same output type, nullability, null
+ * count, validity bits and data of every valid row. The kernel `gqe_ast_indirect_kernel` is the
+ * kernel of `try_compute_ast_column` with one change: the thread of output row `i` reads the input
+ * row `positions[i]` instead of row `i`. A gather copies the bytes and the validity bit of that
+ * row, so every operator sees the same operands. The grid and block size are those of the
+ * gathered table, so the output row of every thread is the same, too.
+ *
+ * It declines, before any kernel launch, in the cases in which `try_compute_ast_column` declines,
+ * when the parser's output type differs from `expected_type` (the general evaluator would cast),
+ * and when the plan has no operator. The caller then gathers and evaluates as before.
+ *
+ * @param source The ungathered input columns referenced by `expression`.
+ * @param positions INT32 positions without nulls, each in `[-n, n)` for the `n` source rows.
+ *                  There must be at least one.
+ * @param expression The AST to evaluate.
+ * @param expected_type The output type of the expression without a cast.
+ * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Device memory resource used to allocate the returned column and the AST plan.
+ *
+ * @return The evaluated column with one row per position, or null if the caller must gather.
+ */
+[[nodiscard]] std::unique_ptr<cudf::column> try_compute_ast_column_indirect(
+  cudf::table_view const& source,
+  cudf::column_view const& positions,
+  cudf::ast::expression const& expression,
+  cudf::data_type expected_type,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
 }  // namespace gqe::detail

@@ -160,6 +160,15 @@ struct optimization_parameters_data {
            ///< their stream synchronizations and their result copies go away. Results are the
            ///< same; every transform keeps its evidence ranges and marks. Ignored by the legacy
            ///< backend. Overridable via GQE_USE_CHAIN_TASKS.
+  bool use_indirect_consumption =
+    true;  ///< CP9 B-G3: let a QEP project whose computed operands are all indirect columns of
+           ///< one gather source (a join output that late materialization left indirect) evaluate
+           ///< its AST roots at the source's positions, and let a bounded hash aggregate insert
+           ///< read its indirect key, value and payload columns at their positions, instead of
+           ///< gathering those columns first. Only for positions without bounds checks (no outer
+           ///< join null extension) and, in the project, an input without a valid mask. Results
+           ///< are the same. Ignored by the legacy backend. Overridable via
+           ///< GQE_USE_INDIRECT_CONSUMPTION.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
   source_reader_type source_reader =

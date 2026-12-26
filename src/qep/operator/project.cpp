@@ -22,6 +22,7 @@
 #include <gqe/expression/utility.hpp>
 #include <gqe/qep/column_materialization.hpp>
 #include <gqe/qep/shapes/logical_table.hpp>
+#include <gqe/qep/shapes/indirect_table.hpp>
 #include <gqe/qep/shapes/masked_table.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/query_context.hpp>
@@ -56,6 +57,37 @@ namespace {
     }
   }
   return result;
+}
+
+/**
+ * @brief CP9 B-G3: the gather source of every computed operand, or null if the indirect path does
+ *        not apply to `logical`.
+ *
+ * Requires rows, no valid mask, at least one operand, and every operand an indirect column of one
+ * gather source whose positions need no bounds check.
+ */
+[[nodiscard]] indirect_gather_source_state const* shared_indirect_source(
+  logical_table_view const& logical, std::span<cudf::size_type const> operand_indices)
+{
+  if (operand_indices.empty() || logical.valid_mask().has_value() || logical.row_count() == 0) {
+    return nullptr;
+  }
+  indirect_gather_source_state const* shared = nullptr;
+  for (auto const index : operand_indices) {
+    auto const* indirect = try_get_indirect_column(logical.column_state(index));
+    if (indirect == nullptr) { return nullptr; }
+    auto const* source = indirect->gather_source().get();
+    if (shared == nullptr) {
+      shared = source;
+    } else if (shared != source) {
+      return nullptr;
+    }
+  }
+  if (shared == nullptr || shared->bounds_policy() != cudf::out_of_bounds_policy::DONT_CHECK ||
+      shared->position_list()->column().size() != logical.row_count()) {
+    return nullptr;
+  }
+  return shared;
 }
 
 }  // namespace
@@ -153,6 +185,12 @@ std::optional<state_container> project_task::next(state_container_view inputs,
               "qep::project_task::next: input is not a column-bearing logical relation");
   validate_column_references(_all_column_indices, logical->num_columns());
 
+  // CP9 B-G3: evaluate at the positions of a join output instead of gathering the operands.
+  if (auto output = try_next_over_indirect(inputs, *logical, ctx_ref, stream_handle, mr);
+      output.has_value()) {
+    return output;
+  }
+
   // Opt-in evidence: the materialization sites, then one null-injection site when a masked input
   // may fall back to the general evaluator. Expression dispatches stay in their `gqe_expr` ranges.
   bool const evidence_has_injection_site =
@@ -213,8 +251,18 @@ std::optional<state_container> project_task::next(state_container_view inputs,
     // Opt-in evidence: every masked evaluation succeeded, so the input columns were used as-is.
     utility::evidence_op_outcome("apply_mask", "view_only");
   }
+  auto output = build_output(*logical, std::move(computed_results), stream_handle);
+  order_deallocation_after_stream_use(inputs, stream_handle);
+  return output;
+}
+
+state_container project_task::build_output(
+  logical_table_view const& logical,
+  std::vector<std::unique_ptr<cudf::column>>&& computed_results,
+  query_stream const& stream_handle) const
+{
   state_container_builder builder;
-  if (auto const* mask_state = logical->valid_mask_state(); mask_state != nullptr) {
+  if (auto const* mask_state = logical.valid_mask_state(); mask_state != nullptr) {
     builder.add_state(*mask_state);
   }
 
@@ -225,13 +273,114 @@ std::optional<state_container> project_task::next(state_container_view inputs,
       // Opt-in evidence: the column state is forwarded without an evaluator or device work.
       gqe::utility::evidence_expression_outcome(i, "column_reference", "project", "forwarded");
       auto const index = static_cast<column_reference_expression const&>(*expression).column_idx();
-      builder.add_state(logical->column_state(index));
+      builder.add_state(logical.column_state(index));
     } else {
       builder.add_state(state_kind::cudf_column{std::move(computed_results[computed_index++])},
                         stream_handle);
     }
   }
-  auto output = builder.build();
+  return builder.build();
+}
+
+std::optional<state_container> project_task::try_next_over_indirect(
+  state_container_view inputs,
+  logical_table_view const& logical,
+  context_reference ctx_ref,
+  query_stream const& stream_handle,
+  rmm::device_async_resource_ref mr) const
+{
+  auto const& parameters = ctx_ref._query_context->parameters;
+  if (!parameters.use_indirect_consumption || parameters.use_ast_jit) { return std::nullopt; }
+  auto const* source = shared_indirect_source(logical, _computed_column_indices);
+  if (source == nullptr) { return std::nullopt; }
+  auto const stream = stream_handle.ref();
+
+  // The operands in physical order (`_expression_binding`): the source columns behind the
+  // indirect columns, ungathered. Their types are those of the gathered columns.
+  auto const& relation = *source->relation_source();
+  std::vector<cudf::column_view> source_columns;
+  source_columns.reserve(_computed_column_indices.size());
+  for (auto const index : _computed_column_indices) {
+    auto const* indirect = try_get_indirect_column(logical.column_state(index));
+    source_columns.push_back(relation.column(indirect->source_column_index()));
+  }
+  cudf::table_view const source_table(source_columns);
+  expression_input const source_input(source_table, _expression_binding, source_table.num_rows());
+
+  // Host-side eligibility of every root, before any evidence or device work of the path. An
+  // evaluator only records the expression plan and its literals.
+  auto const computed_expressions = computed_expression_views(_output_expressions);
+  std::vector<std::unique_ptr<expression_evaluator>> evaluators;
+  evaluators.reserve(computed_expressions.size());
+  for (auto const* expression : computed_expressions) {
+    auto evaluator = std::make_unique<expression_evaluator>(
+      source_input, expression, parameters.use_ast_jit, stream, mr);
+    if (!evaluator->can_try_evaluate_indirect()) { return std::nullopt; }
+    evaluators.push_back(std::move(evaluator));
+  }
+
+  // Opt-in evidence: one `other:indirect_null_count` site per operand, then the operands' one
+  // gather site, which runs only if a root declines below and is otherwise the outcome
+  // `gather:indirect`. Expression dispatches stay in their `gqe_expr` ranges.
+  if (utility::evidence_enabled()) {
+    utility::evidence_op_inventory(source_columns.size() + 1, "expr_only");
+  }
+  auto const positions = source->position_list()->column().view();
+  std::vector<cudf::column_view> counted_columns;
+  counted_columns.reserve(source_columns.size());
+  for (auto const& column : source_columns) {
+    // Opt-in evidence: a source column without nulls gathers none, so nothing is counted.
+    utility::evidence_op_range evidence_count;
+    if (utility::evidence_op_plan_active()) {
+      evidence_count.open("other:indirect_null_count", !column.has_nulls(), "no_source_nulls");
+    }
+    counted_columns.push_back(make_gathered_nullability_view(column, positions, stream));
+    evidence_count.close();
+  }
+  cudf::table_view const counted_source(counted_columns);
+
+  // Gathered lazily, for a root whose indirect evaluation declines.
+  std::optional<column_materialization> gathered;
+  std::optional<expression_input> gathered_input;
+
+  gqe::utility::evidence_expression_inventory(_output_expressions.size());
+  std::size_t evidence_root_index = 0;
+  std::vector<std::unique_ptr<cudf::column>> computed_results;
+  computed_results.reserve(computed_expressions.size());
+  for (std::size_t root = 0; root < computed_expressions.size(); ++root) {
+    auto const* expression = computed_expressions[root];
+    auto& evaluator        = *evaluators[root];
+    std::optional<std::uint64_t> ordinal;
+    if (gqe::utility::evidence_enabled()) {
+      // Computed roots keep output order, so advance to this root's output index.
+      while (evidence_root_index < _output_expressions.size() &&
+             _output_expressions[evidence_root_index].get() != expression) {
+        ++evidence_root_index;
+      }
+      ordinal = evidence_root_index++;
+      evaluator.set_evidence_ordinal(*ordinal);
+    }
+    auto output = evaluator.try_evaluate_indirect(counted_source, positions);
+    if (!output) {
+      if (!gathered.has_value()) {
+        gathered = materialize_columns(logical, _computed_column_indices, stream_handle, mr);
+        gathered_input.emplace(gathered->table_view(), _expression_binding, logical.row_count());
+      }
+      expression_evaluator fallback(*gathered_input, expression, parameters.use_ast_jit, stream, mr);
+      if (ordinal.has_value()) { fallback.set_evidence_ordinal(*ordinal); }
+      auto [view, owner] = fallback.evaluate(parameters.filter_use_like_shift_and);
+      GQE_EXPECTS(owner != nullptr,
+                  "qep::project_task::next: computed expression must own evaluation result");
+      output = std::move(owner);
+    }
+    computed_results.push_back(std::move(output));
+  }
+  if (!gathered.has_value()) {
+    // Opt-in evidence: every root read the operands at their positions.
+    utility::evidence_op_outcome("gather", "indirect");
+  }
+
+  auto output = build_output(logical, std::move(computed_results), stream_handle);
   order_deallocation_after_stream_use(inputs, stream_handle);
   return output;
 }

@@ -293,6 +293,20 @@ __device__ __forceinline__ int64_t probe_and_fill(map_storage_ref<Key, Value> co
 }
 
 /**
+ * @brief CP9 B-G3: the source row that row `index` of a column reads.
+ *
+ * `index` itself for a column read at the row index, otherwise its gather position, resolved as
+ * `cudf::gather` resolves a negative position without bounds checks. Call only for `index` below
+ * the row count.
+ */
+__device__ inline int64_t source_row(int32_t const* positions, int32_t source_rows, int64_t index)
+{
+  if (positions == nullptr) { return index; }
+  auto const position = positions[index];
+  return position < 0 ? static_cast<int64_t>(position) + source_rows : position;
+}
+
+/**
  * @brief Aggregate one input chunk into the map.
  *
  * A grid-stride loop runs over the chunk's rows, with whole warp tiles active so that tile
@@ -354,13 +368,15 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
     bool oob      = false;
     Key key       = empty_key;
     if (selected) {
-      key_null = args.key_null_mask != nullptr &&
+      // CP9 B-G3: a gathered column's row `index` is its source row at the position.
+      auto const key_row = source_row(args.key_positions, args.key_source_rows, index);
+      key_null           = args.key_null_mask != nullptr &&
                  !cudf::bit_is_set(args.key_null_mask,
-                                   static_cast<cudf::size_type>(args.key_mask_offset + index));
+                                   static_cast<cudf::size_type>(args.key_mask_offset + key_row));
       if (key_null) {
         oob = true;
       } else {
-        Key const raw_key = args.keys[index];
+        Key const raw_key = args.keys[key_row];
         if (raw_key == empty_key) {
           oob = true;
         } else {
@@ -377,17 +393,20 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
       if constexpr (K == cudf::aggregation::COUNT_ALL || N == nullability::not_null) {
         value_valid = true;
       } else {
+        auto const value_row = source_row(args.value_positions, args.value_source_rows, index);
         value_valid =
           args.value_null_mask == nullptr ||
           cudf::bit_is_set(args.value_null_mask,
-                           static_cast<cudf::size_type>(args.value_mask_offset + index));
+                           static_cast<cudf::size_type>(args.value_mask_offset + value_row));
         if constexpr (carries_payload) {
           // A NULL payload excludes the row, like a NULL ordering value: the winner's payload
           // validity cannot travel in the 16-byte pair, so a NULL payload cannot be carried.
           if (value_valid && args.payload_null_mask != nullptr) {
-            value_valid =
-              cudf::bit_is_set(args.payload_null_mask,
-                               static_cast<cudf::size_type>(args.payload_mask_offset + index));
+            auto const payload_row =
+              source_row(args.payload_positions, args.payload_source_rows, index);
+            value_valid = cudf::bit_is_set(
+              args.payload_null_mask,
+              static_cast<cudf::size_type>(args.payload_mask_offset + payload_row));
           }
         }
       }
@@ -402,9 +421,13 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
       } else if constexpr (carries_payload) {
         // The ordering value comes from the value column, the carried payload from the payload
         // column, read as raw 8-byte values.
-        contribution = Accumulation{args.values[index], args.payload[index]};
+        contribution =
+          Accumulation{args.values[source_row(args.value_positions, args.value_source_rows, index)],
+                       args.payload[source_row(
+                         args.payload_positions, args.payload_source_rows, index)]};
       } else {
-        contribution = widen<Input, Accumulation>(args.values[index]);
+        contribution = widen<Input, Accumulation>(
+          args.values[source_row(args.value_positions, args.value_source_rows, index)]);
         // SUM_OF_SQUARES squares after widening, then reuses the SUM combine path.
         if constexpr (K == cudf::aggregation::SUM_OF_SQUARES) {
           contribution = contribution * contribution;

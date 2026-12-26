@@ -25,6 +25,7 @@
  */
 
 #include <gqe/context_reference.hpp>
+#include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/expression/literal.hpp>
@@ -57,6 +58,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -364,6 +366,330 @@ TEST_F(QepIndirectConsumptionTest, AggregateReadsJoinOutputThroughPositions)
   if (!gqe::utility::evidence_enabled()) { return; }
   EXPECT_FALSE(opens_op_range(indirect_events, aggregate_label, "gather"));
   EXPECT_TRUE(opens_op_range(direct_events, aggregate_label, "groupby"));
+}
+
+// ----- Equivalence with `use_indirect_consumption` on and off -----
+
+/** @brief Pseudo-random positions into `rows` source rows, with repeats and no order. */
+[[nodiscard]] std::vector<int32_t> scattered_positions(std::size_t count, int32_t rows)
+{
+  std::vector<int32_t> positions;
+  positions.reserve(count);
+  std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+  for (std::size_t i = 0; i < count; ++i) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    positions.push_back(static_cast<int32_t>(state % static_cast<std::uint64_t>(rows)));
+  }
+  return positions;
+}
+
+class QepIndirectConsumptionSwitchTest : public QepIndirectConsumptionTest {
+ protected:
+  ~QepIndirectConsumptionSwitchTest() override
+  {
+    get_query_ctx()->parameters.use_indirect_consumption = true;
+  }
+
+  /**
+   * @brief Run `project` over `input` with the switch off and on, expect the same output, and
+   *        return the events of the run with the switch on.
+   */
+  std::vector<std::pair<evidence_event, std::string>> expect_project_switch_equivalence(
+    qep::project_task const& project, qep::state_container const& input)
+  {
+    get_query_ctx()->parameters.use_indirect_consumption = false;
+    auto [off, off_events] = run_project(project, input);
+    get_query_ctx()->parameters.use_indirect_consumption = true;
+    auto [on, on_events] = run_project(project, input);
+    EXPECT_NE(off, nullptr);
+    EXPECT_NE(on, nullptr);
+    if (off != nullptr && on != nullptr) { expect_tables_bitwise_equal(off->view(), on->view()); }
+    if (gqe::utility::evidence_enabled()) {
+      EXPECT_TRUE(opens_op_range(off_events, project_label, "gather") ||
+                  !opens_op_range(on_events, project_label, "gather"));
+    }
+    return std::move(on_events);
+  }
+
+  /** @brief As `expect_project_switch_equivalence`, for a bounded hash aggregate. */
+  std::vector<std::pair<evidence_event, std::string>> expect_aggregate_switch_equivalence(
+    qep::bounded_hash_aggregate_build_task const& build,
+    std::span<qep::state_container const> chunks)
+  {
+    get_query_ctx()->parameters.use_indirect_consumption = false;
+    auto [off, off_events] = run_aggregate(build, chunks);
+    get_query_ctx()->parameters.use_indirect_consumption = true;
+    auto [on, on_events] = run_aggregate(build, chunks);
+    EXPECT_NE(off, nullptr);
+    EXPECT_NE(on, nullptr);
+    if (off != nullptr && on != nullptr) { expect_tables_bitwise_equal(off->view(), on->view()); }
+    return std::move(on_events);
+  }
+};
+
+/** @brief `use_indirect_consumption` is on by default. */
+TEST(QepIndirectConsumptionParameterTest, IndirectConsumptionIsOnByDefault)
+{
+  EXPECT_TRUE(gqe::make_optimization_parameters(/*only_defaults=*/true).use_indirect_consumption);
+}
+
+/** @brief Nulls in every operand, repeated and unsorted positions; the switch only drops gathers. */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectMatchesWithNullsAndRepeats)
+{
+  auto const project = arithmetic_project();
+  auto const events  = expect_project_switch_equivalence(*project, indirect_columns(arithmetic_source()));
+  if (!gqe::utility::evidence_enabled()) { return; }
+  EXPECT_FALSE(opens_op_range(events, project_label, "gather"));
+  // One null-count site per operand. Both have nulls, so both count.
+  EXPECT_TRUE(opens_op_range(events, project_label, "other:indirect_null_count"));
+  EXPECT_TRUE(has_mark(events, "gqe_evidence:expr_dispatch:", ":indirect_ast"));
+}
+
+/**
+ * @brief A source column whose nulls the positions skip gives a non-nullable result, as the
+ *        gathered column without nulls does; one with nulls the positions hit gives a nullable one.
+ */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectKeepsTheGatheredNullability)
+{
+  auto const project = arithmetic_project();
+  for (auto const& rows : {std::vector<int32_t>{0, 2, 3, 0}, std::vector<int32_t>{1, 2}}) {
+    auto const source =
+      make_source({owned(int64_column_wrapper{{10, 20, 30, 40}, {1, 0, 1, 1}}.release()),
+                   owned(double_column_wrapper{{0.5, 1.5, 2.5, 3.5}, {1, 1, 0, 1}}.release())},
+                  make_positions(rows));
+    std::ignore = expect_project_switch_equivalence(*project, indirect_columns(source));
+  }
+}
+
+/** @brief Strings: an AST comparison of a string operand, next to a DOUBLE operand. */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectMatchesWithStringOperands)
+{
+  std::vector<std::unique_ptr<gqe::expression>> expressions;
+  expressions.push_back(std::make_unique<gqe::equal_expression>(
+    col(0), std::make_shared<gqe::literal_expression<std::string>>("bb")));
+  expressions.push_back(std::make_unique<gqe::add_expression>(
+    col(1), std::make_shared<gqe::literal_expression<double>>(0.1)));
+  expressions.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  qep::project_task const project{std::move(expressions)};
+  auto const source = make_source(
+    {owned(string_column_wrapper{{"a", "bb", "", "bb", "ccc"}, {true, true, true, false, true}}
+             .release()),
+     owned(double_column_wrapper{{0.2, 0.7, 1e300, -0.0, 3.0}, {1, 1, 1, 1, 0}}.release())},
+    make_positions({4, 3, 1, 1, 0, 2}));
+  auto const input = indirect_columns(source);
+  get_query_ctx()->parameters.use_indirect_consumption = false;
+  auto off = project.next(input, ctx_ref);
+  get_query_ctx()->parameters.use_indirect_consumption = true;
+  auto on = project.next(input, ctx_ref);
+  ASSERT_TRUE(off.has_value() && on.has_value());
+  ASSERT_EQ(off->size(), 3u);
+  ASSERT_EQ(on->size(), 3u);
+  // The pass-through column is the input's indirect state in both runs.
+  EXPECT_EQ((*off)[2], input[0]);
+  EXPECT_EQ((*on)[2], input[0]);
+  qep::state_container const off_computed{(*off)[0], (*off)[1]};
+  qep::state_container const on_computed{(*on)[0], (*on)[1]};
+  auto const off_view = qep::to_table_view(off_computed);
+  auto const on_view  = qep::to_table_view(on_computed);
+  ASSERT_TRUE(off_view.has_value() && on_view.has_value());
+  expect_tables_bitwise_equal(*off_view, *on_view);
+}
+
+/** @brief Negative positions read from the end of the source, as `cudf::gather` resolves them. */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectMatchesWithNegativePositions)
+{
+  auto const project = arithmetic_project();
+  auto const source =
+    make_source({owned(int64_column_wrapper{{10, 20, 30, 40}, {1, 0, 1, 1}}.release()),
+                 owned(double_column_wrapper{{0.5, 1.5, 2.5, 3.5}, {1, 1, 0, 1}}.release())},
+                make_positions({-1, 0, -4, -3, 2}));
+  std::ignore = expect_project_switch_equivalence(*project, indirect_columns(source));
+  auto const [direct, unused] = run_project(*project, gathered_columns(source));
+  ASSERT_NE(direct, nullptr);
+  int64_column_wrapper const expected_sum{{41, 11, 11, 0, 31}, {1, 1, 1, 0, 1}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(direct->get_column(0).view(), expected_sum);
+}
+
+/** @brief A large position list over a nullable source: several blocks and grid strides. */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectMatchesWithALargePositionList)
+{
+  constexpr int32_t source_rows = 4099;
+  std::vector<int64_t> a(source_rows);
+  std::vector<double> b(source_rows);
+  std::vector<bool> valid(source_rows);
+  for (int32_t row = 0; row < source_rows; ++row) {
+    a[row]     = row * 31 - 7000;
+    b[row]     = 0.1 * row - 13.0;
+    valid[row] = row % 11 != 0;
+  }
+  auto const source = make_source(
+    {owned(int64_column_wrapper(a.begin(), a.end(), valid.begin()).release()),
+     owned(double_column_wrapper(b.begin(), b.end()).release())},
+    make_positions(scattered_positions(std::size_t{1} << 21, source_rows)));
+  auto const project = arithmetic_project();
+  std::ignore = expect_project_switch_equivalence(*project, indirect_columns(source));
+}
+
+/** @brief An empty position list keeps today's path, with the same empty output. */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectMatchesWithAnEmptyPositionList)
+{
+  auto const project = arithmetic_project();
+  auto const source =
+    make_source({owned(int64_column_wrapper{{10, 20}, {1, 0}}.release()),
+                 owned(double_column_wrapper{0.5, 1.5}.release())},
+                make_positions({}));
+  std::ignore = expect_project_switch_equivalence(*project, indirect_columns(source));
+}
+
+/**
+ * @brief Guards: an outer join's null extension (bounds-checked positions), operands of two
+ *        gather sources and a masked input keep today's path, gather site included.
+ */
+TEST_F(QepIndirectConsumptionSwitchTest, ProjectGuardsKeepGathering)
+{
+  auto const project = arithmetic_project();
+  auto expect_gathers = [](auto const& events) {
+    if (!gqe::utility::evidence_enabled()) { return; }
+    EXPECT_TRUE(opens_op_range(events, project_label, "gather"));
+    EXPECT_FALSE(opens_op_range(events, project_label, "other:indirect_null_count"));
+  };
+  // LEFT join build side: out-of-bounds positions are nullified, which only a gather does.
+  auto const nullified =
+    make_source({owned(int64_column_wrapper{{10, 20, 30, 40}, {1, 0, 1, 1}}.release()),
+                 owned(double_column_wrapper{0.5, 1.5, 2.5, 3.5}.release())},
+                make_positions({3, 8, 0}),
+                cudf::out_of_bounds_policy::NULLIFY);
+  expect_gathers(expect_project_switch_equivalence(*project, indirect_columns(nullified)));
+
+  // Probe and build columns of an inner join: two gather sources.
+  auto const probe = make_source({owned(int64_column_wrapper{{10, 20, 30}, {1, 0, 1}}.release())},
+                                 make_positions({2, 0, 1}));
+  auto const build = make_source({owned(double_column_wrapper{0.5, 1.5}.release())},
+                                 make_positions({1, 1, 0}));
+  qep::state_container two_sources{qep::indirect_column_state::make(probe, 0),
+                                   qep::indirect_column_state::make(build, 0)};
+  expect_gathers(expect_project_switch_equivalence(*project, two_sources));
+
+  // A filter mask over the join output: the masked projection runs as before.
+  auto masked = indirect_columns(arithmetic_source());
+  masked.insert(masked.begin(),
+                qep::make_shared_state(
+                  qep::state_kind::valid_mask{
+                    cudf::test::fixed_width_column_wrapper<bool>{true, false, true, true, false}
+                      .release()},
+                  gqe::query_stream::default_stream()));
+  auto const masked_events = expect_project_switch_equivalence(*project, masked);
+  if (gqe::utility::evidence_enabled()) {
+    EXPECT_FALSE(opens_op_range(masked_events, project_label, "other:indirect_null_count"));
+  }
+}
+
+/** @brief Aggregates: the warp-ordered DOUBLE sum, a mask, and each kind's columns indirect. */
+TEST_F(QepIndirectConsumptionSwitchTest, AggregateMatchesForEveryReadColumn)
+{
+  auto const int64_type   = cudf::data_type{cudf::type_id::INT64};
+  auto const float64_type = cudf::data_type{cudf::type_id::FLOAT64};
+  auto const source       = make_source(
+    {owned(int64_column_wrapper{{1, 2, 1, 3, 2, 1, 4}, {1, 1, 1, 0, 1, 1, 1}}.release()),
+     owned(double_column_wrapper{{0.1, 0.2, 0.3, 1e16, -1e16, 0.7, 2.5}, {1, 1, 0, 1, 1, 1, 1}}
+             .release()),
+     owned(int64_column_wrapper{{100, 200, 300, 400, 500, 600, 700}, {1, 1, 1, 1, 0, 1, 1}}
+             .release())},
+    make_positions({0, 4, 2, 1, 3, 5, 6, 0, -2, 4, 6, 1}));
+  struct aggregate_case {
+    cudf::aggregation::Kind kind;
+    std::optional<cudf::size_type> argument;
+    std::vector<cudf::data_type> types;
+  };
+  std::vector<aggregate_case> const cases{
+    {cudf::aggregation::SUM, std::nullopt, {int64_type, float64_type}},
+    {cudf::aggregation::MIN, std::nullopt, {int64_type, float64_type}},
+    {cudf::aggregation::MAX, std::nullopt, {int64_type, float64_type}},
+    {cudf::aggregation::COUNT_VALID, std::nullopt, {int64_type, int64_type}},
+    {cudf::aggregation::COUNT_ALL, std::nullopt, {int64_type, int64_type}},
+    {cudf::aggregation::ARGMIN, 2, {int64_type, int64_type, float64_type}},
+    {cudf::aggregation::ARGMAX, 2, {int64_type, int64_type, float64_type}},
+  };
+  for (auto const& aggregate : cases) {
+    SCOPED_TRACE(static_cast<int>(aggregate.kind));
+    qep::bounded_hash_aggregate_build_task const build{
+      0, {aggregate.kind, 1, aggregate.argument, gqe::nullability::nullable}, aggregate.types, 8};
+    // Every column indirect.
+    std::vector<qep::state_container> chunks{indirect_columns(source)};
+    auto const events = expect_aggregate_switch_equivalence(build, chunks);
+    if (gqe::utility::evidence_enabled()) {
+      EXPECT_FALSE(opens_op_range(events, aggregate_label, "gather"));
+      EXPECT_TRUE(has_mark(events, "gqe_evidence:op_dispatch:", ":insert_indirect"));
+    }
+    // A direct key next to indirect values, under a valid mask.
+    auto mixed      = indirect_columns(source);
+    mixed[0]        = gathered_columns(source)[0];
+    auto mask       = cudf::test::fixed_width_column_wrapper<bool>{
+      {true, true, false, true, true, true, false, true, true, true, true, true},
+      {true, true, true, true, false, true, true, true, true, true, true, true}};
+    mixed.insert(mixed.begin(),
+                 qep::make_shared_state(qep::state_kind::valid_mask{mask.release()},
+                                        gqe::query_stream::default_stream()));
+    std::vector<qep::state_container> mixed_chunks{std::move(mixed)};
+    std::ignore = expect_aggregate_switch_equivalence(build, mixed_chunks);
+  }
+}
+
+/** @brief A large position list: many warps and blocks insert through the positions. */
+TEST_F(QepIndirectConsumptionSwitchTest, AggregateMatchesWithALargePositionList)
+{
+  constexpr int32_t source_rows = 10007;
+  std::vector<int64_t> keys(source_rows);
+  std::vector<int64_t> values(source_rows);
+  std::vector<bool> valid(source_rows);
+  for (int32_t row = 0; row < source_rows; ++row) {
+    keys[row]   = row % 97;
+    values[row] = row * 3 - 5000;
+    valid[row]  = row % 13 != 0;
+  }
+  auto const source = make_source(
+    {owned(int64_column_wrapper(keys.begin(), keys.end()).release()),
+     owned(int64_column_wrapper(values.begin(), values.end(), valid.begin()).release())},
+    make_positions(scattered_positions(std::size_t{1} << 21, source_rows)));
+  qep::bounded_hash_aggregate_build_task const build{
+    0,
+    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
+    {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::INT64}},
+    128};
+  std::vector<qep::state_container> chunks{indirect_columns(source)};
+  std::ignore = expect_aggregate_switch_equivalence(build, chunks);
+}
+
+/**
+ * @brief Guards: a NOT NULL value column needs its NULL check over gathered rows, and a
+ *        bounds-checked position list needs the gather's null extension; both gather as before.
+ */
+TEST_F(QepIndirectConsumptionSwitchTest, AggregateGuardsKeepGathering)
+{
+  auto const int64_type = cudf::data_type{cudf::type_id::INT64};
+  auto const source =
+    make_source({owned(int64_column_wrapper{1, 2, 1, 3}.release()),
+                 owned(int64_column_wrapper{10, 20, 30, 40}.release())},
+                make_positions({0, 3, 2, 2}));
+  qep::bounded_hash_aggregate_build_task const not_null{
+    0, {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::not_null}, {int64_type, int64_type}, 8};
+  std::vector<qep::state_container> chunks{indirect_columns(source)};
+  auto const not_null_events = expect_aggregate_switch_equivalence(not_null, chunks);
+
+  auto const nullified =
+    make_source({owned(int64_column_wrapper{1, 2, 1, 3}.release()),
+                 owned(int64_column_wrapper{10, 20, 30, 40}.release())},
+                make_positions({0, 7, 2}),
+                cudf::out_of_bounds_policy::NULLIFY);
+  qep::bounded_hash_aggregate_build_task const nullable{
+    0, {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable}, {int64_type, int64_type}, 8};
+  std::vector<qep::state_container> nullified_chunks{indirect_columns(nullified)};
+  auto const nullified_events = expect_aggregate_switch_equivalence(nullable, nullified_chunks);
+  if (!gqe::utility::evidence_enabled()) { return; }
+  EXPECT_TRUE(opens_op_range(not_null_events, aggregate_label, "gather"));
+  EXPECT_TRUE(opens_op_range(nullified_events, aggregate_label, "gather"));
 }
 
 }  // namespace
