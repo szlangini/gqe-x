@@ -1214,9 +1214,10 @@ namespace {
         throw std::runtime_error(
           "serialize: column index " + std::to_string(col_idx) + " in row group " +
           std::to_string(rg_idx) + " of table '" + table_name +
-          "' is stored in the lightweight layout, which does not support serialization; write "
-          "the table with use_lightweight_compression=false (GQE_USE_LIGHTWEIGHT_COMPRESSION=0) "
-          "to serialize it");
+          "' is stored in the lightweight layout, which does not support serialization; only "
+          "compressed-sliced columns serialize: write the table with compression_format set to "
+          "an nvCOMP format (for example ans) and use_lightweight_compression=false "
+          "(GQE_USE_LIGHTWEIGHT_COMPRESSION=false)");
       }
       if (dynamic_cast<compressed_sliced_column_interface const*>(&col) == nullptr) {
         // deserialize requires a `.bin` for every column, so only compressed-sliced columns are
@@ -3373,6 +3374,14 @@ std::vector<std::unique_ptr<cudf::column>> output_table_builder::build_columns(
     decompression_stream.sync();
   }
 
+  // The builders' buffers were allocated on `copy_stream`. When nothing was copied (for example
+  // an all-constant lightweight column), no synchronization of `copy_stream` has ordered those
+  // allocations before the work the builders enqueue on another `column_build_stream`.
+  if (c_batch.empty() && column_build_stream.get() != copy_stream.get()) { copy_stream.sync(); }
+  // Work enqueued on `column_build_stream` (the shared stream, under the overlap lock) completes
+  // before an exception leaves this scope and the builders' buffers are released.
+  utility::stream_sync_on_unwind column_build_guard(column_build_stream);
+
   auto cudf_column_view =
     _output_columns | std::views::transform([column_build_stream, mr](auto& output_column) {
       utility::nvtx_scoped_range nvtx_range("Creating cuDF column");
@@ -3415,8 +3424,10 @@ std::vector<std::unique_ptr<cudf::column>> output_table_builder::build_columns(
       if (dynamic_cast<concatenating_output_column_builder const*>(_output_columns[k].get()) !=
           nullptr) {
         sources[host_positions[k]] = "concatenate";
-      } else if (dynamic_cast<lightweight_output_column_builder const*>(
-                   _output_columns[k].get()) != nullptr) {
+      } else if (auto const* lightweight = dynamic_cast<lightweight_output_column_builder const*>(
+                   _output_columns[k].get());
+                 lightweight != nullptr && lightweight->launches_decode()) {
+        // `decode` only if a decode kernel ran; a column of only plain parts was copied.
         sources[host_positions[k]] = "decode";
       }
     }

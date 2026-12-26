@@ -19,6 +19,7 @@
 #include "lightweight_decode.hpp"
 
 #include <gqe/storage/lightweight_column.hpp>
+#include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/evidence.hpp>
 #include <gqe/utility/logger.hpp>
@@ -279,6 +280,11 @@ void lightweight_output_column_builder::plan(cuda::stream_ref)
   if (_planned) { return; }
   _planned             = true;
   bool const is_string = _cudf_type.id() == cudf::type_id::STRING;
+  // The offsets child of a strings column holds `rows + 1` entries, a cuDF size as well.
+  GQE_EXPECTS(!is_string || _num_rows < static_cast<std::uint64_t>(
+                                          std::numeric_limits<cudf::size_type>::max()),
+              "lightweight_output_column_builder: too many rows for a strings column",
+              std::overflow_error);
   auto const width     = is_string ? 0 : static_cast<std::uint64_t>(cudf::size_of(_cudf_type));
   std::uint64_t out_row  = 0;
   std::uint64_t out_char = 0;
@@ -419,6 +425,7 @@ void lightweight_output_column_builder::submit_materialization_requests(
   rmm::device_async_resource_ref mr)
 {
   plan(stream);
+  _allocation_stream   = stream;
   bool const is_string = _cudf_type.id() == cudf::type_id::STRING;
   if (is_string && _num_rows == 0) { return; }
   auto const width = is_string ? 0 : static_cast<std::uint64_t>(cudf::size_of(_cudf_type));
@@ -552,6 +559,15 @@ std::unique_ptr<cudf::column> lightweight_output_column_builder::make_cudf_colum
 {
   auto const stream    = concatenation_stream;
   bool const is_string = _cudf_type.id() == cudf::type_id::STRING;
+  // The output and staging buffers were allocated on the submit stream. If the decode runs on
+  // another stream, that allocation is ordered first even when no copy was queued on it (an
+  // all-constant column, an empty S_FOR range): the submit stream is synchronized, which costs
+  // nothing once the copy batch has synchronized it.
+  if (_allocation_stream.has_value() && _allocation_stream->get() != stream.get()) {
+    _allocation_stream->sync();
+  }
+  // Kernels enqueued below finish before an exception releases the buffers they use.
+  utility::stream_sync_on_unwind decode_guard(stream);
   if (_parts > 0) {
     mark_decode(_evidence_position, _num_rows, _parts, _encoded, _direct, _decoded, _schemes);
   }

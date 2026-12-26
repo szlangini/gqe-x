@@ -49,14 +49,24 @@ namespace {
 
 [[nodiscard]] std::uint64_t align8(std::uint64_t n) noexcept { return (n + 7) / 8 * 8; }
 
-/// Append `count` values of `bits` bits, produced by `value(i)`, as whole 64-bit words.
+/**
+ * @brief Append `count` values of `bits` bits, produced by `value(i)`, as whole 64-bit words.
+ *
+ * `value` is called for every `i` in order, also when `bits` is 0 (it may have side effects, such
+ * as collecting ALP exceptions).
+ */
 template <class Value>
 void pack_into(std::vector<std::byte>& out, std::uint64_t count, unsigned bits, Value&& value)
 {
   auto const bytes = packed_bytes(count, bits);
   auto const start = out.size();
   out.resize(start + bytes, std::byte{0});
-  if (bits == 0) { return; }
+  if (bits == 0) {
+    for (std::uint64_t i = 0; i < count; ++i) {
+      static_cast<void>(value(i));
+    }
+    return;
+  }
   auto* words      = reinterpret_cast<std::uint64_t*>(out.data() + start);
   auto const mask  = bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << bits) - 1;
   for (std::uint64_t i = 0; i < count; ++i) {
@@ -236,6 +246,8 @@ struct alp_choice {
                                 unsigned width,
                                 std::vector<std::byte>& scratch)
 {
+  // The sections must lie inside the payload before anything is decoded from them.
+  if (!fixed_header_valid(r.header, r.payload.size(), width)) { return false; }
   auto const bytes = static_cast<std::size_t>(r.header.num_rows) * width;
   scratch.resize(bytes);
   decode_fixed(r.header, r.payload.data(), width, scratch.data());
@@ -332,7 +344,11 @@ struct alp_choice {
       if (fits) {
         auto const d     = set_storage->size();
         auto const bytes = align8(d * width) + packed_bytes(n, bits_for(d - 1));
-        consider(pick::dict, bytes);
+        // Tie order CONST, FOR, DICT, ALP: a dictionary as small as ALP replaces it.
+        if (bytes < best_bytes || (bytes == best_bytes && choice == pick::alp)) {
+          choice     = pick::dict;
+          best_bytes = bytes;
+        }
         dict_set = set_storage.get();
       }
     }
@@ -466,6 +482,7 @@ struct offsets_reader {
                                   offsets_reader const& offsets,
                                   std::uint64_t start)
 {
+  if (!string_header_valid(r.header, r.payload.size())) { return false; }
   std::vector<std::int64_t> out_offsets;
   std::vector<std::byte> out_chars;
   decode_strings(r.header, r.payload.data(), out_offsets, out_chars);
@@ -573,22 +590,33 @@ void parallel_partitions(std::uint64_t count, unsigned threads, Work&& work)
   std::mutex error_mutex;
   std::vector<std::thread> pool;
   pool.reserve(threads);
+  // A worker that cannot be created stops the others and is reported after they are joined, so
+  // no joinable thread is destroyed (which would terminate the process).
+  auto const join_all = [&] {
+    for (auto& thread : pool) {
+      if (thread.joinable()) { thread.join(); }
+    }
+  };
   for (unsigned t = 0; t < threads; ++t) {
-    pool.emplace_back([&] {
-      for (auto p = next.fetch_add(1); p < count; p = next.fetch_add(1)) {
-        try {
-          work(p);
-        } catch (...) {
-          std::scoped_lock lock(error_mutex);
-          if (!error) { error = std::current_exception(); }
-          next.store(count);
+    try {
+      pool.emplace_back([&] {
+        for (auto p = next.fetch_add(1); p < count; p = next.fetch_add(1)) {
+          try {
+            work(p);
+          } catch (...) {
+            std::scoped_lock lock(error_mutex);
+            if (!error) { error = std::current_exception(); }
+            next.store(count);
+          }
         }
-      }
-    });
+      });
+    } catch (...) {
+      next.store(count);
+      join_all();
+      throw;
+    }
   }
-  for (auto& thread : pool) {
-    thread.join();
-  }
+  join_all();
   if (error) { std::rethrow_exception(error); }
 }
 
@@ -684,6 +712,48 @@ encoded_column encode_strings(std::byte const* chars,
   out.verify_fallbacks = fallbacks.load();
   assemble(parts, out);
   return out;
+}
+
+bool fixed_header_valid(partition_header const& h,
+                        std::uint64_t payload_size,
+                        unsigned width) noexcept
+{
+  auto const n = static_cast<std::uint64_t>(h.num_rows);
+  if (h.payload_bytes != payload_size || h.bit_width > 64) { return false; }
+  switch (h.kind()) {
+    case scheme::plain: return n * width <= payload_size;
+    case scheme::constant: return true;
+    case scheme::frame: return packed_bytes(n, h.bit_width) <= payload_size;
+    case scheme::dict:
+      return h.dict_size > 0 && std::uint64_t{h.dict_size} * width <= h.section1 &&
+             h.bit_width >= bits_for(h.dict_size - 1) &&
+             h.section1 + packed_bytes(n, h.bit_width) <= payload_size;
+    case scheme::alp:
+      return width == 8 && h.exponent >= 0 && h.exponent <= max_alp_exponent &&
+             h.num_exceptions <= n && packed_bytes(n, h.bit_width) <= h.section1 &&
+             h.section1 % 8 == 0 &&
+             h.section1 + 4 * std::uint64_t{h.num_exceptions} <= h.section2 &&
+             h.section2 % 8 == 0 &&
+             h.section2 + 8 * std::uint64_t{h.num_exceptions} <= payload_size;
+    default: return false;
+  }
+}
+
+bool string_header_valid(partition_header const& h, std::uint64_t payload_size) noexcept
+{
+  auto const n = static_cast<std::uint64_t>(h.num_rows);
+  if (h.payload_bytes != payload_size || h.bit_width > 64 || h.aux_bits > 64) { return false; }
+  switch (h.kind()) {
+    case scheme::s_for:
+      return packed_bytes(n + 1, h.bit_width) <= h.section1 && h.section1 % 8 == 0 &&
+             h.section1 + h.chars_bytes <= payload_size;
+    case scheme::s_dict:
+      return h.dict_size > 0 && h.bit_width >= bits_for(h.dict_size - 1) &&
+             packed_bytes(std::uint64_t{h.dict_size} + 1, h.aux_bits) <= h.section1 &&
+             h.section1 % 8 == 0 && h.section1 + packed_bytes(n, h.bit_width) <= h.section2 &&
+             h.section2 <= payload_size;
+    default: return false;
+  }
 }
 
 void decode_fixed(partition_header const& h,

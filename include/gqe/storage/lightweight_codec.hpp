@@ -359,6 +359,18 @@ struct encoded_column {
 
 // ----- Host reference decoder -----
 
+/**
+ * @brief Whether the sections of a fixed-width partition's header lie inside its payload of
+ * `payload_size` bytes (checked before every re-decode; a partition that fails is stored plain).
+ */
+[[nodiscard]] bool fixed_header_valid(partition_header const& h,
+                                      std::uint64_t payload_size,
+                                      unsigned width) noexcept;
+
+/// As `fixed_header_valid`, for a string partition.
+[[nodiscard]] bool string_header_valid(partition_header const& h,
+                                       std::uint64_t payload_size) noexcept;
+
 /// Decode a fixed-width partition into `out` (`h.num_rows * width` bytes).
 void decode_fixed(partition_header const& h,
                   std::byte const* payload,

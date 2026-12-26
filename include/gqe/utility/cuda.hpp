@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <vector>
 
@@ -194,5 +195,32 @@ inline void nvtx_mark(Args&&... args)
 {
   nvtx3::mark_in<gqe_nvtx_domain>(std::forward<Args>(args)...);
 }
+
+/**
+ * @brief Synchronizes a stream if the scope is left by an exception.
+ *
+ * Work already enqueued on the stream may use buffers that unwinding releases (possibly on other
+ * streams); the guard waits for that work first. Normal exits do not synchronize. Errors of the
+ * synchronization are ignored, since an exception is already in flight.
+ */
+class stream_sync_on_unwind {
+ public:
+  explicit stream_sync_on_unwind(cuda::stream_ref stream) noexcept
+    : _stream(stream), _exceptions(std::uncaught_exceptions())
+  {
+  }
+  stream_sync_on_unwind(stream_sync_on_unwind const&)            = delete;
+  stream_sync_on_unwind& operator=(stream_sync_on_unwind const&) = delete;
+  ~stream_sync_on_unwind()
+  {
+    if (std::uncaught_exceptions() > _exceptions) {
+      static_cast<void>(cudaStreamSynchronize(_stream.get()));
+    }
+  }
+
+ private:
+  cuda::stream_ref _stream;
+  int _exceptions;
+};
 
 }  // namespace gqe::utility

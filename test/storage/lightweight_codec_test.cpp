@@ -487,3 +487,86 @@ TEST(LightweightCodec, UnpackStraddlesWords)
   EXPECT_EQ(lwc::bits_for(255), 8u);
   EXPECT_EQ(lwc::bits_for(~0ULL), 64u);
 }
+
+// Review r1 blocker: a 100,000-row DOUBLE partition of 99,999 zeros and one 0.01 after the
+// exponent sample. ALP wins with a zero-width integer stream and one exception, which must be
+// collected although no code bits are packed.
+TEST(LightweightCodec, ZeroWidthAlpKeepsItsExceptions)
+{
+  constexpr std::uint64_t rows = 100'000;
+  std::vector<double> values(rows, 0.0);
+  values.back() = 0.01;
+  auto const e = lwc::encode_fixed(bytes_of(values), rows, 8, lwc::value_kind::float64, rows);
+  ASSERT_EQ(e.headers.size(), 1U);
+  auto const& h = e.headers.front();
+  EXPECT_EQ(h.kind(), lwc::scheme::alp);
+  EXPECT_EQ(h.bit_width, 0);
+  EXPECT_EQ(h.num_exceptions, 1U);
+  EXPECT_TRUE(lwc::fixed_header_valid(h, h.payload_bytes, 8));
+  expect_fixed_round_trip(values, e, rows);
+}
+
+// The same with other exceptional bit patterns after the sample: -0.0, two NaN payloads,
+// infinities and a subnormal, each kept bit for bit.
+TEST(LightweightCodec, ZeroWidthAlpKeepsExceptionalBitPatterns)
+{
+  constexpr std::uint64_t rows = 100'000;
+  std::vector<double> values(rows, 0.0);
+  auto const from_bits = [](std::uint64_t bits) {
+    double d;
+    std::memcpy(&d, &bits, sizeof(d));
+    return d;
+  };
+  values[50'000] = -0.0;
+  values[60'000] = from_bits(0x7ff8000000000001ULL);  // quiet NaN, payload 1
+  values[60'001] = from_bits(0xfff4000000000abcULL);  // negative signalling NaN payload
+  values[70'000] = std::numeric_limits<double>::infinity();
+  values[70'001] = -std::numeric_limits<double>::infinity();
+  values[99'999] = std::numeric_limits<double>::denorm_min();
+  auto const e = lwc::encode_fixed(bytes_of(values), rows, 8, lwc::value_kind::float64, rows);
+  ASSERT_EQ(e.headers.size(), 1U);
+  EXPECT_EQ(e.headers.front().kind(), lwc::scheme::alp);
+  EXPECT_EQ(e.headers.front().num_exceptions, 6U);
+  expect_fixed_round_trip(values, e, rows);
+}
+
+// Review r1: equal-size ALP and DICT candidates choose DICT (tie order CONST, FOR, DICT, ALP).
+// 128 rows alternating 0.0 and 2.0: ALP is 2 bits x 128 = 32 bytes, DICT 16 + 16 = 32 bytes.
+TEST(LightweightCodec, DictionaryWinsATieWithAlp)
+{
+  std::vector<double> values;
+  for (int i = 0; i < 128; ++i) {
+    values.push_back(i % 2 == 0 ? 0.0 : 2.0);
+  }
+  auto const e =
+    lwc::encode_fixed(bytes_of(values), values.size(), 8, lwc::value_kind::float64, 128);
+  ASSERT_EQ(e.headers.size(), 1U);
+  EXPECT_EQ(e.headers.front().kind(), lwc::scheme::dict);
+  EXPECT_EQ(e.headers.front().payload_bytes, 32U);
+  expect_fixed_round_trip(values, e, 128);
+}
+
+// Headers whose sections leave the payload are rejected before any decode.
+TEST(LightweightCodec, HeaderValidationRejectsOutOfBoundsSections)
+{
+  std::vector<double> values(100'000, 0.0);
+  values.back() = 0.01;
+  auto const e =
+    lwc::encode_fixed(bytes_of(values), values.size(), 8, lwc::value_kind::float64, 100'000);
+  auto h = e.headers.front();
+  ASSERT_EQ(h.kind(), lwc::scheme::alp);
+  EXPECT_TRUE(lwc::fixed_header_valid(h, h.payload_bytes, 8));
+  EXPECT_FALSE(lwc::fixed_header_valid(h, h.payload_bytes, 4));
+  h.num_exceptions += 1;
+  EXPECT_FALSE(lwc::fixed_header_valid(h, h.payload_bytes, 8));
+  h = e.headers.front();
+  EXPECT_FALSE(lwc::fixed_header_valid(h, h.payload_bytes - 8, 8));
+  std::vector<std::string> strings{"a", "bb", "a", "bb"};
+  string_column const c(strings);
+  auto const s = lwc::encode_strings(
+    reinterpret_cast<std::byte const*>(c.chars.data()), c.offsets.data(), false, 4, 4);
+  auto sh = s.headers.front();
+  EXPECT_TRUE(lwc::string_header_valid(sh, sh.payload_bytes));
+  sh.section1 = sh.payload_bytes + 8;
+  EXPECT_FALSE(lwc::string_header_valid(sh, sh.payload_bytes));
+}

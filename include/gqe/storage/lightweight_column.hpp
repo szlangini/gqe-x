@@ -307,6 +307,7 @@ class lightweight_output_column_builder : public output_column_builder {
   rmm::device_buffer _offsets;  ///< Strings: the output offsets.
   rmm::device_buffer _chars_buffer;  ///< Strings: the output characters.
   rmm::device_buffer _staging;  ///< Staged payloads.
+  std::optional<cuda::stream_ref> _allocation_stream;  ///< The stream of the buffers' allocation.
 };
 
 

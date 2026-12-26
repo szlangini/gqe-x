@@ -57,6 +57,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
@@ -74,6 +75,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -109,7 +111,7 @@ expr_ptr lit(T value)
 //  8 r     DOUBLE, random bits                  PLAIN (incompressible)
 //  9 b     BOOLEAN, nullable                    FOR (1 bit)
 // 10 ts    TIMESTAMP[us]                        FOR
-// 11 x     DOUBLE, two decimals + NaN/-0/inf     ALP with exceptions
+// 11 x     DOUBLE, two decimals + NaNs/-0/inf    ALP with exceptions (three NaN payloads)
 // 12 u     USMALLINT                            FOR
 std::int64_t key_of(int row) { return std::int64_t{10} * row; }
 std::int32_t v_of(int row) { return static_cast<std::int32_t>((row * 7919) % 1000); }
@@ -134,9 +136,17 @@ double r_of(int row)
 bool b_of(int row) { return row % 3 == 0; }
 bool b_valid(int row) { return row % 13 != 5; }
 std::int64_t ts_of(int row) { return std::int64_t{1'700'000'000'000'000} + std::int64_t{1000} * row; }
+double bits_to_double(std::uint64_t bits)
+{
+  double value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
 double x_of(int row)
 {
   if (row % 250 == 7) { return std::numeric_limits<double>::quiet_NaN(); }
+  if (row % 250 == 19) { return bits_to_double(0x7ff8000000000123ULL); }  // NaN payload
+  if (row % 250 == 23) { return bits_to_double(0xfff0000000000001ULL); }  // negative sNaN
   if (row % 250 == 11) { return -0.0; }
   if (row % 250 == 13) { return std::numeric_limits<double>::infinity(); }
   if (row % 250 == 17) { return 1.0 / 3.0; }
@@ -230,6 +240,58 @@ std::vector<cudf::size_type> all_positions()
 /// How the row groups of a test store their columns.
 enum class layout { contiguous, lightweight, mixed };
 
+/// Row groups that release their columns' pinned memory when they go out of scope.
+class owned_row_groups : public std::deque<gqe::storage::row_group> {
+ public:
+  explicit owned_row_groups(rmm::mr::pinned_host_memory_resource& mr) : _mr(&mr) {}
+  owned_row_groups(owned_row_groups&& other) noexcept
+    : std::deque<gqe::storage::row_group>(std::move(other)), _mr(std::exchange(other._mr, nullptr))
+  {
+  }
+  owned_row_groups(owned_row_groups const&)            = delete;
+  owned_row_groups& operator=(owned_row_groups const&) = delete;
+  owned_row_groups& operator=(owned_row_groups&&)      = delete;
+  ~owned_row_groups()
+  {
+    if (_mr == nullptr) { return; }
+    auto const stream = cudf::get_default_stream();
+    stream.sync();
+    for (auto& row_group : *this) {
+      row_group.deallocate(stream, rmm::device_async_resource_ref{*_mr});
+    }
+    stream.sync();
+  }
+
+ private:
+  rmm::mr::pinned_host_memory_resource* _mr;
+};
+
+/// The bytes of a fixed-width column's values, null slots included.
+std::vector<std::byte> value_bytes(cudf::column_view const& column)
+{
+  auto const width = static_cast<std::size_t>(cudf::size_of(column.type()));
+  std::vector<std::byte> bytes(static_cast<std::size_t>(column.size()) * width);
+  if (!bytes.empty()) {
+    auto const status = cudaMemcpy(bytes.data(),
+                                   column.head<std::byte>() + column.offset() * width,
+                                   bytes.size(),
+                                   cudaMemcpyDeviceToHost);
+    if (status != cudaSuccess) { throw std::runtime_error("value_bytes: cudaMemcpy failed"); }
+  }
+  return bytes;
+}
+
+/// Fixed-width columns are equal bit for bit (NaN payloads, -0.0 and the bytes of null slots,
+/// which `CUDF_TEST_EXPECT_TABLES_EQUAL` does not compare).
+void expect_same_bytes(cudf::table_view const& expected, cudf::table_view const& actual)
+{
+  ASSERT_EQ(expected.num_columns(), actual.num_columns());
+  for (cudf::size_type c = 0; c < expected.num_columns(); ++c) {
+    if (!cudf::is_fixed_width(expected.column(c).type())) { continue; }
+    EXPECT_TRUE(value_bytes(expected.column(c)) == value_bytes(actual.column(c))) << "column " << c;
+  }
+}
+
 std::vector<std::string>& sink_messages()
 {
   static std::vector<std::string> messages;
@@ -261,9 +323,9 @@ class LightweightColumnTest : public gqe::test::BaseFixture {
   }
 
   /// Three row groups in registered host memory, stored as `how`.
-  std::deque<gqe::storage::row_group> make_row_groups(layout how)
+  owned_row_groups make_row_groups(layout how)
   {
-    std::deque<gqe::storage::row_group> row_groups;
+    owned_row_groups row_groups{_pinned};
     auto const stream = cudf::get_default_stream();
     for (int group = 0; group < num_groups; ++group) {
       auto device = make_columns(group * rows_per_group, rows_per_group);
@@ -351,6 +413,7 @@ class LightweightColumnTest : public gqe::test::BaseFixture {
     auto const expected    = read(plain, projection, filter);
     auto const actual      = read(lightweight, projection, filter);
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+    expect_same_bytes(expected->view(), actual->view());
   }
 
   rmm::mr::pinned_host_memory_resource _pinned;
@@ -427,7 +490,39 @@ TEST_F(LightweightColumnTest, SelectiveGatherMatchesContiguous)
   auto const filter =
     std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
   expect_same_read(all_positions(), filter);
-  expect_same_read({2, 5, 9, 11}, filter);
+  // The projection holds the predicate column, so late materialization is not rejected.
+  expect_same_read({1, 2, 5, 9, 11}, filter);
+}
+
+// The gather over the exceptional ALP rows of `x` (NaNs with three payloads, -0.0, inf, 1/3),
+// which the `v` filters select none of. The cost ratio lets every column gather.
+TEST_F(LightweightColumnTest, GatherOfAlpExceptionsMatchesContiguousBitForBit)
+{
+  get_query_ctx()->parameters.scan_gather_max_cost_ratio = 1e6;
+  auto const plain       = make_row_groups(layout::contiguous);
+  auto const lightweight = make_row_groups(layout::lightweight);
+  std::vector<cudf::size_type> const projection{0, 11, 1, 3};
+  // Rows 7..23 of one 250-row period (offsets 7, 11, 13, 17, 19 and 23 are exceptions), in the
+  // first and in the last row group.
+  for (int first : {7, 2757}) {
+    auto const filter = std::make_shared<gqe::logical_and_expression>(
+      std::make_shared<gqe::greater_equal_expression>(col(0), lit(key_of(first))),
+      std::make_shared<gqe::less_equal_expression>(col(0), lit(key_of(first + 16))));
+    auto const expected = read(plain, projection, filter);
+    auto const actual   = read(lightweight, projection, filter);
+    ASSERT_EQ(actual->num_rows(), 17);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+    expect_same_bytes(expected->view(), actual->view());
+    // And against the data itself: the NaN payloads and -0.0 survive the gather bit for bit.
+    auto const bytes = value_bytes(actual->get_column(1).view());
+    auto const keys  = value_bytes(actual->get_column(0).view());
+    for (cudf::size_type i = 0; i < actual->num_rows(); ++i) {
+      std::int64_t key;
+      std::memcpy(&key, keys.data() + i * 8, 8);
+      auto const want = x_of(static_cast<int>(key / 10));
+      EXPECT_EQ(std::memcmp(bytes.data() + i * 8, &want, 8), 0) << "row " << key / 10;
+    }
+  }
 }
 
 // A cascade on a constant and a dictionary column, and a filter no row meets.
@@ -437,8 +532,13 @@ TEST_F(LightweightColumnTest, CascadeAndEmptySurvivorsMatchContiguous)
     std::make_shared<gqe::equal_expression>(col(6), lit<std::int64_t>(42)),
     std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(900)));
   expect_same_read(all_positions(), cascade);
-  auto const none = std::make_shared<gqe::equal_expression>(col(4), lit<std::int32_t>(8));
-  expect_same_read(all_positions(), none);
+  // Zone maps prune `c == 8` entirely; `d == 0.25` and `x == 0.123` keep candidate partitions
+  // (0.25 lies inside partition 0's range of `d`; `x` holds NaNs and infinities), and no row of
+  // them survives.
+  auto const pruned = std::make_shared<gqe::equal_expression>(col(4), lit<std::int32_t>(8));
+  expect_same_read(all_positions(), pruned);
+  expect_same_read(all_positions(), std::make_shared<gqe::equal_expression>(col(3), lit(0.25)));
+  expect_same_read(all_positions(), std::make_shared<gqe::equal_expression>(col(11), lit(0.123)));
 }
 
 // One column may mix contiguous and lightweight row groups (a table written under both settings).
@@ -458,6 +558,7 @@ TEST_F(LightweightColumnTest, MixedLayoutsMatchContiguous)
   auto const actual = read(mixed, all_positions(), filter);
   EXPECT_EQ(actual->num_rows(), 1800);  // the 18 candidate partitions
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+  expect_same_bytes(expected->view(), actual->view());
 }
 
 // CP6 cost rule: the gather is compared with the encoded upload. With `v >= 990` (29 survivors of
@@ -522,6 +623,7 @@ TEST_F(LightweightColumnTest, PartialPartitionsMatchContiguous)
   auto const actual   = build(lightweight);
   ASSERT_EQ(expected->num_rows(), num_groups * (126 + 1 + 10));
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+  expect_same_bytes(expected->view(), actual->view());
 }
 
 // The device column cache fills and hits lightweight columns.
@@ -557,6 +659,8 @@ TEST_F(LightweightColumnTest, DeviceCacheFillAndHitMatchContiguous)
   auto const hit         = read(lightweight, projection, nullptr, repeated);
   EXPECT_GT(cache->statistics().hits, hits_before);
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), hit->view());
+  expect_same_bytes(expected->view(), filled->view());
+  expect_same_bytes(expected->view(), hit->view());
 }
 
 // COUNT(*) over several lightweight row groups with several partitions each is exact, and so is a
@@ -745,8 +849,12 @@ TEST_F(LightweightColumnTest, SerializationIsRefused)
     table.serialize_table_to_disk(root.string(), "t", get_query_ctx()->parameters, stream);
     FAIL() << "serialization of a lightweight table must throw";
   } catch (std::runtime_error const& error) {
-    EXPECT_NE(std::string_view{error.what()}.find("lightweight"), std::string_view::npos)
-      << error.what();
+    std::string_view const what{error.what()};
+    EXPECT_NE(what.find("lightweight"), std::string_view::npos) << what;
+    // The recovery names the supported configuration, with a value the bool parser accepts.
+    EXPECT_NE(what.find("compression_format"), std::string_view::npos) << what;
+    EXPECT_NE(what.find("GQE_USE_LIGHTWEIGHT_COMPRESSION=false"), std::string_view::npos) << what;
+    EXPECT_EQ(what.find("GQE_USE_LIGHTWEIGHT_COMPRESSION=0"), std::string_view::npos) << what;
   }
   std::error_code ec;
   EXPECT_FALSE(std::filesystem::exists(root / "rg-0", ec));
@@ -814,7 +922,13 @@ TEST_F(LightweightColumnTest, EvidenceMarksDecodeAndGather)
   EXPECT_TRUE(has("gqe_evidence:lwc_decode:r2.read#0:5:", "s_dict="));
   EXPECT_TRUE(has("gqe_op:r2.read#0:", ":decompress"));
   EXPECT_TRUE(has("gqe_evidence:op_part:r2.read#0:", ":encoded:bytes="));
-  EXPECT_TRUE(has("gqe_evidence:scan_lwc_gather_bytes:r1.read#0:pos=2:", ":source=host_registered:"));
-  EXPECT_TRUE(has("gqe_evidence:scan_fetch:r1.read#0:2:gather:rows="));
+  // The strings column `s` and the plain DOUBLE column `r` (15 x 64 B <= 0.5 x 9.6 KB) gather.
+  for (int position : {2, 8}) {
+    auto const pos = std::to_string(position);
+    EXPECT_TRUE(has("gqe_evidence:scan_lwc_gather_bytes:r1.read#0:pos=" + pos + ":",
+                    ":source=host_registered:"))
+      << pos;
+    EXPECT_TRUE(has("gqe_evidence:scan_fetch:r1.read#0:" + pos + ":gather:rows=15")) << pos;
+  }
   EXPECT_TRUE(has("gqe_op:r1.read#0:", ":other:lwc_gather"));
 }

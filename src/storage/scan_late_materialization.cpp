@@ -260,11 +260,25 @@ scan_planning::column_estimate scan_reader::estimate(read_space const& space,
     if (stored.layout() == column_layout::lightweight) {
       auto const& lightweight = dynamic_cast<lightweight_column_interface const&>(stored).storage();
       any_lightweight         = true;
-      upload += share * static_cast<long double>(lightweight.payload_bytes());
-      auto const& schemes = lightweight.scheme_counts();
-      any_dictionary      = any_dictionary ||
-                       schemes[static_cast<std::size_t>(lwc::scheme::dict)] > 0 ||
-                       schemes[static_cast<std::size_t>(lwc::scheme::s_dict)] > 0;
+      // The encoded payloads of exactly the partitions the selected ranges touch, and their
+      // schemes (a dictionary partition adds a scattered dictionary load per gathered row).
+      auto const partition_size = lightweight.partition_size();
+      auto const headers        = lightweight.headers();
+      std::int64_t last         = -1;
+      for (auto const& range : result.consolidated_partitions()) {
+        if (range.end <= range.start) { continue; }
+        auto const first = static_cast<std::int64_t>(range.start / partition_size);
+        auto const end   = static_cast<std::int64_t>((range.end - 1) / partition_size);
+        for (auto p = std::max(first, last + 1); p <= end; ++p) {
+          GQE_EXPECTS(static_cast<std::uint64_t>(p) < lightweight.num_partitions(),
+                      "scan_reader: a selected range exceeds the lightweight partitions");
+          auto const& h = headers[static_cast<std::size_t>(p)];
+          upload += static_cast<long double>(h.payload_bytes);
+          any_dictionary =
+            any_dictionary || h.kind() == lwc::scheme::dict || h.kind() == lwc::scheme::s_dict;
+        }
+        last = std::max(last, end);
+      }
     } else {
       upload += share * static_cast<long double>(stored.get_uncompressed_size());
     }
@@ -838,12 +852,33 @@ void scan_reader::gather_lightweight(scan_state& state, std::span<std::size_t co
                                         sizeof(unsigned long long),
                                       std::byte{0});
     std::memcpy(slot_bytes.data(), slots.data(), slots.size() * sizeof(lwc::gather_slot));
-    auto const device_partitions = upload(partitions, _stream, _mr);
-    auto device_slots            = upload(slot_bytes, _stream, _mr);
-    auto const* d_partitions = static_cast<lwc::device_partition const*>(device_partitions.data());
-    auto const* d_slots      = static_cast<lwc::gather_slot const*>(device_slots.data());
-    auto* null_counter       = reinterpret_cast<unsigned long long*>(
-      static_cast<std::byte*>(device_slots.data()) + slots.size() * sizeof(lwc::gather_slot));
+    // Structural sizes of the descriptors, checked before any of them reaches the device.
+    GQE_EXPECTS(slots.size() == _all->size() &&
+                  slot_bytes.size() ==
+                    slots.size() * sizeof(lwc::gather_slot) + sizeof(unsigned long long),
+                "scan_reader: malformed lightweight gather slots");
+    for (std::size_t slot = 0; slot < slots.size(); ++slot) {
+      auto const end =
+        slot + 1 < slots.size() ? slots[slot + 1].first_partition : partitions.size();
+      GQE_EXPECTS(slots[slot].first_partition <= end && end <= partitions.size() &&
+                    slots[slot].partition_size > 0,
+                  "scan_reader: malformed lightweight gather partitions");
+    }
+
+    // Both descriptor uploads happen inside the first gather site (`upload_descriptors`).
+    rmm::device_buffer device_partitions;
+    rmm::device_buffer device_slots;
+    lwc::device_partition const* d_partitions = nullptr;
+    lwc::gather_slot const* d_slots           = nullptr;
+    unsigned long long* null_counter          = nullptr;
+    auto const upload_descriptors             = [&] {
+      device_partitions = upload(partitions, _stream, _mr);
+      device_slots      = upload(slot_bytes, _stream, _mr);
+      d_partitions      = static_cast<lwc::device_partition const*>(device_partitions.data());
+      d_slots           = static_cast<lwc::gather_slot const*>(device_slots.data());
+      null_counter      = reinterpret_cast<unsigned long long*>(
+        static_cast<std::byte*>(device_slots.data()) + slots.size() * sizeof(lwc::gather_slot));
+    };
 
     rmm::device_buffer null_mask;
     auto const gather_validity = [&] {
@@ -866,6 +901,7 @@ void scan_reader::gather_lightweight(scan_state& state, std::span<std::size_t co
       {
         utility::evidence_op_range evidence_gather;
         open_site(evidence_gather, "other:lwc_gather");
+        upload_descriptors();
         lwc::gather_fixed(
           row_ids, survivors, d_partitions, d_slots, width, values.data(), _stream.get());
         gather_validity();
@@ -884,6 +920,10 @@ void scan_reader::gather_lightweight(scan_state& state, std::span<std::size_t co
     } else {
       // The offsets are as wide as cuDF makes them for the gathered characters. Their bound
       // decides the scan's width; a wide scan whose total turns out narrow is cast back.
+      GQE_EXPECTS(survivors <
+                    static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max()),
+                  "scan_reader: too many rows for a strings column",
+                  std::overflow_error);
       bool const wide_scan =
         static_cast<std::int64_t>(chars_bound) >= cudf::strings::get_offset64_threshold();
       auto const offset_width = wide_scan ? 8 : 4;
@@ -891,6 +931,7 @@ void scan_reader::gather_lightweight(scan_state& state, std::span<std::size_t co
       {
         utility::evidence_op_range evidence_gather;
         open_site(evidence_gather, "other:lwc_gather");
+        upload_descriptors();
         lwc::gather_string_lengths(
           row_ids, survivors, d_partitions, d_slots, wide_scan, offsets.data(), _stream.get());
         lwc::exclusive_scan_offsets(offsets.data(), survivors + 1, wide_scan, _stream.get(), _mr);
