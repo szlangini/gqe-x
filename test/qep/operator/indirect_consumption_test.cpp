@@ -423,8 +423,11 @@ TEST_F(QepIndirectConsumptionTest, ProjectReadsJoinOutputThroughPositions)
  *        positions: no gather site, and the result over the gathered columns, bit for bit.
  *
  * The DOUBLE values are not exactly summable in every order (`0.1 + 0.2 != 0.3`), and the 32 rows
- * fit one warp, whose reduction order is fixed by the lane of each row. The sums are therefore
- * bitwise the same exactly when row `i` is handled by the same lane as over the gathered columns.
+ * fit one warp. For the ordinary keys 0, 1 and 2 the warp reduction fixes the order by the lane of
+ * each row, so a changed row-to-lane mapping would very likely change the sums. The NULL-key group
+ * goes through per-row atomics instead; it holds source row 5 twice (rows 14 and 30), whose sum
+ * does not depend on the order. One run shows equality, not an order guarantee; cross-warp atomic
+ * order is not covered (PERF-CP9-FUSION.md §11.3).
  */
 TEST_F(QepIndirectConsumptionTest, AggregateReadsJoinOutputThroughPositions)
 {
