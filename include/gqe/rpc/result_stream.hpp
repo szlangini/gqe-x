@@ -129,6 +129,14 @@ struct row_range {
 [[nodiscard]] std::string to_arrow_ipc(arrow::RecordBatch const& batch);
 
 /**
+ * @brief CP7: the size of @ref to_arrow_ipc for @p batch, from the same writer's counting pass
+ * (copies no data).
+ *
+ * @throws std::runtime_error if Arrow cannot write the batch.
+ */
+[[nodiscard]] std::int64_t arrow_ipc_size(arrow::RecordBatch const& batch);
+
+/**
  * @brief Sends @p num_rows rows as slices, in row order: each range of @ref result_row_ranges is
  * copied to the host with @p to_host, serialized with @ref to_arrow_ipc and passed to @p send. A
  * serialized range over @p max_message_bytes is halved (recursively) before it is sent.
@@ -139,9 +147,13 @@ struct row_range {
  * @param max_message_bytes The largest serialized slice, see @ref max_result_message_bytes.
  * @param to_host Returns the host batch of one range (it must have the range's rows).
  * @param send Takes one serialized slice.
+ * @param first_row CP7: send only the ranges from the one that begins at this row (the ranges
+ * themselves are those of the whole view, so a result resumed here is cut exactly as if it had
+ * been sent from row 0).
  * @return The number of slices sent.
  * @throws std::runtime_error if one row alone exceeds @p max_message_bytes, or @p to_host returns
  * a batch of another row count; whatever @p to_host or @p send throws.
+ * @throws std::invalid_argument if @p first_row is not the first row of a range.
  */
 std::int64_t send_result_slices(
   std::int64_t num_rows,
@@ -149,7 +161,8 @@ std::int64_t send_result_slices(
   std::int64_t slice_bytes,
   std::int64_t max_message_bytes,
   std::function<std::shared_ptr<arrow::RecordBatch>(row_range)> const& to_host,
-  std::function<void(std::string)> const& send);
+  std::function<void(std::string)> const& send,
+  std::int64_t first_row = 0);
 
 /**
  * @brief Sends serialized result slices on a background thread, in order, so that a task manager

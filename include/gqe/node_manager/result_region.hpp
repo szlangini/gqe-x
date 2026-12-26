@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace gqe {
 class shared_segment;
@@ -224,14 +225,56 @@ class result_region_pool final : public result_region::owner,
    */
   void close() noexcept;
 
+  /**
+   * @brief While held, the pool leaves the segment's free memory alone: releases are deferred
+   * until the last hold ends, and shrinks do nothing.
+   *
+   * The node manager measures memory it retains as a delta of the segment's free memory (the
+   * recursive invariant tables, CP5a). It runs one operation at a time, but a DoGet releases a
+   * result's region whenever its client drops the last batch, outside that serialization. A
+   * measurement holds the pool for its window, so that no region is freed inside it.
+   */
+  class release_hold {
+   public:
+    release_hold() = default;
+    explicit release_hold(std::shared_ptr<result_region_pool> pool) noexcept;
+    release_hold(release_hold&&) noexcept;
+    release_hold& operator=(release_hold&&) noexcept;
+    release_hold(release_hold const&)            = delete;
+    release_hold& operator=(release_hold const&) = delete;
+    ~release_hold();
+
+   private:
+    std::shared_ptr<result_region_pool> _pool;
+  };
+
+  /**
+   * @brief Hold the pool (see @ref release_hold). Holds nest; the last one frees the deferred.
+   *
+   * @throws std::bad_alloc if the room to defer every live region's release cannot be reserved
+   * (a release during the hold then never needs memory).
+   */
+  [[nodiscard]] release_hold hold_releases();
+
+  /** @brief The regions whose release waits for the holds to end (for tests). */
+  [[nodiscard]] std::size_t deferred_releases() const noexcept;
+
   void release(std::byte* base, std::int64_t bytes) noexcept override;
   std::int64_t shrink(std::byte* base, std::int64_t bytes, std::int64_t used) noexcept override;
 
  private:
+  /// Free @p base; the lock is held.
+  void deallocate_locked(std::byte* base) noexcept;
+  void end_hold() noexcept;
+
   mutable std::mutex _mutex;
   shared_segment* _segment;  ///< Null after close().
   std::int64_t _min_bytes;
-  std::int64_t _live = 0;
+  std::int64_t _live   = 0;
+  std::size_t _regions = 0;  ///< Live regions (each can be deferred once).
+  std::int64_t _holds  = 0;
+  std::vector<std::byte*> _deferred;  ///< Released during a hold, freed after it; its capacity
+                                      ///< covers every live region while held.
 };
 
 }  // namespace gqe::node_manager

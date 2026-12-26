@@ -140,8 +140,10 @@ std::shared_ptr<result_region> result_region_pool::allocate(std::int64_t bytes,
       auto* const base  = static_cast<std::byte*>(block);
       auto const handle = static_cast<std::int64_t>(_segment->get_handle_from_address(block));
       try {
+        if (_holds > 0) { _deferred.reserve(_deferred.size() + _regions + 1); }
         auto region = std::make_shared<result_region>(shared_from_this(), base, size, handle);
         _live += size;
+        ++_regions;
         return region;
       } catch (...) {
         // Out of host memory for the region object: give the block back.
@@ -178,10 +180,58 @@ void result_region_pool::close() noexcept
   _segment = nullptr;
 }
 
-void result_region_pool::release(std::byte* base, std::int64_t bytes) noexcept
+result_region_pool::release_hold::release_hold(std::shared_ptr<result_region_pool> pool) noexcept
+  : _pool(std::move(pool))
+{
+}
+
+result_region_pool::release_hold::release_hold(release_hold&& other) noexcept
+  : _pool(std::move(other._pool))
+{
+}
+
+result_region_pool::release_hold& result_region_pool::release_hold::operator=(
+  release_hold&& other) noexcept
+{
+  if (this != &other) {
+    if (_pool != nullptr) { _pool->end_hold(); }
+    _pool = std::move(other._pool);
+  }
+  return *this;
+}
+
+result_region_pool::release_hold::~release_hold()
+{
+  if (_pool != nullptr) { _pool->end_hold(); }
+}
+
+result_region_pool::release_hold result_region_pool::hold_releases()
+{
+  auto self = shared_from_this();
+  std::scoped_lock guard(_mutex);
+  _deferred.reserve(_deferred.size() + _regions);
+  ++_holds;
+  return release_hold(std::move(self));
+}
+
+std::size_t result_region_pool::deferred_releases() const noexcept
 {
   std::scoped_lock guard(_mutex);
-  _live -= bytes;
+  return _deferred.size();
+}
+
+void result_region_pool::end_hold() noexcept
+{
+  std::scoped_lock guard(_mutex);
+  if (--_holds > 0) { return; }
+  for (auto* const base : _deferred) {
+    deallocate_locked(base);
+  }
+  _deferred.clear();
+}
+
+void result_region_pool::deallocate_locked(std::byte* base) noexcept
+{
   if (_segment == nullptr) { return; }
   try {
     _segment->deallocate(base);
@@ -190,12 +240,27 @@ void result_region_pool::release(std::byte* base, std::int64_t bytes) noexcept
   }
 }
 
+void result_region_pool::release(std::byte* base, std::int64_t bytes) noexcept
+{
+  std::scoped_lock guard(_mutex);
+  _live -= bytes;
+  --_regions;
+  if (_holds > 0) {
+    // Cannot throw: the hold reserved room for every live region, and a region allocated during
+    // the hold reserved its own.
+    _deferred.push_back(base);
+    return;
+  }
+  deallocate_locked(base);
+}
+
 std::int64_t result_region_pool::shrink(std::byte* base,
                                         std::int64_t bytes,
                                         std::int64_t used) noexcept
 {
   std::scoped_lock guard(_mutex);
-  if (_segment == nullptr) { return bytes; }
+  // A hold measures the segment's free memory: a shrink would add to it.
+  if (_segment == nullptr || _holds > 0) { return bytes; }
   auto const wanted =
     std::min(bytes, (used + region_alignment - 1) / region_alignment * region_alignment);
   auto received = static_cast<shared_segment::size_type>(wanted);

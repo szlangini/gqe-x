@@ -161,8 +161,11 @@ class task_manager_group {
    * For memory that a rank may still write, such as the result region of a request the rank did
    * not confirm (gqe/node_manager/result_region.hpp). @ref terminate, also from the destructor,
    * releases it after the processes were reaped; after @ref terminate it is released at once.
+   *
+   * Takes a reference, not ownership: if the entry cannot be stored (std::bad_alloc), the
+   * caller's reference still keeps the resource alive (review r1).
    */
-  void quarantine(std::shared_ptr<void> resource);
+  void quarantine(std::shared_ptr<void> const& resource);
 
   /** @brief The number of resources in quarantine, for tests. */
   [[nodiscard]] std::size_t quarantined() const;

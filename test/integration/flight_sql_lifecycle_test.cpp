@@ -33,6 +33,9 @@
 
 #include <boost/interprocess/sync/interprocess_mutex.hpp>
 
+#include <arrow/flight/client.h>
+#include <arrow/flight/sql/client.h>
+#include <arrow/table.h>
 #include <sys/wait.h>
 
 #include <algorithm>
@@ -45,6 +48,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1060,11 +1064,56 @@ std::int64_t wait_for_free_memory(std::int64_t baseline)
   return free;
 }
 
+/// The segment's free memory once two reads 300 ms apart agree (nothing is being released).
+std::int64_t stable_free_memory()
+{
+  auto previous = segment_free_memory();
+  for (int i = 0; i < 60; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    auto const current = segment_free_memory();
+    if (current == previous) { return current; }
+    previous = current;
+  }
+  return previous;
+}
+
 constexpr char result_region_create[] =
   "CREATE TABLE region (r_regionkey BIGINT NOT NULL, r_name VARCHAR NOT NULL, "
   "r_comment VARCHAR NOT NULL);";
 constexpr char result_region_select[] =
   "SELECT r_regionkey, r_name, r_comment FROM region ORDER BY r_regionkey";
+
+/// A Flight SQL client, to hold a result between GetFlightInfo and DoGet (gqe-cli does both).
+std::unique_ptr<arrow::flight::sql::FlightSqlClient> flight_sql_client(int port)
+{
+  auto location = arrow::flight::Location::ForGrpcTcp("127.0.0.1", port);
+  if (!location.ok()) { return nullptr; }
+  auto client = arrow::flight::FlightClient::Connect(*location);
+  if (!client.ok()) { return nullptr; }
+  return std::make_unique<arrow::flight::sql::FlightSqlClient>(std::move(*client));
+}
+
+/// The rows of @p info's result, fetched with DoGet; -1 on an error (in @p error).
+std::int64_t fetch_rows(arrow::flight::sql::FlightSqlClient& client,
+                        arrow::flight::FlightInfo const& info,
+                        std::string& error)
+{
+  std::int64_t rows = 0;
+  for (auto const& endpoint : info.endpoints()) {
+    auto reader = client.DoGet(arrow::flight::FlightCallOptions{}, endpoint.ticket);
+    if (!reader.ok()) {
+      error = reader.status().ToString();
+      return -1;
+    }
+    auto table = (*reader)->ToTable();
+    if (!table.ok()) {
+      error = table.status().ToString();
+      return -1;
+    }
+    rows += (*table)->num_rows();
+  }
+  return rows;
+}
 
 }  // namespace
 
@@ -1072,7 +1121,9 @@ constexpr char result_region_select[] =
  * A result's region returns to the segment once the client fetched the result, on the shared path
  * (default) and the gRPC path alike, and both print the same. The task managers' slices are cut to
  * about one row (GQE_TEST_TASK_RESULT_SLICE_BYTES), so the five rows of `region` travel as several
- * shared slices. Needs TPCH_DATA_PATH.
+ * shared slices. The baseline is taken after a warm-up query on the gRPC path, which holds no
+ * region (review r1: a baseline after a shared result could include its live region). Needs
+ * TPCH_DATA_PATH.
  */
 TEST_P(FlightSqlLifecycleTest, ResultRegionsReturnToTheSegment)
 {
@@ -1082,10 +1133,12 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionsReturnToTheSegment)
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
   ASSERT_NO_FATAL_FAILURE(
     run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
   auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
   ASSERT_EQ(first_code, 0) << expected;
   ASSERT_NE(expected.find("5 rows"), std::string::npos) << expected;
-  auto const baseline = wait_for_free_memory(segment_free_memory());
+  auto const baseline = stable_free_memory();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
 
   for (int i = 0; i < 3; ++i) {
     auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
@@ -1097,8 +1150,52 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionsReturnToTheSegment)
   auto [off_code, off_output] = run_sql(client_bin_, port_, result_region_select);
   EXPECT_EQ(off_code, 0) << off_output;
   EXPECT_EQ(off_output, expected) << "the gRPC path printed something else";
-  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
   EXPECT_EQ(wait_for_free_memory(baseline), baseline);
+}
+
+/**
+ * Review r1: the transport is observable. A result held between GetFlightInfo and DoGet keeps its
+ * region in the segment on the shared path (the free memory is below the baseline by at least one
+ * page while held) and none on the gRPC path (the free memory stays at the baseline); after DoGet
+ * the region is back. Two results are held at once and fetched in reverse order. Needs
+ * TPCH_DATA_PATH.
+ */
+TEST_P(FlightSqlLifecycleTest, ResultRegionHeldUntilDoGet)
+{
+  if (!data_path_) { GTEST_SKIP() << "TPCH_DATA_PATH must be set"; }
+  scoped_env slice_bytes("GQE_TEST_TASK_RESULT_SLICE_BYTES", "64");
+  launch_node_manager();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
+  ASSERT_NO_FATAL_FAILURE(
+    run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_select));
+  auto const baseline = stable_free_memory();
+  auto client         = flight_sql_client(port_);
+  ASSERT_NE(client, nullptr);
+
+  // gRPC path: no region while held.
+  {
+    auto info = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+    ASSERT_TRUE(info.ok()) << info.status().ToString();
+    EXPECT_EQ(stable_free_memory(), baseline) << "a result on the gRPC path holds segment memory";
+    std::string error;
+    EXPECT_EQ(fetch_rows(*client, **info, error), 5) << error;
+  }
+
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
+  auto first = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+  ASSERT_TRUE(first.ok()) << first.status().ToString();
+  auto const one_held = stable_free_memory();
+  EXPECT_LE(one_held, baseline - 4096) << "no region is held for the shared result";
+  auto second = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+  ASSERT_TRUE(second.ok()) << second.status().ToString();
+  EXPECT_LE(stable_free_memory(), one_held - 4096) << "the second result holds no region";
+
+  std::string error;
+  EXPECT_EQ(fetch_rows(*client, **second, error), 5) << error;
+  EXPECT_EQ(fetch_rows(*client, **first, error), 5) << error;
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline) << "a fetched result's region was kept";
 }
 
 /**
@@ -1122,9 +1219,11 @@ TEST_P(FlightSqlLifecycleTest, ResultErrorMidStreamReleasesRegion)
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
   ASSERT_NO_FATAL_FAILURE(
     run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
   auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
   ASSERT_EQ(first_code, 0) << expected;
-  auto const baseline = wait_for_free_memory(segment_free_memory());
+  auto const baseline = stable_free_memory();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
 
   std::ofstream(fail_file) << "0 2\n";
   {
@@ -1143,8 +1242,8 @@ TEST_P(FlightSqlLifecycleTest, ResultErrorMidStreamReleasesRegion)
 
 /**
  * A rank without a region (`GQE_TEST_FAIL_RESULT_REGION_FILE`, as if the segment had no room)
- * sends its whole result over gRPC: the output is the same. Needs `GQE_ENABLE_FAULT_INJECTION`
- * and TPCH_DATA_PATH.
+ * sends its whole result over gRPC: the output is the same, and a held result holds no segment
+ * memory (the transport was gRPC). Needs `GQE_ENABLE_FAULT_INJECTION` and TPCH_DATA_PATH.
  */
 TEST_P(FlightSqlLifecycleTest, ResultRegionAllocationFailureFallsBack)
 {
@@ -1162,9 +1261,11 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionAllocationFailureFallsBack)
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
   ASSERT_NO_FATAL_FAILURE(
     run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
   auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
   ASSERT_EQ(first_code, 0) << expected;
-  auto const baseline = wait_for_free_memory(segment_free_memory());
+  auto const baseline = stable_free_memory();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
 
   {
     std::ofstream file(fail_file);
@@ -1175,14 +1276,24 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionAllocationFailureFallsBack)
   auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
   EXPECT_EQ(exit_code, 0) << output;
   EXPECT_EQ(output, expected) << "the gRPC fallback printed something else";
+  auto client = flight_sql_client(port_);
+  ASSERT_NE(client, nullptr);
+  auto info = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+  ASSERT_TRUE(info.ok()) << info.status().ToString();
+  EXPECT_EQ(stable_free_memory(), baseline) << "a rank without a region held segment memory";
+  std::string error;
+  EXPECT_EQ(fetch_rows(*client, **info, error), 5) << error;
   EXPECT_EQ(wait_for_free_memory(baseline), baseline);
 }
 
 /**
- * A rank that stalls past the deadline never confirms its request, so it may still write its
- * region: the region is quarantined and released only once the group was terminated. The query
- * fails as Unavailable; after the restart, the segment's free memory is the baseline again and
- * the next query is served. Needs `GQE_ENABLE_FAULT_INJECTION` and TPCH_DATA_PATH.
+ * Review r1: a rank that stalls after its first shared slice (`GQE_TEST_STALL_RESULT_SLICE_FILE`),
+ * with its region partly published and the next slice staged, outlasts the deadline. It never
+ * confirms its request, so it may still write its region: while it stalls, the region is held
+ * (the free memory is below the baseline), it is quarantined, and released only once the group
+ * was terminated. The query fails as Unavailable; afterwards the segment's free memory is the
+ * baseline again and the next query is served. Needs `GQE_ENABLE_FAULT_INJECTION` and
+ * TPCH_DATA_PATH.
  */
 TEST_P(FlightSqlLifecycleTest, CancelledResultRegionReleasedAfterTermination)
 {
@@ -1191,10 +1302,10 @@ TEST_P(FlightSqlLifecycleTest, CancelledResultRegionReleasedAfterTermination)
 #endif
   if (!data_path_) { GTEST_SKIP() << "TPCH_DATA_PATH must be set"; }
   auto const stall_file =
-    std::filesystem::temp_directory_path() / std::format("gqe_stall_execute_plan_{}", getpid());
+    std::filesystem::temp_directory_path() / std::format("gqe_stall_result_slice_{}", getpid());
   std::filesystem::remove(stall_file);
   scoped_file_removal remove_stall_file(stall_file);
-  scoped_env stall_hook("GQE_TEST_STALL_EXECUTE_PLAN_FILE", stall_file.c_str());
+  scoped_env stall_hook("GQE_TEST_STALL_RESULT_SLICE_FILE", stall_file.c_str());
   scoped_env slice_bytes("GQE_TEST_TASK_RESULT_SLICE_BYTES", "64");
   constexpr auto query_timeout = std::chrono::seconds(5);
   constexpr auto stall         = std::chrono::seconds(15);
@@ -1202,13 +1313,26 @@ TEST_P(FlightSqlLifecycleTest, CancelledResultRegionReleasedAfterTermination)
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_create));
   ASSERT_NO_FATAL_FAILURE(
     run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
   auto [first_code, expected] = run_sql(client_bin_, port_, result_region_select);
   ASSERT_EQ(first_code, 0) << expected;
-  auto const baseline = wait_for_free_memory(segment_free_memory());
+  auto const baseline = stable_free_memory();
+  ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
 
   std::ofstream(stall_file) << "0 " << stall.count() << '\n';
+  auto query = std::async(std::launch::async,
+                          [this] { return run_sql(client_bin_, port_, result_region_select); });
+  // While rank 0 stalls with a published slice, its region is held.
+  std::int64_t lowest = baseline;
+  auto const watch_until =
+    std::chrono::steady_clock::now() + query_timeout - std::chrono::seconds(1);
+  while (std::chrono::steady_clock::now() < watch_until) {
+    lowest = std::min(lowest, segment_free_memory());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  EXPECT_LE(lowest, baseline - 4096) << "no region was outstanding while rank 0 stalled";
   {
-    auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
+    auto [exit_code, output] = query.get();
     EXPECT_NE(exit_code, 0) << "The query succeeded although rank 0 stalled:\n" << output;
     EXPECT_NE(output.find("Unavailable"), std::string::npos) << output;
   }

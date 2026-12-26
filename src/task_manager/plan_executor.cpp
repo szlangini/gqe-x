@@ -690,7 +690,6 @@ namespace {
  */
 struct result_evidence {
   std::string_view query;       ///< Empty: no marks (counters only).
-  std::int64_t slice_base = 0;  ///< The planned-range index of the IPC path's first range.
   std::int64_t slices     = 0;  ///< Slices sent, of both kinds.
   std::int64_t shm_slices = 0;
   std::int64_t rows       = 0;
@@ -772,9 +771,19 @@ result_plan plan_result_ranges(std::span<cudf::table_view const> views,
   return plan;
 }
 
+/// Where a v3 result continues on the gRPC path: its plan, from the planned range `first` on.
+struct ipc_resume {
+  result_plan const& plan;
+  std::size_t first;
+};
+
 /**
  * @brief The v2 result path (@ref send_result_views without a region). With @p evidence, also
  * the CP7 evidence of its slices; without, exactly the v2 path.
+ *
+ * With @p resume (CP7), only the planned ranges from `resume.first` on are sent, over the same
+ * @p views: the ranges, their halving and so the batches are exactly those v2 sends for these
+ * rows (the plan is the one v2 computes for @p views).
  */
 std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
                                    std::int64_t slice_bytes,
@@ -782,7 +791,8 @@ std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
                                    cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    service::result_sink const& send_slice,
-                                   result_evidence* evidence)
+                                   result_evidence* evidence,
+                                   std::optional<ipc_resume> resume = std::nullopt)
 {
   GQE_EXPECTS(!views.empty(), "send_result_views: no result view", std::invalid_argument);
   auto const column_names = result_column_names(views[0]);
@@ -800,7 +810,7 @@ std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
   auto const id_of = [&](std::size_t planned) {
     return evidence == nullptr
              ? std::string{}
-             : std::to_string(evidence->slice_base + static_cast<std::int64_t>(planned));
+             : std::to_string(planned);  // CP7: the index in the whole result's plan
   };
   bool const all_empty =
     std::ranges::all_of(views, [](auto const& view) { return view.num_rows() == 0; });
@@ -837,7 +847,9 @@ std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
   // P-RESULT v2: the ranges every view is sent in, in order (`send_result_slices` cuts the same
   // ranges from the same arguments). While range i is encoded and sent, the copies of range i+1
   // into pinned memory already run (`pinned_result_slice`): at most two staged ranges exist.
-  auto const planned     = plan_result_ranges(views, slice_bytes, stream);
+  std::optional<result_plan> own_plan;
+  if (!resume.has_value()) { own_plan = plan_result_ranges(views, slice_bytes, stream); }
+  auto const& planned    = resume.has_value() ? resume->plan : *own_plan;
   auto const& view_bytes = planned.view_bytes;
   auto const& plan       = planned.ranges;
   auto const slice_of    = [&](planned_range const& at) {
@@ -878,7 +890,8 @@ std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
     prefetch = false;
     return nullptr;
   };
-  std::size_t next_planned = 0;  // The index in `plan` of the next range expected in order.
+  // The index in `plan` of the next range expected in order.
+  std::size_t next_planned = resume.has_value() ? resume->first : 0;
   std::unique_ptr<pinned_result_slice> staged;
   std::optional<planned_range> staged_at;
   auto const host_copy_of = [&](planned_range const& at) {
@@ -915,17 +928,21 @@ std::int64_t send_ipc_result_views(std::span<cudf::table_view const> views,
     return batch;
   };
 
-  std::int64_t sent = 0;
-  for (std::size_t v = 0; v < views.size(); ++v) {
+  std::int64_t sent            = 0;
+  std::size_t const first_view = resume.has_value() ? plan.at(resume->first).view : 0;
+  for (std::size_t v = first_view; v < views.size(); ++v) {
     auto const& view = views[v];
     if (view.num_rows() == 0) { continue; }
+    auto const first_row =
+      resume.has_value() && v == first_view ? plan[resume->first].range.begin : 0;
     sent += rpc::send_result_slices(
       view.num_rows(),
       view_bytes[v],
       slice_bytes,
       max_message_bytes,
       [&](rpc::row_range range) { return host_copy_of({v, range}); },
-      send);
+      send,
+      first_row);
   }
   std::ignore = pipeline.finish();
   return sent;
@@ -1026,6 +1043,17 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     // the bytes as soon as it arrives.
     auto const layout = current->finish_shared();
     current.reset();
+    // v2 halves a range whose IPC exceeds `max_message_bytes`, which a shared slice never is.
+    // Such a range and the rest take the v2 path, so the batches stay those of v2 (review r1).
+    auto const flat = rpc::make_flat_batch(
+      layout.schema, layout.rows, layout.columns, [&](std::int64_t offset, std::int64_t size) {
+        return std::make_shared<arrow::Buffer>(
+          reinterpret_cast<std::uint8_t const*>(region.base()) + offset, size);
+      });
+    if (rpc::arrow_ipc_size(*flat) > max_message_bytes) {
+      staged.reset();
+      break;
+    }
     transport.send_shared(rpc::describe_shared_slice(
       layout.offset, layout.bytes, layout.rows, *layout.schema, layout.columns));
     ++sent;
@@ -1033,20 +1061,19 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
     evidence.sent(id, "shm", layout.rows, layout.bytes);
   }
   if (next < plan.size()) {
-    // The rest, from the first range that did not go through the region, exactly as v2 sends it.
+    // The rest, from the first range that did not go through the region, over the same views
+    // and plan: cut and halved exactly as v2 cuts these rows (review r1: replanning the rest
+    // changed the average row size and so the ranges).
     region.close();
-    auto const& first = plan[next];
-    std::vector<cudf::table_view> rest;
-    auto const first_rows = views[first.view].num_rows();
-    std::array<cudf::size_type, 2> const bounds{static_cast<cudf::size_type>(first.range.begin),
-                                                first_rows};
-    rest.push_back(cudf::slice(views[first.view], bounds, stream).front());
-    for (auto v = first.view + 1; v < views.size(); ++v) {
-      rest.push_back(views[v]);
-    }
-    evidence.slice_base = static_cast<std::int64_t>(next);
-    sent += send_ipc_result_views(
-      rest, slice_bytes, max_message_bytes, stream, mr, transport.send_ipc, &evidence);
+    staged.reset();
+    sent += send_ipc_result_views(views,
+                                  slice_bytes,
+                                  max_message_bytes,
+                                  stream,
+                                  mr,
+                                  transport.send_ipc,
+                                  &evidence,
+                                  ipc_resume{planned, next});
   }
   evidence.end();
   return sent;

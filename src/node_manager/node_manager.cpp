@@ -734,14 +734,19 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   // below runs after every future was joined: then only it and the ranks' results hold regions.
   // A rank that did not confirm the request may still write its region, so its region goes to
   // the group's quarantine, which releases it once the group's processes were stopped. A
-  // confirmed rank's region is held by its batches (success) or released with this frame.
+  // confirmed rank's region is held by its batches (success) or released with this frame, and so
+  // is the region of a rank the request never reached (review r1: not dispatched).
   struct result_region_fence {
     task_manager_group& group;
     std::vector<std::shared_ptr<result_region>> regions;
+    std::vector<bool> dispatched;
     std::vector<bool> confirmed;
     result_region_fence(task_manager_group& group,
                         std::vector<std::shared_ptr<result_region>> regions)
-      : group(group), regions(std::move(regions)), confirmed(this->regions.size(), false)
+      : group(group),
+        regions(std::move(regions)),
+        dispatched(this->regions.size(), false),
+        confirmed(this->regions.size(), false)
     {
     }
     result_region_fence(result_region_fence const&)            = delete;
@@ -749,15 +754,15 @@ node_manager::execution_result node_manager::execute_on_task_managers(
     ~result_region_fence()
     {
       for (std::size_t i = 0; i < regions.size(); ++i) {
-        if (regions[i] != nullptr && !confirmed[i]) {
-          try {
-            group.quarantine(std::move(regions[i]));
-          } catch (...) {
-            // Out of memory for the quarantine entry. The rank may still write the block, so it is
-            // kept for good. Should even that allocation fail, the exception leaves this noexcept
-            // destructor and terminates the node manager, which is still safe.
-            static_cast<void>(new std::shared_ptr<result_region>(std::move(regions[i])));
-          }
+        if (regions[i] == nullptr || confirmed[i] || !dispatched[i]) { continue; }
+        try {
+          // By reference: `regions[i]` keeps the region until the entry is stored.
+          group.quarantine(regions[i]);
+        } catch (...) {
+          // Out of memory for the quarantine entry. The rank may still write the block, so it is
+          // kept for good. Should even that allocation fail, the exception leaves this noexcept
+          // destructor and terminates the node manager, which is still safe.
+          static_cast<void>(new std::shared_ptr<result_region>(regions[i]));
         }
       }
     }
@@ -845,15 +850,16 @@ node_manager::execution_result node_manager::execute_on_task_managers(
         return result;
       });
       ++num_dispatched;
+      // CP7: the request may reach the rank from here on (std::async threw before otherwise).
+      region_fence.dispatched[i] = true;
       if (is_dispatched != nullptr) { *is_dispatched = true; }
     }
 
     for (std::size_t i = 0; i < rpcs.size(); ++i) {
       auto result = rpcs[i].future.get();
-      if (result.is_confirmed()) {
-        ++num_confirmed;
-        region_fence.confirmed[i] = true;
-      }
+      if (result.is_confirmed()) { ++num_confirmed; }
+      // CP7: the region only after the rank's final status (review r1).
+      if (result.is_region_confirmed()) { region_fence.confirmed[i] = true; }
       switch (result.outcome) {
         case rank_outcome::success: break;
         case rank_outcome::node_fatal:
@@ -1626,7 +1632,12 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
         return fall_back("budget", std::move(body));
       }
       // At most half the shared segment's free memory, which the work tables need as well.
-      auto& segment                   = _ctx->shared_memory_segment();
+      auto& segment = _ctx->shared_memory_segment();
+      // CP7: a DoGet may release a result region at any time (outside `_execute_mutex`), which
+      // would add to the free memory measured below. The hold defers those releases (and region
+      // shrinks) until `free_after` was read, so the delta is the table's alone.
+      std::optional<result_region_pool::release_hold> region_hold;
+      if (_result_regions.pool != nullptr) { region_hold = _result_regions.pool->hold_releases(); }
       std::uint64_t const free_before = segment.get_free_memory();
       auto const limit                = std::min(invariant_bytes_left, free_before / 2);
       if (limit == 0) {
@@ -1638,10 +1649,11 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       // The retained bytes: what the table took of the shared segment (its row groups, column
       // buffers, null masks, zone maps and structures, with the allocator's overhead), measured
       // before the level's tables are dropped. The node manager runs one operation at a time
-      // (`_execute_mutex`), and the task managers free an execution's other shared allocations
-      // before they reply, so nothing else allocates or frees meanwhile; the column payload is a
-      // lower bound in any case.
+      // (`_execute_mutex`), the task managers free an execution's other shared allocations
+      // before they reply, and the result regions' releases are held (above), so nothing else
+      // allocates or frees meanwhile; the column payload is a lower bound in any case.
       std::uint64_t const free_after = segment.get_free_memory();
+      region_hold.reset();
       release_level();
       std::uint64_t const retained =
         std::max(saturating_sub(free_before, free_after), written.payload_bytes);

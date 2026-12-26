@@ -1750,6 +1750,11 @@ target_include_directories(fault_boundary_test BEFORE
 target_link_libraries(fault_boundary_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                   GTest::gtest_main)
 add_test(NAME fault_boundary_test COMMAND fault_boundary_test)
+# CP7 review r1: E6 (result_handoff) marks, observable only with evidence enabled.
+add_test(NAME fault_boundary_evidence COMMAND fault_boundary_test
+         --gtest_filter=ExecutePlanStream.E6CountsTransportsOnArrival)
+set_tests_properties(fault_boundary_evidence PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=set:1
+                     FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]")
 
 # F15: DoGet's result slices (result_slices.cpp lives in the gqe_node_manager executable).
 add_executable(
@@ -1961,23 +1966,38 @@ add_test(NAME flight_sql_physical_plan_tpch_test
 add_executable(
   flight_sql_lifecycle_test integration/flight_sql_lifecycle_test.cpp
                             integration/flight_sql_test_utils.cpp)
-# gqe provides gqe::shared_segment, used to poison the node manager's segment.
+# gqe provides gqe::shared_segment, used to poison the node manager's segment. CP7: the Flight
+# SQL client holds results between GetFlightInfo and DoGet.
+target_include_directories(flight_sql_lifecycle_test BEFORE
+                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
 target_link_libraries(flight_sql_lifecycle_test PRIVATE gqe GTest::gtest_main
-                                                        Boost::process)
+                                                        Boost::process ${ARROW_FLIGHT_SQL_LIBS})
 target_compile_definitions(flight_sql_lifecycle_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
 # CP7 result path v3: the result-region cases read `region` from the fixture and run only in their
-# own entry; three of them need -DGQE_ENABLE_FAULT_INJECTION=ON and skip without it.
-set(GQEX_CP7_RESULT_LIFECYCLE_TESTS
+# own entry, on one GPU. The entry must run exactly its cases, none skipped (review r1): the two
+# that need no hook in every build, all five with -DGQE_ENABLE_FAULT_INJECTION=ON.
+set(GQEX_CP7_RESULT_LIFECYCLE_ALL
     "*FlightSqlLifecycleTest.Result*:*FlightSqlLifecycleTest.CancelledResultRegion*")
+if(GQE_ENABLE_FAULT_INJECTION)
+  set(GQEX_CP7_RESULT_LIFECYCLE_TESTS
+      "SingleGpu/FlightSqlLifecycleTest.Result*/*:SingleGpu/FlightSqlLifecycleTest.CancelledResultRegion*/*")
+  set(GQEX_CP7_RESULT_LIFECYCLE_COUNT 5)
+else()
+  set(GQEX_CP7_RESULT_LIFECYCLE_TESTS
+      "SingleGpu/FlightSqlLifecycleTest.ResultRegionsReturnToTheSegment/*:SingleGpu/FlightSqlLifecycleTest.ResultRegionHeldUntilDoGet/*")
+  set(GQEX_CP7_RESULT_LIFECYCLE_COUNT 2)
+endif()
 add_test(NAME flight_sql_lifecycle_test
-         COMMAND flight_sql_lifecycle_test --gtest_filter=-${GQEX_CP7_RESULT_LIFECYCLE_TESTS})
+         COMMAND flight_sql_lifecycle_test --gtest_filter=-${GQEX_CP7_RESULT_LIFECYCLE_ALL})
 add_test(NAME flight_sql_cp7_result_lifecycle_test
          COMMAND flight_sql_lifecycle_test --gtest_filter=${GQEX_CP7_RESULT_LIFECYCLE_TESTS})
 set_tests_properties(
   flight_sql_cp7_result_lifecycle_test
   PROPERTIES ENVIRONMENT_MODIFICATION "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE}"
-             FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]")
+             FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+             PASS_REGULAR_EXPRESSION
+             "\\[  PASSED  \\] ${GQEX_CP7_RESULT_LIFECYCLE_COUNT} tests")
 add_dependencies(flight_sql_lifecycle_test gqe_node_manager gqe_task_manager)
 
 add_executable(

@@ -157,6 +157,7 @@ void execute_plan_stream::add(proto::ExecutePlanResponse message)
   }
   if (message.has_shared_slice()) {
     ++_slices;
+    ++_shared_messages;
     if (!_protocol_error.empty()) { return; }  // Already rejected; only count and drain.
     if (!message.arrow_ipc_result().empty()) {
       fail(std::format("result slice {} carries both an IPC and a shared slice", _slices));
@@ -176,6 +177,7 @@ void execute_plan_stream::add(proto::ExecutePlanResponse message)
     return;
   }
   ++_slices;
+  ++_ipc_messages;
   if (!_protocol_error.empty()) { return; }  // Already rejected; only count and drain.
   try {
     for (auto& batch : rpc::read_result_slice(std::move(*message.mutable_arrow_ipc_result()))) {
@@ -188,13 +190,16 @@ void execute_plan_stream::add(proto::ExecutePlanResponse message)
 
 execute_plan_result execute_plan_stream::finish(grpc::Status const& status) &&
 {
-  auto result = std::move(*this).classify_stream(status);
+  bool const has_final_status = status.ok() && _status.has_value();
+  auto result                 = std::move(*this).classify_stream(status);
+  result.has_final_status     = has_final_status;
   if (!_query.empty() && utility::evidence_enabled()) {
-    // CP7 E6: whether the node manager kept (ok) or discarded the rank's slices.
-    auto const rank          = utility::evidence_number(static_cast<std::uint64_t>(_rank));
-    auto const shared_slices = utility::evidence_number(static_cast<std::uint64_t>(_shared_slices));
-    auto const ipc_slices =
-      utility::evidence_number(static_cast<std::uint64_t>(_slices - _shared_slices));
+    // CP7 E6: whether the node manager kept (ok) or discarded the rank's slices, and the slice
+    // messages of each transport as they arrived (review r1: also those rejected or drained).
+    auto const rank = utility::evidence_number(static_cast<std::uint64_t>(_rank));
+    auto const shared_slices =
+      utility::evidence_number(static_cast<std::uint64_t>(_shared_messages));
+    auto const ipc_slices   = utility::evidence_number(static_cast<std::uint64_t>(_ipc_messages));
     auto const shared_bytes = utility::evidence_number(static_cast<std::uint64_t>(_shared_bytes));
     utility::evidence_mark("result_handoff",
                            _query,

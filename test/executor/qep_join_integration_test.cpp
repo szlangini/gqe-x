@@ -55,7 +55,10 @@ static std::string join_configuration_name(qep_join_test_configuration const& co
 {
   return std::string{configuration.is_perfect_hashing ? "Perfect" : "Ordinary"} +
          (configuration.is_hash_map_cache_enabled ? "Cached" : "Uncached") +
-         (configuration.policy == physical::broadcast_policy::left ? "BuildLeft" : "BuildRight");
+         (configuration.policy == physical::broadcast_policy::left ? "BuildLeft" : "BuildRight") +
+         (!configuration.is_hash_table_once                                  ? "PerBatch"
+          : configuration.hash_table_once_max_bytes < (std::size_t{4} << 30) ? "OnceBoundTooSmall"
+                                                                             : "");
 }
 
 /** @brief Exercises common inner-join behavior across supported implementations and options. */
@@ -84,7 +87,19 @@ INSTANTIATE_TEST_SUITE_P(
                     qep_join_test_configuration{.policy    = physical::broadcast_policy::right,
                                                 .join_type = gqe::join_type_type::inner,
                                                 .is_perfect_hashing        = true,
-                                                .is_hash_map_cache_enabled = false}),
+                                                .is_hash_map_cache_enabled = false},
+                    // CP8 (review r1): the per-batch build of an uncached plan, which the default
+                    // (one table per join) no longer takes: switched off, and a bound too small.
+                    qep_join_test_configuration{.policy    = physical::broadcast_policy::right,
+                                                .join_type = gqe::join_type_type::inner,
+                                                .is_perfect_hashing        = false,
+                                                .is_hash_map_cache_enabled = false,
+                                                .is_hash_table_once        = false},
+                    qep_join_test_configuration{.policy    = physical::broadcast_policy::left,
+                                                .join_type = gqe::join_type_type::inner,
+                                                .is_perfect_hashing        = false,
+                                                .is_hash_map_cache_enabled = false,
+                                                .hash_table_once_max_bytes = 1}),
   [](auto const& info) { return join_configuration_name(info.param); });
 
 TEST_P(QepJoinIntegrationTest, ExecutesPartitionedMixedProjection)
@@ -1195,76 +1210,103 @@ class scoped_hash_build_site_counter {
 // site per probe call). Needs GQE_EVIDENCE (ctest qep_join_integration_evidence); without it the
 // sites are not observable and the test skips. The probe reads two partitions, so the probe runs
 // as at least two batches. Inner and left joins, a non-empty and an empty build, exact results.
+//
+// CP7 review r1: the same joins with `join_hash_table_once` off and with a bound below the build's
+// estimate (1 byte) take the per-batch build (a `hash_build` site per probe batch, none in the
+// build finalize), with the same results.
 TEST_F(QepJoinSpecificIntegrationTest, DefaultHashJoinBuildsHashTableOncePerJoin)
 {
   if (!gqe::utility::evidence_enabled()) {
     GTEST_SKIP() << "hash_build sites are observable only with GQE_EVIDENCE=1";
   }
   auto const int64_type = cudf::data_type{cudf::type_id::INT64};
-  for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
-    for (bool const empty_build : {false, true}) {
-      bool const left = join_type == gqe::join_type_type::left;
-      SCOPED_TRACE(::testing::Message() << "left=" << left << " empty_build=" << empty_build);
-      qep_join_execution_options options;
-      if (empty_build) {
-        options.right_partitions.clear();
-        options.right_partitions.push_back(make_table_from_columns(cudf::make_empty_column(int64_type),
-                                                                   cudf::make_empty_column(int64_type),
-                                                                   cudf::make_empty_column(int64_type)));
-      }
-      hash_build_site_counts counts;
-      qep::state_container result;
-      {
-        scoped_hash_build_site_counter const counter;
-        result = execute_join(
-          qep_join_test_configuration{.policy                    = physical::broadcast_policy::right,
-                                      .join_type                 = join_type,
-                                      .is_perfect_hashing        = false,
-                                      .is_hash_map_cache_enabled = false},
-          std::string{"hash_table_once_"} + (left ? "left" : "inner") +
-            (empty_build ? "_empty" : ""),
-          std::move(options));
-        counts = counter.counts();
-      }
-      // At least two probe batches ran; the table was built once, in the build finalize.
-      // An empty build may reach the probes without a build relation (no site at all), so only
-      // the non-empty build pins the finalize site exactly.
-      EXPECT_EQ(counts.probe_scope, 0u);
-      if (empty_build) {
-        EXPECT_LE(counts.build_scope, 1u);
-      } else {
-        EXPECT_GE(counts.probe_sites, 2u);
-        EXPECT_EQ(counts.build_scope, 1u);
-      }
-
-      auto table = qep::to_table_view(result);
-      ASSERT_TRUE(table.has_value());
-      ASSERT_EQ(table->num_columns(), 4);
-      // Output columns {right_payload, left_value, right_payload, left_payload}.
-      if (empty_build) {
-        EXPECT_EQ(table->num_rows(), left ? 4 : 0);
-        if (left) {
-          EXPECT_EQ(table->column(0).null_count(), 4);
-          EXPECT_EQ(table->column(2).null_count(), 4);
+  struct once_policy {
+    char const* name;
+    bool once;
+    std::size_t max_bytes;
+  };
+  for (auto const policy : {once_policy{"default", true, std::size_t{4} << 30},
+                            once_policy{"off", false, std::size_t{4} << 30},
+                            once_policy{"bound too small", true, 1}}) {
+    bool const per_batch = !policy.once || policy.max_bytes == 1;
+    for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+      for (bool const empty_build : {false, true}) {
+        bool const left = join_type == gqe::join_type_type::left;
+        SCOPED_TRACE(::testing::Message() << "policy=" << policy.name << " left=" << left
+                                          << " empty_build=" << empty_build);
+        qep_join_execution_options options;
+        if (empty_build) {
+          options.right_partitions.clear();
+          options.right_partitions.push_back(
+            make_table_from_columns(cudf::make_empty_column(int64_type),
+                                    cudf::make_empty_column(int64_type),
+                                    cudf::make_empty_column(int64_type)));
         }
-        continue;
-      }
-      auto sorted = cudf::sort(*table);
-      if (left) {
-        // Left keys {1, 3, 2, 4}; right keys {2, 4, 1, 5}: key 3 has no match and keeps NULL
-        // build payloads, which sort first.
-        auto expected = make_table_from_columns(
-          int64_column_wrapper{{0, 11, 22, 33}, {false, true, true, true}}.release(),
-          int64_column_wrapper{300, 200, 100, 400}.release(),
-          int64_column_wrapper{{0, 11, 22, 33}, {false, true, true, true}}.release(),
-          int64_column_wrapper{3000, 2000, 1000, 4000}.release());
-        CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected->view());
-      } else {
-        auto expected = make_table_from_columns(int64_column_wrapper{11, 22, 33}.release(),
-                                                int64_column_wrapper{200, 100, 400}.release(),
-                                                int64_column_wrapper{11, 22, 33}.release(),
-                                                int64_column_wrapper{2000, 1000, 4000}.release());
-        CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected->view());
+        hash_build_site_counts counts;
+        qep::state_container result;
+        {
+          scoped_hash_build_site_counter const counter;
+          result =
+            execute_join(qep_join_test_configuration{.policy    = physical::broadcast_policy::right,
+                                                     .join_type = join_type,
+                                                     .is_perfect_hashing        = false,
+                                                     .is_hash_map_cache_enabled = false,
+                                                     .is_hash_table_once        = policy.once,
+                                                     .hash_table_once_max_bytes = policy.max_bytes},
+                         std::string{"hash_table_once_"} + (left ? "left" : "inner") +
+                           (empty_build ? "_empty" : ""),
+                         std::move(options));
+          counts = counter.counts();
+        }
+        // At least two probe batches ran; the table was built once, in the build finalize.
+        // An empty build may reach the probes without a build relation (no site at all), so only
+        // the non-empty build pins the finalize site exactly.
+        if (per_batch) {
+          // One table per probe batch, none in the finalize.
+          EXPECT_EQ(counts.build_scope, 0u);
+          if (!empty_build) {
+            EXPECT_GE(counts.probe_sites, 2u);
+            EXPECT_GE(counts.probe_scope, 2u);
+          }
+        } else {
+          EXPECT_EQ(counts.probe_scope, 0u);
+          if (empty_build) {
+            EXPECT_LE(counts.build_scope, 1u);
+          } else {
+            EXPECT_GE(counts.probe_sites, 2u);
+            EXPECT_EQ(counts.build_scope, 1u);
+          }
+        }
+
+        auto table = qep::to_table_view(result);
+        ASSERT_TRUE(table.has_value());
+        ASSERT_EQ(table->num_columns(), 4);
+        // Output columns {right_payload, left_value, right_payload, left_payload}.
+        if (empty_build) {
+          EXPECT_EQ(table->num_rows(), left ? 4 : 0);
+          if (left) {
+            EXPECT_EQ(table->column(0).null_count(), 4);
+            EXPECT_EQ(table->column(2).null_count(), 4);
+          }
+          continue;
+        }
+        auto sorted = cudf::sort(*table);
+        if (left) {
+          // Left keys {1, 3, 2, 4}; right keys {2, 4, 1, 5}: key 3 has no match and keeps NULL
+          // build payloads, which sort first.
+          auto expected = make_table_from_columns(
+            int64_column_wrapper{{0, 11, 22, 33}, {false, true, true, true}}.release(),
+            int64_column_wrapper{300, 200, 100, 400}.release(),
+            int64_column_wrapper{{0, 11, 22, 33}, {false, true, true, true}}.release(),
+            int64_column_wrapper{3000, 2000, 1000, 4000}.release());
+          CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected->view());
+        } else {
+          auto expected = make_table_from_columns(int64_column_wrapper{11, 22, 33}.release(),
+                                                  int64_column_wrapper{200, 100, 400}.release(),
+                                                  int64_column_wrapper{11, 22, 33}.release(),
+                                                  int64_column_wrapper{2000, 1000, 4000}.release());
+          CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected->view());
+        }
       }
     }
   }

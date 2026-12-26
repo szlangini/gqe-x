@@ -22,6 +22,7 @@
 
 #include <gqe/rpc/result_stream.hpp>
 #include <gqe/storage/shared_memory_poison.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <gtest/gtest.h>
 
@@ -41,6 +42,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -889,6 +891,7 @@ TEST_F(ExecutePlanStream, MixedSharedThenIpcSlices)
                                      ipc_message({4, 5}),
                                      status_of(3)});
     ASSERT_EQ(result.outcome, rank_outcome::success) << result.message;
+    EXPECT_TRUE(result.is_region_confirmed());
     EXPECT_EQ(values_of(result.batches), (std::vector<std::int64_t>{1, 2, 3, 4, 5}));
     EXPECT_EQ(owner->shrunk_to, 128);
     EXPECT_EQ(host.region->bytes(), 128);
@@ -1013,6 +1016,107 @@ TEST_F(ExecutePlanStream, BrokenStreamKeepsRegionForQuarantine)
   EXPECT_TRUE(result.batches.empty());
   EXPECT_EQ(owner->shrunk_to, -1);
   EXPECT_EQ(owner->releases, 0);
+}
+
+// Review r1 (B): a stream that ends OK without its final status is confirmed for the group (the
+// rank's handler returned), but not for the region: only the status says the rank stopped
+// writing it. A failure status confirms the region (the rank finished, unsuccessfully).
+TEST_F(ExecutePlanStream, RegionConfirmedOnlyByTheFinalStatus)
+{
+  {
+    host_region host;
+    auto const owner  = host.owner;
+    auto const result = run_shared_stream(host.region, {host.shared_slice(0, {1})});
+    EXPECT_EQ(result.outcome, rank_outcome::error);
+    EXPECT_TRUE(result.is_confirmed());
+    EXPECT_FALSE(result.has_final_status);
+    EXPECT_FALSE(result.is_region_confirmed());
+    EXPECT_TRUE(result.batches.empty());
+    EXPECT_EQ(owner->shrunk_to, -1);
+  }
+  {
+    host_region host;
+    auto const result =
+      run_shared_stream(host.region, {host.shared_slice(0, {1}), status_of(1, false)});
+    EXPECT_NE(result.outcome, rank_outcome::success);
+    EXPECT_TRUE(result.has_final_status);
+    EXPECT_TRUE(result.is_region_confirmed());
+  }
+  {
+    // A status, then the stream broke: not confirmed at all.
+    host_region host;
+    auto const result = run_shared_stream(host.region,
+                                          {host.shared_slice(0, {1}), status_of(1)},
+                                          grpc::Status(grpc::StatusCode::UNAVAILABLE, "gone"));
+    EXPECT_FALSE(result.is_confirmed());
+    EXPECT_FALSE(result.is_region_confirmed());
+  }
+}
+
+namespace {
+
+std::mutex e6_mutex;
+std::vector<std::string> e6_marks;
+
+void record_e6(gqe::utility::detail::evidence_event event, std::string_view message) noexcept
+{
+  if (event != gqe::utility::detail::evidence_event::mark) { return; }
+  if (message.find("result_handoff") == std::string_view::npos) { return; }
+  try {
+    std::scoped_lock guard(e6_mutex);
+    e6_marks.emplace_back(message);
+  } catch (...) {
+  }
+}
+
+/// The `result_handoff` marks of one stream with query "q-e6".
+std::vector<std::string> handoff_marks(std::shared_ptr<gqe::node_manager::result_region> region,
+                                       std::vector<gqe::proto::ExecutePlanResponse> const& messages)
+{
+  {
+    std::scoped_lock guard(e6_mutex);
+    e6_marks.clear();
+  }
+  gqe::utility::detail::set_evidence_sink(&record_e6);
+  {
+    gqe::node_manager::execute_plan_stream stream(4, std::move(region), "q-e6");
+    for (auto const& message : messages) {
+      stream.add(message);
+    }
+    std::ignore = std::move(stream).finish(grpc::Status());
+  }
+  gqe::utility::detail::set_evidence_sink(nullptr);
+  std::scoped_lock guard(e6_mutex);
+  return e6_marks;
+}
+
+}  // namespace
+
+// Review r1 (B): E6 counts the slice messages of each transport as they arrive, also a rejected
+// or drained shared slice (not as total minus decoded shared slices). Runs in the ctest entry
+// fault_boundary_evidence (GQE_EVIDENCE=1).
+TEST_F(ExecutePlanStream, E6CountsTransportsOnArrival)
+{
+  if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "Needs GQE_EVIDENCE=1"; }
+  {
+    host_region host;
+    auto const marks = handoff_marks(
+      host.region,
+      {host.shared_slice(0, {1}), host.shared_slice(64, {2}), ipc_message({3}), status_of(3)});
+    ASSERT_EQ(marks.size(), 1U);
+    EXPECT_NE(marks[0].find("result_handoff:q-e6:4:ok:2:1:128"), std::string::npos) << marks[0];
+  }
+  {
+    // An out-of-range shared descriptor, then a failure status: one shared slice arrived, none
+    // over IPC.
+    host_region host;
+    auto beyond = host.shared_slice(0, {1});
+    beyond.mutable_shared_slice()->set_offset(host.region->bytes());
+    auto const marks = handoff_marks(host.region, {beyond, status_of(1, false)});
+    ASSERT_EQ(marks.size(), 1U);
+    EXPECT_NE(marks[0].find("result_handoff:q-e6:4:discarded:1:0:0"), std::string::npos)
+      << marks[0];
+  }
 }
 
 }  // namespace

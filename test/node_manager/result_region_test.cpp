@@ -132,6 +132,40 @@ TEST_F(ResultRegion, BudgetExhaustedGivesNone)
 }
 
 // After a confirmed success, a region gives back the bytes its slices did not use.
+// Review r1 (major): while the pool is held (the recursive invariant measurement), a region
+// released by a DoGet stays allocated and shrinks do nothing, so the segment's free memory does
+// not move; the last hold frees the deferred regions. Holds nest. A region allocated during a hold
+// is deferred as well.
+TEST_F(ResultRegion, HoldDefersReleasesAndShrinks)
+{
+  auto const pool = make_pool();
+  auto first      = pool->allocate(2 * mib, 1024 * mib);
+  auto second     = pool->allocate(2 * mib, 1024 * mib);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  auto const free_with_regions = free_memory();
+  {
+    auto const outer = pool->hold_releases();
+    second->publish(100);
+    second->shrink_to_published();
+    EXPECT_EQ(second->bytes(), 2 * mib) << "shrunk during a hold";
+    {
+      auto const inner = pool->hold_releases();
+      first.reset();
+      auto during = pool->allocate(2 * mib, 1024 * mib);
+      ASSERT_NE(during, nullptr);
+      during.reset();
+    }
+    EXPECT_EQ(pool->deferred_releases(), 2U) << "the inner hold freed while the outer one holds";
+    second.reset();
+    EXPECT_EQ(pool->deferred_releases(), 3U);
+    EXPECT_LE(free_memory(), free_with_regions) << "a region was freed during the hold";
+    EXPECT_EQ(pool->live_bytes(), 0);
+  }
+  EXPECT_EQ(pool->deferred_releases(), 0U);
+  EXPECT_EQ(free_memory(), baseline);
+}
+
 TEST_F(ResultRegion, ShrinkToUsed)
 {
   auto const pool = make_pool();

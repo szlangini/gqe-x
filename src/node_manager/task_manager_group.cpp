@@ -63,16 +63,12 @@ void task_manager_group::terminate(std::chrono::seconds timeout)
   released.clear();
 }
 
-void task_manager_group::quarantine(std::shared_ptr<void> resource)
+void task_manager_group::quarantine(std::shared_ptr<void> const& resource)
 {
   if (resource == nullptr) { return; }
-  std::unique_lock guard(_processes_mutex);
-  if (!_is_terminated) {
-    _quarantine.push_back(std::move(resource));
-    return;
-  }
-  guard.unlock();
-  resource.reset();
+  std::scoped_lock guard(_processes_mutex);
+  // After terminate the resource is not stored: the caller's reference is its last holder.
+  if (!_is_terminated) { _quarantine.push_back(resource); }
 }
 
 std::size_t task_manager_group::quarantined() const

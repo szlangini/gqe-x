@@ -261,6 +261,17 @@ struct rank_result {
 struct execute_plan_result : rank_result<proto::ExecutePlanResponse> {
   /// The rank's result rows, in order; empty unless the outcome is success.
   std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+
+  /// CP7: whether the rank's final status message arrived on a stream that ended OK. Only then
+  /// has the rank stopped writing the request's result region; @ref is_confirmed alone also holds
+  /// for a stream that ended without its status (review r1).
+  bool has_final_status = false;
+
+  /// CP7: whether the request's result region may be released (or kept by the batches).
+  [[nodiscard]] bool is_region_confirmed() const noexcept
+  {
+    return is_confirmed() && has_final_status;
+  }
 };
 
 /**
@@ -306,7 +317,9 @@ class execute_plan_stream {
   std::optional<proto::ExecutePlanResponse> _status;
   std::string _protocol_error;  ///< The first malformed message; empty if none.
   std::int64_t _slices        = 0;
-  std::int64_t _shared_slices = 0;  ///< CP7: the shared slices among `_slices`.
+  std::int64_t _shared_slices   = 0;  ///< CP7: the shared slices among `_slices` that were read.
+  std::int64_t _shared_messages = 0;  ///< CP7 E6: shared-slice messages, counted on arrival.
+  std::int64_t _ipc_messages    = 0;  ///< CP7 E6: IPC-slice messages, counted on arrival.
   std::int64_t _shared_bytes  = 0;  ///< CP7: their extents' bytes.
   std::int64_t _shared_end    = 0;  ///< CP7: the end of the last shared slice in the region.
 };

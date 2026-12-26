@@ -53,7 +53,9 @@ namespace {
  * node tears down.
  *
  * The variables are `GQE_TEST_STALL_EXECUTE_PLAN_FILE` for `ExecutePlan` and
- * `GQE_TEST_STALL_REFRESH_STATS_FILE` for `RefreshStatsTables`.
+ * `GQE_TEST_STALL_REFRESH_STATS_FILE` for `RefreshStatsTables`. CP7:
+ * `GQE_TEST_STALL_RESULT_SLICE_FILE` stalls `ExecutePlan` on the owner thread after its first
+ * result slice instead (the operation has started and may still write its result region).
  *
  * Compiled only with the CMake option `GQE_ENABLE_FAULT_INJECTION`, which is off by default.
  */
@@ -223,6 +225,12 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
           "ExecutePlan: the node manager stopped reading the result (cancelled or disconnected)");
       }
       ++slices_sent;
+#ifdef GQE_ENABLE_FAULT_INJECTION
+      // CP7 test hook: the listed rank stalls for the line's delay after its first result slice,
+      // with its region (if any) partly published and later slices staged or being copied, so
+      // that the node manager gives up on a rank that may still write its region.
+      if (slices_sent == 1) { inject_stall_for_tests("GQE_TEST_STALL_RESULT_SLICE_FILE", _rank); }
+#endif
     };
     // CP7: the slices travel in the request's result region where they can (result path v3),
     // otherwise as Arrow IPC streams; either way one message per slice, before the status.

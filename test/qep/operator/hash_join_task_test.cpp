@@ -505,9 +505,11 @@ TEST_F(QepHashJoinTaskTest, HashTableOnceAppliesWithinBound)
 }
 
 // CP8: building the table once in finalize (inside or outside the bound, or with the plan's cache
-// request) gives byte-identical probe outputs, row order included, for several probe batches over
-// one build of two chunks: duplicate build keys, NULL keys under both null policies, a batch
-// without matches and an empty batch.
+// request) gives the same probe outputs, compared as multisets of rows, for several probe batches
+// over one build of two chunks: duplicate build keys, NULL keys under both null policies, a batch
+// without matches and an empty batch. The probe kernels reserve output positions with atomics, so
+// the unsorted row order may differ between any two runs (CP7 review r1); an order a query needs
+// comes from its ORDER BY, which the integration tests check.
 TYPED_TEST(QepHashJoinImplementationsTest, HashTableOnceMatchesPerBatchOutputs)
 {
   using int64_wrapper = cudf::test::fixed_width_column_wrapper<int64_t>;
@@ -568,7 +570,9 @@ TYPED_TEST(QepHashJoinImplementationsTest, HashTableOnceMatchesPerBatchOutputs)
       }
       ASSERT_EQ(outputs.size(), reference->size());
       for (std::size_t i = 0; i < outputs.size(); ++i) {
-        CUDF_TEST_EXPECT_TABLES_EQUAL(outputs[i]->view(), (*reference)[i]->view());
+        SCOPED_TRACE(::testing::Message() << "probe batch " << i);
+        CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::sort(outputs[i]->view())->view(),
+                                      cudf::sort((*reference)[i]->view())->view());
       }
     }
   }

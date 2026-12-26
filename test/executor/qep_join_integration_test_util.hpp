@@ -140,6 +140,13 @@ struct qep_join_test_configuration {
   std::optional<gqe::unique_keys_policy> unique_keys = std::nullopt;
 
   bool is_mark_join{false};
+
+  /// CP8: `join_hash_table_once` (default on): off keeps the per-batch build of an uncached plan.
+  bool is_hash_table_once{true};
+
+  /// CP8: `join_hash_table_once_max_bytes`; a bound below the build's estimate keeps the per-batch
+  /// build as well.
+  std::size_t hash_table_once_max_bytes{std::size_t{4} << 30};
 };
 
 /**
@@ -224,6 +231,9 @@ class QepJoinIntegrationTestBase : public gqe::test::BaseFixture {
                                     qep_join_execution_options options = {})
   {
     get_query_ctx()->parameters.join_use_perfect_hash = configuration.is_perfect_hashing;
+    get_query_ctx()->parameters.join_hash_table_once  = configuration.is_hash_table_once;
+    get_query_ctx()->parameters.join_hash_table_once_max_bytes =
+      configuration.hash_table_once_max_bytes;
 
     std::vector<std::string> const left_columns{"left_value", "join_key", "left_payload"};
     std::vector<std::string> const right_columns{"right_value", "right_payload", "join_key"};

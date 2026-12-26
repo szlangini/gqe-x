@@ -154,12 +154,18 @@ void write_arrow_ipc(arrow::RecordBatch const& batch,
 
 }  // namespace
 
-std::string to_arrow_ipc(arrow::RecordBatch const& batch)
+std::int64_t arrow_ipc_size(arrow::RecordBatch const& batch)
 {
-  // First pass: the exact size, without copying any data (a mock stream only counts bytes).
+  // A mock stream only counts bytes.
   auto const counter = std::make_shared<arrow::io::MockOutputStream>();
   write_arrow_ipc(batch, counter);
-  auto const size = counter->GetExtentBytesWritten();
+  return counter->GetExtentBytesWritten();
+}
+
+std::string to_arrow_ipc(arrow::RecordBatch const& batch)
+{
+  // First pass: the exact size, without copying any data.
+  auto const size = arrow_ipc_size(batch);
 
   // Second pass: the same writer on the same batch writes the same bytes, straight into the
   // string that the result message takes over. There is no growing sink and no copy of it.
@@ -226,14 +232,21 @@ std::int64_t send_result_slices(
   std::int64_t slice_bytes,
   std::int64_t max_message_bytes,
   std::function<std::shared_ptr<arrow::RecordBatch>(row_range)> const& to_host,
-  std::function<void(std::string)> const& send)
+  std::function<void(std::string)> const& send,
+  std::int64_t first_row)
 {
   if (max_message_bytes <= 0) {
     throw std::invalid_argument("send_result_slices: max_message_bytes must be positive");
   }
+  auto const ranges = result_row_ranges(num_rows, estimated_bytes, slice_bytes);
+  auto const first  = std::ranges::find_if(
+    ranges, [first_row](row_range const& range) { return range.begin == first_row; });
+  if (first == ranges.end()) {
+    throw std::invalid_argument("send_result_slices: first_row does not begin a range");
+  }
   std::int64_t sent = 0;
-  for (auto const range : result_row_ranges(num_rows, estimated_bytes, slice_bytes)) {
-    sent += send_range(range, max_message_bytes, to_host, send);
+  for (auto it = first; it != ranges.end(); ++it) {
+    sent += send_range(*it, max_message_bytes, to_host, send);
   }
   return sent;
 }
@@ -485,7 +498,8 @@ std::shared_ptr<arrow::RecordBatch> read_shared_slice(proto::SharedResultSlice c
   auto const end = begin + bytes;
   // Every column takes at least one bit per row, so rows <= 8 * bytes. That bound keeps
   // (rows + 1) * 8 and rows * 16 below from overflowing, since a region is below 2^56 bytes.
-  if (bytes > (std::int64_t{1} << 56)) { reject("it is larger than any result region"); }
+  // Strict (review r1): bytes < 2^56 gives rows < 2^59, so rows * 16 < 2^63.
+  if (bytes >= (std::int64_t{1} << 56)) { reject("it is larger than any result region"); }
   if (rows <= 0 || rows > bytes * 8) {
     reject("its row count is not positive or exceeds a bit per byte");
   }
