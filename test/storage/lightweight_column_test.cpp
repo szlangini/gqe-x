@@ -286,6 +286,7 @@ std::vector<std::byte> value_bytes(cudf::column_view const& column)
 void expect_same_bytes(cudf::table_view const& expected, cudf::table_view const& actual)
 {
   ASSERT_EQ(expected.num_columns(), actual.num_columns());
+  ASSERT_EQ(expected.num_rows(), actual.num_rows());
   for (cudf::size_type c = 0; c < expected.num_columns(); ++c) {
     if (!cudf::is_fixed_width(expected.column(c).type())) { continue; }
     EXPECT_TRUE(value_bytes(expected.column(c)) == value_bytes(actual.column(c))) << "column " << c;
@@ -490,8 +491,44 @@ TEST_F(LightweightColumnTest, SelectiveGatherMatchesContiguous)
   auto const filter =
     std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
   expect_same_read(all_positions(), filter);
-  // The projection holds the predicate column, so late materialization is not rejected.
-  expect_same_read({1, 2, 5, 9, 11}, filter);
+}
+
+// A selective projection that holds the predicate column `v`, so late materialization is not
+// rejected. With `v >= 990` (29 survivors of 1800 candidate rows) the contiguous read gathers `s`
+// and `x` (29 x 64 B <= 0.5 x 14.4 KB plain); the lightweight one gathers neither (`x`: > 0.5 x
+// 3.2 KB encoded; `s` as in the cost-rule test; `g` and `b` in neither), so it falls back to the
+// plain read of the candidate partitions. With `v >= 995` (15 survivors) both gather `s` and `x`
+// and read `g` and `b` in full: a mixed gather/full read whose rows must stay aligned.
+TEST_F(LightweightColumnTest, SelectiveGatherWithPredicateColumnMatchesContiguous)
+{
+  auto const plain       = make_row_groups(layout::contiguous);
+  auto const lightweight = make_row_groups(layout::lightweight);
+  std::vector<cudf::size_type> const projection{1, 2, 5, 9, 11};
+  auto const at_990 =
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(990));
+  EXPECT_EQ(read(plain, projection, at_990)->num_rows(), 29);
+  auto const fallback = read(lightweight, projection, at_990);
+  get_query_ctx()->parameters.use_scan_late_materialization = false;
+  auto const plain_read = read(plain, projection, at_990);
+  get_query_ctx()->parameters.use_scan_late_materialization = true;
+  ASSERT_EQ(fallback->num_rows(), 1800);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(plain_read->view(), fallback->view());
+  expect_same_bytes(plain_read->view(), fallback->view());
+
+  auto const at_995 =
+    std::make_shared<gqe::greater_equal_expression>(col(1), lit<std::int32_t>(995));
+  auto const expected = read(plain, projection, at_995);
+  auto const actual   = read(lightweight, projection, at_995);
+  ASSERT_EQ(actual->num_rows(), 15);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+  expect_same_bytes(expected->view(), actual->view());
+  // The survivors are the rows with `v >= 995`, in row order.
+  auto const v = value_bytes(actual->get_column(0).view());
+  for (cudf::size_type i = 0; i < actual->num_rows(); ++i) {
+    std::int32_t value;
+    std::memcpy(&value, v.data() + i * 4, 4);
+    EXPECT_GE(value, 995) << "row " << i;
+  }
 }
 
 // The gather over the exceptional ALP rows of `x` (NaNs with three payloads, -0.0, inf, 1/3),
