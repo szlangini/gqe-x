@@ -309,6 +309,11 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.join_use_hash_map_cache =
       parse_env_variable("GQE_JOIN_USE_HASH_MAP_CACHE", p.join_use_hash_map_cache);
 
+    p.join_hash_table_once =
+      parse_env_variable("GQE_JOIN_HASH_TABLE_ONCE", p.join_hash_table_once);
+    p.join_hash_table_once_max_bytes = parse_env_byte_count("GQE_JOIN_HASH_TABLE_ONCE_MAX_BYTES",
+                                                            p.join_hash_table_once_max_bytes);
+
     p.join_use_unique_keys = parse_env_variable("GQE_JOIN_USE_UNIQUE_KEYS", p.join_use_unique_keys);
 
     p.join_use_perfect_hash =
@@ -416,6 +421,12 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
       "GQE_DEVICE_COLUMN_CACHE_MIN_FREE_BYTES", p.device_column_cache_min_free_bytes);
     p.recursive_invariant_max_bytes =
       parse_env_byte_count("GQE_RECURSIVE_INVARIANT_MAX_BYTES", p.recursive_invariant_max_bytes);
+    p.use_shared_memory_results =
+      parse_env_variable("GQE_RESULT_SHARED_MEMORY", p.use_shared_memory_results);
+    p.result_region_max_bytes =
+      parse_env_byte_count("GQE_RESULT_REGION_MAX_BYTES", p.result_region_max_bytes);
+    p.result_region_budget_bytes =
+      parse_env_byte_count("GQE_RESULT_REGION_BUDGET_BYTES", p.result_region_budget_bytes);
 
     p.serialize_tables_to_disk =
       parse_env_variable("GQE_SERIALIZE_TABLES_TO_DISK", p.serialize_tables_to_disk);

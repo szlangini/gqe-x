@@ -675,6 +675,7 @@ async fn execute_substrait_plan(
     client: &mut FlightServiceClient<tonic::transport::Channel>,
     plan_bytes: Vec<u8>,
 ) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+    dump_substrait_plan(&plan_bytes)?;
     let substrait_msg = SubstraitPlan {
         plan: plan_bytes.into(),
         version: "0.63.0".to_string(),
@@ -706,6 +707,17 @@ async fn execute_substrait_plan(
 
     let stream = client.do_get(do_get_request).await?.into_inner();
     decode_flight_data_stream(stream).await
+}
+
+/// With `GQE_CLI_DUMP_SUBSTRAIT_PLAN=<path>` set, writes the Substrait plan of a query to `path`
+/// before sending it. The C++ test `flight_sql_lifecycle_test` sends the same plan with its own
+/// Flight SQL client, to hold a result between GetFlightInfo and DoGet (CP7). Without the variable
+/// gqe-cli's behavior does not change.
+fn dump_substrait_plan(plan_bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = std::env::var_os("GQE_CLI_DUMP_SUBSTRAIT_PLAN") {
+        std::fs::write(path, plan_bytes)?;
+    }
+    Ok(())
 }
 
 /// `status` without the `gqe-query-id` trailer: gqe-cli prints errors with their metadata (Debug),

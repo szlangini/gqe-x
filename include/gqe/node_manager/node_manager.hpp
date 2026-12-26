@@ -22,6 +22,7 @@
 #include <gqe/node_manager/context.hpp>
 #include <gqe/node_manager/exit_code.hpp>
 #include <gqe/node_manager/fault_boundary.hpp>
+#include <gqe/node_manager/result_region.hpp>
 #include <gqe/node_manager/spawn.hpp>
 #include <gqe/node_manager/task_manager_group.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
@@ -429,6 +430,17 @@ class node_manager {
     storage::device_cache_scope const* cache_scope = nullptr);
 
   /**
+   * @brief CP7 result path v3: one result region per rank for an execution of @p root, or none.
+   *
+   * None (null entries) for a write plan, with `use_shared_memory_results` off, or where the pool
+   * cannot allocate one. The regions of one execution take at most `result_region_max_bytes` and a
+   * quarter of the segment's free memory together, each rank an equal share, and all live regions
+   * at most `result_region_budget_bytes` (gqe/node_manager/result_region.hpp).
+   */
+  [[nodiscard]] std::vector<std::shared_ptr<result_region>> allocate_result_regions(
+    gqe::physical::relation const& root, std::size_t num_ranks);
+
+  /**
    * @brief Re-materialize the statistics tables on the task managers if they are stale.
    *
    * If @p referenced_tables includes a statistics table and the catalog's @ref
@@ -449,7 +461,27 @@ class node_manager {
   /// Whether node teardown has begun. Must outlive @c _service, whose middleware refers to it.
   teardown_state _teardown;
 
-  std::unique_ptr<context> _ctx;           // Must outlive _catalog.
+  std::unique_ptr<context> _ctx;  // Must outlive _catalog.
+
+  /**
+   * @brief CP7: the pool of result regions in the segment of @c _ctx.
+   *
+   * Declared after @c _ctx and before @c _service (whose results hold regions until DoGet) and
+   * @c _group (whose quarantine holds regions), so those release their regions first. The holder
+   * then closes the pool, so that a region that still outlives it never touches the segment once
+   * @c _ctx unmaps it.
+   */
+  struct result_region_pool_holder {
+    std::shared_ptr<result_region_pool> pool;
+    result_region_pool_holder()                                            = default;
+    result_region_pool_holder(result_region_pool_holder const&)            = delete;
+    result_region_pool_holder& operator=(result_region_pool_holder const&) = delete;
+    ~result_region_pool_holder()
+    {
+      if (pool != nullptr) { pool->close(); }
+    }
+  } _result_regions;
+
   std::unique_ptr<gqe::catalog> _catalog;  // Must outlive _service.
   std::unique_ptr<service> _service;
 

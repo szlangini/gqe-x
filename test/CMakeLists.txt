@@ -61,6 +61,10 @@ endif()
 # Codex F15 r1: cudf_table_to_arrow converts every result view (needs a GPU).
 add_executable(cudf_to_arrow_test utility/cudf_to_arrow_test.cpp)
 target_link_libraries(cudf_to_arrow_test PRIVATE gqe GTest::gtest_main)
+# CP7: the nested-column case builds its columns with cuDF's test wrappers (which include gmock,
+# as for the other cudftestutil users).
+target_link_libraries(cudf_to_arrow_test PRIVATE GTest::gmock cudf::cudftestutil
+                                                 cudf::cudftestutil_impl)
 add_test(NAME cudf_to_arrow_test COMMAND cudf_to_arrow_test)
 
 add_executable(uuid_test utility/uuid_test.cpp)
@@ -478,7 +482,7 @@ target_link_libraries(qep_hash_join_task_test PUBLIC cudf::cudftestutil
                                                      cudf::cudftestutil_impl)
 add_test(NAME qep_hash_join COMMAND qep_hash_join_task_test)
 add_test(NAME qep_hash_join_evidence COMMAND qep_hash_join_task_test
-         --gtest_filter=*UniqueKeyProbeMarksEmptySidesSkipped:*HashJoinMarksEmptyBuildSitesSkipped:*HashJoinMarksEmptyProbeSkipped)
+         --gtest_filter=*UniqueKeyProbeMarksEmptySidesSkipped:*HashJoinMarksEmptyBuildSitesSkipped:*HashJoinMarksEmptyProbeSkipped:*HashTableOnceMovesHashBuildSiteToFinalize)
 set_tests_properties(qep_hash_join_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                      GQE_EVIDENCE=set:1)
 
@@ -723,6 +727,11 @@ target_link_libraries(qep_join_integration_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_join_integration_test PUBLIC cudf::cudftestutil
                                                        cudf::cudftestutil_impl)
 add_test(NAME qep_join_integration COMMAND qep_join_integration_test)
+# CP8: the hash-table-once sites are observable only with evidence enabled.
+add_test(NAME qep_join_integration_evidence COMMAND qep_join_integration_test
+         --gtest_filter=*DefaultHashJoinBuildsHashTableOncePerJoin)
+set_tests_properties(qep_join_integration_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                            GQE_EVIDENCE=set:1)
 
 add_executable(qep_runtime_join_filter_integration_test
                executor/qep_runtime_join_filter_integration_test.cpp)
@@ -1771,6 +1780,11 @@ target_include_directories(fault_boundary_test BEFORE
 target_link_libraries(fault_boundary_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                   GTest::gtest_main)
 add_test(NAME fault_boundary_test COMMAND fault_boundary_test)
+# CP7 review r1: E6 (result_handoff) marks, observable only with evidence enabled.
+add_test(NAME fault_boundary_evidence COMMAND fault_boundary_test
+         --gtest_filter=ExecutePlanStream.E6CountsTransportsOnArrival)
+set_tests_properties(fault_boundary_evidence PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=set:1
+                     FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]")
 
 # F15: DoGet's result slices (result_slices.cpp lives in the gqe_node_manager executable).
 add_executable(
@@ -1789,6 +1803,19 @@ target_include_directories(result_stream_test BEFORE
 target_link_libraries(result_stream_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                  GTest::gtest_main)
 add_test(NAME result_stream_test COMMAND result_stream_test)
+
+# CP7 result path v3: the node manager's result regions over a real shared-memory segment
+# (result_region.cpp is in libgqe), and the task-manager group's quarantine. CPU only.
+add_executable(
+  result_region_test
+  node_manager/result_region_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/node_manager/task_manager_group.cpp
+  ${CMAKE_SOURCE_DIR}/src/node_manager/spawn.cpp)
+target_include_directories(result_region_test BEFORE
+                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
+target_link_libraries(result_region_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
+                                                 GTest::gtest_main)
+add_test(NAME result_region_test COMMAND result_region_test)
 
 add_executable(
   process_group_test node_manager/process_group_test.cpp
@@ -1888,8 +1915,12 @@ set(GQEX_SEMANTICS_TESTS
 # filter so that it cannot go stale.
 string(REPLACE ":" ";" GQEX_SEMANTICS_TEST_LIST "${GQEX_SEMANTICS_TESTS}")
 list(LENGTH GQEX_SEMANTICS_TEST_LIST GQEX_SEMANTICS_TEST_COUNT)
-add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
-                                           --gtest_filter=-${GQEX_SEMANTICS_TESTS})
+# CP7 result path v3: these cases assume the SF 0.01 fixture (15,000 orders), so they run only in
+# their own entry below.
+set(GQEX_CP7_RESULT_PATH_TESTS "FlightSqlResultPath.*")
+add_test(NAME flight_sql_tpch_test
+         COMMAND flight_sql_tpch_test
+                 --gtest_filter=-${GQEX_SEMANTICS_TESTS}:${GQEX_CP7_RESULT_PATH_TESTS})
 set(GQEX_TPCH_FIXTURE ${CMAKE_CURRENT_SOURCE_DIR}/resource/gqex_tpch_sf0.01)
 add_test(NAME flight_sql_gqex_semantics_test
          COMMAND flight_sql_tpch_test --gtest_filter=${GQEX_SEMANTICS_TESTS})
@@ -1900,6 +1931,16 @@ set_tests_properties(
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
              PASS_REGULAR_EXPRESSION
              "\\[  PASSED  \\] ${GQEX_SEMANTICS_TEST_COUNT} tests")
+
+# CP7 result path v3: each case on the shared-memory and the gRPC result path, over the fixture.
+add_test(NAME flight_sql_cp7_result_path_test
+         COMMAND flight_sql_tpch_test --gtest_filter=${GQEX_CP7_RESULT_PATH_TESTS})
+set_tests_properties(
+  flight_sql_cp7_result_path_test
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_cp7_result_path_test.log"
+             FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 4 tests")
 
 # CP5a: the fallbacks of the recursive invariant subplans, the same cases and results as in the
 # semantics entry, which pins the default bound (4 GiB, hoisting). 0 turns hoisting off; 1 byte
@@ -1955,12 +1996,40 @@ add_test(NAME flight_sql_physical_plan_tpch_test
 add_executable(
   flight_sql_lifecycle_test integration/flight_sql_lifecycle_test.cpp
                             integration/flight_sql_test_utils.cpp)
-# gqe provides gqe::shared_segment, used to poison the node manager's segment.
+# gqe provides gqe::shared_segment, used to poison the node manager's segment. CP7: the Flight
+# SQL client holds results between GetFlightInfo and DoGet.
+target_include_directories(flight_sql_lifecycle_test BEFORE
+                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
 target_link_libraries(flight_sql_lifecycle_test PRIVATE gqe GTest::gtest_main
-                                                        Boost::process)
+                                                        Boost::process ${ARROW_FLIGHT_SQL_LIBS})
 target_compile_definitions(flight_sql_lifecycle_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
-add_test(NAME flight_sql_lifecycle_test COMMAND flight_sql_lifecycle_test)
+# CP7 result path v3: the result-region cases read `region` from the fixture and run only in their
+# own entry, on one GPU and the campaign backend (qep_task_graph, review r2; the node manager the
+# test launches inherits the variable). The entry must run exactly its cases, none skipped (review r1): the two
+# that need no hook in every build, all five with -DGQE_ENABLE_FAULT_INJECTION=ON.
+set(GQEX_CP7_RESULT_LIFECYCLE_ALL
+    "*FlightSqlLifecycleTest.Result*:*FlightSqlLifecycleTest.CancelledResultRegion*")
+if(GQE_ENABLE_FAULT_INJECTION)
+  set(GQEX_CP7_RESULT_LIFECYCLE_TESTS
+      "SingleGpu/FlightSqlLifecycleTest.Result*/*:SingleGpu/FlightSqlLifecycleTest.CancelledResultRegion*/*")
+  set(GQEX_CP7_RESULT_LIFECYCLE_COUNT 5)
+else()
+  set(GQEX_CP7_RESULT_LIFECYCLE_TESTS
+      "SingleGpu/FlightSqlLifecycleTest.ResultRegionsReturnToTheSegment/*:SingleGpu/FlightSqlLifecycleTest.ResultRegionHeldUntilDoGet/*")
+  set(GQEX_CP7_RESULT_LIFECYCLE_COUNT 2)
+endif()
+add_test(NAME flight_sql_lifecycle_test
+         COMMAND flight_sql_lifecycle_test --gtest_filter=-${GQEX_CP7_RESULT_LIFECYCLE_ALL})
+add_test(NAME flight_sql_cp7_result_lifecycle_test
+         COMMAND flight_sql_lifecycle_test --gtest_filter=${GQEX_CP7_RESULT_LIFECYCLE_TESTS})
+set_tests_properties(
+  flight_sql_cp7_result_lifecycle_test
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};GQE_EXECUTION_BACKEND=set:qep_task_graph"
+             FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+             PASS_REGULAR_EXPRESSION
+             "\\[  PASSED  \\] ${GQEX_CP7_RESULT_LIFECYCLE_COUNT} tests")
 add_dependencies(flight_sql_lifecycle_test gqe_node_manager gqe_task_manager)
 
 add_executable(

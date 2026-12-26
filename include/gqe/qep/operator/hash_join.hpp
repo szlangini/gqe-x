@@ -25,12 +25,35 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace gqe {
 namespace qep {
 
 class filter_join_indices_task;
+
+/**
+ * @brief CP8: estimated device bytes per build row of a hash table built once per join.
+ *
+ * Measured on the CP4 traces: cuDF's hash-CSR build sets 12 bytes per build row (14.4 M rows,
+ * 172.8 MB of `hash_build` memsets), rounded up. The estimate only guards memory; it never changes
+ * results.
+ */
+inline constexpr std::size_t hash_table_once_bytes_per_row = 16;
+
+/**
+ * @brief CP8: whether a build of `build_rows` rows builds its hash table once, in the finalize,
+ * under the bound `max_bytes` (`optimization_parameters::join_hash_table_once_max_bytes`).
+ *
+ * @return False for a zero bound; otherwise whether `build_rows * hash_table_once_bytes_per_row`
+ * is at most `max_bytes`, computed without overflow.
+ */
+[[nodiscard]] constexpr bool hash_table_once_applies(std::size_t build_rows,
+                                                     std::size_t max_bytes) noexcept
+{
+  return max_bytes > 0 && build_rows <= max_bytes / hash_table_once_bytes_per_row;
+}
 
 /**
  * @brief Materialize the build input and optionally cache its hash map.
@@ -89,6 +112,10 @@ class hash_join_build_task : public fold_task, public runtime_join_filter_produc
    * order. Repetitions reuse one materialized column.
    * @param[in] null_equality Whether null keys compare equal.
    * @param[in] is_hash_map_cache_enabled Whether to build one reusable hash map during finalize.
+   * @param[in] hash_table_once_max_bytes CP8: when `is_hash_map_cache_enabled` is false and this is
+   * set, `finalize` still builds the one reusable hash map if `hash_table_once_applies` holds for
+   * the build's row count and this bound; otherwise each probe batch builds its own. Unset keeps
+   * the per-batch build.
    *
    * @throws std::invalid_argument If `build_key_indices` is empty or contains a negative index.
    */
@@ -96,7 +123,8 @@ class hash_join_build_task : public fold_task, public runtime_join_filter_produc
                        std::vector<cudf::size_type> build_key_indices,
                        std::vector<cudf::size_type> projected_payload_indices,
                        cudf::null_equality null_equality,
-                       bool is_hash_map_cache_enabled);
+                       bool is_hash_map_cache_enabled,
+                       std::optional<std::size_t> hash_table_once_max_bytes = std::nullopt);
 
   /** @copydoc fold_task::initialize */
   [[nodiscard]] state_container initialize(
@@ -119,6 +147,12 @@ class hash_join_build_task : public fold_task, public runtime_join_filter_produc
     query_stream const& stream_handle = query_stream::default_stream(),
     rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const override;
 
+  /** @brief CP8: the build-once bound passed at construction; unset keeps the per-batch build. */
+  [[nodiscard]] std::optional<std::size_t> hash_table_once_max_bytes() const noexcept
+  {
+    return _hash_table_once_max_bytes;
+  }
+
   /** @copydoc task::clone */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
@@ -127,6 +161,7 @@ class hash_join_build_task : public fold_task, public runtime_join_filter_produc
   detail::join_materialized_column_layout _column_layout;
   cudf::null_equality _null_equality;
   bool _is_hash_map_cache_enabled;
+  std::optional<std::size_t> _hash_table_once_max_bytes;
 };
 
 /**

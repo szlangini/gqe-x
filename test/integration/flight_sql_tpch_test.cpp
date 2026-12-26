@@ -21,6 +21,8 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -32,6 +34,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -42,8 +45,6 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-
-#include <unistd.h>
 
 namespace gqe_test {
 
@@ -3741,6 +3742,114 @@ TEST_F(QepFlightSqlTpchTest, ExecutesResultsInSeveralMessages)
             (std::vector<std::string>{"59975", "706", "auternes doze ruthlessly quickly expres"}));
   EXPECT_EQ(rows.back(),
             (std::vector<std::string>{"60000", "1426", "s affix furiously along the carefully b"}));
+}
+
+/**
+ * CP7 result path v3 (experiment/design/PERF-CP7-RESULTPATH.md): results travel from the task
+ * managers through a region of the shared segment by default (`use_shared_memory_results`), and
+ * over gRPC with the switch off, exactly as before. Every case prints byte-identical output on both
+ * paths; the harness's GQE_TEST_TASK_RESULT_SLICE_BYTES=1024 cuts each result into many slices.
+ * The segment's memory returning after each result, the fault cases (error mid-stream, cancel,
+ * failed region allocation) need their own node manager and are in flight_sql_lifecycle_test.
+ */
+class FlightSqlResultPath : public QepFlightSqlTpchTest {
+ protected:
+  /// gqe-cli's output for @p sql with the shared-memory result path on or off.
+  [[nodiscard]] std::string output_with(std::string_view sql, bool shared_memory)
+  {
+    scoped_session_option const option(g_config.client_bin,
+                                       g_server.port(),
+                                       "use_shared_memory_results",
+                                       shared_memory ? "true" : "false");
+    EXPECT_TRUE(option.is_set()) << option.error_output();
+    auto [exit_code, output] = run_sql(g_config.client_bin, g_server.port(), sql);
+    EXPECT_EQ(exit_code, 0) << sql << "\nOutput:\n" << output.substr(0, 2000);
+    return output;
+  }
+
+  /// Checks that @p sql prints the same on both paths and returns the output.
+  std::string expect_same_on_both_paths(std::string_view sql)
+  {
+    auto const shared = output_with(sql, true);
+    auto const grpc   = output_with(sql, false);
+    EXPECT_EQ(shared, grpc) << sql;
+    return shared;
+  }
+};
+
+// All 15,000 orders in many slices: identical on both paths, and the fetched rows are exactly
+// COUNT(*) (q00: full fetch).
+TEST_F(FlightSqlResultPath, LargeResultManySlices)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  auto const output = expect_same_on_both_paths(
+    "SELECT o_orderkey, o_custkey, o_totalprice, o_orderdate, o_comment "
+    "FROM orders ORDER BY o_orderkey");
+  auto const rows  = printed_rows(output);
+  auto const count = output_with("SELECT COUNT(*) AS n FROM orders", true);
+  EXPECT_NE(count.find("| 15000 |"), std::string::npos) << count;
+  EXPECT_EQ(rows.size(), 15000U);
+  // An aggregate (its own result views), with exact aggregates only: a DOUBLE SUM may differ in
+  // its last digits from run to run (accumulation order), whatever the result path.
+  std::ignore = expect_same_on_both_paths(
+    "SELECT o_custkey, COUNT(*) AS n, MIN(o_totalprice) AS lo, MAX(o_totalprice) AS hi, "
+    "SUM(o_orderkey) AS keys FROM orders GROUP BY o_custkey ORDER BY o_custkey");
+  // An unordered scan (several partitions' views): every row is fetched, exactly COUNT(*).
+  auto const unordered =
+    printed_rows(output_with("SELECT o_orderkey, o_comment FROM orders WHERE o_custkey > 0", true));
+  auto const unordered_count =
+    output_with("SELECT COUNT(*) AS n FROM orders WHERE o_custkey > 0", true);
+  EXPECT_NE(unordered_count.find("| 15000 |"), std::string::npos) << unordered_count;
+  EXPECT_EQ(unordered.size(), 15000U);
+}
+
+// No rows, on an empty and a non-empty input: the schema-only slice, identical on both paths.
+TEST_F(FlightSqlResultPath, EmptyResult)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  auto const output =
+    expect_same_on_both_paths("SELECT n_nationkey, n_name FROM nation WHERE n_nationkey < 0");
+  EXPECT_NE(output.find("Results (0 rows):"), std::string::npos) << output;
+  std::ignore = expect_same_on_both_paths("SELECT COUNT(*) AS n FROM nation WHERE n_nationkey < 0");
+}
+
+// A region bound below the smallest region gives none: the result takes the gRPC path, identical.
+TEST_F(FlightSqlResultPath, RegionBoundBelowMinimumFallsBack)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  auto const sql      = "SELECT o_orderkey, o_comment FROM orders ORDER BY o_orderkey";
+  auto const expected = output_with(sql, false);
+  scoped_session_option const bound(
+    g_config.client_bin, g_server.port(), "result_region_max_bytes", "1048576");
+  ASSERT_TRUE(bound.is_set()) << bound.error_output();
+  EXPECT_EQ(output_with(sql, true), expected);
+}
+
+// Concurrent clients: every result is exactly the one each query prints alone.
+TEST_F(FlightSqlResultPath, ConcurrentRequests)
+{
+  ASSERT_NO_FATAL_FAILURE(select_execution_backend(gqe::execution_backend_type::qep_task_graph));
+  std::array<std::string_view, 4> const queries{
+    "SELECT o_orderkey, o_comment FROM orders ORDER BY o_orderkey",
+    "SELECT c_custkey, c_name, c_address FROM customer ORDER BY c_custkey",
+    "SELECT p_partkey, p_name, p_comment FROM part ORDER BY p_partkey",
+    "SELECT n_nationkey, n_name FROM nation WHERE n_nationkey < 0"};
+  std::vector<std::string> alone;
+  for (auto const sql : queries) {
+    alone.push_back(output_with(sql, false));
+  }
+  for (int round = 0; round < 3; ++round) {
+    std::vector<std::future<std::pair<int, std::string>>> runs;
+    for (auto const sql : queries) {
+      runs.push_back(std::async(
+        std::launch::async, [sql] { return run_sql(g_config.client_bin, g_server.port(), sql); }));
+    }
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+      auto [exit_code, output] = runs[i].get();
+      EXPECT_EQ(exit_code, 0) << queries[i] << "\nOutput:\n" << output.substr(0, 2000);
+      EXPECT_EQ(output, alone[i]) << "round " << round << ": " << queries[i];
+    }
+  }
 }
 
 /**

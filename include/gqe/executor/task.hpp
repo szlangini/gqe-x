@@ -229,6 +229,21 @@ class task {
    */
   void emit_result(qep::state_container&& new_result,
                    cuda::stream_ref stream = cudf::get_default_stream());
+
+  /**
+   * @brief CP7 (b1-lite): @ref remove_dependencies, then @ref emit_result of a QEP state, with one
+   * host synchronization of @p stream instead of two.
+   *
+   * The synchronization precedes both the release of the dependencies and the publication, as the
+   * two calls in sequence order them. Use it only where nothing is enqueued on any stream between
+   * the two: releasing the dependencies runs only host code and stream-ordered deallocations, which
+   * write no result data, so a second synchronization after them orders nothing more.
+   *
+   * @param[in] new_result State container to publish.
+   * @param[in] stream CUDA stream used for result production.
+   */
+  void release_dependencies_and_emit_result(qep::state_container&& new_result,
+                                            cuda::stream_ref stream);
   /** @} */
 
   /**

@@ -533,10 +533,15 @@ class TaskManagerServiceDeepPlanTest : public ::testing::Test {
                  gqe::utility::uuid,
                  std::vector<gqe::storage::descriptor>,
                  gqe::optimization_parameters,
-                 service::result_sink const& send_slice,
+                 service::result_transport const& results,
                  std::optional<gqe::storage::device_cache_scope>) -> service::execution_result {
-            received_union_depth = union_depth(plan.root().get());
-            execute_behavior(send_slice);
+            received_union_depth  = union_depth(plan.root().get());
+            received_region_bytes = results.region_bytes;
+            if (transport_behavior) {
+              transport_behavior(results);
+            } else {
+              execute_behavior(results.send_ipc);
+            }
             return {false, {}};
           })
   {
@@ -617,6 +622,10 @@ class TaskManagerServiceDeepPlanTest : public ::testing::Test {
   }
 
   int received_union_depth = -1;  ///< Written by the execute callback on the owner thread.
+  /// CP7: the region bytes the execute callback's transport carried; -1 before any call.
+  std::int64_t received_region_bytes = -1;
+  /// CP7: if set, what the execute callback does with its whole transport instead.
+  std::function<void(service::result_transport const&)> transport_behavior;
   /// What the execute callback does with its slice sink; by default it sends one slice.
   std::function<void(service::result_sink const&)> execute_behavior =
     [](service::result_sink const& send_slice) { send_slice("result"); };
@@ -699,6 +708,61 @@ TEST_F(TaskManagerServiceDeepPlanTest, ExecutePlanFailureAfterSlicesDiscardsThem
   ASSERT_EQ(next.outcome, gqe::node_manager::rank_outcome::success) << next.message;
   ASSERT_EQ(next.batches.size(), 1U);
   EXPECT_EQ(next.batches[0]->num_rows(), 3);
+}
+
+// CP7 result path v3: a request's result region reaches the execute callback, whose shared slices
+// and IPC slices go out in order before the status, which counts both. Without a region, the
+// callback has no shared transport.
+TEST_F(TaskManagerServiceDeepPlanTest, ExecutePlanForwardsResultRegionAndSharedSlices)
+{
+  auto request = make_request(make_union_chain(1), /*as_bytes=*/true);
+  request.mutable_result_region()->set_handle(8192);
+  request.mutable_result_region()->set_bytes(std::int64_t{1} << 20);
+  bool had_region    = false;
+  transport_behavior = [&](service::result_transport const& results) {
+    had_region = results.has_region();
+    EXPECT_EQ(results.region_handle, 8192);
+    gqe::proto::SharedResultSlice shared;
+    shared.set_offset(0);
+    shared.set_bytes(64);
+    shared.set_num_rows(1);
+    results.send_shared(shared);
+    results.send_ipc("after");
+  };
+  grpc::ClientContext ctx;
+  set_test_deadline(ctx);
+  auto reader = stub->ExecutePlan(&ctx, request);
+  std::vector<gqe::proto::ExecutePlanResponse> messages;
+  gqe::proto::ExecutePlanResponse message;
+  while (reader->Read(&message)) {
+    messages.push_back(message);
+  }
+  ASSERT_TRUE(reader->Finish().ok());
+  EXPECT_TRUE(had_region);
+  EXPECT_EQ(received_region_bytes, std::int64_t{1} << 20);
+  ASSERT_EQ(messages.size(), 3U);
+  EXPECT_TRUE(messages[0].has_shared_slice());
+  EXPECT_TRUE(messages[0].arrow_ipc_result().empty());
+  EXPECT_EQ(messages[0].shared_slice().bytes(), 64);
+  EXPECT_FALSE(messages[1].has_shared_slice());
+  EXPECT_EQ(messages[1].arrow_ipc_result(), "after");
+  EXPECT_TRUE(messages[2].success()) << messages[2].error_message();
+  EXPECT_FALSE(messages[2].has_shared_slice());
+  EXPECT_TRUE(messages[2].arrow_ipc_result().empty());
+  EXPECT_EQ(messages[2].result_slices(), 2);
+
+  // Without a region (GQE_RESULT_SHARED_MEMORY off, a write plan, no room): no shared transport.
+  transport_behavior = [&](service::result_transport const& results) {
+    had_region = results.has_region();
+    EXPECT_FALSE(static_cast<bool>(results.send_shared));
+    results.send_ipc("only");
+  };
+  gqe::proto::ExecutePlanResponse response;
+  ASSERT_TRUE(execute(make_request(make_union_chain(1), /*as_bytes=*/true), response).ok());
+  EXPECT_FALSE(had_region);
+  EXPECT_EQ(received_region_bytes, 0);
+  EXPECT_EQ(received_slices, std::vector<std::string>{"only"});
+  EXPECT_EQ(response.result_slices(), 1);
 }
 
 // The old transport: the same plan as the message field fails in gRPC's own parse, before the

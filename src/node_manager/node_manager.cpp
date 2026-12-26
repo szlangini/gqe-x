@@ -76,6 +76,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -238,8 +239,9 @@ node_manager::node_manager(configuration config, std::shared_ptr<log_drain> drai
   if (!_log_drain) { throw std::invalid_argument("Node manager log drain cannot be null"); }
   if (_config.task_manager_base_port == 0) { _config.task_manager_base_port = _config.port + 1000; }
 
-  _ctx     = std::make_unique<context>(_config.opt_params, _config.shmem_policy);
-  _catalog = std::make_unique<gqe::catalog>(_ctx.get());
+  _ctx                 = std::make_unique<context>(_config.opt_params, _config.shmem_policy);
+  _result_regions.pool = std::make_shared<result_region_pool>(_ctx->shared_memory_segment());
+  _catalog             = std::make_unique<gqe::catalog>(_ctx.get());
 
   // Always-present system tables that expose statistics to SQL clients; populated lazily on read.
   register_stats_tables(*_catalog);
@@ -728,6 +730,44 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   auto const group     = acquire_ready_group();
   auto const& channels = group->channels();
 
+  // CP7 result path v3: each rank's result region, if any. Declared before `rpcs`, so the guard
+  // below runs after every future was joined: then only it and the ranks' results hold regions.
+  // A rank that did not confirm the request may still write its region, so its region goes to
+  // the group's quarantine, which releases it once the group's processes were stopped. A
+  // confirmed rank's region is held by its batches (success) or released with this frame, and so
+  // is the region of a rank the request never reached (review r1: not dispatched).
+  struct result_region_fence {
+    task_manager_group& group;
+    std::vector<std::shared_ptr<result_region>> regions;
+    std::vector<bool> dispatched;
+    std::vector<bool> confirmed;
+    result_region_fence(task_manager_group& group,
+                        std::vector<std::shared_ptr<result_region>> regions)
+      : group(group),
+        regions(std::move(regions)),
+        dispatched(this->regions.size(), false),
+        confirmed(this->regions.size(), false)
+    {
+    }
+    result_region_fence(result_region_fence const&)            = delete;
+    result_region_fence& operator=(result_region_fence const&) = delete;
+    ~result_region_fence()
+    {
+      for (std::size_t i = 0; i < regions.size(); ++i) {
+        if (regions[i] == nullptr || confirmed[i] || !dispatched[i]) { continue; }
+        try {
+          // By reference: `regions[i]` keeps the region until the entry is stored.
+          group.quarantine(regions[i]);
+        } catch (...) {
+          // Out of memory for the quarantine entry. The rank may still write the block, so it is
+          // kept for good. Should even that allocation fail, the exception leaves this noexcept
+          // destructor and terminates the node manager, which is still safe.
+          static_cast<void>(new std::shared_ptr<result_region>(regions[i]));
+        }
+      }
+    }
+  } region_fence{*group, allocate_result_regions(*physical_plan, channels.size())};
+
   struct in_flight_rpc {
     grpc::ClientContext ctx;
     std::future<execute_plan_result> future;
@@ -794,10 +834,15 @@ node_manager::execution_result node_manager::execute_on_task_managers(
           request.set_cache_scope_final(cache_scope->is_final);
           request.set_cache_scope_repeating(cache_scope->is_repeating_plan);
         }
+        auto const& region = region_fence.regions[i];
+        if (region != nullptr) {
+          request.mutable_result_region()->set_handle(region->handle());
+          request.mutable_result_region()->set_bytes(region->bytes());
+        }
 
         GQE_LOG_TRACE("Node manager: submitting query {} to rank {}", query_id, i);
         task_manager_client client(channels[i], static_cast<int>(i));
-        auto result = client.execute_plan(rpcs[i].ctx, request);
+        auto result = client.execute_plan(rpcs[i].ctx, request, region);
         GQE_LOG_TRACE("Node manager: received response for query {} from rank {} (success={})",
                       query_id,
                       i,
@@ -805,12 +850,16 @@ node_manager::execution_result node_manager::execute_on_task_managers(
         return result;
       });
       ++num_dispatched;
+      // CP7: the request may reach the rank from here on (std::async threw before otherwise).
+      region_fence.dispatched[i] = true;
       if (is_dispatched != nullptr) { *is_dispatched = true; }
     }
 
     for (std::size_t i = 0; i < rpcs.size(); ++i) {
       auto result = rpcs[i].future.get();
       if (result.is_confirmed()) { ++num_confirmed; }
+      // CP7: the region only after the rank's final status (review r1).
+      if (result.is_region_confirmed()) { region_fence.confirmed[i] = true; }
       switch (result.outcome) {
         case rank_outcome::success: break;
         case rank_outcome::node_fatal:
@@ -872,6 +921,37 @@ node_manager::execution_result node_manager::execute_on_task_managers(
   // Every batch of the combined table: a STRING column over 2 GiB stays in several chunks
   // (Codex F15 r3; before, only the first batch was read). Rows are checked; none: empty result.
   return {merge_partial_results(std::move(partial_results)), write_stats};
+}
+
+std::vector<std::shared_ptr<result_region>> node_manager::allocate_result_regions(
+  gqe::physical::relation const& root, std::size_t num_ranks)
+{
+  std::vector<std::shared_ptr<result_region>> regions(num_ranks);
+  auto const& params = _config.opt_params;
+  auto const& pool   = _result_regions.pool;
+  // A write plan returns no rows; its executions (COPY, recursive-CTE steps, CP5a invariant
+  // tables) also keep the segment's free-memory measurements free of result regions.
+  if (!params.use_shared_memory_results || num_ranks == 0 || pool == nullptr ||
+      root.type() == physical::relation::relation_type::write) {
+    return regions;
+  }
+  auto const as_bytes = [](std::size_t value) {
+    return static_cast<std::int64_t>(
+      std::min<std::uint64_t>(value, std::numeric_limits<std::int64_t>::max()));
+  };
+  auto const total    = std::min(as_bytes(params.result_region_max_bytes), pool->free_memory() / 4);
+  auto const per_rank = total / static_cast<std::int64_t>(num_ranks);
+  for (std::size_t i = 0; i < num_ranks; ++i) {
+#ifdef GQE_ENABLE_FAULT_INJECTION
+    // Test hook: the listed rank gets no region, as if the segment had no room.
+    if (utility::fault_injection::find_trigger("GQE_TEST_FAIL_RESULT_REGION_FILE",
+                                               static_cast<int>(i))) {
+      continue;
+    }
+#endif
+    regions[i] = pool->allocate(per_rank, as_bytes(params.result_region_budget_bytes));
+  }
+  return regions;
 }
 
 void node_manager::end_cache_scope_on_task_managers(utility::uuid const& scope) noexcept
@@ -1552,7 +1632,12 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
         return fall_back("budget", std::move(body));
       }
       // At most half the shared segment's free memory, which the work tables need as well.
-      auto& segment                   = _ctx->shared_memory_segment();
+      auto& segment = _ctx->shared_memory_segment();
+      // CP7: a DoGet may release a result region at any time (outside `_execute_mutex`), which
+      // would add to the free memory measured below. The hold defers those releases (and region
+      // shrinks) until `free_after` was read, so the delta is the table's alone.
+      std::optional<result_region_pool::release_hold> region_hold;
+      if (_result_regions.pool != nullptr) { region_hold = _result_regions.pool->hold_releases(); }
       std::uint64_t const free_before = segment.get_free_memory();
       auto const limit                = std::min(invariant_bytes_left, free_before / 2);
       if (limit == 0) {
@@ -1564,10 +1649,11 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> node_manager::execute_substrait
       // The retained bytes: what the table took of the shared segment (its row groups, column
       // buffers, null masks, zone maps and structures, with the allocator's overhead), measured
       // before the level's tables are dropped. The node manager runs one operation at a time
-      // (`_execute_mutex`), and the task managers free an execution's other shared allocations
-      // before they reply, so nothing else allocates or frees meanwhile; the column payload is a
-      // lower bound in any case.
+      // (`_execute_mutex`), the task managers free an execution's other shared allocations
+      // before they reply, and the result regions' releases are held (above), so nothing else
+      // allocates or frees meanwhile; the column payload is a lower bound in any case.
       std::uint64_t const free_after = segment.get_free_memory();
+      region_hold.reset();
       release_level();
       std::uint64_t const retained =
         std::max(saturating_sub(free_before, free_after), written.payload_bytes);

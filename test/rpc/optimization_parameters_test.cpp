@@ -21,6 +21,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <type_traits>
 #include <variant>
@@ -238,6 +240,47 @@ TEST(OptimizationParametersSerializationTest, RoundTripOptionalSet)
     deserialize_optimization_parameters(serialize_optimization_parameters(p)).ValueOrDie();
   ASSERT_TRUE(restored.max_query_memory.has_value());
   EXPECT_EQ(*restored.max_query_memory, *p.max_query_memory);
+}
+
+// CP8: the build-once switch and bound round-trip, default to on and 4 GiB, and read their
+// environment variables (an invalid bound is ignored and keeps the default).
+TEST(OptimizationParametersSerializationTest, RoundTripHashTableOnceFields)
+{
+  auto p = gqe::make_optimization_parameters(true);
+  EXPECT_TRUE(p.join_hash_table_once);
+  EXPECT_EQ(p.join_hash_table_once_max_bytes, std::size_t{4} << 30);
+  p.join_hash_table_once           = false;
+  p.join_hash_table_once_max_bytes = 12345;
+  auto restored =
+    deserialize_optimization_parameters(serialize_optimization_parameters(p)).ValueOrDie();
+  EXPECT_FALSE(restored.join_hash_table_once);
+  EXPECT_EQ(restored.join_hash_table_once_max_bytes, 12345u);
+}
+
+TEST(OptimizationParametersEnvironmentTest, ReadsHashTableOnceVariables)
+{
+  struct scoped_env {
+    char const* name;
+    explicit scoped_env(char const* n, char const* value) : name{n} { setenv(n, value, 1); }
+    ~scoped_env() { unsetenv(name); }
+    scoped_env(scoped_env const&)            = delete;
+    scoped_env& operator=(scoped_env const&) = delete;
+  };
+  {
+    scoped_env const once{"GQE_JOIN_HASH_TABLE_ONCE", "off"};
+    scoped_env const bound{"GQE_JOIN_HASH_TABLE_ONCE_MAX_BYTES", "0"};
+    auto const p = gqe::make_optimization_parameters(false);
+    EXPECT_FALSE(p.join_hash_table_once);
+    EXPECT_EQ(p.join_hash_table_once_max_bytes, 0u);
+  }
+  {
+    scoped_env const bound{"GQE_JOIN_HASH_TABLE_ONCE_MAX_BYTES", "1024junk"};
+    auto const p = gqe::make_optimization_parameters(false);
+    EXPECT_TRUE(p.join_hash_table_once);
+    EXPECT_EQ(p.join_hash_table_once_max_bytes, std::size_t{4} << 30);
+  }
+  auto const defaults = gqe::make_optimization_parameters(true);
+  EXPECT_TRUE(defaults.join_hash_table_once);
 }
 
 }  // namespace

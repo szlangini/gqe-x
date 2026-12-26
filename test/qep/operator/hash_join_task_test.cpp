@@ -72,7 +72,8 @@ class QepHashJoinImplementationsTest : public QepHashJoinTaskTest {
                               std::vector<cudf::size_type> payloads,
                               cudf::null_equality null_equality,
                               bool cache,
-                              std::vector<cudf::data_type> key_types)
+                              std::vector<cudf::data_type> key_types,
+                              std::optional<std::size_t> hash_table_once_max_bytes = std::nullopt)
   {
     if constexpr (UseUniqueKeys::value) {
       return gqe::qep::unique_key_inner_join_build_task{column_count,
@@ -80,10 +81,15 @@ class QepHashJoinImplementationsTest : public QepHashJoinTaskTest {
                                                         std::move(payloads),
                                                         null_equality,
                                                         cache,
-                                                        std::move(key_types)};
+                                                        std::move(key_types),
+                                                        hash_table_once_max_bytes};
     } else {
-      return gqe::qep::hash_join_build_task{
-        column_count, std::move(keys), std::move(payloads), null_equality, cache};
+      return gqe::qep::hash_join_build_task{column_count,
+                                            std::move(keys),
+                                            std::move(payloads),
+                                            null_equality,
+                                            cache,
+                                            hash_table_once_max_bytes};
     }
   }
 
@@ -476,6 +482,100 @@ TYPED_TEST(QepHashJoinImplementationsTest, CachedStateSupportsConcurrentProbes)
   auto second = std::async(std::launch::async, run_probe, int64_t{3});
   EXPECT_EQ(first.get(), 1);
   EXPECT_EQ(second.get(), 1);
+}
+
+// CP8: the build-once bound. Zero disables it; the estimate is
+// `hash_table_once_bytes_per_row` bytes per build row, compared without overflow.
+TEST_F(QepHashJoinTaskTest, HashTableOnceAppliesWithinBound)
+{
+  using gqe::qep::hash_table_once_applies;
+  constexpr auto per_row = gqe::qep::hash_table_once_bytes_per_row;
+  static_assert(per_row == 16);
+  EXPECT_FALSE(hash_table_once_applies(0, 0));
+  EXPECT_FALSE(hash_table_once_applies(1, 0));
+  EXPECT_TRUE(hash_table_once_applies(0, 1));
+  EXPECT_TRUE(hash_table_once_applies(2, 2 * per_row));
+  EXPECT_FALSE(hash_table_once_applies(2, 2 * per_row - 1));
+  EXPECT_TRUE(hash_table_once_applies(std::size_t{1} << 28, std::size_t{4} << 30));
+  EXPECT_FALSE(hash_table_once_applies((std::size_t{1} << 28) + 1, std::size_t{4} << 30));
+  constexpr auto max = std::numeric_limits<std::size_t>::max();
+  EXPECT_FALSE(hash_table_once_applies(max, std::size_t{4} << 30));
+  EXPECT_TRUE(hash_table_once_applies(max / per_row, max));
+  EXPECT_FALSE(hash_table_once_applies(max / per_row + 1, max));
+}
+
+// CP8: building the table once in finalize (inside or outside the bound, or with the plan's cache
+// request) gives the same probe outputs, compared as multisets of rows, for several probe batches
+// over one build of two chunks: duplicate build keys, NULL keys under both null policies, a batch
+// without matches and an empty batch. The probe kernels reserve output positions with atomics, so
+// the unsorted row order may differ between any two runs (CP7 review r1); an order a query needs
+// comes from its ORDER BY, which the integration tests check.
+TYPED_TEST(QepHashJoinImplementationsTest, HashTableOnceMatchesPerBatchOutputs)
+{
+  using int64_wrapper = cudf::test::fixed_width_column_wrapper<int64_t>;
+  auto const int64_type = cudf::data_type{cudf::type_id::INT64};
+  auto make_chunk = [](int64_wrapper keys, int64_wrapper values) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(keys.release());
+    columns.push_back(values.release());
+    return table_state(std::move(columns));
+  };
+  for (auto const null_equality : {cudf::null_equality::UNEQUAL, cudf::null_equality::EQUAL}) {
+    // Unique-key builds need distinct keys; the general build gets a duplicate key 2.
+    auto build_chunks = [&] {
+      std::vector<gqe::qep::state_container> chunks;
+      chunks.push_back(make_chunk(int64_wrapper{{1, 2, 0}, {true, true, false}},
+                                  int64_wrapper{10, 20, 99}));
+      if constexpr (TypeParam::value) {
+        chunks.push_back(make_chunk(int64_wrapper{3, 5}, int64_wrapper{30, 50}));
+      } else {
+        chunks.push_back(make_chunk(int64_wrapper{2, 5}, int64_wrapper{21, 50}));
+      }
+      return chunks;
+    };
+    auto probe_batches = [&] {
+      std::vector<gqe::qep::state_container> batches;
+      batches.push_back(make_chunk(int64_wrapper{{2, 0, 1}, {true, false, true}},
+                                   int64_wrapper{200, 900, 100}));
+      batches.push_back(make_chunk(int64_wrapper{7, 8}, int64_wrapper{700, 800}));
+      batches.push_back(make_chunk(int64_wrapper{}, int64_wrapper{}));
+      batches.push_back(make_chunk(int64_wrapper{5, 2, 3}, int64_wrapper{500, 201, 300}));
+      return batches;
+    };
+    std::optional<std::vector<std::unique_ptr<cudf::table>>> reference;
+    struct policy {
+      bool cache;
+      std::optional<std::size_t> once;
+    };
+    for (auto const [cache, once] : {policy{false, std::nullopt},
+                                     policy{false, std::size_t{0}},
+                                     policy{false, std::size_t{1}},
+                                     policy{false, std::size_t{4} << 30},
+                                     policy{true, std::nullopt}}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "null_equality=" << static_cast<int>(null_equality) << " cache=" << cache
+                   << " once=" << (once ? std::to_string(*once) : std::string{"unset"}));
+      auto build_task =
+        this->make_build_task(2, {0}, {1}, null_equality, cache, {int64_type}, once);
+      auto build      = this->fold(build_task, build_chunks());
+      auto probe_task = this->make_inner_probe_task({0}, {1, 3}, {int64_type, int64_type});
+      std::vector<std::unique_ptr<cudf::table>> outputs;
+      for (auto const& batch : probe_batches()) {
+        auto gathered = this->gather(this->probe(probe_task, build, batch));
+        outputs.push_back(std::make_unique<cudf::table>(*gqe::qep::to_table_view(gathered)));
+      }
+      if (!reference.has_value()) {
+        reference = std::move(outputs);
+        continue;
+      }
+      ASSERT_EQ(outputs.size(), reference->size());
+      for (std::size_t i = 0; i < outputs.size(); ++i) {
+        SCOPED_TRACE(::testing::Message() << "probe batch " << i);
+        CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::sort(outputs[i]->view())->view(),
+                                      cudf::sort((*reference)[i]->view())->view());
+      }
+    }
+  }
 }
 
 TYPED_TEST(QepHashJoinImplementationsTest, PositionListsUseSuppliedResultResource)
@@ -920,6 +1020,93 @@ constexpr std::string_view build_label = "r1.build#0";
 constexpr std::string_view probe_label = "r3.join#0";
 
 }  // namespace
+
+// CP8 (qep_hash_join_evidence): a general hash join outside the plan's cache request builds its
+// table in the finalize exactly when the estimate of the build's rows (summed over its chunks)
+// fits the bound, and then no probe batch builds one; otherwise every probe batch builds its own,
+// as before. Exact results either way.
+TEST_F(QepHashJoinTaskTest, HashTableOnceMovesHashBuildSiteToFinalize)
+{
+  namespace evidence = gqe::utility;
+  auto const& stream = gqe::query_stream::default_stream();
+  auto const mr      = cudf::get_current_device_resource_ref();
+  constexpr auto per_row = gqe::qep::hash_table_once_bytes_per_row;
+  struct bound_case {
+    std::optional<std::size_t> once;
+    bool caches;
+  };
+  // Two build chunks of one row each: 2 rows, an estimate of 2 * per_row bytes.
+  for (auto const [once, caches] : {bound_case{std::nullopt, false},
+                                    bound_case{std::size_t{0}, false},
+                                    bound_case{2 * per_row - 1, false},
+                                    bound_case{2 * per_row, true},
+                                    bound_case{std::size_t{4} << 30, true}}) {
+    for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+      bool const left = join_type == gqe::join_type_type::left;
+      SCOPED_TRACE(::testing::Message()
+                   << "once=" << (once ? std::to_string(*once) : std::string{"unset"})
+                   << " left=" << left);
+      gqe::qep::hash_join_build_task build_task(
+        2, {0}, {1}, cudf::null_equality::UNEQUAL, /*is_hash_map_cache_enabled=*/false, once);
+      gqe::qep::state_container accumulator;
+      std::ignore = phase_events(build_label, "initialize", "gqe::qep::hash_join_build_task", [&] {
+        accumulator = build_task.initialize(ctx_ref, stream, mr);
+      });
+      std::vector<gqe::qep::state_container> build_chunks;
+      build_chunks.push_back(two_int64_columns({1}, {10}));
+      build_chunks.push_back(two_int64_columns({2}, {20}));
+      for (auto const& chunk : build_chunks) {
+        std::ignore = phase_events(build_label, "next", "gqe::qep::hash_join_build_task", [&] {
+          build_task.next(chunk, accumulator, ctx_ref, stream, mr);
+        });
+      }
+      gqe::qep::state_container build;
+      auto const build_events =
+        phase_events(build_label, "finalize", "gqe::qep::hash_join_build_task", [&] {
+          build = build_task.finalize(std::move(accumulator), ctx_ref, stream, mr);
+        });
+
+      gqe::qep::hash_join_probe_task probe_task{
+        {0},
+        join_type,
+        {1, 3},
+        {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::INT64}}};
+      std::vector<event_list> probe_events;
+      std::vector<std::size_t> rows;
+      std::vector<gqe::qep::state_container> probe_inputs;
+      probe_inputs.push_back(two_int64_columns({2, 3}, {200, 300}));
+      probe_inputs.push_back(two_int64_columns({1, 2}, {100, 201}));
+      for (auto const& input : probe_inputs) {
+        auto probe_accumulator = probe_task.initialize(build, ctx_ref, stream, mr);
+        std::optional<gqe::qep::state_container> output;
+        probe_events.push_back(
+          phase_events(probe_label, "next", "gqe::qep::hash_join_probe_task", [&] {
+            output = probe_task.next(input, probe_accumulator, ctx_ref, stream, mr);
+          }));
+        probe_task.finalize(std::move(probe_accumulator), ctx_ref, stream, mr);
+        ASSERT_TRUE(output.has_value());
+        auto const gathered = gather(*output);
+        auto const table    = gqe::qep::to_table_view(gathered);
+        ASSERT_TRUE(table.has_value());
+        rows.push_back(static_cast<std::size_t>(table->num_rows()));
+      }
+      // Batch 1: key 2 matches, key 3 only under LEFT; batch 2: both keys match.
+      EXPECT_EQ(rows, (std::vector<std::size_t>{left ? 2u : 1u, 2u}));
+
+      if (!evidence::evidence_enabled()) {
+        EXPECT_TRUE(build_events.empty());
+        continue;
+      }
+      EXPECT_EQ(join_site_trace(build_events, build_label, "finalize"),
+                caches ? site("hash_build", false) : trace_list{});
+      for (auto const& events : probe_events) {
+        EXPECT_EQ(join_site_trace(events, probe_label, "next"),
+                  concat({caches ? trace_list{} : site("hash_build", false),
+                          site("hash_probe", false)}));
+      }
+    }
+  }
+}
 
 // ctest runs this binary with and without `GQE_EVIDENCE` (qep_hash_join_evidence). Each phase
 // runs alone in one task call, and the whole event sequence of the call is checked.

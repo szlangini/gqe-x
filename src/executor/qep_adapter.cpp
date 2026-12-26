@@ -333,7 +333,8 @@ struct shared_stateful_transform_accumulator : public qep::task_private_state {
                                      ///< before all reads. Created once under `init_flag`.
   std::atomic<int32_t> pending_adapters{0};  ///< Adapters not yet past `next`; each registers at
                                              ///< construction and decrements after its
-                                             ///< stream-synced `remove_dependencies`. The one
+                                             ///< stream-synced dependency release
+                                             ///< (`release_dependencies_and_emit_result`). The one
                                              ///< reaching zero finalizes (all `next` device work
                                              ///< drained).
   std::atomic<bool> exhausted{false};  ///< Raised when a `next` call returns `std::nullopt` (the
@@ -421,8 +422,8 @@ void stateless_transform_adapter_task::execute()
     //
     // Scoped so the input's shared_state refs to upstream columns drop as soon as `next` returns.
     // A column the result keeps alive holds its own ref via the result container; one the operator
-    // did not carry forward loses its ref here, then its last ref when `remove_dependencies()`
-    // runs below.
+    // did not carry forward loses its ref here, then its last ref when the dependencies are
+    // released below (`release_dependencies_and_emit_result`).
     auto next_input = concatenate_pipelined_results(deps, "stateless_transform_adapter_task");
     if (next_input.has_value()) {
       utility::evidence_task_call const evidence{evidence_label(), "next", evidence_task_type()};
@@ -441,12 +442,12 @@ void stateless_transform_adapter_task::execute()
   // Drop upstream refs before publishing our result so any input column not carried forward in
   // `result` is released before downstream consumers start.
   _qep_task.reset();
-  remove_dependencies(stream_handle.ref());
 
   // `next` returns `nullopt` to signal an early exit (see the class contract). Every task-graph
-  // task must emit exactly one result, so represent the exit as an empty container.
-  emit_result(result.has_value() ? std::move(*result) : qep::state_container{},
-              stream_handle.ref());
+  // task must emit exactly one result, so represent the exit as an empty container. CP7: one
+  // synchronization for the release and the publication.
+  release_dependencies_and_emit_result(
+    result.has_value() ? std::move(*result) : qep::state_container{}, stream_handle.ref());
 }
 
 void stateless_transform_adapter_task::cancel()
@@ -456,8 +457,7 @@ void stateless_transform_adapter_task::cancel()
   auto const stream_handle = gqe::query_stream::default_stream();
   release_same_stage_tasks(dependencies(), stage_id());
   release_same_stage_tasks(subqueries(), stage_id());
-  remove_dependencies(stream_handle.ref());
-  emit_result(qep::state_container{}, stream_handle.ref());
+  release_dependencies_and_emit_result(qep::state_container{}, stream_handle.ref());
 }
 
 qep::shared_state fold_accumulate_adapter_task::make_shared_accumulator()
@@ -538,7 +538,7 @@ void fold_accumulate_adapter_task::execute()
   GQE_EXPECTS(!deps.empty(), "fold_accumulate_adapter_task: expected at least one predecessor");
   {
     // Scope `input` so its shared_state refs to upstream's columns drop as soon as `next`
-    // returns. Combined with the `remove_dependencies()` below, the upstream tasks' columns
+    // returns. Combined with the dependency release below, the upstream tasks' columns
     // can be reclaimed before this adapter emits its result. A disengaged input means every
     // predecessor early-exited, so there is nothing to fold and the wrapped `next` is skipped.
     auto input = concatenate_pipelined_results(deps, "fold_accumulate_adapter_task");
@@ -566,10 +566,8 @@ void fold_accumulate_adapter_task::execute()
   _qep_task.reset();
 
   // Drop upstream refs before publishing our result so any input column not carried into the
-  // accumulator is released before downstream consumers start.
-  remove_dependencies(stream_handle.ref());
-
-  emit_result(std::move(result), stream_handle.ref());
+  // accumulator is released before downstream consumers start (CP7: one synchronization for both).
+  release_dependencies_and_emit_result(std::move(result), stream_handle.ref());
 }
 
 fold_finalize_adapter_task::fold_finalize_adapter_task(
@@ -816,18 +814,16 @@ void stateful_transform_adapter_task::shutdown(std::optional<qep::state_containe
 {
   auto const stream = stream_handle.ref();
   // Drop upstream refs before publishing our result so upstream column state is released before
-  // downstream consumers start.
-  remove_dependencies(stream_handle.ref());
-
-  emit_result(result.has_value() ? std::move(*result) : qep::state_container{},
-              stream_handle.ref());
+  // downstream consumers start (CP7: one synchronization for both).
+  release_dependencies_and_emit_result(
+    result.has_value() ? std::move(*result) : qep::state_container{}, stream_handle.ref());
 
   // The last adapter to arrive finalizes the shared accumulator exactly once, whether it
   // executed or was cancelled, because cancelled adapters participate in the count:
-  //  - `remove_dependencies` synced this adapter's stream, so its `next` device work is drained
-  //    before the decrement; the last arrival (all siblings likewise synced) thus orders
-  //    `finalize` after every `next` -- no pipeline breaker, and the build state is freed at
-  //    once.
+  //  - `release_dependencies_and_emit_result` synced this adapter's stream, so its `next` device
+  //    work is drained before the decrement; the last arrival (all siblings likewise synced) thus
+  //    orders `finalize` after every `next` -- no pipeline breaker, and the build state is freed
+  //    at once.
   //  - On failure an adapter throws before decrementing, so the count never reaches zero,
   //    `finalize` is skipped, and the destructor reclaims the build state.
   //  - The wrapped `finalize` runs only when a sibling initialized the accumulator; one that no
@@ -928,8 +924,7 @@ void iterate_adapter_task::cancel()
   auto const stream_handle = gqe::query_stream::default_stream();
   release_same_stage_tasks(dependencies(), stage_id());
   release_same_stage_tasks(subqueries(), stage_id());
-  remove_dependencies(stream_handle.ref());
-  emit_result(qep::state_container{}, stream_handle.ref());
+  release_dependencies_and_emit_result(qep::state_container{}, stream_handle.ref());
 }
 
 }  // namespace gqe

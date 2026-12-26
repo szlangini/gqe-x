@@ -19,6 +19,7 @@
 
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/physical/plan.hpp>
+#include <gqe/rpc/result_stream.hpp>
 #include <gqe/storage/column_cache_index.hpp>
 #include <gqe/storage/descriptor.hpp>
 #include <gqe/task_manager/remote_table_cache.hpp>
@@ -34,11 +35,13 @@
 
 #include <arrow/type_fwd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gqe {
@@ -46,6 +49,51 @@ class task_manager_context;
 }
 
 namespace gqe::task_manager {
+
+/**
+ * @brief CP7: the task manager's cursor over a result region (result path v3).
+ *
+ * The region is the range of the node's shared-memory segment that the node manager granted the
+ * execution, as mapped in this process (the task manager registered the whole mapping with CUDA
+ * when it attached, so copies into it are DMA as into pinned memory). Slices are placed one after
+ * another, each at a 64-byte boundary. The first slice that does not fit closes the writer, so
+ * every later slice of the result takes the gRPC path too (the shared slices of a result precede
+ * its IPC slices).
+ */
+class result_region_writer {
+ public:
+  /// Each slice starts on a 64-byte boundary, Arrow's preferred alignment.
+  static constexpr std::int64_t slice_alignment = 64;
+
+  /**
+   * @param base The region's first byte in this process. Must be 64-byte aligned.
+   * @param bytes The region's bytes.
+   * @throws std::invalid_argument if @p base is null or misaligned, or @p bytes is not positive.
+   */
+  result_region_writer(std::byte* base, std::int64_t bytes);
+
+  /**
+   * @brief Reserve @p bytes bytes after every earlier slice.
+   *
+   * @return The offset of the reserved bytes from the region's first byte, or `std::nullopt` if
+   * they do not fit or the writer is closed; a slice that does not fit closes the writer.
+   */
+  [[nodiscard]] std::optional<std::int64_t> reserve(std::int64_t bytes) noexcept;
+
+  /** @brief Close the writer: every later reservation fails. */
+  void close() noexcept { _is_open = false; }
+
+  [[nodiscard]] bool is_open() const noexcept { return _is_open; }
+  [[nodiscard]] std::byte* base() const noexcept { return _base; }
+  [[nodiscard]] std::int64_t bytes() const noexcept { return _bytes; }
+  [[nodiscard]] std::int64_t used() const noexcept { return _used; }
+
+ private:
+  std::byte* _base;
+  std::int64_t _bytes;
+  std::int64_t _used = 0;
+  bool _is_open      = true;
+};
 
 /**
  * @brief Functor that builds and executes a task graph from a deserialized physical plan.
@@ -83,8 +131,11 @@ class plan_executor {
    * @param[in] query_id    Unique identifier for this query.
    * @param[in] descriptors Storage descriptors for the tables referenced by the plan.
    * @param[in] opt_params  Optimization parameters forwarded from the node manager for this query.
-   * @param[in] send_slice  Takes the result slices of a SELECT query, in order (UC08 E2,
-   *            @ref send_result_views); a write plan sends none.
+   * @param[in] results     Takes the result slices of a SELECT query, in order (UC08 E2,
+   *            @ref send_result_views); a write plan sends none. CP7: if the request carried a
+   *            result region, it is resolved in this process's mapping of the segment (a region
+   *            outside the mapping fails the execution), and the slices go through it where they
+   *            can (result path v3).
    * @param[in] cache_scope The client request this execution belongs to (P-CACHE). Reads share
    *            device columns only within one scope, and the final execution drops them. Without a
    *            scope, the device column cache is dropped and stays unused.
@@ -98,7 +149,7 @@ class plan_executor {
     utility::uuid query_id,
     std::vector<storage::descriptor> descriptors,
     gqe::optimization_parameters opt_params,
-    service::result_sink const& send_slice,
+    service::result_transport const& results,
     std::optional<storage::device_cache_scope> cache_scope = std::nullopt);
 
   /**
@@ -137,6 +188,14 @@ class plan_executor {
   void evict_tables(std::vector<std::string> const& table_names);
 
  private:
+  /**
+   * @brief CP7: the request's result region in this process's mapping of the segment, or none.
+   *
+   * @throws std::runtime_error if the region does not lie in the mapping.
+   */
+  [[nodiscard]] std::optional<result_region_writer> resolve_result_region(
+    service::result_transport const& results);
+
   task_manager_context* _ctx;
   remote_table_cache _cache;
   int _rank;
@@ -178,7 +237,10 @@ struct compacted_result_view {
  * schema and values are therefore the same as the slice's.
  *
  * A column counts as sliced if its offset is not zero or its offsets child has more entries than
- * its rows plus one. Columns of other types and unsliced STRING columns are not copied.
+ * its rows plus one. CP7: LIST and STRUCT columns with a non-zero offset are copied as well, since
+ * their host copy would otherwise encode offsets past the encoded child (see the definition).
+ * Columns of other types, unsliced STRING columns and nested columns at offset zero are not
+ * copied.
  *
  * @param[in] view The rows to copy to the host.
  * @param[in] stream The stream of the copies.
@@ -188,6 +250,19 @@ struct compacted_result_view {
 [[nodiscard]] compacted_result_view compact_sliced_strings(cudf::table_view view,
                                                            cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr);
+
+/**
+ * @brief CP7: a slice in a result region, as @ref pinned_result_slice::finish_shared describes it.
+ * Offsets are relative to the region's first byte.
+ */
+struct shared_result_slice_layout {
+  std::int64_t offset = 0;  ///< The slice's first byte.
+  std::int64_t bytes  = 0;  ///< The slice's extent, padding included.
+  std::int64_t rows   = 0;
+  std::shared_ptr<arrow::Schema> schema;
+  std::vector<rpc::flat_column_layout> columns;
+  std::int64_t payload_bytes = 0;  ///< The bytes copied from the device.
+};
 
 /**
  * @brief P-RESULT v2: the host copy of one result slice, staged in pinned memory.
@@ -251,6 +326,24 @@ class pinned_result_slice {
                       cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr);
 
+  /**
+   * @brief Enqueues the copies of @p view into a result region or pinned host memory.
+   *
+   * CP7: with a @p region, the slice is placed in the region if it fits (@ref is_staged); if it
+   * does not fit, nothing is copied (`is_staged()` is false) and the region's writer is closed.
+   * Without one, as the constructor above.
+   *
+   * @param[in] region The result region to copy into, or null for cuDF's pinned pool.
+   * @param[in] evidence_slice The slice id for the `gqe_result_copy` evidence range around the
+   *            copies; empty for no range.
+   */
+  pinned_result_slice(cudf::table_view view,
+                      std::span<std::string const> column_names,
+                      cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr,
+                      result_region_writer* region,
+                      std::string_view evidence_slice);
+
   ~pinned_result_slice() = default;
 
   pinned_result_slice(pinned_result_slice const&)            = delete;
@@ -264,17 +357,26 @@ class pinned_result_slice {
    */
   [[nodiscard]] std::shared_ptr<arrow::RecordBatch> finish();
 
+  /** @brief Whether the copies were enqueued (always, unless a region was given and was full). */
+  [[nodiscard]] bool is_staged() const noexcept { return _copied.event != nullptr; }
+
+  /** @brief Whether the slice was staged in a result region. */
+  [[nodiscard]] bool is_in_region() const noexcept { return _region_offset >= 0; }
+
+  /**
+   * @brief CP7: waits for this slice's copies into the region, releases the device temporaries,
+   * and describes where the slice lies. Call at most once, instead of @ref finish.
+   *
+   * @pre @ref is_in_region.
+   */
+  [[nodiscard]] shared_result_slice_layout finish_shared();
+
  private:
-  /// Where one column's buffers lie in the pinned allocation (byte offsets; -1: no buffer).
-  struct column_layout {
-    std::int64_t null_count    = 0;
-    std::int64_t validity      = -1;
-    std::int64_t data          = -1;
-    std::int64_t data_bytes    = 0;
-    std::int64_t chars         = -1;
-    std::int64_t chars_bytes   = 0;
-    std::int32_t offsets_width = 0;  ///< STRING: 4 or 8; 0 for fixed-width columns.
-  };
+  /// Where one column's buffers lie in the allocation (byte offsets; -1: no buffer).
+  using column_layout = rpc::flat_column_layout;
+
+  /// Waits for the copies and releases the device temporaries.
+  void wait_for_copies();
 
   std::int64_t _rows = 0;
   std::shared_ptr<arrow::Schema> _schema;
@@ -282,7 +384,10 @@ class pinned_result_slice {
   compacted_result_view _compacted;              ///< Device copies of sliced STRING columns.
   std::vector<rmm::device_buffer> _temporaries;  ///< Device masks (sliced null masks, BOOL8 bits).
   std::shared_ptr<rmm::device_buffer> _pinned;   ///< Host-accessible (cuDF pinned pool).
-  bool _finished = false;
+  std::int64_t _region_offset = -1;  ///< CP7: the slice's offset in the region; -1: not there.
+  std::int64_t _total         = 0;   ///< The slice's extent, padding included.
+  std::int64_t _payload       = 0;   ///< The bytes copied from the device.
+  bool _finished              = false;
 
   /// The event recorded after this slice's copies. Its destructor waits for the event, then
   /// destroys it.
@@ -364,5 +469,39 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr,
                                service::result_sink const& send_slice);
+
+/**
+ * @brief CP7 result path v3: sends the result views as @ref send_result_views does, but through
+ * a result region where it can.
+ *
+ * The views are cut into the same planned ranges. In order, each range of flat columns is copied
+ * from the device into the region (@ref pinned_result_slice with a region, double-buffered as in
+ * v2: the copies of range i+1 are enqueued before range i is waited for), and once its copies
+ * completed its descriptor goes to `transport.send_shared`. The first range that is not flat or
+ * does not fit closes the region, and that range and every later row go through
+ * `transport.send_ipc` exactly as in @ref send_result_views (the same pinned staging, halving and
+ * pipeline). An empty result is one schema-only IPC slice, as there.
+ *
+ * Evidence (`GQE_EVIDENCE=1`, with a non-empty @p evidence_query), see
+ * experiment/design/PERF-CP7-RESULTPATH.md section 1.7: the range
+ * `gqe_result_copy:<slice>:dir=d2h:bytes=<payload>:dst=<shm|pinned>` around each staged range's
+ * copies, `gqe_result_copy:<slice>:dir=d2h:bytes=0:dst=cudf` around a cuDF host copy, the mark
+ * `gqe_evidence:result_slice:<query>:<slice>:<shm|grpc>:<rows>:<bytes>` per slice sent (a halved
+ * range's halves as `<slice>.<k>`), and `gqe_evidence:result_end:<query>:<slices>:<shm_slices>:
+ * <rows>` at the end.
+ *
+ * @param[in] region The result region, open.
+ * @param[in] transport Takes the slices; `send_shared` must be set.
+ * @param[in] evidence_query The query id for the evidence marks; empty for none.
+ * @return The number of slices sent, of both kinds.
+ */
+std::int64_t send_result_views(std::span<cudf::table_view const> views,
+                               std::int64_t slice_bytes,
+                               std::int64_t max_message_bytes,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr,
+                               result_region_writer& region,
+                               service::result_transport const& transport,
+                               std::string_view evidence_query = {});
 
 }  // namespace gqe::task_manager

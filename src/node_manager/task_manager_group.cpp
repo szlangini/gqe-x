@@ -51,8 +51,30 @@ std::optional<exit_status> task_manager_group::try_wait_any()
 void task_manager_group::terminate(std::chrono::seconds timeout)
 {
   mark_failed();
+  std::vector<std::shared_ptr<void>> released;
+  {
+    std::scoped_lock guard(_processes_mutex);
+    _processes.terminate_all(timeout);
+    // CP7: no rank of this group can write anything any more.
+    _is_terminated = true;
+    released.swap(_quarantine);
+  }
+  // Released outside the lock: a release may take the shared segment's allocator lock.
+  released.clear();
+}
+
+void task_manager_group::quarantine(std::shared_ptr<void> const& resource)
+{
+  if (resource == nullptr) { return; }
   std::scoped_lock guard(_processes_mutex);
-  _processes.terminate_all(timeout);
+  // After terminate the resource is not stored: the caller's reference is its last holder.
+  if (!_is_terminated) { _quarantine.push_back(resource); }
+}
+
+std::size_t task_manager_group::quarantined() const
+{
+  std::scoped_lock guard(_processes_mutex);
+  return _quarantine.size();
 }
 
 }  // namespace gqe::node_manager

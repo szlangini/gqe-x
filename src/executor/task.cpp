@@ -144,6 +144,18 @@ void task::emit_result(qep::state_container&& new_result, cuda::stream_ref strea
   _status = status_type::finished;
 }
 
+void task::release_dependencies_and_emit_result(qep::state_container&& new_result,
+                                                cuda::stream_ref stream)
+{
+  // One synchronization for both steps (see the declaration): it orders the task's GPU work
+  // before the drop of its inputs and before the consumers see the result.
+  stream.sync();
+  _dependencies.clear();
+  _subqueries.clear();
+  _result = result_kind::qep_state{std::move(new_result)};
+  _status = status_type::finished;
+}
+
 void task::fail() { _status = status_type::failed; }
 
 std::vector<task*> task::dependencies() const noexcept

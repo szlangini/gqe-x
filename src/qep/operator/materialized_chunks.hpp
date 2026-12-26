@@ -58,6 +58,16 @@ struct materialized_chunks_result {
   rmm::device_async_resource_ref mr);
 
 /**
+ * @brief CP8: the total row count of retained materialized chunks, read from host metadata only.
+ *
+ * A masked chunk counts every row of its columns, so the count is an upper bound of the rows the
+ * mask keeps.
+ *
+ * @throws std::logic_error If a chunk is not a materialized table.
+ */
+[[nodiscard]] std::size_t materialized_chunks_row_count(std::vector<state_container> const& chunks);
+
+/**
  * @brief Opt-in evidence: count the operator sites of `concatenate_materialized_chunks`.
  *
  * Each `cudf::concatenate` call is one site: one for the columns and one for masked input's masks,

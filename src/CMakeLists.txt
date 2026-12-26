@@ -228,6 +228,7 @@ add_library(
   rpc/serialization/storage.cpp
   rpc/serialization/uuid.cpp
   rpc/result_stream.cpp
+  node_manager/result_region.cpp
   rpc/task_migration.cpp
   scheduling/sm_idle_monitor.cpp
   storage/buffer.cpp

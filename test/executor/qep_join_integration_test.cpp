@@ -28,6 +28,7 @@
 #include <gqe/physical/write.hpp>
 #include <gqe/qep/shapes/row_count.hpp>
 #include <gqe/qep/shapes/write_statistics.hpp>
+#include <gqe/utility/evidence.hpp>
 
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
@@ -38,9 +39,12 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -51,7 +55,10 @@ static std::string join_configuration_name(qep_join_test_configuration const& co
 {
   return std::string{configuration.is_perfect_hashing ? "Perfect" : "Ordinary"} +
          (configuration.is_hash_map_cache_enabled ? "Cached" : "Uncached") +
-         (configuration.policy == physical::broadcast_policy::left ? "BuildLeft" : "BuildRight");
+         (configuration.policy == physical::broadcast_policy::left ? "BuildLeft" : "BuildRight") +
+         (!configuration.is_hash_table_once                                  ? "PerBatch"
+          : configuration.hash_table_once_max_bytes < (std::size_t{4} << 30) ? "OnceBoundTooSmall"
+                                                                             : "");
 }
 
 /** @brief Exercises common inner-join behavior across supported implementations and options. */
@@ -80,7 +87,19 @@ INSTANTIATE_TEST_SUITE_P(
                     qep_join_test_configuration{.policy    = physical::broadcast_policy::right,
                                                 .join_type = gqe::join_type_type::inner,
                                                 .is_perfect_hashing        = true,
-                                                .is_hash_map_cache_enabled = false}),
+                                                .is_hash_map_cache_enabled = false},
+                    // CP8 (review r1): the per-batch build of an uncached plan, which the default
+                    // (one table per join) no longer takes: switched off, and a bound too small.
+                    qep_join_test_configuration{.policy    = physical::broadcast_policy::right,
+                                                .join_type = gqe::join_type_type::inner,
+                                                .is_perfect_hashing        = false,
+                                                .is_hash_map_cache_enabled = false,
+                                                .is_hash_table_once        = false},
+                    qep_join_test_configuration{.policy    = physical::broadcast_policy::left,
+                                                .join_type = gqe::join_type_type::inner,
+                                                .is_perfect_hashing        = false,
+                                                .is_hash_map_cache_enabled = false,
+                                                .hash_table_once_max_bytes = 1}),
   [](auto const& info) { return join_configuration_name(info.param); });
 
 TEST_P(QepJoinIntegrationTest, ExecutesPartitionedMixedProjection)
@@ -1104,6 +1123,198 @@ TEST_F(QepJoinSpecificIntegrationTest, MixedSemiAntiProjectedResidualOperandsAnd
   auto sorted = cudf::sort(*qep::to_table_view(result));
   int64_column_wrapper expected{100, 200};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(sorted->view().column(0), expected);
+}
+
+namespace {
+
+/** @brief Counts of `hash_build` sites (opened ranges or skipped outcomes) by join task role. */
+struct hash_build_site_counts {
+  std::size_t build_scope = 0;  ///< Sites inside `*.join_build#*` task calls.
+  std::size_t probe_scope = 0;  ///< Sites inside `*.join_probe#*` task calls.
+  std::size_t probe_sites = 0;  ///< `hash_probe` sites inside `*.join_probe#*` task calls.
+};
+
+std::mutex hash_build_sites_mutex;
+hash_build_site_counts hash_build_sites;
+
+std::vector<std::string_view> split_evidence_fields(std::string_view text)
+{
+  std::vector<std::string_view> fields;
+  for (std::size_t start = 0;;) {
+    auto const end = text.find(':', start);
+    fields.push_back(text.substr(start, end == std::string_view::npos ? end : end - start));
+    if (end == std::string_view::npos) { return fields; }
+    start = end + 1;
+  }
+}
+
+/**
+ * @brief Thread-safe evidence sink: classifies `gqe_op:<label>:<ordinal>:<kind>` ranges and
+ * `gqe_evidence:op_outcome:<label>:<ordinal>:<kind>:<reason>` marks by the label's join role.
+ */
+void count_hash_build_sites(gqe::utility::detail::evidence_event event,
+                            std::string_view message) noexcept
+{
+  try {
+    auto const fields = split_evidence_fields(message);
+    std::string_view label;
+    std::string_view kind;
+    if (event == gqe::utility::detail::evidence_event::range_open && fields.size() >= 4 &&
+        fields[0] == "gqe_op") {
+      label = fields[1];
+      kind  = fields[3];
+    } else if (event == gqe::utility::detail::evidence_event::mark && fields.size() >= 6 &&
+               fields[0] == "gqe_evidence" && fields[1] == "op_outcome" && fields[3] != "-") {
+      label = fields[2];
+      kind  = fields[4];
+    } else {
+      return;
+    }
+    bool const build = label.find(".join_build#") != std::string_view::npos;
+    bool const probe = label.find(".join_probe#") != std::string_view::npos;
+    std::scoped_lock const guard{hash_build_sites_mutex};
+    if (kind == "hash_build" && build) { ++hash_build_sites.build_scope; }
+    if (kind == "hash_build" && probe) { ++hash_build_sites.probe_scope; }
+    if (kind == "hash_probe" && probe) { ++hash_build_sites.probe_sites; }
+  } catch (...) {
+  }
+}
+
+/** @brief Installs `count_hash_build_sites` for its lifetime, starting from zero counts. */
+class scoped_hash_build_site_counter {
+ public:
+  scoped_hash_build_site_counter()
+  {
+    {
+      std::scoped_lock const guard{hash_build_sites_mutex};
+      hash_build_sites = {};
+    }
+    gqe::utility::detail::set_evidence_sink(&count_hash_build_sites);
+  }
+  ~scoped_hash_build_site_counter() { gqe::utility::detail::set_evidence_sink(nullptr); }
+  scoped_hash_build_site_counter(scoped_hash_build_site_counter const&)            = delete;
+  scoped_hash_build_site_counter& operator=(scoped_hash_build_site_counter const&) = delete;
+
+  [[nodiscard]] hash_build_site_counts counts() const
+  {
+    std::scoped_lock const guard{hash_build_sites_mutex};
+    return hash_build_sites;
+  }
+};
+
+}  // namespace
+
+// CP8 (PERF-CP8-JOINS §2.1): with the default optimization parameters, a general hash join whose
+// plan does not request caching builds its hash table once per join, in the build finalize, and
+// every probe batch shares it. Before CP8 each probe batch built its own table (one `hash_build`
+// site per probe call). Needs GQE_EVIDENCE (ctest qep_join_integration_evidence); without it the
+// sites are not observable and the test skips. The probe reads two partitions, so the probe runs
+// as at least two batches. Inner and left joins, a non-empty and an empty build, exact results.
+//
+// CP7 review r1: the same joins with `join_hash_table_once` off and with a bound below the build's
+// estimate (1 byte) take the per-batch build (a `hash_build` site per probe batch, none in the
+// build finalize), with the same results.
+TEST_F(QepJoinSpecificIntegrationTest, DefaultHashJoinBuildsHashTableOncePerJoin)
+{
+  if (!gqe::utility::evidence_enabled()) {
+    GTEST_SKIP() << "hash_build sites are observable only with GQE_EVIDENCE=1";
+  }
+  auto const int64_type = cudf::data_type{cudf::type_id::INT64};
+  struct once_policy {
+    char const* name;
+    bool once;
+    std::size_t max_bytes;
+  };
+  for (auto const policy : {once_policy{"default", true, std::size_t{4} << 30},
+                            once_policy{"off", false, std::size_t{4} << 30},
+                            once_policy{"bound too small", true, 1}}) {
+    bool const per_batch = !policy.once || policy.max_bytes == 1;
+    for (auto const join_type : {gqe::join_type_type::inner, gqe::join_type_type::left}) {
+      for (bool const empty_build : {false, true}) {
+        bool const left = join_type == gqe::join_type_type::left;
+        SCOPED_TRACE(::testing::Message() << "policy=" << policy.name << " left=" << left
+                                          << " empty_build=" << empty_build);
+        qep_join_execution_options options;
+        if (empty_build) {
+          options.right_partitions.clear();
+          options.right_partitions.push_back(
+            make_table_from_columns(cudf::make_empty_column(int64_type),
+                                    cudf::make_empty_column(int64_type),
+                                    cudf::make_empty_column(int64_type)));
+        }
+        hash_build_site_counts counts;
+        qep::state_container result;
+        {
+          scoped_hash_build_site_counter const counter;
+          result =
+            execute_join(qep_join_test_configuration{.policy    = physical::broadcast_policy::right,
+                                                     .join_type = join_type,
+                                                     .is_perfect_hashing        = false,
+                                                     .is_hash_map_cache_enabled = false,
+                                                     .is_hash_table_once        = policy.once,
+                                                     .hash_table_once_max_bytes = policy.max_bytes},
+                         std::string{"hash_table_once_"} + (left ? "left" : "inner") +
+                           (empty_build ? "_empty" : ""),
+                         std::move(options));
+          counts = counter.counts();
+        }
+        // At least two probe batches ran; the table was built once, in the build finalize.
+        // An empty build may reach the probes without a build relation (no site at all), so only
+        // the non-empty build pins the finalize site exactly.
+        // An empty build's estimate is 0 bytes, which fits any non-zero bound: with the bound too
+        // small only for a non-empty build, the empty build still builds once (or not at all).
+        if (per_batch && empty_build && policy.once) {
+          EXPECT_EQ(counts.probe_scope, 0u);
+          EXPECT_LE(counts.build_scope, 1u);
+        } else if (per_batch) {
+          // One table per probe batch, none in the finalize.
+          EXPECT_EQ(counts.build_scope, 0u);
+          if (!empty_build) {
+            EXPECT_GE(counts.probe_sites, 2u);
+            EXPECT_GE(counts.probe_scope, 2u);
+          }
+        } else {
+          EXPECT_EQ(counts.probe_scope, 0u);
+          if (empty_build) {
+            EXPECT_LE(counts.build_scope, 1u);
+          } else {
+            EXPECT_GE(counts.probe_sites, 2u);
+            EXPECT_EQ(counts.build_scope, 1u);
+          }
+        }
+
+        auto table = qep::to_table_view(result);
+        ASSERT_TRUE(table.has_value());
+        ASSERT_EQ(table->num_columns(), 4);
+        // Output columns {right_payload, left_value, right_payload, left_payload}.
+        if (empty_build) {
+          EXPECT_EQ(table->num_rows(), left ? 4 : 0);
+          if (left) {
+            EXPECT_EQ(table->column(0).null_count(), 4);
+            EXPECT_EQ(table->column(2).null_count(), 4);
+          }
+          continue;
+        }
+        auto sorted = cudf::sort(*table);
+        if (left) {
+          // Left keys {1, 3, 2, 4}; right keys {2, 4, 1, 5}: key 3 has no match and keeps NULL
+          // build payloads, which sort first.
+          auto expected = make_table_from_columns(
+            int64_column_wrapper{{0, 11, 22, 33}, {false, true, true, true}}.release(),
+            int64_column_wrapper{300, 200, 100, 400}.release(),
+            int64_column_wrapper{{0, 11, 22, 33}, {false, true, true, true}}.release(),
+            int64_column_wrapper{3000, 2000, 1000, 4000}.release());
+          CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected->view());
+        } else {
+          auto expected = make_table_from_columns(int64_column_wrapper{11, 22, 33}.release(),
+                                                  int64_column_wrapper{200, 100, 400}.release(),
+                                                  int64_column_wrapper{11, 22, 33}.release(),
+                                                  int64_column_wrapper{2000, 1000, 4000}.release());
+          CUDF_TEST_EXPECT_TABLES_EQUAL(sorted->view(), expected->view());
+        }
+      }
+    }
+  }
 }
 
 }  // namespace gqe_test

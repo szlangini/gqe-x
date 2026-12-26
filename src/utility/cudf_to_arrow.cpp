@@ -19,25 +19,71 @@
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/interop.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 
 #include <arrow/array/util.h>
 #include <arrow/c/bridge.h>
 #include <arrow/table.h>
 
+#include <algorithm>
 #include <format>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
+
+/// Whether @p column is or holds a STRUCT column.
+bool holds_struct(cudf::column_view const& column)
+{
+  if (column.type().id() == cudf::type_id::STRUCT) { return true; }
+  return std::any_of(column.child_begin(), column.child_end(), [](cudf::column_view const& child) {
+    return holds_struct(child);
+  });
+}
+
+/**
+ * @brief The cuDF metadata of @p column named @p name. `cudf::to_arrow_schema` needs one entry
+ * per child of a STRUCT column (and fails without), and takes a LIST's element name from its
+ * children's metadata or else "element". Children are named only where a STRUCT needs them: a
+ * STRUCT's children by their index, the elements of a LIST holding a STRUCT "element", so the
+ * schemas of columns without a STRUCT are unchanged.
+ */
+cudf::column_metadata nested_metadata(std::string name, cudf::column_view const& column)
+{
+  cudf::column_metadata metadata(std::move(name));
+  if (!holds_struct(column)) { return metadata; }
+  if (column.type().id() == cudf::type_id::STRUCT) {
+    for (cudf::size_type i = 0; i < column.num_children(); ++i) {
+      metadata.children_meta.push_back(nested_metadata(std::to_string(i), column.child(i)));
+    }
+  } else if (column.type().id() == cudf::type_id::LIST) {
+    metadata.children_meta.emplace_back("offsets");
+    metadata.children_meta.push_back(
+      nested_metadata("element", column.child(cudf::lists_column_view::child_column_index)));
+  }
+  return metadata;
+}
+
+/// The metadata of @p table's columns, named @p column_names.
+std::vector<cudf::column_metadata> table_metadata(cudf::table_view const& table,
+                                                  std::span<std::string const> column_names)
+{
+  std::vector<cudf::column_metadata> metadata;
+  metadata.reserve(column_names.size());
+  for (std::size_t i = 0; i < column_names.size(); ++i) {
+    metadata.push_back(i < static_cast<std::size_t>(table.num_columns())
+                         ? nested_metadata(column_names[i], table.column(i))
+                         : cudf::column_metadata(column_names[i]));
+  }
+  return metadata;
+}
 
 std::shared_ptr<arrow::Schema> cudf_schema_to_arrow(cudf::table_view table,
                                                     std::span<std::string const> column_names)
 {
-  std::vector<cudf::column_metadata> metadata;
-  metadata.reserve(column_names.size());
-  for (auto const& name : column_names) {
-    metadata.emplace_back(name);
-  }
+  auto const metadata = table_metadata(table, column_names);
 
   auto arrow_schema = cudf::to_arrow_schema(
     table, cudf::host_span<cudf::column_metadata const>{metadata.data(), metadata.size()});
@@ -134,17 +180,15 @@ std::shared_ptr<arrow::RecordBatch> cudf_table_to_arrow(std::span<cudf::table_vi
   if (views.empty()) { throw std::runtime_error("No table views provided for Arrow conversion"); }
 
   auto num_columns = views[0].num_columns();
-  std::vector<cudf::column_metadata> metadata;
-  metadata.reserve(num_columns);
+  std::vector<std::string> default_names;
   if (column_names.empty()) {
     for (cudf::size_type i = 0; i < num_columns; ++i) {
-      metadata.emplace_back(std::to_string(i));
+      default_names.push_back(std::to_string(i));
     }
-  } else {
-    for (auto const& name : column_names) {
-      metadata.emplace_back(name);
-    }
+    column_names = default_names;
   }
+  // The views share one schema, so the first view's column types name every view's children.
+  auto const metadata = table_metadata(views[0], column_names);
 
   auto metadata_span =
     cudf::host_span<cudf::column_metadata const>(metadata.data(), metadata.size());

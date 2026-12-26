@@ -177,6 +177,22 @@ materialized_chunks_result concatenate_materialized_chunks(std::vector<state_con
   return result;
 }
 
+std::size_t materialized_chunks_row_count(std::vector<state_container> const& chunks)
+{
+  std::size_t rows = 0;
+  for (auto const& chunk : chunks) {
+    if (auto const masked = masked_table_view::try_from(chunk)) {
+      rows += static_cast<std::size_t>(masked->columns.num_rows());
+    } else {
+      auto const table = to_table_view(chunk);
+      GQE_EXPECTS(table.has_value(),
+                  "materialized_chunks_row_count: chunk is not a materialized table");
+      rows += static_cast<std::size_t>(table->num_rows());
+    }
+  }
+  return rows;
+}
+
 std::size_t evidence_materialized_chunks_op_count(
   std::vector<state_container> const& chunks) noexcept
 {
