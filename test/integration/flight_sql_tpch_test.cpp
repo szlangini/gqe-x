@@ -3789,13 +3789,18 @@ TEST_F(FlightSqlResultPath, LargeResultManySlices)
   auto const count = output_with("SELECT COUNT(*) AS n FROM orders", true);
   EXPECT_NE(count.find("| 15000 |"), std::string::npos) << count;
   EXPECT_EQ(rows.size(), 15000U);
-  // An aggregate (its own result views) and an unordered scan (several partitions' views).
+  // An aggregate (its own result views), with exact aggregates only: a DOUBLE SUM may differ in
+  // its last digits from run to run (accumulation order), whatever the result path.
   std::ignore = expect_same_on_both_paths(
-    "SELECT o_custkey, COUNT(*) AS n, SUM(o_totalprice) AS total FROM orders GROUP BY o_custkey "
-    "ORDER BY o_custkey");
+    "SELECT o_custkey, COUNT(*) AS n, MIN(o_totalprice) AS lo, MAX(o_totalprice) AS hi, "
+    "SUM(o_orderkey) AS keys FROM orders GROUP BY o_custkey ORDER BY o_custkey");
+  // An unordered scan (several partitions' views): every row is fetched, exactly COUNT(*).
   auto const unordered =
-    printed_rows(output_with("SELECT o_orderkey FROM orders WHERE o_orderkey % 2 = 0", true));
-  EXPECT_EQ(unordered.size(), 7500U);
+    printed_rows(output_with("SELECT o_orderkey, o_comment FROM orders WHERE o_custkey > 0", true));
+  auto const unordered_count =
+    output_with("SELECT COUNT(*) AS n FROM orders WHERE o_custkey > 0", true);
+  EXPECT_NE(unordered_count.find("| 15000 |"), std::string::npos) << unordered_count;
+  EXPECT_EQ(unordered.size(), 15000U);
 }
 
 // No rows, on an empty and a non-empty input: the schema-only slice, identical on both paths.
@@ -3827,8 +3832,7 @@ TEST_F(FlightSqlResultPath, ConcurrentRequests)
   std::array<std::string_view, 4> const queries{
     "SELECT o_orderkey, o_comment FROM orders ORDER BY o_orderkey",
     "SELECT c_custkey, c_name, c_address FROM customer ORDER BY c_custkey",
-    "SELECT l_orderkey, l_linenumber, l_comment FROM lineitem WHERE l_orderkey < 2000 ORDER BY "
-    "l_orderkey, l_linenumber",
+    "SELECT p_partkey, p_name, p_comment FROM part ORDER BY p_partkey",
     "SELECT n_nationkey, n_name FROM nation WHERE n_nationkey < 0"};
   std::vector<std::string> alone;
   for (auto const sql : queries) {
