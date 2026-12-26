@@ -1876,8 +1876,12 @@ set(GQEX_SEMANTICS_TESTS
 # filter so that it cannot go stale.
 string(REPLACE ":" ";" GQEX_SEMANTICS_TEST_LIST "${GQEX_SEMANTICS_TESTS}")
 list(LENGTH GQEX_SEMANTICS_TEST_LIST GQEX_SEMANTICS_TEST_COUNT)
-add_test(NAME flight_sql_tpch_test COMMAND flight_sql_tpch_test
-                                           --gtest_filter=-${GQEX_SEMANTICS_TESTS})
+# CP7 result path v3: these cases assume the SF 0.01 fixture (15,000 orders), so they run only in
+# their own entry below.
+set(GQEX_CP7_RESULT_PATH_TESTS "FlightSqlResultPath.*")
+add_test(NAME flight_sql_tpch_test
+         COMMAND flight_sql_tpch_test
+                 --gtest_filter=-${GQEX_SEMANTICS_TESTS}:${GQEX_CP7_RESULT_PATH_TESTS})
 set(GQEX_TPCH_FIXTURE ${CMAKE_CURRENT_SOURCE_DIR}/resource/gqex_tpch_sf0.01)
 add_test(NAME flight_sql_gqex_semantics_test
          COMMAND flight_sql_tpch_test --gtest_filter=${GQEX_SEMANTICS_TESTS})
@@ -1888,6 +1892,16 @@ set_tests_properties(
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
              PASS_REGULAR_EXPRESSION
              "\\[  PASSED  \\] ${GQEX_SEMANTICS_TEST_COUNT} tests")
+
+# CP7 result path v3: each case on the shared-memory and the gRPC result path, over the fixture.
+add_test(NAME flight_sql_cp7_result_path_test
+         COMMAND flight_sql_tpch_test --gtest_filter=${GQEX_CP7_RESULT_PATH_TESTS})
+set_tests_properties(
+  flight_sql_cp7_result_path_test
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};TPCH_QUERIES=set:${GQEX_TPCH_FIXTURE};TPCH_REF_RESULTS=set:${GQEX_TPCH_FIXTURE};TPCH_SCHEMA=set:schema.sql;GQE_LOG_LEVEL=set:info;GQE_LOG_FILE=set:${CMAKE_CURRENT_BINARY_DIR}/flight_sql_cp7_result_path_test.log"
+             FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
+             PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 4 tests")
 
 # CP5a: the fallbacks of the recursive invariant subplans, the same cases and results as in the
 # semantics entry, which pins the default bound (4 GiB, hoisting). 0 turns hoisting off; 1 byte
@@ -1948,7 +1962,18 @@ target_link_libraries(flight_sql_lifecycle_test PRIVATE gqe GTest::gtest_main
                                                         Boost::process)
 target_compile_definitions(flight_sql_lifecycle_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
-add_test(NAME flight_sql_lifecycle_test COMMAND flight_sql_lifecycle_test)
+# CP7 result path v3: the result-region cases read `region` from the fixture and run only in their
+# own entry; three of them need -DGQE_ENABLE_FAULT_INJECTION=ON and skip without it.
+set(GQEX_CP7_RESULT_LIFECYCLE_TESTS
+    "*FlightSqlLifecycleTest.Result*:*FlightSqlLifecycleTest.CancelledResultRegion*")
+add_test(NAME flight_sql_lifecycle_test
+         COMMAND flight_sql_lifecycle_test --gtest_filter=-${GQEX_CP7_RESULT_LIFECYCLE_TESTS})
+add_test(NAME flight_sql_cp7_result_lifecycle_test
+         COMMAND flight_sql_lifecycle_test --gtest_filter=${GQEX_CP7_RESULT_LIFECYCLE_TESTS})
+set_tests_properties(
+  flight_sql_cp7_result_lifecycle_test
+  PROPERTIES ENVIRONMENT_MODIFICATION "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE}"
+             FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]")
 add_dependencies(flight_sql_lifecycle_test gqe_node_manager gqe_task_manager)
 
 add_executable(
