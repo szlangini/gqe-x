@@ -87,6 +87,17 @@ namespace {
       shared->position_list()->column().size() != logical.row_count()) {
     return nullptr;
   }
+  // Codex r1 item 4: the indirect null count and the AST kernel read validity from the null mask.
+  // A source column whose nulls are not in a mask (`type_id::EMPTY`: every row null, no mask)
+  // keeps the gathered path.
+  for (auto const index : operand_indices) {
+    auto const* indirect = try_get_indirect_column(logical.column_state(index));
+    auto const column    = shared->relation_source()->column(indirect->source_column_index());
+    if (column.type().id() == cudf::type_id::EMPTY ||
+        (column.has_nulls() && column.null_mask() == nullptr)) {
+      return nullptr;
+    }
+  }
   return shared;
 }
 
@@ -307,9 +318,16 @@ std::optional<state_container> project_task::try_next_over_indirect(
   cudf::table_view const source_table(source_columns);
   expression_input const source_input(source_table, _expression_binding, source_table.num_rows());
 
-  // Host-side eligibility of every root, before any evidence or device work of the path. An
-  // evaluator only records the expression plan and its literals.
+  // Eligibility of every root, before any evidence of the path. First host-only on the
+  // expression trees (Codex r1 item 1): a root that certainly does not lower to one AST task
+  // (a CASE, a scalar function, a set-membership IN list, ...) rejects the projection before any
+  // evaluator exists, so no literal scalar or IN-list copy is built twice. Then the evaluators,
+  // whose type rules decide the rest; only a root rejected there is built again by the gathered
+  // path.
   auto const computed_expressions = computed_expression_views(_output_expressions);
+  for (auto const* expression : computed_expressions) {
+    if (!expression_evaluator::may_evaluate_as_one_ast(*expression)) { return std::nullopt; }
+  }
   std::vector<std::unique_ptr<expression_evaluator>> evaluators;
   evaluators.reserve(computed_expressions.size());
   for (auto const* expression : computed_expressions) {

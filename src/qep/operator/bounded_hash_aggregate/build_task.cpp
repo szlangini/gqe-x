@@ -279,6 +279,12 @@ struct insert_column_source {
     auto const positions = source.position_list()->column().view();
     if (positions.size() != logical.row_count()) { return std::nullopt; }
     auto const column = source.relation_source()->column(indirect->source_column_index());
+    // Codex r1 item 4: the kernel reads validity from the null mask. A column whose nulls are
+    // not in a mask (`type_id::EMPTY`: every row null, no mask) is not read indirectly.
+    if (column.type().id() == cudf::type_id::EMPTY ||
+        (column.has_nulls() && column.null_mask() == nullptr)) {
+      return std::nullopt;
+    }
     columns.push_back(insert_column_source{
       column, insert_columns::positions{positions.data<int32_t>(), column.size()}});
     any_indirect = true;

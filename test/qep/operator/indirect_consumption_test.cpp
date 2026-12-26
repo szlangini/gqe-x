@@ -24,12 +24,18 @@
  * default parameters read the positions instead of gathering.
  */
 
+#include "../../../src/executor/masked_ast.hpp"
+
 #include <gqe/context_reference.hpp>
 #include <gqe/device_properties.hpp>
+#include <gqe/executor/eval.hpp>
 #include <gqe/executor/optimization_parameters.hpp>
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/expression/if_then_else.hpp>
+#include <gqe/expression/is_null.hpp>
 #include <gqe/expression/literal.hpp>
+#include <gqe/expression/unary_op.hpp>
 #include <gqe/qep/operator/bounded_hash_aggregate.hpp>
 #include <gqe/qep/operator/project.hpp>
 #include <gqe/qep/shapes/indirect_table.hpp>
@@ -146,6 +152,89 @@ class evidence_capture {
     }
   }
   return false;
+}
+
+/** @brief The index of the first event of `kind` with `prefix` and `suffix`, or -1. */
+[[nodiscard]] std::ptrdiff_t first_event(
+  std::vector<std::pair<evidence_event, std::string>> const& events,
+  evidence_event kind,
+  std::string_view prefix,
+  std::string_view suffix)
+{
+  for (std::size_t index = 0; index < events.size(); ++index) {
+    auto const& [event, message] = events[index];
+    if (event == kind && message.starts_with(prefix) && message.ends_with(suffix)) {
+      return static_cast<std::ptrdiff_t>(index);
+    }
+  }
+  return -1;
+}
+
+/** @brief The number of events of `kind` with `prefix` and `suffix`. */
+[[nodiscard]] std::size_t count_events(
+  std::vector<std::pair<evidence_event, std::string>> const& events,
+  evidence_event kind,
+  std::string_view prefix,
+  std::string_view suffix)
+{
+  std::size_t count = 0;
+  for (auto const& [event, message] : events) {
+    if (event == kind && message.starts_with(prefix) && message.ends_with(suffix)) { ++count; }
+  }
+  return count;
+}
+
+/**
+ * @brief Whether task `label` has a gather site: an opened `gather` range, or a `gather` outcome
+ *        other than `indirect` (an empty position list gathers nothing: `skipped_empty`).
+ */
+[[nodiscard]] bool has_gather_site(
+  std::vector<std::pair<evidence_event, std::string>> const& events, std::string_view label)
+{
+  if (opens_op_range(events, label, "gather")) { return true; }
+  auto const prefix = "gqe_evidence:op_outcome:" + std::string{label} + ":";
+  for (auto const& [event, message] : events) {
+    if (event == evidence_event::mark && message.starts_with(prefix) &&
+        message.find(":gather:") != std::string::npos && !message.ends_with(":gather:indirect")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * @brief Whether `events` contain any evidence of the CP9 B-G3 path: a null-count site, an
+ *        `indirect_projection` expression range or outcome, an `indirect_ast` or
+ *        `insert_indirect` dispatch, or the `gather:indirect` outcome.
+ */
+[[nodiscard]] bool has_indirect_evidence(
+  std::vector<std::pair<evidence_event, std::string>> const& events)
+{
+  for (auto const& [event, message] : events) {
+    for (std::string_view const needle : {"indirect_null_count",
+                                          "indirect_projection",
+                                          "indirect_ast",
+                                          "insert_indirect",
+                                          ":gather:indirect"}) {
+      if (message.find(needle) != std::string::npos) { return true; }
+    }
+  }
+  return false;
+}
+
+/**
+ * @brief `events` with every digit replaced by `N`: ordinals and dispatch ids drawn from
+ *        query-wide counters differ between two runs, the sequence does not.
+ */
+[[nodiscard]] std::vector<std::pair<evidence_event, std::string>> without_numbers(
+  std::vector<std::pair<evidence_event, std::string>> events)
+{
+  for (auto& [event, message] : events) {
+    for (auto& character : message) {
+      if (character >= '0' && character <= '9') { character = 'N'; }
+    }
+  }
+  return events;
 }
 
 // ----- Inputs -----
@@ -415,8 +504,10 @@ class QepIndirectConsumptionSwitchTest : public QepIndirectConsumptionTest {
     EXPECT_NE(on, nullptr);
     if (off != nullptr && on != nullptr) { expect_tables_bitwise_equal(off->view(), on->view()); }
     if (gqe::utility::evidence_enabled()) {
-      EXPECT_TRUE(opens_op_range(off_events, project_label, "gather") ||
-                  !opens_op_range(on_events, project_label, "gather"));
+      // Codex r1 item 2: the switch off is today's path. Every input here has indirect operands,
+      // so it gathers, and it shows nothing of the indirect path.
+      EXPECT_TRUE(has_gather_site(off_events, project_label));
+      EXPECT_FALSE(has_indirect_evidence(off_events));
     }
     return std::move(on_events);
   }
@@ -433,6 +524,11 @@ class QepIndirectConsumptionSwitchTest : public QepIndirectConsumptionTest {
     EXPECT_NE(off, nullptr);
     EXPECT_NE(on, nullptr);
     if (off != nullptr && on != nullptr) { expect_tables_bitwise_equal(off->view(), on->view()); }
+    if (gqe::utility::evidence_enabled()) {
+      // Codex r1 item 2: as for the project, the switch off gathers and never inserts indirectly.
+      EXPECT_TRUE(has_gather_site(off_events, aggregate_label));
+      EXPECT_FALSE(has_indirect_evidence(off_events));
+    }
     return std::move(on_events);
   }
 };
@@ -710,6 +806,196 @@ TEST_F(QepIndirectConsumptionSwitchTest, AggregateGuardsKeepGathering)
   if (!gqe::utility::evidence_enabled()) { return; }
   EXPECT_TRUE(opens_op_range(not_null_events, aggregate_label, "gather"));
   EXPECT_TRUE(opens_op_range(nullified_events, aggregate_label, "gather"));
+}
+
+// ----- Evidence sequences of the three outcomes (Codex r1 item 3, PERF-CP9-FUSION.md §12) -----
+
+/**
+ * @brief Static rejection: a root that does not lower to one AST task (a CASE, rejected on the
+ *        host before any evaluator; a mixed-type sum, rejected by the evaluator's type rules)
+ *        leaves today's sequence unchanged: the same events as with the switch off.
+ */
+TEST_F(QepIndirectConsumptionSwitchTest, StaticRejectionKeepsTodaysSequence)
+{
+  auto const source = arithmetic_source();
+  std::shared_ptr<gqe::expression> const case_root = std::make_shared<gqe::if_then_else_expression>(
+    std::make_shared<gqe::greater_expression>(
+      col(0), std::make_shared<gqe::literal_expression<int64_t>>(15)),
+    col(1),
+    std::make_shared<gqe::multiply_expression>(
+      col(1), std::make_shared<gqe::literal_expression<double>>(2.0)));
+  std::shared_ptr<gqe::expression> const mixed_root =
+    std::make_shared<gqe::add_expression>(col(0), col(1));
+  EXPECT_FALSE(gqe::expression_evaluator::may_evaluate_as_one_ast(*case_root));
+  EXPECT_TRUE(gqe::expression_evaluator::may_evaluate_as_one_ast(*mixed_root));
+  for (auto const& root : {case_root, mixed_root}) {
+    SCOPED_TRACE(root->to_string());
+    std::vector<std::unique_ptr<gqe::expression>> expressions;
+    expressions.push_back(std::make_unique<gqe::add_expression>(
+      col(0), std::make_shared<gqe::literal_expression<int64_t>>(1)));
+    expressions.push_back(root->clone());
+    qep::project_task const project{std::move(expressions)};
+    auto const input = indirect_columns(source);
+    get_query_ctx()->parameters.use_indirect_consumption = false;
+    auto [off, off_events] = run_project(project, input);
+    get_query_ctx()->parameters.use_indirect_consumption = true;
+    auto [on, on_events] = run_project(project, input);
+    ASSERT_NE(off, nullptr);
+    ASSERT_NE(on, nullptr);
+    expect_tables_bitwise_equal(off->view(), on->view());
+    if (!gqe::utility::evidence_enabled()) { continue; }
+    EXPECT_TRUE(has_gather_site(on_events, project_label));
+    EXPECT_FALSE(has_indirect_evidence(on_events));
+    EXPECT_EQ(without_numbers(off_events), without_numbers(on_events));
+  }
+}
+
+/**
+ * @brief Runtime decline: the root passes every static check, and the indirect evaluation
+ *        declines inside its range. Then the operands' one gather site runs and the root is
+ *        evaluated over the gathered columns, as today.
+ *
+ * `FLOAT32 + FLOAT32` is declared FLOAT64 (`arithmetic_output_type`), while cuDF's AST computes
+ * it in FLOAT32 (`decltype(a + b)`), so the parser's output type differs from the declared one
+ * and `try_compute_ast_column_indirect` declines. The gathered AST evaluation keeps cuDF's FLOAT32
+ * result, today's behavior; this test only needs the two runs to agree.
+ */
+TEST_F(QepIndirectConsumptionSwitchTest, RuntimeDeclineGathersAfterTheIndirectRange)
+{
+  using float_column_wrapper = cudf::test::fixed_width_column_wrapper<float>;
+  auto const source =
+    make_source({owned(float_column_wrapper{{0.5f, 1.25f, 2.0f, -3.0f}, {1, 0, 1, 1}}.release())},
+                make_positions({3, 1, 0, 2, 0}));
+  auto const root = std::make_shared<gqe::add_expression>(col(0), col(0));
+  EXPECT_TRUE(gqe::expression_evaluator::may_evaluate_as_one_ast(*root));
+  std::vector<std::unique_ptr<gqe::expression>> expressions;
+  expressions.push_back(root->clone());
+  qep::project_task const project{std::move(expressions)};
+  auto const events = expect_project_switch_equivalence(project, indirect_columns(source));
+  if (!gqe::utility::evidence_enabled()) { return; }
+  auto const label     = std::string{project_label};
+  auto const op_range  = "gqe_op:" + label + ":";
+  auto const inventory = first_event(
+    events, evidence_event::mark, "gqe_evidence:op_inventory:" + label + ":", ":2");
+  auto const null_count =
+    first_event(events, evidence_event::range_open, op_range, ":other:indirect_null_count");
+  auto const indirect_range = first_event(
+    events, evidence_event::range_open, "gqe_expr:" + label + ":", ":indirect_projection");
+  auto const declined = first_event(events,
+                                    evidence_event::mark,
+                                    "gqe_evidence:expr_outcome:" + label + ":",
+                                    ":indirect_projection:declined");
+  auto const plan = first_event(
+    events, evidence_event::mark, "gqe_evidence:expr_plan:" + label + ":", ":1:indirect_ast");
+  auto const no_dispatches = first_event(
+    events, evidence_event::mark, "gqe_evidence:expr_dispatches:" + label + ":", ":0");
+  auto const gather = first_event(events, evidence_event::range_open, op_range, ":gather");
+  EXPECT_GE(inventory, 0);
+  EXPECT_LT(inventory, null_count);
+  EXPECT_LT(null_count, indirect_range);
+  EXPECT_LT(indirect_range, plan);
+  EXPECT_LT(plan, declined);
+  EXPECT_LT(declined, no_dispatches);
+  EXPECT_LT(no_dispatches, gather);
+  EXPECT_EQ(count_events(events, evidence_event::range_open, op_range, ":gather"), 1u);
+  EXPECT_FALSE(has_mark(events, "gqe_evidence:expr_dispatch:", ":indirect_ast"));
+  EXPECT_FALSE(has_mark(events, "gqe_evidence:op_outcome:" + label + ":", ":gather:indirect"));
+}
+
+/**
+ * @brief Success: the inventory counts one null-count site per operand and the gather site; the
+ *        null-count sites come first, then one `indirect_projection` range with one `indirect_ast`
+ *        dispatch per root, and last the gather site's outcome `gather:indirect`.
+ */
+TEST_F(QepIndirectConsumptionSwitchTest, SuccessEndsWithTheIndirectGatherOutcome)
+{
+  auto const project = arithmetic_project();
+  auto const events  = expect_project_switch_equivalence(*project, indirect_columns(arithmetic_source()));
+  if (!gqe::utility::evidence_enabled()) { return; }
+  auto const label    = std::string{project_label};
+  auto const op_range = "gqe_op:" + label + ":";
+  auto const expr_range = "gqe_expr:" + label + ":";
+  auto const inventory = first_event(
+    events, evidence_event::mark, "gqe_evidence:op_inventory:" + label + ":", ":3");
+  auto const first_range =
+    first_event(events, evidence_event::range_open, expr_range, ":indirect_projection");
+  auto const outcome = first_event(
+    events, evidence_event::mark, "gqe_evidence:op_outcome:" + label + ":", ":gather:indirect");
+  EXPECT_GE(inventory, 0);
+  EXPECT_EQ(
+    count_events(events, evidence_event::range_open, op_range, ":other:indirect_null_count"), 2u);
+  for (std::size_t index = 0; index < events.size(); ++index) {
+    auto const& [event, message] = events[index];
+    if (event == evidence_event::range_open && message.starts_with(op_range) &&
+        message.ends_with(":other:indirect_null_count")) {
+      EXPECT_GT(static_cast<std::ptrdiff_t>(index), inventory);
+      EXPECT_LT(static_cast<std::ptrdiff_t>(index), first_range);
+    }
+    if (event == evidence_event::range_open && message.starts_with(expr_range) &&
+        message.ends_with(":indirect_projection")) {
+      EXPECT_LT(static_cast<std::ptrdiff_t>(index), outcome);
+    }
+  }
+  EXPECT_EQ(count_events(events, evidence_event::range_open, expr_range, ":indirect_projection"),
+            3u);
+  EXPECT_EQ(count_events(events, evidence_event::mark, "gqe_evidence:expr_dispatch:", ":indirect_ast"),
+            3u);
+  EXPECT_FALSE(has_gather_site(events, project_label));
+  EXPECT_FALSE(has_mark(events, "gqe_evidence:expr_outcome:" + label + ":", ":declined"));
+}
+
+// ----- Host-only eligibility (Codex r1 item 1) -----
+
+/** @brief The host pre-check rejects exactly the roots that never lower to one AST task. */
+TEST(QepIndirectConsumptionEligibilityTest, HostPreCheckRejectsRootsWithoutOneAst)
+{
+  using gqe::expression_evaluator;
+  auto const literal = [](int64_t value) {
+    return std::make_shared<gqe::literal_expression<int64_t>>(value);
+  };
+  EXPECT_FALSE(expression_evaluator::may_evaluate_as_one_ast(*col(0)));
+  EXPECT_TRUE(expression_evaluator::may_evaluate_as_one_ast(
+    gqe::add_expression(col(0), literal(1))));
+  EXPECT_TRUE(expression_evaluator::may_evaluate_as_one_ast(gqe::is_null_expression(col(0))));
+  EXPECT_FALSE(expression_evaluator::may_evaluate_as_one_ast(
+    gqe::if_then_else_expression(gqe::is_null_expression(col(0)).clone(), col(1), col(1))));
+  EXPECT_FALSE(expression_evaluator::may_evaluate_as_one_ast(
+    gqe::add_expression(std::make_shared<gqe::ln_expression>(col(1)), col(1))));
+  // An OR of equalities is one AST below `in_list_min_options` (16) options and a set-membership
+  // task from there on.
+  auto const or_of_equalities = [&](int options) {
+    std::shared_ptr<gqe::expression> tree =
+      std::make_shared<gqe::equal_expression>(col(0), literal(0));
+    for (int option = 1; option < options; ++option) {
+      tree = std::make_shared<gqe::logical_or_expression>(
+        tree, std::make_shared<gqe::equal_expression>(col(0), literal(option)));
+    }
+    return tree;
+  };
+  EXPECT_TRUE(expression_evaluator::may_evaluate_as_one_ast(*or_of_equalities(15)));
+  EXPECT_FALSE(expression_evaluator::may_evaluate_as_one_ast(*or_of_equalities(16)));
+}
+
+// ----- EMPTY columns (Codex r1 item 4) -----
+
+/**
+ * @brief A `type_id::EMPTY` column has every row null and no null mask. The indirect null count
+ *        counts every position without reading a mask; the gathered nullability view keeps the
+ *        column's null count, which cuDF fixes to its size.
+ */
+TEST_F(QepIndirectConsumptionTest, NullCountOfAnEmptyTypeColumnIsEveryPosition)
+{
+  cudf::column_view const empty{cudf::data_type{cudf::type_id::EMPTY}, 4, nullptr, nullptr, 0};
+  ASSERT_EQ(empty.null_count(), 4);
+  ASSERT_EQ(empty.null_mask(), nullptr);
+  int32_column_wrapper const positions{3, 0, -1, 2, 2, -4};
+  auto const stream = gqe::query_stream::default_stream().ref();
+  EXPECT_EQ(gqe::detail::count_nulls_at_positions(empty, positions, stream), 6);
+  int32_column_wrapper const no_positions{};
+  EXPECT_EQ(gqe::detail::count_nulls_at_positions(empty, no_positions, stream), 0);
+  auto const view = gqe::make_gathered_nullability_view(empty, positions, stream);
+  EXPECT_EQ(view.type().id(), cudf::type_id::EMPTY);
+  EXPECT_EQ(view.null_count(), 4);
 }
 
 }  // namespace

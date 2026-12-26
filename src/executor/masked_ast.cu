@@ -709,6 +709,8 @@ cudf::size_type count_nulls_at_positions(cudf::column_view const& source,
   GQE_EXPECTS(positions.type().id() == cudf::type_to_id<cudf::size_type>() && !positions.has_nulls(),
               "count_nulls_at_positions: positions must be INT32 without nulls");
   if (!source.has_nulls() || positions.is_empty()) { return 0; }
+  // Codex r1 item 4: nulls without a mask (`type_id::EMPTY`) are every row; each position is one.
+  if (source.null_mask() == nullptr) { return positions.size(); }
   auto const count = thrust::count_if(
     rmm::exec_policy_nosync(stream),
     thrust::make_counting_iterator<cudf::size_type>(0),

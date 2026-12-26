@@ -3158,6 +3158,85 @@ bool expression_evaluator::can_try_evaluate_indirect() const noexcept
          cudf::is_fixed_width(_root_context->data_type()) && _table.num_columns() > 0;
 }
 
+namespace {
+
+/**
+ * @brief Whether the OR tree rooted at `expression` has the host shape that `try_in_list` turns
+ * into a set-membership task: at least `in_list_min_options` EQUAL leaves, each comparing one
+ * literal with one value that is the same in every leaf. Mirrors the host part of `try_in_list`.
+ */
+[[nodiscard]] bool has_in_list_shape(binary_op_expression const& expression)
+{
+  std::size_t leaves = 0;
+  gqe::expression const* value = nullptr;
+  std::vector<gqe::expression const*> pending{&expression};
+  while (!pending.empty()) {
+    auto const* node = dynamic_cast<binary_op_expression const*>(pending.back());
+    pending.pop_back();
+    if (node == nullptr) { return false; }
+    auto const children = node->children();
+    if (children.size() != 2 || children[0] == nullptr || children[1] == nullptr) { return false; }
+    if (node->binary_operator() == cudf::binary_operator::NULL_LOGICAL_OR) {
+      pending.push_back(children[1]);
+      pending.push_back(children[0]);
+      continue;
+    }
+    if (node->binary_operator() != cudf::binary_operator::EQUAL) { return false; }
+    auto const* lhs        = children[0];
+    auto const* rhs        = children[1];
+    bool const lhs_literal = lhs->type() == gqe::expression::expression_type::literal;
+    bool const rhs_literal = rhs->type() == gqe::expression::expression_type::literal;
+    if (lhs_literal == rhs_literal) { return false; }
+    auto const* operand = lhs_literal ? rhs : lhs;
+    if (value == nullptr) {
+      value = operand;
+    } else if (!same_row_value(*value, *operand)) {
+      return false;
+    }
+    ++leaves;
+  }
+  return leaves >= in_list_min_options;
+}
+
+}  // namespace
+
+bool expression_evaluator::may_evaluate_as_one_ast(gqe::expression const& expression)
+{
+  using type = gqe::expression::expression_type;
+  if (expression.type() == type::column_reference) { return false; }
+  std::vector<gqe::expression const*> pending{&expression};
+  while (!pending.empty()) {
+    auto const* node = pending.back();
+    pending.pop_back();
+    switch (node->type()) {
+      case type::column_reference:
+      case type::literal: continue;
+      case type::is_null:
+      case type::cast: break;
+      case type::unary_op: {
+        auto const* unary = dynamic_cast<unary_op_expression const*>(node);
+        if (unary == nullptr || is_domain_checked_unary(unary->unary_operator())) { return false; }
+        break;
+      }
+      case type::binary_op: {
+        auto const* binary = dynamic_cast<binary_op_expression const*>(node);
+        if (binary == nullptr) { return false; }
+        if (binary->binary_operator() == cudf::binary_operator::NULL_LOGICAL_OR &&
+            has_in_list_shape(*binary)) {
+          return false;
+        }
+        break;
+      }
+      default: return false;
+    }
+    for (auto const* child : node->children()) {
+      if (child == nullptr) { return false; }
+      pending.push_back(child);
+    }
+  }
+  return true;
+}
+
 std::unique_ptr<cudf::column> expression_evaluator::try_evaluate_indirect(
   cudf::table_view source, cudf::column_view positions) const
 {

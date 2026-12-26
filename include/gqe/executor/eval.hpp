@@ -269,6 +269,18 @@ class expression_evaluator : public expression_visitor {
   [[nodiscard]] bool can_try_evaluate_indirect() const noexcept;
 
   /**
+   * @brief Host-only pre-check of `can_try_evaluate_indirect` (CP9 B-G3, Codex r1 item 1).
+   *
+   * Reads only the expression tree: no evaluator, no literal scalar, no IN-list copy. False when
+   * the expression certainly does not lower to one AST task: a column reference root, a CASE
+   * (`copy_if_else`), a scalar function, a subquery, a row-id column, a domain-checked unary
+   * (F19a), or an OR tree that has the host shape of a set-membership IN list (`try_in_list`).
+   * True does not imply `can_try_evaluate_indirect()`: rules that need the operand types (binary
+   * operator type rules, a checked ABS, a cast of a string) are decided by the evaluator.
+   */
+  [[nodiscard]] static bool may_evaluate_as_one_ast(gqe::expression const& expression);
+
+  /**
    * @brief Try evaluating a single-task, non-JIT fixed-width AST at gather positions (CP9 B-G3).
    *
    * The result is byte-identical to `evaluate` over the evaluator's input when that input is

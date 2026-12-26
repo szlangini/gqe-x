@@ -147,7 +147,8 @@ namespace gqe::detail {
  *
  * A negative position `p` reads row `p + source.size()`, as `cudf::gather` does for a signed
  * gather map. Launches no kernel and returns zero when `source` has no nulls or `positions` is
- * empty.
+ * empty. A column with nulls but no null mask (`type_id::EMPTY`, every row null) launches no
+ * kernel either and returns `positions.size()`.
  *
  * @param source The column that would be gathered.
  * @param positions INT32 positions without nulls, each in `[-source.size(), source.size())`.
