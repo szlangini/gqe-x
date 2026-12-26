@@ -1135,6 +1135,58 @@ TEST_F(QepTaskGraphTransformTest, IterateTransformFoldLowersAndExecutes)
   EXPECT_THAT(gqe::qep::try_row_count(*state), testing::Optional(2));  // {2, 3} -> count 2.
 }
 
+/**
+ * @brief A run of stateless transforms that share their partitions lowers into one executor task
+ *        per partition (CP9 C0, the chain task), with the default parameters.
+ *
+ * The QEP is `iterate (4 splits) -> transform -> transform -> fold`. Adapter task ids are assigned
+ * in creation order. One adapter per transform and partition gives the four accumulate adapters the
+ * ids 12 to 15 and the finalize the id 16. One chain task per partition gives 8 to 11 and 12. The
+ * result is the same: each partition keeps the row `3` of `{1, 2, 3}`.
+ */
+TEST_F(QepTaskGraphTransformTest, StatelessRunLowersIntoOneChainTaskPerPartition)
+{
+  constexpr cudf::size_type partitions = max_num_partitions;
+  auto iterate      = std::make_unique<splittable_single_chunk_iterate_task>(partitions);
+  auto first        = std::make_unique<greater_than_filter_transform_task>(/*threshold=*/1);
+  auto second       = std::make_unique<greater_than_filter_transform_task>(/*threshold=*/2);
+  auto fold         = std::make_unique<row_count_fold_task>();
+  auto const* i_ptr = iterate.get();
+  auto const* f_ptr = first.get();
+  auto const* s_ptr = second.get();
+  auto const* r_ptr = fold.get();
+  auto qep          = gqe::qep::query_execution_plan_builder()
+               .add_task(std::move(iterate))
+               .add_task(std::move(first))
+               .add_task(std::move(second))
+               .add_task(std::move(fold))
+               .add_successor(i_ptr, f_ptr)
+               .add_successor(f_ptr, s_ptr)
+               .add_successor(s_ptr, r_ptr)
+               .build();
+
+  auto graph = normalize_and_lower(ctx_ref, qep, {});
+  ASSERT_NE(graph, nullptr);
+  ASSERT_EQ(graph->stage_root_tasks.size(), 2u);
+  ASSERT_EQ(graph->stage_root_tasks[0].size(), static_cast<std::size_t>(partitions));
+  ASSERT_EQ(graph->root_tasks.size(), 1u);
+
+  std::vector<int32_t> accumulate_ids;
+  for (auto const& weak_root : graph->stage_root_tasks[0]) {
+    auto const root = weak_root.lock();
+    ASSERT_NE(root, nullptr);
+    accumulate_ids.push_back(root->task_id());
+  }
+  std::sort(accumulate_ids.begin(), accumulate_ids.end());
+  EXPECT_EQ(accumulate_ids, (std::vector<int32_t>{8, 9, 10, 11}));
+  EXPECT_EQ(graph->root_tasks.front()->task_id(), 3 * partitions);
+
+  execute_all_stages(*graph);
+  auto state = graph->root_tasks.front()->qep_state_result();
+  ASSERT_TRUE(state.has_value());
+  EXPECT_THAT(gqe::qep::try_row_count(*state), testing::Optional(partitions));
+}
+
 TEST_F(QepTaskGraphTransformTest, PerfectHashApplyConcatApplyLowersAndExecutes)
 {
   constexpr cudf::size_type partitions = 2;
