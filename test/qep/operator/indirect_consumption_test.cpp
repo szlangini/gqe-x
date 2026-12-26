@@ -32,6 +32,7 @@
 #include <gqe/qep/operator/bounded_hash_aggregate.hpp>
 #include <gqe/qep/operator/project.hpp>
 #include <gqe/qep/shapes/indirect_table.hpp>
+#include <gqe/qep/shapes/masked_table.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/types.hpp>
@@ -233,10 +234,16 @@ class QepIndirectConsumptionTest : public gqe::test::BaseFixture {
     auto events = capture.finish();
     EXPECT_TRUE(output.has_value());
     if (!output.has_value()) { return {nullptr, std::move(events)}; }
-    auto const view = qep::to_table_view(*output);
-    EXPECT_TRUE(view.has_value()) << "the computed outputs are direct columns";
-    if (!view.has_value()) { return {nullptr, std::move(events)}; }
-    return {std::make_unique<cudf::table>(*view), std::move(events)};
+    if (auto const view = qep::to_table_view(*output); view.has_value()) {
+      return {std::make_unique<cudf::table>(*view), std::move(events)};
+    }
+    // A masked input keeps its valid mask in the output: compare the mask as the first column.
+    auto const masked = qep::masked_table_view::try_from(*output);
+    EXPECT_TRUE(masked.has_value()) << "the computed outputs are direct columns";
+    if (!masked.has_value()) { return {nullptr, std::move(events)}; }
+    std::vector<cudf::column_view> columns{masked->mask};
+    columns.insert(columns.end(), masked->columns.begin(), masked->columns.end());
+    return {std::make_unique<cudf::table>(cudf::table_view{columns}), std::move(events)};
   }
 
   /**
@@ -600,22 +607,26 @@ TEST_F(QepIndirectConsumptionSwitchTest, AggregateMatchesForEveryReadColumn)
     make_positions({0, 4, 2, 1, 3, 5, 6, 0, -2, 4, 6, 1}));
   struct aggregate_case {
     cudf::aggregation::Kind kind;
+    std::optional<cudf::size_type> value;  ///< Disengaged exactly for COUNT_ALL (task contract).
     std::optional<cudf::size_type> argument;
     std::vector<cudf::data_type> types;
   };
   std::vector<aggregate_case> const cases{
-    {cudf::aggregation::SUM, std::nullopt, {int64_type, float64_type}},
-    {cudf::aggregation::MIN, std::nullopt, {int64_type, float64_type}},
-    {cudf::aggregation::MAX, std::nullopt, {int64_type, float64_type}},
-    {cudf::aggregation::COUNT_VALID, std::nullopt, {int64_type, int64_type}},
-    {cudf::aggregation::COUNT_ALL, std::nullopt, {int64_type, int64_type}},
-    {cudf::aggregation::ARGMIN, 2, {int64_type, int64_type, float64_type}},
-    {cudf::aggregation::ARGMAX, 2, {int64_type, int64_type, float64_type}},
+    {cudf::aggregation::SUM, 1, std::nullopt, {int64_type, float64_type}},
+    {cudf::aggregation::MIN, 1, std::nullopt, {int64_type, float64_type}},
+    {cudf::aggregation::MAX, 1, std::nullopt, {int64_type, float64_type}},
+    {cudf::aggregation::COUNT_VALID, 1, std::nullopt, {int64_type, int64_type}},
+    {cudf::aggregation::COUNT_ALL, std::nullopt, std::nullopt, {int64_type, int64_type}},
+    {cudf::aggregation::ARGMIN, 1, 2, {int64_type, int64_type, float64_type}},
+    {cudf::aggregation::ARGMAX, 1, 2, {int64_type, int64_type, float64_type}},
   };
   for (auto const& aggregate : cases) {
     SCOPED_TRACE(static_cast<int>(aggregate.kind));
     qep::bounded_hash_aggregate_build_task const build{
-      0, {aggregate.kind, 1, aggregate.argument, gqe::nullability::nullable}, aggregate.types, 8};
+      0,
+      {aggregate.kind, aggregate.value, aggregate.argument, gqe::nullability::nullable},
+      aggregate.types,
+      8};
     // Every column indirect.
     std::vector<qep::state_container> chunks{indirect_columns(source)};
     auto const events = expect_aggregate_switch_equivalence(build, chunks);

@@ -805,14 +805,37 @@ TEST_F(QepChainTaskTest, EvidenceMarksSkippedMembers)
     SCOPED_TRACE(engaged_exit ? "engaged empty exit" : "end of stream");
     auto const [unfused, fused] =
       expect_chain_equivalence([engaged_exit] { return early_exit_plan(engaged_exit); }, 4);
-    auto const skipped =
-      std::count_if(fused.events.begin(), fused.events.end(), [](auto const& event) {
-        return event.first == evidence_event::mark &&
-               event.second.starts_with("gqe_evidence:call_outcome:") &&
-               event.second.ends_with(":next:skipped");
-      });
-    // Partition 2 is empty: filter, project and gather are skipped there.
-    EXPECT_EQ(skipped, 3);
+    // The labels of the `next:skipped` outcomes, in order.
+    std::string const outcome_prefix = "gqe_evidence:call_outcome:";
+    std::string const skipped_suffix = ":next:skipped";
+    std::vector<std::string> skipped;
+    for (auto const& [event, message] : fused.events) {
+      if (event == evidence_event::mark && message.starts_with(outcome_prefix) &&
+          message.ends_with(skipped_suffix)) {
+        skipped.push_back(message.substr(
+          outcome_prefix.size(), message.size() - outcome_prefix.size() - skipped_suffix.size()));
+      }
+    }
+    // Partition 2 is empty. The exit member ran; its chain's filter, project and gather members
+    // are skipped, and so is the terminal writer's fold accumulate adapter of partition 2, which
+    // sees the chain's empty result, as it sees the gather adapter's result without chains.
+    auto const marks = chain_marks(fused.events);
+    ASSERT_EQ(marks.size(), static_cast<std::size_t>(num_partitions));
+    std::string const prefix = "gqe_evidence:chain:2:";
+    ASSERT_TRUE(marks[2].starts_with(prefix)) << marks[2];
+    std::vector<std::string> members;
+    auto const list = marks[2].substr(prefix.size());
+    for (std::size_t begin = 0; begin <= list.size();) {
+      auto const end = std::min(list.find(',', begin), list.size());
+      members.push_back(list.substr(begin, end - begin));
+      begin = end + 1;
+    }
+    ASSERT_EQ(members.size(), 4u);
+    ASSERT_EQ(skipped.size(), 4u);
+    EXPECT_EQ(std::vector<std::string>(skipped.begin(), skipped.begin() + 3),
+              std::vector<std::string>(members.begin() + 1, members.end()));
+    EXPECT_TRUE(skipped[3].ends_with("#2")) << skipped[3];
+    EXPECT_EQ(std::count(members.begin(), members.end(), skipped[3]), 0) << skipped[3];
   }
 }
 
