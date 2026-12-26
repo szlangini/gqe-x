@@ -198,6 +198,42 @@ class evidence_task_identity {
  *  - The wrapped `next` returns `std::nullopt` -> the adapter emits an empty container.
  *  - A predecessor emitted an empty container (it exited) -> the adapter skips the wrapped `next`
  *    and emits an empty container.
+ *
+ * # Chain task
+ *
+ * A chain is a run of QEP stateless transforms of one partition in which every transform but the
+ * last has exactly one successor, the next transform of the run (CP9 C0). The transformation
+ * lowers it into one adapter per partition instead of one adapter per transform and partition.
+ * The first transform is the adapter's own task. The others are appended with
+ * `append_chain_member` before the graph executes. `execute` then works as follows.
+ *
+ *  - It concatenates the predecessors' results into the first member's input, as for one
+ *    transform.
+ *  - It calls each member's `next` in plan order on the worker's default stream. The output of a
+ *    member is the input of the next one. There is no task boundary, no stream synchronization
+ *    and no result copy in between.
+ *  - It publishes only the last member's output, with the one synchronization of
+ *    `release_dependencies_and_emit_result`.
+ *
+ * The same functions run on the same inputs in the same order on one stream, so the result is the
+ * one the per-transform adapters publish. The early-exit protocol maps onto the members as onto
+ * per-transform adapters. A member whose `next` returns `std::nullopt`, or whose input is the
+ * empty early-exit marker, hands the marker to the next member, which is skipped with the same
+ * `skipped` outcome mark as a skipped per-transform adapter.
+ *
+ * Dropping a member's input inside the chain releases only intermediates of this adapter's own
+ * stream. Storage of the predecessors stays referenced by the predecessors' results until the
+ * final synchronization, which also releases them. A chain therefore keeps the predecessors'
+ * storage until its last member returns, where per-transform adapters release it after the first
+ * one.
+ *
+ * Each member keeps its own evidence identity, so its `gqe_task` ranges and outcome marks are
+ * those of a per-transform adapter. The adapter's NVTX range is `chain_adapter_task` for a chain
+ * of two or more members and `stateless_transform_adapter_task` otherwise.
+ *
+ * Cancellation cancels the chain as a whole. It emits each member's `cancelled` mark, from the
+ * last member to the first, as cascading per-transform adapters do, and then releases the
+ * predecessors.
  */
 class stateless_transform_adapter_task : public task,
                                          public cancellable_task_trait,
@@ -214,8 +250,61 @@ class stateless_transform_adapter_task : public task,
   /** @copydoc cancellable_task_trait::cancel */
   void cancel() override;
 
+  /**
+   * @brief Append the next stateless transform of the chain (see `# Chain task`).
+   *
+   * Must be called before the task graph executes.
+   *
+   * @param[in] qep_task The transform that consumes the current last member's output.
+   *
+   * @throws std::logic_error If `qep_task` is null or the adapter already ran.
+   */
+  void append_chain_member(std::unique_ptr<qep::stateless_transform_task> qep_task);
+
+  /** @brief Return the number of transforms the adapter runs: one, or more for a chain. */
+  [[nodiscard]] std::size_t chain_length() const noexcept { return 1 + _chain_members.size(); }
+
+  /**
+   * @brief Assign the evidence identity of an appended member.
+   *
+   * Member 0 is the adapter's own task, whose identity `set_evidence_identity` assigns. Drops the
+   * identity and counts a loss if `member` is out of range or copying fails.
+   *
+   * @param[in] member Position of the member in the chain, at least 1.
+   * @param[in] stable_key Stable key of the member's QEP task.
+   * @param[in] adapter_index The partition, which is the adapter index of every member.
+   * @param[in] task_type Name of the member's QEP task type.
+   */
+  void set_chain_member_evidence_identity(std::size_t member,
+                                          std::string_view stable_key,
+                                          std::size_t adapter_index,
+                                          std::string_view task_type) noexcept;
+
+  /** @brief Return the evidence label of each member in chain order. */
+  [[nodiscard]] std::vector<std::string_view> evidence_chain_labels() const;
+
  private:
-  std::unique_ptr<qep::stateless_transform_task> _qep_task;
+  /** @brief Evidence identity of an appended chain member, readable by its adapter. */
+  class chain_member_identity : public evidence_task_identity {
+   public:
+    using evidence_task_identity::evidence_label;
+    using evidence_task_identity::evidence_task_type;
+  };
+
+  /** @brief One appended chain member: its task and its evidence identity. */
+  struct chain_member {
+    std::unique_ptr<qep::stateless_transform_task> qep_task;  ///< Reset once it ran.
+    chain_member_identity identity;                           ///< Member's own label and type.
+  };
+
+  /** @brief Return the evidence label of member `member`. */
+  [[nodiscard]] std::string_view member_label(std::size_t member) const noexcept;
+
+  /** @brief Return the evidence task type of member `member`. */
+  [[nodiscard]] std::string_view member_type(std::size_t member) const noexcept;
+
+  std::unique_ptr<qep::stateless_transform_task> _qep_task;  ///< Member 0.
+  std::vector<chain_member> _chain_members;                  ///< Members 1 and later.
 };
 
 /**

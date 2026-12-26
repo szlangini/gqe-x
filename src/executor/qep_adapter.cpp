@@ -401,59 +401,123 @@ stateless_transform_adapter_task::stateless_transform_adapter_task(
   register_successor_with_same_stage_tasks(this->subqueries(), this->stage_id());
 }
 
+void stateless_transform_adapter_task::append_chain_member(
+  std::unique_ptr<qep::stateless_transform_task> qep_task)
+{
+  GQE_EXPECTS(qep_task != nullptr,
+              "stateless_transform_adapter_task::append_chain_member: qep_task must not be null");
+  GQE_EXPECTS(_qep_task != nullptr && !qep_state_result().has_value(),
+              "stateless_transform_adapter_task::append_chain_member: the adapter already ran");
+  _chain_members.push_back(chain_member{std::move(qep_task), {}});
+}
+
+void stateless_transform_adapter_task::set_chain_member_evidence_identity(
+  std::size_t member,
+  std::string_view stable_key,
+  std::size_t adapter_index,
+  std::string_view task_type) noexcept
+{
+  if (member == 0 || member > _chain_members.size()) {
+    utility::evidence_record_loss();
+    return;
+  }
+  _chain_members[member - 1].identity.set_evidence_identity(stable_key, adapter_index, task_type);
+}
+
+std::vector<std::string_view> stateless_transform_adapter_task::evidence_chain_labels() const
+{
+  std::vector<std::string_view> labels;
+  labels.reserve(chain_length());
+  for (std::size_t member = 0; member < chain_length(); ++member) {
+    labels.push_back(member_label(member));
+  }
+  return labels;
+}
+
+std::string_view stateless_transform_adapter_task::member_label(std::size_t member) const noexcept
+{
+  return member == 0 ? evidence_label() : _chain_members[member - 1].identity.evidence_label();
+}
+
+std::string_view stateless_transform_adapter_task::member_type(std::size_t member) const noexcept
+{
+  return member == 0 ? evidence_task_type()
+                     : _chain_members[member - 1].identity.evidence_task_type();
+}
+
 void stateless_transform_adapter_task::execute()
 {
   prepare_dependencies();
-  utility::nvtx_scoped_range range{"stateless_transform_adapter_task"};
+  // CP9 C0: a chain of two or more members names its range after the chain task.
+  utility::nvtx_scoped_range range{chain_length() > 1 ? "chain_adapter_task"
+                                                      : "stateless_transform_adapter_task"};
 
-  // Use this worker's cuDF default stream for every operation performed by this adapter.
+  // Use this worker's cuDF default stream for every operation performed by this adapter, including
+  // every chain member, so the members are ordered by the stream alone.
   auto const stream_handle                = gqe::query_stream::default_stream();
   rmm::device_async_resource_ref const mr = cudf::get_current_device_resource_ref();
 
   auto const deps = dependencies();
   GQE_EXPECTS(!deps.empty(), "stateless_transform_adapter_task: expected at least one predecessor");
 
-  std::optional<qep::state_container> result;
-  {
-    // `stateless_transform_task::next` is N-ary over its pipelined inputs: horizontally concatenate
-    // every predecessor's qep_state container into one `next` input, preserving dependency order.
-    // A disengaged input means every predecessor early-exited, so the wrapped `next` is skipped
-    // and the exit passes on.
-    //
-    // Scoped so the input's shared_state refs to upstream columns drop as soon as `next` returns.
-    // A column the result keeps alive holds its own ref via the result container; one the operator
-    // did not carry forward loses its ref here, then its last ref when the dependencies are
-    // released below (`release_dependencies_and_emit_result`).
-    auto next_input = concatenate_pipelined_results(deps, "stateless_transform_adapter_task");
-    if (next_input.has_value()) {
-      utility::evidence_task_call const evidence{evidence_label(), "next", evidence_task_type()};
-      evidence_note_empty_input(evidence_label(), "next", *next_input);
-      result = _qep_task->next(
-        qep::state_container_view(*next_input), get_context_reference(), stream_handle, mr);
-      if (!result.has_value()) {
-        utility::evidence_mark("call_outcome", evidence_label(), "next", "end_of_stream");
+  // `stateless_transform_task::next` is N-ary over its pipelined inputs: horizontally concatenate
+  // every predecessor's qep_state container into one `next` input, preserving dependency order.
+  // A disengaged input means every predecessor early-exited, so the wrapped `next` is skipped
+  // and the exit passes on.
+  //
+  // A column the result keeps alive holds its own ref via the result container; one the operator
+  // did not carry forward loses its ref when the member's input is dropped, then its last ref when
+  // the dependencies are released below (`release_dependencies_and_emit_result`).
+  std::optional<qep::state_container> current =
+    concatenate_pipelined_results(deps, "stateless_transform_adapter_task");
+
+  // Run the members in plan order. `current` is the input of member `member` and, after the call,
+  // its output. A disengaged `current` is the early-exit marker: the member is skipped and the
+  // marker passes on, as between per-transform adapters.
+  for (std::size_t member = 0; member < chain_length(); ++member) {
+    auto& qep_task = member == 0 ? _qep_task : _chain_members[member - 1].qep_task;
+    std::optional<qep::state_container> output;
+    if (current.has_value()) {
+      auto const label = member_label(member);
+      utility::evidence_task_call const evidence{label, "next", member_type(member)};
+      evidence_note_empty_input(label, "next", *current);
+      output = qep_task->next(
+        qep::state_container_view(*current), get_context_reference(), stream_handle, mr);
+      if (!output.has_value()) {
+        utility::evidence_mark("call_outcome", label, "next", "end_of_stream");
       }
     } else {
       // Opt-in evidence: every predecessor early-exited, so the wrapped `next` is not called.
-      utility::evidence_mark("call_outcome", evidence_label(), "next", "skipped");
+      utility::evidence_mark("call_outcome", member_label(member), "next", "skipped");
     }
-  }
+    // An engaged but empty output is the early-exit marker a per-transform adapter would publish
+    // for its successor, so the next member sees it as an exit as well.
+    if (output.has_value() && output->empty()) { output.reset(); }
 
-  // Drop upstream refs before publishing our result so any input column not carried forward in
-  // `result` is released before downstream consumers start.
-  _qep_task.reset();
+    // Drop this member's input after its evidence range closed. Intermediates of this stream are
+    // released in stream order. The predecessors' storage stays referenced by their results.
+    current = std::move(output);
+
+    // Drop the member's task before the next member starts, as a per-transform adapter does
+    // before it publishes.
+    qep_task.reset();
+  }
 
   // `next` returns `nullopt` to signal an early exit (see the class contract). Every task-graph
   // task must emit exactly one result, so represent the exit as an empty container. CP7: one
   // synchronization for the release and the publication.
   release_dependencies_and_emit_result(
-    result.has_value() ? std::move(*result) : qep::state_container{}, stream_handle.ref());
+    current.has_value() ? std::move(*current) : qep::state_container{}, stream_handle.ref());
 }
 
 void stateless_transform_adapter_task::cancel()
 {
   if (qep_state_result().has_value()) { return; }
-  utility::evidence_mark("call_outcome", evidence_label(), "cancel", "cancelled");
+  // Cascading per-transform adapters mark the last transform first, then release its predecessor,
+  // which marks itself. A chain emits the same marks in the same order.
+  for (std::size_t member = chain_length(); member-- > 0;) {
+    utility::evidence_mark("call_outcome", member_label(member), "cancel", "cancelled");
+  }
   auto const stream_handle = gqe::query_stream::default_stream();
   release_same_stage_tasks(dependencies(), stage_id());
   release_same_stage_tasks(subqueries(), stage_id());

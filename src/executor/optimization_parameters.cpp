@@ -347,6 +347,8 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.join_materialization_threshold =
       parse_env_variable("GQE_JOIN_MATERIALIZATION_THRESHOLD", p.join_materialization_threshold);
 
+    p.use_chain_tasks = parse_env_variable("GQE_USE_CHAIN_TASKS", p.use_chain_tasks);
+
     p.read_use_zero_copy = parse_env_variable("GQE_READ_USE_ZERO_COPY", p.read_use_zero_copy);
     p.source_reader      = parse_env_variable("GQE_SOURCE_READER", p.source_reader);
 

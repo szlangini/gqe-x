@@ -242,6 +242,18 @@ target_link_libraries(qep_adapter_test PUBLIC cudf::cudftestutil
                                               cudf::cudftestutil_impl)
 add_test(NAME qep_adapter COMMAND qep_adapter_test)
 
+add_executable(qep_chain_task_test executor/qep_chain_task_test.cpp)
+target_include_directories(qep_chain_task_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_chain_task_test PUBLIC gqe)
+target_link_libraries(qep_chain_task_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(qep_chain_task_test PUBLIC cudf::cudftestutil
+                                                 cudf::cudftestutil_impl)
+add_test(NAME qep_chain_task COMMAND qep_chain_task_test)
+add_test(NAME qep_chain_task_evidence COMMAND qep_chain_task_test)
+set_tests_properties(qep_chain_task_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                      GQE_EVIDENCE=set:1)
+
 add_executable(qep_algorithms_test qep/algorithms_test.cpp)
 target_include_directories(qep_algorithms_test
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)

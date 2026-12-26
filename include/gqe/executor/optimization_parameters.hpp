@@ -152,6 +152,14 @@ struct optimization_parameters_data {
           ///< count, and the policy applies after residual filtering. Must be finite and in
           ///< [0, 1]. Zero disables it. Ignored by the legacy backend and by early
           ///< materialization. Overridable via GQE_JOIN_MATERIALIZATION_THRESHOLD.
+  bool use_chain_tasks =
+    true;  ///< CP9 C0: lower a run of QEP stateless transforms that share their partitions, where
+           ///< each transform but the last has exactly one successor, into one executor task per
+           ///< partition. The task calls every transform's `next` in plan order on the worker's
+           ///< stream and publishes only the last result, so the intermediate task boundaries,
+           ///< their stream synchronizations and their result copies go away. Results are the
+           ///< same; every transform keeps its evidence ranges and marks. Ignored by the legacy
+           ///< backend. Overridable via GQE_USE_CHAIN_TASKS.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
   source_reader_type source_reader =

@@ -174,6 +174,9 @@ struct transform_state {
   int32_t current_task_id = 0;  ///< Running, globally-unique adapter task id.
   std::vector<std::shared_ptr<task>>
     stage_roots;  ///< Stage roots, in registration order; grouped by `build_stage_root_tasks`.
+  std::vector<qep::task const*>
+    chain_heads;  ///< CP9 C0: the first QEP task of each chain of two or more stateless
+                  ///< transforms, in lowering order. Its outputs are the chain adapters.
 
   /** @brief The depth-layered stage of the pipeline that owns QEP task `qt`. */
   [[nodiscard]] int32_t stage_of(qep::task const* qt) const
@@ -341,6 +344,13 @@ class transform_visitor : public qep::qep_visitor {
       GQE_EXPECTS(_state->outputs.at(pred).size() == num_partitions,
                   "qep_task_graph_transform: stateless_transform_task predecessors must share the "
                   "same number of partitions");
+    }
+
+    // CP9 C0: extend the predecessor's chain instead of lowering new adapters (see
+    // `chain_predecessor`).
+    if (auto const* chained = chain_predecessor(qep_task, preds)) {
+      append_to_chain(qep_task, chained);
+      return;
     }
 
     // Each adapter is a pure pipeline stage (not a pipeline breaker), so it stays in its
@@ -514,6 +524,89 @@ class transform_visitor : public qep::qep_visitor {
   }
 
  private:
+  /**
+   * @brief CP9 C0: return the predecessor whose chain adapters `qep_task` joins, or null.
+   *
+   * A stateless transform joins its predecessor's chain when all of the following hold.
+   *
+   *  - `use_chain_tasks` is set.
+   *  - It has exactly one predecessor, a stateless transform in the same stage.
+   *  - That predecessor has exactly one successor, this transform. No other consumer then reads
+   *    the predecessor's per-partition output, which the chain no longer publishes.
+   *  - Every adapter of the predecessor is a stateless adapter that has not run.
+   *
+   * The adapters of a stateless transform are one per partition, so the joining transform keeps
+   * the predecessor's partitioning.
+   */
+  [[nodiscard]] qep::task const* chain_predecessor(qep::stateless_transform_task const& qep_task,
+                                                   std::span<qep::task const* const> preds) const
+  {
+    if (!_query_ctx->parameters.use_chain_tasks || preds.size() != 1) { return nullptr; }
+    auto const* pred = preds.front();
+    if (dynamic_cast<qep::stateless_transform_task const*>(pred) == nullptr) { return nullptr; }
+    if (_qep->successors_view(pred).size() != 1) { return nullptr; }
+    if (_state->stage_of(pred) != _state->stage_of(&qep_task)) { return nullptr; }
+    auto const& pred_adapters = _state->outputs.at(pred);
+    if (pred_adapters.empty()) { return nullptr; }
+    for (auto const& adapter : pred_adapters) {
+      if (dynamic_cast<stateless_transform_adapter_task*>(adapter.get()) == nullptr) {
+        return nullptr;
+      }
+    }
+    return pred;
+  }
+
+  /**
+   * @brief CP9 C0: append a clone of `qep_task` to every chain adapter of `pred`.
+   *
+   * The adapters become the outputs of `qep_task` as well. The predecessor's entry keeps them, so
+   * the evidence manifest still lists one stateless adapter per partition for every member.
+   */
+  void append_to_chain(qep::stateless_transform_task const& qep_task, qep::task const* pred)
+  {
+    auto adapters = _state->outputs.at(pred);
+    for (std::size_t index = 0; index < adapters.size(); ++index) {
+      auto* const chain = static_cast<stateless_transform_adapter_task*>(adapters[index].get());
+      if (chain->chain_length() == 1 && index == 0) { record_chain_head(pred); }
+      chain->append_chain_member(qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task));
+      assign_chain_member_evidence_identity(qep_task, *chain, index);
+    }
+    GQE_LOG_TRACE(
+      "qep_task_graph_transform: appended stateless_transform_task to {} chain adapter(s) "
+      "(chain length {})",
+      adapters.size(),
+      static_cast<stateless_transform_adapter_task*>(adapters.front().get())->chain_length());
+    _state->outputs[&qep_task] = std::move(adapters);
+  }
+
+  /**
+   * @brief Record `head`, the only member of adapters that are about to become a chain.
+   */
+  void record_chain_head(qep::task const* head) { _state->chain_heads.push_back(head); }
+
+  /**
+   * @brief Assign the evidence identity of `qep_task` to the last member of `chain`.
+   *
+   * A no-op when evidence is disabled. A missing identity is counted as a lost record.
+   */
+  void assign_chain_member_evidence_identity(qep::task const& qep_task,
+                                             stateless_transform_adapter_task& chain,
+                                             std::size_t adapter_index) const noexcept
+  {
+    if (_evidence_labels == nullptr || _evidence_labels->empty()) { return; }
+    try {
+      auto const label = _evidence_labels->find(&qep_task);
+      if (label == _evidence_labels->end()) {
+        utility::evidence_record_loss();
+        return;
+      }
+      chain.set_chain_member_evidence_identity(
+        chain.chain_length() - 1, label->second.key, adapter_index, label->second.type);
+    } catch (...) {
+      utility::evidence_record_loss();
+    }
+  }
+
   /**
    * @brief Assign the evidence identity of `qep_task` to one of its adapters.
    *
@@ -702,6 +795,31 @@ void emit_evidence_task_manifest(query_context const& query_ctx,
       log += " [";
       log += detail;
       log += "]";
+    }
+    // CP9 C0: one `gqe_evidence:chain:<partition>:<label>,<label>,...` mark per chain adapter, in
+    // the order of the chains' heads and then of the partitions. The labels are those of the
+    // members' `gqe_task` ranges, in execution order.
+    for (auto const* head : state.chain_heads) {
+      auto const outputs = state.outputs.find(head);
+      if (outputs == state.outputs.end()) { continue; }
+      for (std::size_t partition = 0; partition < outputs->second.size(); ++partition) {
+        auto const* chain =
+          dynamic_cast<stateless_transform_adapter_task const*>(outputs->second[partition].get());
+        if (chain == nullptr || chain->chain_length() < 2) {
+          utility::evidence_record_loss();
+          continue;
+        }
+        std::string members;
+        for (auto const label : chain->evidence_chain_labels()) {
+          if (!members.empty()) { members += ','; }
+          members += label;
+        }
+        auto const detail = std::format("{}:{}", partition, members);
+        utility::evidence_mark("chain", detail);
+        log += " [chain:";
+        log += detail;
+        log += "]";
+      }
     }
     utility::evidence_log(log);
   } catch (...) {
