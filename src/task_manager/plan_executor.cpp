@@ -364,7 +364,16 @@ compacted_result_view compact_sliced_strings(cudf::table_view view,
       column.type().id() == cudf::type_id::STRING && column.size() > 0 &&
       (column.offset() != 0 ||
        column.child(cudf::strings_column_view::offsets_column_index).size() != column.size() + 1);
-    if (!is_sliced_string) {
+    // CP7: `cudf::to_arrow_host` gives a sliced LIST column its unshifted offsets over the whole
+    // child (array offset 0, first offset k > 0), and a sliced STRUCT its sliced children. Arrow's
+    // IPC writer then cuts the child to [k, last) but rebases the offsets only for a non-zero
+    // array offset, so the slice read back has offsets past its child ("Offset invariant failure";
+    // concatenating it fails with "array slice would exceed array length"). The copy starts at
+    // row 0, so its offsets start at 0.
+    bool const is_sliced_nested =
+      (column.type().id() == cudf::type_id::LIST || column.type().id() == cudf::type_id::STRUCT) &&
+      column.size() > 0 && column.offset() != 0;
+    if (!is_sliced_string && !is_sliced_nested) {
       columns.push_back(column);
       continue;
     }

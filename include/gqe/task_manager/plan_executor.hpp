@@ -237,7 +237,10 @@ struct compacted_result_view {
  * schema and values are therefore the same as the slice's.
  *
  * A column counts as sliced if its offset is not zero or its offsets child has more entries than
- * its rows plus one. Columns of other types and unsliced STRING columns are not copied.
+ * its rows plus one. CP7: LIST and STRUCT columns with a non-zero offset are copied as well, since
+ * their host copy would otherwise encode offsets past the encoded child (see the definition).
+ * Columns of other types, unsliced STRING columns and nested columns at offset zero are not
+ * copied.
  *
  * @param[in] view The rows to copy to the host.
  * @param[in] stream The stream of the copies.
