@@ -160,8 +160,11 @@ TEST_F(ResultRegion, HoldDefersReleasesAndShrinks)
     second.reset();
     EXPECT_EQ(pool->deferred_releases(), 3U);
     EXPECT_LE(free_memory(), free_with_regions) << "a region was freed during the hold";
-    EXPECT_EQ(pool->live_bytes(), 0);
+    // Review r2: the deferred regions still count against the budget until they are freed.
+    EXPECT_EQ(pool->live_bytes(), 6 * mib);
+    EXPECT_EQ(pool->allocate(2 * mib, 6 * mib), nullptr) << "the budget forgot deferred regions";
   }
+  EXPECT_EQ(pool->live_bytes(), 0);
   EXPECT_EQ(pool->deferred_releases(), 0U);
   EXPECT_EQ(free_memory(), baseline);
 }

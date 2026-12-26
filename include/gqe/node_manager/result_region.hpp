@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace gqe {
@@ -213,7 +214,7 @@ class result_region_pool final : public result_region::owner,
   [[nodiscard]] std::shared_ptr<result_region> allocate(std::int64_t bytes,
                                                         std::int64_t budget_bytes) noexcept;
 
-  /** @brief The bytes of all live regions. */
+  /** @brief The bytes of all live regions, and of released ones a hold has not yet freed. */
   [[nodiscard]] std::int64_t live_bytes() const noexcept;
 
   /** @brief The segment's free memory (an upper bound for one region), 0 after @ref close. */
@@ -237,7 +238,6 @@ class result_region_pool final : public result_region::owner,
   class release_hold {
    public:
     release_hold() = default;
-    explicit release_hold(std::shared_ptr<result_region_pool> pool) noexcept;
     release_hold(release_hold&&) noexcept;
     release_hold& operator=(release_hold&&) noexcept;
     release_hold(release_hold const&)            = delete;
@@ -245,6 +245,10 @@ class result_region_pool final : public result_region::owner,
     ~release_hold();
 
    private:
+    friend class result_region_pool;
+    /// Only @ref hold_releases, which counted the hold (review r2).
+    explicit release_hold(std::shared_ptr<result_region_pool> pool) noexcept;
+
     std::shared_ptr<result_region_pool> _pool;
   };
 
@@ -273,8 +277,9 @@ class result_region_pool final : public result_region::owner,
   std::int64_t _live   = 0;
   std::size_t _regions = 0;  ///< Live regions (each can be deferred once).
   std::int64_t _holds  = 0;
-  std::vector<std::byte*> _deferred;  ///< Released during a hold, freed after it; its capacity
-                                      ///< covers every live region while held.
+  /// Released during a hold, freed after it; its capacity covers every live region while held.
+  /// Their bytes stay in `_live` (the budget) until they are freed (review r2).
+  std::vector<std::pair<std::byte*, std::int64_t>> _deferred;
 };
 
 }  // namespace gqe::node_manager

@@ -1117,6 +1117,14 @@ TEST_F(ExecutePlanStream, E6CountsTransportsOnArrival)
     EXPECT_NE(marks[0].find("result_handoff:q-e6:4:discarded:1:0:0"), std::string::npos)
       << marks[0];
   }
+  {
+    // Review r2: a shared slice after the status still counts as arrived.
+    host_region host;
+    auto const marks = handoff_marks(host.region, {status_of(0), host.shared_slice(0, {1})});
+    ASSERT_EQ(marks.size(), 1U);
+    EXPECT_NE(marks[0].find("result_handoff:q-e6:4:discarded:1:0:"), std::string::npos)
+      << marks[0];
+  }
 }
 
 }  // namespace

@@ -151,7 +151,13 @@ void execute_plan_stream::add(proto::ExecutePlanResponse message)
     _batches.clear();
   };
   if (_status.has_value()) {
-    // Nothing may follow the status message, neither a slice nor a second status.
+    // Nothing may follow the status message, neither a slice nor a second status. E6 still
+    // counts a slice that arrives there (review r2).
+    if (message.has_shared_slice()) {
+      ++_shared_messages;
+    } else if (!message.arrow_ipc_result().empty()) {
+      ++_ipc_messages;
+    }
     fail("a message after the status message");
     return;
   }

@@ -224,7 +224,8 @@ void result_region_pool::end_hold() noexcept
 {
   std::scoped_lock guard(_mutex);
   if (--_holds > 0) { return; }
-  for (auto* const base : _deferred) {
+  for (auto const& [base, bytes] : _deferred) {
+    _live -= bytes;
     deallocate_locked(base);
   }
   _deferred.clear();
@@ -243,14 +244,14 @@ void result_region_pool::deallocate_locked(std::byte* base) noexcept
 void result_region_pool::release(std::byte* base, std::int64_t bytes) noexcept
 {
   std::scoped_lock guard(_mutex);
-  _live -= bytes;
   --_regions;
   if (_holds > 0) {
     // Cannot throw: the hold reserved room for every live region, and a region allocated during
-    // the hold reserved its own.
-    _deferred.push_back(base);
+    // the hold reserved its own. The bytes count against the budget until they are freed.
+    _deferred.emplace_back(base, bytes);
     return;
   }
+  _live -= bytes;
   deallocate_locked(base);
 }
 

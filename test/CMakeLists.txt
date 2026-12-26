@@ -1975,7 +1975,8 @@ target_link_libraries(flight_sql_lifecycle_test PRIVATE gqe GTest::gtest_main
 target_compile_definitions(flight_sql_lifecycle_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
 # CP7 result path v3: the result-region cases read `region` from the fixture and run only in their
-# own entry, on one GPU. The entry must run exactly its cases, none skipped (review r1): the two
+# own entry, on one GPU and the campaign backend (qep_task_graph, review r2; the node manager the
+# test launches inherits the variable). The entry must run exactly its cases, none skipped (review r1): the two
 # that need no hook in every build, all five with -DGQE_ENABLE_FAULT_INJECTION=ON.
 set(GQEX_CP7_RESULT_LIFECYCLE_ALL
     "*FlightSqlLifecycleTest.Result*:*FlightSqlLifecycleTest.CancelledResultRegion*")
@@ -1994,7 +1995,8 @@ add_test(NAME flight_sql_cp7_result_lifecycle_test
          COMMAND flight_sql_lifecycle_test --gtest_filter=${GQEX_CP7_RESULT_LIFECYCLE_TESTS})
 set_tests_properties(
   flight_sql_cp7_result_lifecycle_test
-  PROPERTIES ENVIRONMENT_MODIFICATION "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE}"
+  PROPERTIES ENVIRONMENT_MODIFICATION
+             "TPCH_DATA_PATH=set:${GQEX_TPCH_FIXTURE};GQE_EXECUTION_BACKEND=set:qep_task_graph"
              FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]"
              PASS_REGULAR_EXPRESSION
              "\\[  PASSED  \\] ${GQEX_CP7_RESULT_LIFECYCLE_COUNT} tests")
