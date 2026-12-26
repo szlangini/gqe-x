@@ -1261,7 +1261,12 @@ TEST_F(QepJoinSpecificIntegrationTest, DefaultHashJoinBuildsHashTableOncePerJoin
         // At least two probe batches ran; the table was built once, in the build finalize.
         // An empty build may reach the probes without a build relation (no site at all), so only
         // the non-empty build pins the finalize site exactly.
-        if (per_batch) {
+        // An empty build's estimate is 0 bytes, which fits any non-zero bound: with the bound too
+        // small only for a non-empty build, the empty build still builds once (or not at all).
+        if (per_batch && empty_build && policy.once) {
+          EXPECT_EQ(counts.probe_scope, 0u);
+          EXPECT_LE(counts.build_scope, 1u);
+        } else if (per_batch) {
           // One table per probe batch, none in the finalize.
           EXPECT_EQ(counts.build_scope, 0u);
           if (!empty_build) {

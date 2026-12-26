@@ -48,6 +48,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1093,6 +1094,35 @@ std::unique_ptr<arrow::flight::sql::FlightSqlClient> flight_sql_client(int port)
   return std::make_unique<arrow::flight::sql::FlightSqlClient>(std::move(*client));
 }
 
+/**
+ * The Substrait plan gqe-cli sends for @p sql (the node manager's GetFlightInfo takes only
+ * Substrait plans), written by gqe-cli's `GQE_CLI_DUMP_SUBSTRAIT_PLAN` while it runs the query
+ * once. Empty if gqe-cli failed or wrote nothing.
+ */
+std::string substrait_plan_of(char const* client_bin, int port, std::string_view sql)
+{
+  auto const path =
+    std::filesystem::temp_directory_path() / std::format("gqe_cp7_plan_{}", getpid());
+  std::filesystem::remove(path);
+  setenv("GQE_CLI_DUMP_SUBSTRAIT_PLAN", path.c_str(), 1);
+  auto [exit_code, output] = run_sql(client_bin, port, sql);
+  unsetenv("GQE_CLI_DUMP_SUBSTRAIT_PLAN");
+  if (exit_code != 0) { return {}; }
+  std::ifstream file(path, std::ios::binary);
+  std::string plan((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  std::filesystem::remove(path);
+  return plan;
+}
+
+/// Runs @p plan's GetFlightInfo: the node manager executes it and holds the result until DoGet.
+arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> hold_result(
+  arrow::flight::sql::FlightSqlClient& client, std::string const& plan)
+{
+  // The Substrait release gqe-cli states (rust/gqe-cli/src/client.rs).
+  return client.ExecuteSubstrait(arrow::flight::FlightCallOptions{},
+                                 arrow::flight::sql::SubstraitPlan{plan, "0.63.0"});
+}
+
 /// The rows of @p info's result, fetched with DoGet; -1 on an error (in @p error).
 std::int64_t fetch_rows(arrow::flight::sql::FlightSqlClient& client,
                         arrow::flight::FlightInfo const& info,
@@ -1170,13 +1200,15 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionHeldUntilDoGet)
     run_sql_or_fail(std::format("COPY region FROM '{}/region' (FORMAT parquet);", data_path_)));
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO false"));
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail(result_region_select));
+  auto const plan = substrait_plan_of(client_bin_, port_, result_region_select);
+  ASSERT_FALSE(plan.empty()) << "gqe-cli wrote no Substrait plan (GQE_CLI_DUMP_SUBSTRAIT_PLAN)";
   auto const baseline = stable_free_memory();
   auto client         = flight_sql_client(port_);
   ASSERT_NE(client, nullptr);
 
   // gRPC path: no region while held.
   {
-    auto info = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+    auto info = hold_result(*client, plan);
     ASSERT_TRUE(info.ok()) << info.status().ToString();
     EXPECT_EQ(stable_free_memory(), baseline) << "a result on the gRPC path holds segment memory";
     std::string error;
@@ -1184,11 +1216,11 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionHeldUntilDoGet)
   }
 
   ASSERT_NO_FATAL_FAILURE(run_sql_or_fail("SET use_shared_memory_results TO true"));
-  auto first = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+  auto first = hold_result(*client, plan);
   ASSERT_TRUE(first.ok()) << first.status().ToString();
   auto const one_held = stable_free_memory();
   EXPECT_LE(one_held, baseline - 4096) << "no region is held for the shared result";
-  auto second = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+  auto second = hold_result(*client, plan);
   ASSERT_TRUE(second.ok()) << second.status().ToString();
   EXPECT_LE(stable_free_memory(), one_held - 4096) << "the second result holds no region";
 
@@ -1276,9 +1308,12 @@ TEST_P(FlightSqlLifecycleTest, ResultRegionAllocationFailureFallsBack)
   auto [exit_code, output] = run_sql(client_bin_, port_, result_region_select);
   EXPECT_EQ(exit_code, 0) << output;
   EXPECT_EQ(output, expected) << "the gRPC fallback printed something else";
+  auto const plan = substrait_plan_of(client_bin_, port_, result_region_select);
+  ASSERT_FALSE(plan.empty()) << "gqe-cli wrote no Substrait plan (GQE_CLI_DUMP_SUBSTRAIT_PLAN)";
+  EXPECT_EQ(wait_for_free_memory(baseline), baseline);
   auto client = flight_sql_client(port_);
   ASSERT_NE(client, nullptr);
-  auto info = client->Execute(arrow::flight::FlightCallOptions{}, result_region_select);
+  auto info = hold_result(*client, plan);
   ASSERT_TRUE(info.ok()) << info.status().ToString();
   EXPECT_EQ(stable_free_memory(), baseline) << "a rank without a region held segment memory";
   std::string error;
