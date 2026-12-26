@@ -270,6 +270,12 @@ class lightweight_output_column_builder : public output_column_builder {
   /// Opt-in evidence: the sites of `make_cudf_column` (decompress, null mask). Valid after submit.
   [[nodiscard]] std::uint64_t evidence_op_count() const noexcept;
 
+  /**
+   * @brief Declare that the allocations of `submit_materialization_requests` are complete on the
+   * submit stream (the caller synchronized it), so `make_cudf_column` on another stream need not.
+   */
+  void set_allocation_ordered() noexcept { _allocation_ordered = true; }
+
   /// Opt-in evidence: the output position named by the `lwc_decode` mark.
   void set_evidence_position(std::size_t position) noexcept;
 
@@ -308,6 +314,7 @@ class lightweight_output_column_builder : public output_column_builder {
   rmm::device_buffer _chars_buffer;  ///< Strings: the output characters.
   rmm::device_buffer _staging;  ///< Staged payloads.
   std::optional<cuda::stream_ref> _allocation_stream;  ///< The stream of the buffers' allocation.
+  bool _allocation_ordered = false;  ///< Whether the caller synchronized the allocation stream.
 };
 
 

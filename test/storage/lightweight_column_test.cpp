@@ -266,6 +266,72 @@ class owned_row_groups : public std::deque<gqe::storage::row_group> {
   rmm::mr::pinned_host_memory_resource* _mr;
 };
 
+/**
+ * @brief A device resource whose allocations of `bytes` bytes throw `std::bad_alloc` from the
+ * `fail_at`-th one on (counted from 1), while armed; all others go to the current resource.
+ */
+class failing_device_resource {
+ public:
+  failing_device_resource(std::size_t bytes, int fail_at) : _bytes(bytes), _fail_at(fail_at) {}
+
+  void* allocate(cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    if (_state->armed && bytes == _bytes && ++_state->matches >= _fail_at) {
+      ++_state->failures;
+      throw std::bad_alloc();
+    }
+    return _upstream.allocate(stream, bytes, alignment);
+  }
+  void deallocate(cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    _upstream.deallocate(stream, ptr, bytes, alignment);
+  }
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    return allocate(cuda::stream_ref{cudf::get_default_stream().get()}, bytes, alignment);
+  }
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    deallocate(cuda::stream_ref{cudf::get_default_stream().get()}, ptr, bytes, alignment);
+  }
+  friend void get_property(failing_device_resource const&, cuda::mr::device_accessible) noexcept
+  {
+  }
+  [[nodiscard]] bool operator==(failing_device_resource const& other) const noexcept
+  {
+    return _state == other._state;
+  }
+  [[nodiscard]] bool operator!=(failing_device_resource const& other) const noexcept
+  {
+    return !(*this == other);
+  }
+
+  void arm(bool armed) noexcept
+  {
+    _state->armed   = armed;
+    _state->matches = 0;
+  }
+  [[nodiscard]] int failures() const noexcept { return _state->failures; }
+
+ private:
+  struct state {
+    bool armed   = false;
+    int matches  = 0;
+    int failures = 0;
+  };
+  std::shared_ptr<state> _state = std::make_shared<state>();
+  rmm::device_async_resource_ref _upstream = cudf::get_current_device_resource_ref();
+  std::size_t _bytes;
+  int _fail_at;
+};
+
 /// The bytes of a fixed-width column's values, null slots included.
 std::vector<std::byte> value_bytes(cudf::column_view const& column)
 {
@@ -417,6 +483,67 @@ class LightweightColumnTest : public gqe::test::BaseFixture {
     expect_same_bytes(expected->view(), actual->view());
   }
 
+  /// Opt-in evidence: the marks of one read under the task label `label`.
+  std::vector<std::string> evidence_read(std::deque<gqe::storage::row_group> const& row_groups,
+                                         std::vector<cudf::size_type> const& projection,
+                                         expr_ptr const& filter,
+                                         std::string const& label)
+  {
+    sink_messages().clear();
+    gqe::utility::detail::set_evidence_sink(&record_message);
+    {
+      gqe::storage::oneshot_in_memory_read_task task{
+        refs(row_groups), projection, types_of(projection), filter ? filter->clone() : nullptr};
+      auto const& stream = gqe::query_stream::default_stream();
+      auto mr            = cudf::get_current_device_resource_ref();
+      auto iterator      = [&] {
+        gqe::utility::evidence_task_call const call{
+          label, "initialize", "oneshot_in_memory_read_task"};
+        return task.initialize(gqe::qep::state_container_view{}, ctx_ref(), stream, mr);
+      }();
+      gqe::utility::evidence_task_call const call{label, "next", "oneshot_in_memory_read_task"};
+      auto output = task.next(gqe::qep::state_container_view{iterator}, ctx_ref(), stream, mr);
+      EXPECT_TRUE(output.has_value());
+    }
+    gqe::utility::detail::set_evidence_sink(nullptr);
+    return sink_messages();
+  }
+
+  /// Whether `messages` hold the `scan_fetch` mark of `path` for `position` with `rows`.
+  static bool fetched(std::vector<std::string> const& messages,
+                      std::string const& label,
+                      int position,
+                      std::string const& path,
+                      int rows)
+  {
+    auto const mark = "gqe_evidence:scan_fetch:" + label + ":" + std::to_string(position) + ":" +
+                      path + ":rows=" + std::to_string(rows);
+    return std::ranges::any_of(messages, [&](std::string const& m) { return m == mark; });
+  }
+
+  /// Whether `messages` hold any `scan_fetch` gather mark (of `position`, if not negative).
+  static bool gathered(std::vector<std::string> const& messages,
+                       std::string const& label,
+                       int position = -1)
+  {
+    auto const prefix = "gqe_evidence:scan_fetch:" + label + ":" +
+                        (position < 0 ? std::string{} : std::to_string(position) + ":gather:");
+    return std::ranges::any_of(messages, [&](std::string const& m) {
+      return m.starts_with(prefix) && m.find(":gather:") != std::string::npos;
+    });
+  }
+
+  /// Whether the lightweight gather kernels (not a decode and a cuDF gather) fetched `position`.
+  static bool lwc_gathered(std::vector<std::string> const& messages,
+                           std::string const& label,
+                           int position)
+  {
+    auto const prefix =
+      "gqe_evidence:scan_lwc_gather_bytes:" + label + ":pos=" + std::to_string(position) + ":";
+    return std::ranges::any_of(messages,
+                               [&](std::string const& m) { return m.starts_with(prefix); });
+  }
+
   rmm::mr::pinned_host_memory_resource _pinned;
 };
 
@@ -494,11 +621,14 @@ TEST_F(LightweightColumnTest, SelectiveGatherMatchesContiguous)
 }
 
 // A selective projection that holds the predicate column `v`, so late materialization is not
-// rejected. With `v >= 990` (29 survivors of 1800 candidate rows) the contiguous read gathers `s`
-// and `x` (29 x 64 B <= 0.5 x 14.4 KB plain); the lightweight one gathers neither (`x`: > 0.5 x
-// 3.2 KB encoded; `s` as in the cost-rule test; `g` and `b` in neither), so it falls back to the
-// plain read of the candidate partitions. With `v >= 995` (15 survivors) both gather `s` and `x`
-// and read `g` and `b` in full: a mixed gather/full read whose rows must stay aligned.
+// rejected. With `v >= 990` (29 survivors of 1800 candidate rows) the contiguous read gathers `s`,
+// `g` (29 x 128 B <= 0.5 x 18.5 KB plain) and `x` (29 x 64 B <= 0.5 x 14.4 KB plain), and reads `b`
+// in full; the lightweight one gathers none (`x`: > 0.5 x 3.2 KB encoded; `s` as in the cost-rule
+// test; `g` adds the dictionary read against a small encoded upload), so it falls back to the
+// plain read of the candidate partitions. With `v >= 995` (15 survivors) the contiguous read
+// gathers `s`, `g` and `x`, the lightweight one `s` and `x`; both read `b` (and lightweight `g`)
+// in full: mixed gather/full reads whose rows must stay aligned. The evidence test
+// `EvidenceFetchPathsPerPosition` asserts these paths.
 TEST_F(LightweightColumnTest, SelectiveGatherWithPredicateColumnMatchesContiguous)
 {
   auto const plain       = make_row_groups(layout::contiguous);
@@ -968,4 +1098,98 @@ TEST_F(LightweightColumnTest, EvidenceMarksDecodeAndGather)
     EXPECT_TRUE(has("gqe_evidence:scan_fetch:r1.read#0:" + pos + ":gather:rows=15")) << pos;
   }
   EXPECT_TRUE(has("gqe_op:r1.read#0:", ":other:lwc_gather"));
+}
+
+// Opt-in evidence: the fetch path of each position, for both layouts and both cost decisions of
+// `SelectiveGatherWithPredicateColumnMatchesContiguous`, and of the exceptional ALP gather.
+TEST_F(LightweightColumnTest, EvidenceFetchPathsPerPosition)
+{
+  if (!gqe::utility::evidence_enabled()) { GTEST_SKIP() << "needs GQE_EVIDENCE=1"; }
+  auto const plain       = make_row_groups(layout::contiguous);
+  auto const lightweight = make_row_groups(layout::lightweight);
+  std::vector<cudf::size_type> const projection{1, 2, 5, 9, 11};  // v s g b x
+  constexpr int s = 1, g = 2, b = 3, x = 4;
+  auto const at = [](std::int32_t threshold) {
+    return std::make_shared<gqe::greater_equal_expression>(col(1), lit(threshold));
+  };
+
+  auto const c990 = evidence_read(plain, projection, at(990), "r3.read#0");
+  for (int position : {s, g, x}) {
+    EXPECT_TRUE(fetched(c990, "r3.read#0", position, "gather", 29)) << position;
+  }
+  EXPECT_FALSE(gathered(c990, "r3.read#0", b));
+  auto const l990 = evidence_read(lightweight, projection, at(990), "r4.read#0");
+  EXPECT_FALSE(gathered(l990, "r4.read#0"));  // the plain read of the candidate partitions
+
+  auto const c995 = evidence_read(plain, projection, at(995), "r5.read#0");
+  for (int position : {s, g, x}) {
+    EXPECT_TRUE(fetched(c995, "r5.read#0", position, "gather", 15)) << position;
+  }
+  EXPECT_FALSE(gathered(c995, "r5.read#0", b));
+  auto const l995 = evidence_read(lightweight, projection, at(995), "r6.read#0");
+  for (int position : {s, x}) {
+    EXPECT_TRUE(fetched(l995, "r6.read#0", position, "gather", 15)) << position;
+    EXPECT_TRUE(lwc_gathered(l995, "r6.read#0", position)) << position;
+  }
+  EXPECT_FALSE(gathered(l995, "r6.read#0", g));  // S_DICT: the dictionary read does not pay
+  EXPECT_FALSE(gathered(l995, "r6.read#0", b));
+
+  // The exceptional ALP rows of `x` (position 1) and the ALP column `d` (position 3) are gathered
+  // by the lightweight kernels, not decoded in full and gathered by cuDF.
+  get_query_ctx()->parameters.scan_gather_max_cost_ratio = 1e6;
+  auto const exceptions = std::make_shared<gqe::logical_and_expression>(
+    std::make_shared<gqe::greater_equal_expression>(col(0), lit(key_of(7))),
+    std::make_shared<gqe::less_equal_expression>(col(0), lit(key_of(23))));
+  auto const alp = evidence_read(lightweight, {0, 11, 1, 3}, exceptions, "r7.read#0");
+  for (int position : {1, 3}) {
+    EXPECT_TRUE(fetched(alp, "r7.read#0", position, "gather", 17)) << position;
+    EXPECT_TRUE(lwc_gathered(alp, "r7.read#0", position)) << position;
+  }
+}
+
+// Review r2: an allocation that fails while the null masks are built, after the string decode was
+// launched on the shared stream (`use_overlap_mtx`), and after an earlier output column took
+// ownership of its buffers, unwinds without releasing buffers that pending kernels use; later
+// reads are unaffected. The failing size is that of the 3000-row null masks.
+TEST_F(LightweightColumnTest, MaskAllocationFailureAfterDecodeUnwindsSafely)
+{
+  ASSERT_TRUE(get_query_ctx()->parameters.use_overlap_mtx);
+  auto const plain       = make_row_groups(layout::contiguous);
+  auto const lightweight = make_row_groups(layout::lightweight);
+  auto const mask_bytes =
+    cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(num_groups * rows_per_group));
+  std::vector<cudf::size_type> const projection{2, 1};  // s (S_FOR, nullable), v (nullable)
+  auto const build = [&](std::deque<gqe::storage::row_group> const& row_groups,
+                         rmm::device_async_resource_ref mr) {
+    auto results = std::make_unique<gqe::storage::pruning_results_t>();
+    for (std::size_t group = 0; group < row_groups.size(); ++group) {
+      gqe::zone_map::partition partition;  // the whole row group
+      partition.start = 0;
+      partition.end   = rows_per_group;
+      partition.null_counts.assign(num_columns, 0);
+      for (int i = 0; i < rows_per_group; ++i) {
+        auto const row = static_cast<int>(group) * rows_per_group + i;
+        partition.null_counts[1] += v_valid(row) ? 0 : 1;
+        partition.null_counts[2] += s_valid(row) ? 0 : 1;
+      }
+      results->emplace_back(&row_groups[group],
+                            gqe::storage::pruning_result_t({partition}, partition_size));
+    }
+    gqe::storage::output_table_builder builder{
+      ctx_ref(), projection, types_of(projection), std::move(results)};
+    return builder.build(cudf::get_default_stream(), mr);
+  };
+  auto const expected = build(plain, cudf::get_current_device_resource_ref());
+  for (int fail_at : {1, 2}) {  // the mask of `s`, then the mask of `v` after `s` is built
+    failing_device_resource failing{mask_bytes, fail_at};
+    failing.arm(true);
+    EXPECT_THROW(std::ignore = build(lightweight, rmm::device_async_resource_ref{failing}),
+                 std::bad_alloc)
+      << fail_at;
+    EXPECT_EQ(failing.failures(), 1) << fail_at;
+    failing.arm(false);
+    auto const actual = build(lightweight, rmm::device_async_resource_ref{failing});
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), actual->view());
+  }
+  cudf::get_default_stream().sync();
 }

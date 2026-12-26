@@ -559,15 +559,15 @@ std::unique_ptr<cudf::column> lightweight_output_column_builder::make_cudf_colum
 {
   auto const stream    = concatenation_stream;
   bool const is_string = _cudf_type.id() == cudf::type_id::STRING;
-  // The output and staging buffers were allocated on the submit stream. If the decode runs on
-  // another stream, that allocation is ordered first even when no copy was queued on it (an
-  // all-constant column, an empty S_FOR range): the submit stream is synchronized, which costs
-  // nothing once the copy batch has synchronized it.
-  if (_allocation_stream.has_value() && _allocation_stream->get() != stream.get()) {
-    _allocation_stream->sync();
-  }
-  // Kernels enqueued below finish before an exception releases the buffers they use.
-  utility::stream_sync_on_unwind decode_guard(stream);
+  // The output and staging buffers were allocated (and are released) on the submit stream. If the
+  // decode runs on another stream, (1) that allocation must be ordered before the decode, even
+  // when no copy was queued on the submit stream (an all-constant column, an empty S_FOR range),
+  // and (2) the decode must be complete before any owner of those buffers can be destroyed.
+  bool const cross_stream =
+    _allocation_stream.has_value() && _allocation_stream->get() != stream.get();
+  // (1): `output_table_builder::build_columns` orders the allocations once per build (see
+  // `set_allocation_ordered`); a builder used on its own synchronizes the submit stream here.
+  if (cross_stream && !_allocation_ordered) { _allocation_stream->sync(); }
   if (_parts > 0) {
     mark_decode(_evidence_position, _num_rows, _parts, _encoded, _direct, _decoded, _schemes);
   }
@@ -596,6 +596,9 @@ std::unique_ptr<cudf::column> lightweight_output_column_builder::make_cudf_colum
 
   std::unique_ptr<cudf::column> offsets_column;
   if (launches_decode()) {
+    // (2), for an exception inside the decode: the buffers are still members of this builder,
+    // which outlives the guard, and the guard waits for the enqueued kernels.
+    utility::stream_sync_on_unwind decode_guard(stream);
     utility::evidence_op_range evidence_decode;
     if (utility::evidence_op_plan_active()) { evidence_decode.open("decompress"); }
     auto const descriptors = upload_descriptors(staged, stream, mr);
@@ -623,8 +626,13 @@ std::unique_ptr<cudf::column> lightweight_output_column_builder::make_cudf_colum
                         _values.data(),
                         stream.get());
     }
-    // The staging buffer stays with the builder: it was allocated on the copy stream, which may
-    // differ from this one, and the output table builder synchronizes before it is destroyed.
+    // (2), for everything after the decode: once the buffers leave the builder (the offsets into
+    // `offsets_column`, the values and characters into the result), any exception may destroy
+    // them, with deallocations ordered on the submit stream only. So a decode on another stream
+    // completes here, inside its site; later work on `stream` (the null mask) uses buffers
+    // allocated on `stream` itself. The staging buffer stays with the builder.
+    if (cross_stream) { stream.sync(); }
+    evidence_decode.close();
   }
   if (is_string) {
     offsets_column = std::make_unique<cudf::column>(

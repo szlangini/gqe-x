@@ -3377,7 +3377,14 @@ std::vector<std::unique_ptr<cudf::column>> output_table_builder::build_columns(
   // The builders' buffers were allocated on `copy_stream`. When nothing was copied (for example
   // an all-constant lightweight column), no synchronization of `copy_stream` has ordered those
   // allocations before the work the builders enqueue on another `column_build_stream`.
+  // One dependency per build: a nonempty batch has synchronized `copy_stream` in `execute`.
   if (c_batch.empty() && column_build_stream.get() != copy_stream.get()) { copy_stream.sync(); }
+  for (auto& output_column : _output_columns) {
+    if (auto* lightweight = dynamic_cast<lightweight_output_column_builder*>(output_column.get());
+        lightweight != nullptr) {
+      lightweight->set_allocation_ordered();
+    }
+  }
   // Work enqueued on `column_build_stream` (the shared stream, under the overlap lock) completes
   // before an exception leaves this scope and the builders' buffers are released.
   utility::stream_sync_on_unwind column_build_guard(column_build_stream);

@@ -570,3 +570,38 @@ TEST(LightweightCodec, HeaderValidationRejectsOutOfBoundsSections)
   sh.section1 = sh.payload_bytes + 8;
   EXPECT_FALSE(lwc::string_header_valid(sh, sh.payload_bytes));
 }
+
+// Review r2: bounds are checked without unsigned wraparound, and DICT codes are 8-byte aligned.
+TEST(LightweightCodec, HeaderValidationResistsWraparoundAndMisalignment)
+{
+  std::vector<double> values(100'000, 0.0);
+  values.back() = 0.01;
+  auto const alp =
+    lwc::encode_fixed(bytes_of(values), values.size(), 8, lwc::value_kind::float64, 100'000);
+  auto h = alp.headers.front();
+  ASSERT_EQ(h.kind(), lwc::scheme::alp);
+  ASSERT_EQ(h.num_exceptions, 1U);
+  h.section2 = std::numeric_limits<std::uint64_t>::max() - 7;  // + 8 wraps to 0
+  EXPECT_FALSE(lwc::fixed_header_valid(h, h.payload_bytes, 8));
+  h          = alp.headers.front();
+  h.section1 = std::numeric_limits<std::uint64_t>::max() - 3;  // + 4 wraps to 0
+  EXPECT_FALSE(lwc::fixed_header_valid(h, h.payload_bytes, 8));
+
+  std::vector<std::int64_t> keys;
+  for (int i = 0; i < 1000; ++i) {
+    keys.push_back(i % 2 == 0 ? -5 : std::int64_t{1} << 60);
+  }
+  auto const dict = lwc::encode_fixed(reinterpret_cast<std::byte const*>(keys.data()),
+                                      keys.size(),
+                                      8,
+                                      lwc::value_kind::signed_integer,
+                                      1000);
+  auto d = dict.headers.front();
+  ASSERT_EQ(d.kind(), lwc::scheme::dict);
+  EXPECT_TRUE(lwc::fixed_header_valid(d, d.payload_bytes, 8));
+  d.section1 += 4;  // misaligned codes
+  EXPECT_FALSE(lwc::fixed_header_valid(d, d.payload_bytes, 8));
+  d          = dict.headers.front();
+  d.section1 = std::numeric_limits<std::uint64_t>::max() - 7;
+  EXPECT_FALSE(lwc::fixed_header_valid(d, d.payload_bytes, 8));
+}

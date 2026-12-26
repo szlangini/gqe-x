@@ -714,27 +714,39 @@ encoded_column encode_strings(std::byte const* chars,
   return out;
 }
 
+namespace {
+
+/// Whether `[offset, offset + length)` lies inside `[0, limit)`, without unsigned wraparound.
+[[nodiscard]] constexpr bool within(std::uint64_t offset,
+                                    std::uint64_t length,
+                                    std::uint64_t limit) noexcept
+{
+  return offset <= limit && length <= limit - offset;
+}
+
+}  // namespace
+
 bool fixed_header_valid(partition_header const& h,
                         std::uint64_t payload_size,
                         unsigned width) noexcept
 {
+  // All products below are of a 32-bit count and a factor of at most 8: no overflow.
   auto const n = static_cast<std::uint64_t>(h.num_rows);
   if (h.payload_bytes != payload_size || h.bit_width > 64) { return false; }
   switch (h.kind()) {
-    case scheme::plain: return n * width <= payload_size;
+    case scheme::plain: return within(0, n * width, payload_size);
     case scheme::constant: return true;
-    case scheme::frame: return packed_bytes(n, h.bit_width) <= payload_size;
+    case scheme::frame: return within(0, packed_bytes(n, h.bit_width), payload_size);
     case scheme::dict:
-      return h.dict_size > 0 && std::uint64_t{h.dict_size} * width <= h.section1 &&
-             h.bit_width >= bits_for(h.dict_size - 1) &&
-             h.section1 + packed_bytes(n, h.bit_width) <= payload_size;
+      return h.dict_size > 0 && h.bit_width >= bits_for(h.dict_size - 1) &&
+             h.section1 % 8 == 0 && within(0, std::uint64_t{h.dict_size} * width, h.section1) &&
+             within(h.section1, packed_bytes(n, h.bit_width), payload_size);
     case scheme::alp:
       return width == 8 && h.exponent >= 0 && h.exponent <= max_alp_exponent &&
-             h.num_exceptions <= n && packed_bytes(n, h.bit_width) <= h.section1 &&
-             h.section1 % 8 == 0 &&
-             h.section1 + 4 * std::uint64_t{h.num_exceptions} <= h.section2 &&
-             h.section2 % 8 == 0 &&
-             h.section2 + 8 * std::uint64_t{h.num_exceptions} <= payload_size;
+             h.num_exceptions <= n && h.section1 % 8 == 0 && h.section2 % 8 == 0 &&
+             within(0, packed_bytes(n, h.bit_width), h.section1) &&
+             within(h.section1, 4 * std::uint64_t{h.num_exceptions}, h.section2) &&
+             within(h.section2, 8 * std::uint64_t{h.num_exceptions}, payload_size);
     default: return false;
   }
 }
@@ -745,13 +757,14 @@ bool string_header_valid(partition_header const& h, std::uint64_t payload_size) 
   if (h.payload_bytes != payload_size || h.bit_width > 64 || h.aux_bits > 64) { return false; }
   switch (h.kind()) {
     case scheme::s_for:
-      return packed_bytes(n + 1, h.bit_width) <= h.section1 && h.section1 % 8 == 0 &&
-             h.section1 + h.chars_bytes <= payload_size;
+      return h.section1 % 8 == 0 && within(0, packed_bytes(n + 1, h.bit_width), h.section1) &&
+             within(h.section1, h.chars_bytes, payload_size);
     case scheme::s_dict:
       return h.dict_size > 0 && h.bit_width >= bits_for(h.dict_size - 1) &&
-             packed_bytes(std::uint64_t{h.dict_size} + 1, h.aux_bits) <= h.section1 &&
-             h.section1 % 8 == 0 && h.section1 + packed_bytes(n, h.bit_width) <= h.section2 &&
-             h.section2 <= payload_size;
+             h.section1 % 8 == 0 &&
+             within(0, packed_bytes(std::uint64_t{h.dict_size} + 1, h.aux_bits), h.section1) &&
+             within(h.section1, packed_bytes(n, h.bit_width), h.section2) &&
+             within(h.section2, 0, payload_size);
     default: return false;
   }
 }
