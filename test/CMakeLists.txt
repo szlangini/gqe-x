@@ -473,6 +473,18 @@ add_test(NAME qep_join_materialization_evidence COMMAND qep_join_materialization
 set_tests_properties(qep_join_materialization_evidence PROPERTIES ENVIRONMENT_MODIFICATION
                                                                 GQE_EVIDENCE=set:1)
 
+add_executable(qep_indirect_consumption_test qep/operator/indirect_consumption_test.cpp)
+target_include_directories(qep_indirect_consumption_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(
+  qep_indirect_consumption_test
+  PUBLIC gqe GTest::gtest_main GTest::gmock cudf::cudftestutil
+         cudf::cudftestutil_impl)
+add_test(NAME qep_indirect_consumption COMMAND qep_indirect_consumption_test)
+add_test(NAME qep_indirect_consumption_evidence COMMAND qep_indirect_consumption_test)
+set_tests_properties(qep_indirect_consumption_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                                 GQE_EVIDENCE=set:1)
+
 add_executable(qep_perfect_hash_join_task_test
                qep/operator/perfect_hash_join_task_test.cpp)
 target_include_directories(qep_perfect_hash_join_task_test
