@@ -515,10 +515,17 @@ class QepIndirectConsumptionSwitchTest : public QepIndirectConsumptionTest {
     return std::move(on_events);
   }
 
-  /** @brief As `expect_project_switch_equivalence`, for a bounded hash aggregate. */
+  /**
+   * @brief As `expect_project_switch_equivalence`, for a bounded hash aggregate.
+   *
+   * @param reads_indirect Whether the aggregate reads an indirect column: its key, value or
+   * argument column. The build materializes only those (`_materialized_indices`), so COUNT_ALL
+   * over a direct key reads no indirect column and has no gather site in either mode.
+   */
   std::vector<std::pair<evidence_event, std::string>> expect_aggregate_switch_equivalence(
     qep::bounded_hash_aggregate_build_task const& build,
-    std::span<qep::state_container const> chunks)
+    std::span<qep::state_container const> chunks,
+    bool reads_indirect = true)
   {
     get_query_ctx()->parameters.use_indirect_consumption = false;
     auto [off, off_events] = run_aggregate(build, chunks);
@@ -528,9 +535,15 @@ class QepIndirectConsumptionSwitchTest : public QepIndirectConsumptionTest {
     EXPECT_NE(on, nullptr);
     if (off != nullptr && on != nullptr) { expect_tables_bitwise_equal(off->view(), on->view()); }
     if (gqe::utility::evidence_enabled()) {
-      // Codex r1 item 2: as for the project, the switch off gathers and never inserts indirectly.
-      EXPECT_TRUE(has_gather_site(off_events, aggregate_label));
+      // Codex r1 item 2: as for the project, the switch off gathers every indirect column it reads
+      // and never inserts indirectly.
+      EXPECT_EQ(has_gather_site(off_events, aggregate_label), reads_indirect);
       EXPECT_FALSE(has_indirect_evidence(off_events));
+      if (!reads_indirect) {
+        // Nothing to read through positions: the switch on keeps the direct insert, too.
+        EXPECT_FALSE(has_gather_site(on_events, aggregate_label));
+        EXPECT_FALSE(has_indirect_evidence(on_events));
+      }
     }
     return std::move(on_events);
   }
@@ -752,7 +765,16 @@ TEST_F(QepIndirectConsumptionSwitchTest, AggregateMatchesForEveryReadColumn)
                  qep::make_shared_state(qep::state_kind::valid_mask{mask.release()},
                                         gqe::query_stream::default_stream()));
     std::vector<qep::state_container> mixed_chunks{std::move(mixed)};
-    std::ignore = expect_aggregate_switch_equivalence(build, mixed_chunks);
+    // The key is direct here. Every kind but COUNT_ALL reads its indirect value column (and
+    // ARGMIN/ARGMAX the indirect argument column); COUNT_ALL reads the key only.
+    bool const mixed_reads_indirect = aggregate.value.has_value() || aggregate.argument.has_value();
+    auto const mixed_events =
+      expect_aggregate_switch_equivalence(build, mixed_chunks, mixed_reads_indirect);
+    if (gqe::utility::evidence_enabled()) {
+      EXPECT_FALSE(opens_op_range(mixed_events, aggregate_label, "gather"));
+      EXPECT_EQ(has_mark(mixed_events, "gqe_evidence:op_dispatch:", ":insert_indirect"),
+                mixed_reads_indirect);
+    }
   }
 }
 
