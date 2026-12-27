@@ -64,6 +64,10 @@
 std::shared_ptr<gqe::logical::relation> gqe::optimizer::logical_optimizer::optimize(
   std::shared_ptr<logical::relation> logical_relation)
 {
+  // H2 item 1: the rules rewrite relations in place, which changes their types. A parse's types
+  // memo active on this thread (a parser callback optimizes a recursive CTE's or hoisted
+  // subplan's plan inside `from_plan`) is emptied and paused meanwhile.
+  logical::data_types_memo_suspension const types_memo_paused;
   for (auto& rule : _rules) {
     bool rule_applied = false;
     logical_relation  = rule->apply(std::move(logical_relation), rule_applied);

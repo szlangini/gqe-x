@@ -44,6 +44,20 @@ data_types_memo_scope::~data_types_memo_scope()
   if (_owns && active_data_types_memo == this) { active_data_types_memo = nullptr; }
 }
 
+data_types_memo_suspension::data_types_memo_suspension() noexcept : _paused(active_data_types_memo)
+{
+  if (_paused != nullptr) {
+    // Emptied first: a relation that changes or is destroyed while paused has no entry left.
+    _paused->_types.clear();
+    active_data_types_memo = nullptr;
+  }
+}
+
+data_types_memo_suspension::~data_types_memo_suspension()
+{
+  if (_paused != nullptr) { active_data_types_memo = _paused; }
+}
+
 std::vector<cudf::data_type> data_types_of(relation const& rel)
 {
   auto* const memo = active_data_types_memo;

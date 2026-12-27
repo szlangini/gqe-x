@@ -99,8 +99,9 @@ std::string gqe::substrait_parser::get_function_name(uint32_t reference) const
 std::vector<gqe::parsed_query> gqe::substrait_parser::from_plan(substrait::Plan& query_plan)
 {
   // H2 item 1: each logical relation's types are derived once while this request's plan is parsed
-  // (and printed for the trace line below). The store is dropped when this function returns,
-  // before any optimizer rule rewrites the relations.
+  // (and printed for the trace line below). The store is dropped when this function returns. The
+  // parser's callbacks, and the optimizer they run, empty and pause it
+  // (`data_types_memo_suspension`), since optimizer rules rewrite relations in place.
   gqe::logical::data_types_memo_scope const data_types_memo(
     _optimization_parameters->memoize_plan_types);
 
@@ -1877,6 +1878,8 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_relation(
   // request by the handler, which returns a read of its rows.
   if (_hoist_invariants && _hoisting_allowed && _invariant_subplan_handler &&
       _invariance.is_hoist_point(relation, function_reference_to_name)) {
+    // H2 item 1: the handler optimizes and runs plans; no parse types memo meanwhile.
+    gqe::logical::data_types_memo_suspension const types_memo_paused;
     return _invariant_subplan_handler(relation, recursive_invariance::canonical_bytes(relation));
   }
   if (relation.has_read())
@@ -1931,6 +1934,8 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_extension_m
   command.id             = extension.id();
   command.static_term    = &relation.inputs(0);
   command.recursive_term = &relation.inputs(1);
+  // H2 item 1: the handler optimizes and runs plans; no parse types memo meanwhile.
+  gqe::logical::data_types_memo_suspension const types_memo_paused;
   return _recursive_query_handler(command);
 }
 
@@ -2736,8 +2741,14 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_virtual_tab
       }
       values.push_back(std::move(value));
     }
+    std::unique_ptr<gqe::logical::relation> one_row;
+    {
+      // H2 item 1: foreign code called from the parse runs without the parse types memo.
+      gqe::logical::data_types_memo_suspension const types_memo_paused;
+      one_row = _one_row_handler();
+    }
     std::unique_ptr<gqe::logical::relation> one = std::make_unique<gqe::logical::project_relation>(
-      _one_row_handler(),
+      std::move(one_row),
       std::vector<std::shared_ptr<gqe::logical::relation>>{},
       std::move(values));
     result = result == nullptr

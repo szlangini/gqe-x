@@ -20,10 +20,16 @@
 // types are the same as without one; without a scope (or after it ends) every request derives them
 // again, as before.
 
+#include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
+#include <gqe/logical/fetch.hpp>
+#include <gqe/logical/filter.hpp>
+#include <gqe/logical/project.hpp>
 #include <gqe/logical/read.hpp>
 #include <gqe/logical/relation.hpp>
 #include <gqe/logical/set.hpp>
+#include <gqe/optimizer/logical_optimization.hpp>
+#include <gqe/optimizer/optimization_configuration.hpp>
 #include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/read.hpp>
 #include <gqe/physical/relation.hpp>
@@ -50,8 +56,9 @@ class counted_physical_read final : public gqe::physical::read_relation {
  public:
   explicit counted_physical_read(std::vector<cudf::data_type> types = {int64_type(), int64_type()},
                                  std::size_t failures               = 0)
-    : read_relation(
-        {}, std::vector<std::string>(types.size(), "c"), "t", nullptr, std::move(types)),
+    // `types` is copied, not moved: the names are sized from it in the same call, and the
+    // argument order of evaluation is unspecified.
+    : read_relation({}, std::vector<std::string>(types.size(), "c"), "t", nullptr, types),
       _failures(failures)
   {
   }
@@ -102,7 +109,8 @@ std::shared_ptr<gqe::physical::relation> aggregate_chain(
 class counted_logical_read final : public gqe::logical::read_relation {
  public:
   explicit counted_logical_read(std::vector<cudf::data_type> types = {int64_type(), int64_type()})
-    : read_relation({}, std::vector<std::string>(types.size(), "c"), std::move(types), "t", nullptr)
+    // `types` is copied, not moved (see `counted_physical_read`).
+    : read_relation({}, std::vector<std::string>(types.size(), "c"), types, "t", nullptr)
   {
   }
 
@@ -131,6 +139,59 @@ std::shared_ptr<gqe::logical::relation> union_chain(std::shared_ptr<gqe::logical
       rel, rel, gqe::logical::set_relation::set_union_all);
   }
   return rel;
+}
+
+/**
+ * @brief FETCH(PROJECT([#2]) over FILTER(#1 >= #1, projection {0, 1, 2}) over a read of INT32,
+ * INT64 and FLOAT64). Projection pushdown removes the project and narrows the filter's projection
+ * to {2} in place, so the filter's types change from three columns to one.
+ */
+std::shared_ptr<gqe::logical::relation> pushdown_plan()
+{
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT32},
+                                           cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::FLOAT64}};
+  auto read = std::make_shared<gqe::logical::read_relation>(
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::vector<std::string>{"a", "b", "c"},
+    types,
+    "t",
+    nullptr);
+  auto filter = std::make_shared<gqe::logical::filter_relation>(
+    std::move(read),
+    std::vector<std::shared_ptr<gqe::logical::relation>>{},
+    std::make_unique<gqe::greater_equal_expression>(
+      std::make_shared<gqe::column_reference_expression>(1),
+      std::make_shared<gqe::column_reference_expression>(1)),
+    std::vector<cudf::size_type>{0, 1, 2});
+  std::vector<std::unique_ptr<gqe::expression>> outputs;
+  outputs.push_back(std::make_unique<gqe::column_reference_expression>(2));
+  auto project = std::make_shared<gqe::logical::project_relation>(
+    std::move(filter), std::vector<std::shared_ptr<gqe::logical::relation>>{}, std::move(outputs));
+  return std::make_shared<gqe::logical::fetch_relation>(std::move(project), 0, 10);
+}
+
+/** @brief Each relation's types as its parent asks for them, in pre-order. */
+void collect_types(gqe::logical::relation const& rel,
+                   std::vector<std::vector<cudf::data_type>>& types)
+{
+  types.push_back(gqe::logical::data_types_of(rel));
+  for (auto* child : rel.children_unsafe()) {
+    collect_types(*child, types);
+  }
+}
+
+/** @brief Applies projection pushdown, which must fire once. */
+std::shared_ptr<gqe::logical::relation> push_projections_down(
+  std::shared_ptr<gqe::logical::relation> plan)
+{
+  using gqe::optimizer::logical_optimization_rule_type;
+  gqe::optimizer::optimization_configuration config(
+    {logical_optimization_rule_type::projection_pushdown}, {});
+  gqe::optimizer::logical_optimizer optimizer(&config, /*cat=*/nullptr);
+  auto optimized = optimizer.optimize(std::move(plan));
+  EXPECT_EQ(optimizer.get_rule_count(logical_optimization_rule_type::projection_pushdown), 1);
+  return optimized;
 }
 
 constexpr int physical_depth              = 6;
@@ -301,4 +362,81 @@ TEST(PlanTypesMemoTest, PhysicalAndLogicalScopesAreIndependent)
   std::ignore = gqe::logical::data_types_of(*logical_leaf);
   std::ignore = gqe::logical::data_types_of(*logical_leaf);
   EXPECT_EQ(logical_leaf->calls(), 1u);
+}
+
+// build-132 (f244f5b): a recursive CTE's handler optimizes and runs plans while
+// `substrait_parser::from_plan` still holds its types memo. Optimizer rules rewrite relations in
+// place, and the memo served types stored before the rewrite: after projection pushdown narrowed
+// a filter to one column, its parent still saw three, and the task manager failed with
+// "validate_column_references: logical column index 1 is out of range for 1 columns". The
+// optimizer now empties and pauses an active memo, so the optimized plan has the types it has
+// without one. (Fails without the fix: the filter's entry still lists INT32, INT64, FLOAT64.)
+TEST(PlanTypesMemoTest, LogicalOptimizerRewritesAreNotHiddenByTheMemo)
+{
+  std::vector<std::vector<cudf::data_type>> reference;
+  collect_types(*push_projections_down(pushdown_plan()), reference);
+  ASSERT_EQ(reference.size(), 3u);  // FETCH, FILTER, READ
+  std::vector<cudf::data_type> const narrowed{cudf::data_type{cudf::type_id::FLOAT64}};
+  ASSERT_EQ(reference[0], narrowed);
+  ASSERT_EQ(reference[1], narrowed);
+
+  gqe::logical::data_types_memo_scope const scope(/*enabled=*/true);
+  ASSERT_TRUE(scope.owns_store());
+  auto plan = pushdown_plan();
+  std::vector<std::vector<cudf::data_type>> parsed;
+  collect_types(*plan, parsed);  // The parse stores every relation's types.
+  ASSERT_EQ(parsed.size(), 4u);  // FETCH, PROJECT, FILTER, READ
+  EXPECT_EQ(parsed[2].size(), 3u);
+  EXPECT_EQ(scope.size(), 4u);
+
+  auto const optimized = push_projections_down(plan);
+  std::vector<std::vector<cudf::data_type>> after;
+  collect_types(*optimized, after);
+  EXPECT_EQ(after, reference);
+  EXPECT_EQ(optimized->data_types(), narrowed);
+  EXPECT_EQ(optimized->num_columns(), 1);
+  // The memo serves the parse again afterwards, from the rewritten relations.
+  EXPECT_EQ(scope.size(), 3u);
+}
+
+// H2 item 1: a suspension empties the active store and pauses it; the scope resumes empty. A
+// suspension without an active store, or inside another one, is inert; a scope created while
+// paused memoizes on its own.
+TEST(PlanTypesMemoTest, LogicalSuspensionEmptiesAndPausesTheStore)
+{
+  constexpr int depth            = 3;
+  constexpr std::size_t unstored = 8;  // 2^3
+  auto leaf                      = std::make_shared<counted_logical_read>();
+  auto const root                = union_chain(leaf, depth);
+  {
+    gqe::logical::data_types_memo_suspension const inert;
+    EXPECT_FALSE(inert.pauses_a_store());
+  }
+  gqe::logical::data_types_memo_scope const scope(/*enabled=*/true);
+  auto const expected = gqe::logical::data_types_of(*root);
+  EXPECT_EQ(leaf->calls(), 1u);
+  EXPECT_EQ(scope.size(), static_cast<std::size_t>(depth) + 1);
+  {
+    gqe::logical::data_types_memo_suspension const paused;
+    EXPECT_TRUE(paused.pauses_a_store());
+    EXPECT_EQ(scope.size(), 0u);
+    EXPECT_EQ(gqe::logical::data_types_of(*root), expected);
+    EXPECT_EQ(leaf->calls(), 1u + unstored);
+    EXPECT_EQ(scope.size(), 0u);
+    {
+      gqe::logical::data_types_memo_suspension const nested;
+      EXPECT_FALSE(nested.pauses_a_store());
+    }
+    {
+      gqe::logical::data_types_memo_scope const own(/*enabled=*/true);
+      EXPECT_TRUE(own.owns_store());
+      EXPECT_EQ(gqe::logical::data_types_of(*root), expected);
+      EXPECT_EQ(own.size(), static_cast<std::size_t>(depth) + 1);
+    }
+    EXPECT_EQ(leaf->calls(), 2u + unstored);
+    EXPECT_EQ(scope.size(), 0u);
+  }
+  EXPECT_EQ(gqe::logical::data_types_of(*root), expected);
+  EXPECT_EQ(leaf->calls(), 3u + unstored);
+  EXPECT_EQ(scope.size(), static_cast<std::size_t>(depth) + 1);
 }

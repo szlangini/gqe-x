@@ -287,11 +287,17 @@ class relation {
  * types through `data_types_of`, so the recursion is memoized too.
  *
  * Request scope: `substrait_parser::from_plan` holds the scope on its stack for one request's plan
- * and drops it when it returns, before any optimizer rule runs. Optimizer rules rewrite logical
- * relations in place, so no scope may be active while they run. The parser builds each relation
- * from finished children and does not change it afterwards, so its stored types stay its types
- * while the scope lives. A relation destroyed while the scope is active on this thread removes its
- * entry (`~relation`), so a relation built later at the same address is derived afresh.
+ * and drops it when it returns. The parser builds each relation from finished children and does
+ * not change it afterwards, so its stored types stay its types while the scope lives. A relation
+ * destroyed while the scope is active on this thread removes its entry (`~relation`), so a relation
+ * built later at the same address is derived afresh.
+ *
+ * In-place rewrites: optimizer rules change logical relations in place (projection indices,
+ * children, expressions), which changes their types. The parser's callbacks (recursive CTEs,
+ * hoisted invariant subplans, one-row inputs) optimize and run whole plans while `from_plan` is
+ * still on the stack. Therefore `logical_optimizer::optimize` and every parser callback run under
+ * a `data_types_memo_suspension`, which empties the store and pauses it: no type stored before a
+ * rewrite is served after it, and nothing is stored while relations may change.
  *
  * A scope created while another one is active on this thread, or with `enabled` false, is inert:
  * `data_types_of` then behaves as `data_types` (with the outer scope's store, if any).
@@ -328,6 +334,7 @@ class data_types_memo_scope {
  private:
   friend std::vector<cudf::data_type> data_types_of(relation const& rel);
   friend class relation;
+  friend class data_types_memo_suspension;
 
   bool _owns               = false;
   std::size_t _derivations = 0;
@@ -335,10 +342,41 @@ class data_types_memo_scope {
 };
 
 /**
+ * @brief Pauses the `data_types_memo_scope` active on this thread, if any, for the lifetime of
+ * this object, after emptying its store.
+ *
+ * Code that may rewrite logical relations in place (`logical_optimizer::optimize`), or that runs
+ * foreign code from inside a parse (the parser's callbacks), holds one. While it lives,
+ * `data_types_of` derives without storing, and a scope created meanwhile memoizes on its own. When
+ * it ends, the paused scope resumes with an empty store, so every relation's types are derived
+ * afresh from its current state. Suspensions nest.
+ */
+class data_types_memo_suspension {
+ public:
+  /** @brief Empty and pause this thread's active store, if any. */
+  data_types_memo_suspension() noexcept;
+
+  /** @brief Resume the paused store, if any. */
+  ~data_types_memo_suspension();
+
+  data_types_memo_suspension(data_types_memo_suspension const&)            = delete;
+  data_types_memo_suspension& operator=(data_types_memo_suspension const&) = delete;
+  data_types_memo_suspension(data_types_memo_suspension&&)                 = delete;
+  data_types_memo_suspension& operator=(data_types_memo_suspension&&)      = delete;
+
+  /** @brief Test hook: whether a store was active and is paused by this object. */
+  [[nodiscard]] bool pauses_a_store() const noexcept { return _paused != nullptr; }
+
+ private:
+  data_types_memo_scope* _paused = nullptr;
+};
+
+/**
  * @brief The output types of `rel`: `rel.data_types()`, derived once per relation while a
  * `data_types_memo_scope` is active on this thread.
  *
- * @param[in] rel The relation. Must not change while the scope is active.
+ * @param[in] rel The relation. Must not change while the scope is active (see
+ *            `data_types_memo_suspension`).
  *
  * @return A copy of the relation's output types.
  */
