@@ -275,6 +275,22 @@ struct string_bounds {
 };
 
 /**
+ * @brief H2 item 4: the byte offset of entry `child_offset + row` of a STRING column's offsets
+ * child, whose entries are `width` bytes wide (4 or 8), from the child's `head()`.
+ *
+ * `row` is the row in the parent's (unsliced) rows: the parent's `offset()` plus the row in the
+ * view. The batched path stages sliced columns where they lie, so `row` reaches 2^31 / `width`
+ * (row 268435456 with INT64 offsets, 536870912 with INT32 offsets) well before `cudf::size_type`
+ * runs out. Computed in 64 bits throughout.
+ */
+[[nodiscard]] constexpr std::int64_t offsets_entry_byte(std::int64_t child_offset,
+                                                        std::int64_t row,
+                                                        std::int64_t width) noexcept
+{
+  return (child_offset + row) * width;
+}
+
+/**
  * @brief P-RESULT v2: the host copy of one result slice, staged in pinned memory.
  *
  * `cudf::to_arrow_host` copies each buffer into fresh pageable host memory, which the driver

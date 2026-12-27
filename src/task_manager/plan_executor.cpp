@@ -499,9 +499,9 @@ std::vector<std::int64_t> read_string_offsets(cudf::table_view const& view,
       if (row == 0) { continue; }
       auto const slot = i * rows.size() + j;
       destinations.push_back(host + slot * slot_bytes);
-      sources.push_back(static_cast<std::uint8_t const*>(offsets.head()) +
-                        (static_cast<std::int64_t>(offsets.offset()) + row) *
-                          static_cast<std::int64_t>(width));
+      sources.push_back(
+        static_cast<std::uint8_t const*>(offsets.head()) +
+        offsets_entry_byte(offsets.offset(), row, static_cast<std::int64_t>(width)));
       sizes.push_back(width);
       slots.push_back(slot);
     }
@@ -558,7 +558,8 @@ std::int64_t device_bytes(cudf::table_view const& view,
       bytes += static_cast<std::int64_t>(cudf::bitmask_allocation_size_bytes(column.size()));
     }
     auto const& bounds = strings[static_cast<std::size_t>(c)];
-    bytes += (bounds.last - bounds.first) + std::int64_t{8} * (column.size() + 1);
+    bytes += (bounds.last - bounds.first) +
+             std::int64_t{8} * (static_cast<std::int64_t>(column.size()) + 1);
   }
   return bytes;
 }
@@ -678,8 +679,11 @@ pinned_result_slice::pinned_result_slice(cudf::table_view view,
       auto const offsets = strings.offsets();
       layout.offsets_width =
         offsets.type().id() == cudf::type_id::INT64 ? std::int32_t{8} : std::int32_t{4};
-      auto const* first_offset = static_cast<std::uint8_t const*>(offsets.head()) +
-                                 (offsets.offset() + strings.offset()) * layout.offsets_width;
+      // In 64 bits: a sliced column staged where it lies (H2 item 4) can start past row 2^31 /
+      // width; the compacted one starts at row 0.
+      auto const* first_offset =
+        static_cast<std::uint8_t const*>(offsets.head()) +
+        offsets_entry_byte(offsets.offset(), strings.offset(), layout.offsets_width);
       layout.data_bytes = (rows + 1) * layout.offsets_width;
       layout.data       = place(first_offset, layout.data_bytes);
       if (known_strings) {

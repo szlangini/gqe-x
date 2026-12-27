@@ -58,7 +58,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -1813,6 +1815,223 @@ TEST_F(PlanExecutorTest, BatchedResultReadbacksMakeNoDeviceCopiesOfSlicedStrings
   expect_reference_bytes(views, batched, "strings without a mask");
   EXPECT_EQ(batched_allocations, 0);
   EXPECT_GE(per_range_allocations, 2 * static_cast<int>(per_range.size()));
+}
+
+// H2 item 4 (Codex r1 M1): the byte offset of an offsets entry is computed in 64 bits. In 32 bits
+// it overflows at row 2^28 with INT64 offsets and at row 2^29 with INT32 offsets.
+TEST(PlanExecutorOffsetsTest, OffsetsEntryBytesAreComputedIn64Bits)
+{
+  using gqe::task_manager::offsets_entry_byte;
+  constexpr std::int64_t two_31 = std::int64_t{1} << 31;
+  static_assert(offsets_entry_byte(0, std::int64_t{1} << 28, 8) == two_31);
+  // As the callers pass them: `cudf::size_type` child offset and row, a 4- or 8-byte width.
+  cudf::size_type const int64_boundary = cudf::size_type{1} << 28;
+  cudf::size_type const int32_boundary = cudf::size_type{1} << 29;
+  std::int32_t const wide              = 8;
+  std::int32_t const narrow            = 4;
+  EXPECT_EQ(offsets_entry_byte(0, int64_boundary, wide), two_31);
+  EXPECT_EQ(offsets_entry_byte(0, int32_boundary, narrow), two_31);
+  EXPECT_EQ(offsets_entry_byte(0, int64_boundary - 1, wide), two_31 - 8);
+  EXPECT_EQ(offsets_entry_byte(3, int32_boundary, narrow), two_31 + 12);
+  EXPECT_EQ(offsets_entry_byte(cudf::size_type{1} << 30, cudf::size_type{1} << 30, wide),
+            std::int64_t{1} << 34);
+  cudf::size_type const last = std::numeric_limits<cudf::size_type>::max();
+  EXPECT_EQ(offsets_entry_byte(0, last, wide), std::int64_t{last} * 8);
+}
+
+namespace {
+
+/**
+ * @brief H2 item 4 (Codex r1 M1): a STRING view of @p texts (NULL at @p nulls) whose rows are rows
+ * `first_row` on of its offsets child, without allocating the rows before them.
+ *
+ * The offsets child's data pointer lies `first_row` entries before a device buffer of the view's
+ * own `rows + 1` offsets, and the null mask `first_row` bits before the view's own mask. cuDF only
+ * reads the entries and bits of the view's rows. The characters start with @p pad filler bytes, so
+ * the first offset is @p pad.
+ */
+struct far_strings {
+  far_strings(std::vector<std::string> texts,
+              std::vector<int> const& nulls,
+              cudf::size_type first_row,
+              bool wide_offsets,
+              std::size_t pad)
+  {
+    EXPECT_EQ(first_row % 32, 0) << "the mask is shifted by whole words";
+    auto const stream = cudf::get_default_stream();
+    auto const rows   = static_cast<cudf::size_type>(texts.size());
+    std::vector<bool> valid(texts.size(), true);
+    for (auto const index : nulls) {
+      valid[static_cast<std::size_t>(index)] = false;
+      texts[static_cast<std::size_t>(index)].clear();  // NULL rows hold no characters in all three
+    }
+    std::string chars(pad, '#');
+    std::vector<std::int64_t> ends{static_cast<std::int64_t>(pad)};
+    for (auto const& text : texts) {
+      chars += text;
+      ends.push_back(static_cast<std::int64_t>(chars.size()));
+    }
+    width = wide_offsets ? 8 : 4;
+    std::vector<std::uint8_t> offsets_bytes(ends.size() * static_cast<std::size_t>(width));
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+      if (wide_offsets) {
+        std::memcpy(offsets_bytes.data() + i * 8, &ends[i], 8);
+      } else {
+        auto const narrow = static_cast<std::int32_t>(ends[i]);
+        std::memcpy(offsets_bytes.data() + i * 4, &narrow, 4);
+      }
+    }
+    offsets    = rmm::device_buffer(offsets_bytes.data(), offsets_bytes.size(), stream);
+    characters = rmm::device_buffer(chars.data(), chars.size(), stream);
+    auto [own_mask, null_count] = cudf::test::detail::make_null_mask(valid.begin(), valid.end());
+    mask                        = std::move(own_mask);
+    stream.sync();  // The host vectors go away.
+
+    auto const shift = static_cast<std::uintptr_t>(first_row) * static_cast<std::uintptr_t>(width);
+    auto const offsets_address = reinterpret_cast<std::uintptr_t>(offsets.data());
+    EXPECT_GE(offsets_address, shift);
+    auto const mask_shift =
+      static_cast<std::uintptr_t>(first_row / 32) * sizeof(cudf::bitmask_type);
+    auto const mask_address = reinterpret_cast<std::uintptr_t>(mask.data());
+    EXPECT_GE(mask_address, mask_shift);
+    cudf::column_view const offsets_child(
+      cudf::data_type{wide_offsets ? cudf::type_id::INT64 : cudf::type_id::INT32},
+      first_row + rows + 1,
+      reinterpret_cast<void const*>(offsets_address - shift),
+      nullptr,
+      0);
+    column = cudf::column_view(
+      cudf::data_type{cudf::type_id::STRING},
+      rows,
+      characters.data(),
+      null_count > 0 ? reinterpret_cast<cudf::bitmask_type const*>(mask_address - mask_shift)
+                     : nullptr,
+      null_count,
+      first_row,
+      {offsets_child});
+    // The same rows at row 0 of their own columns, with offsets of the same width.
+    near = wide_offsets ? make_large_strings(texts, nulls)
+                        : cudf::test::strings_column_wrapper(
+                            texts.begin(), texts.end(), cudf::test::iterators::nulls_at(nulls))
+                            .release();
+    if (null_count == 0) { near->set_null_mask(rmm::device_buffer{}, 0); }
+  }
+
+  std::int32_t width = 0;
+  rmm::device_buffer offsets;
+  rmm::device_buffer characters;
+  rmm::device_buffer mask;
+  cudf::column_view column;            ///< The far view.
+  std::unique_ptr<cudf::column> near;  ///< The same rows at row 0.
+};
+
+/// The texts of rows `0` to `rows - 1`: lengths 0 to 12, with an empty string every 7 rows.
+std::vector<std::string> far_texts(int rows)
+{
+  std::vector<std::string> texts(static_cast<std::size_t>(rows));
+  for (int i = 0; i < rows; ++i) {
+    texts[static_cast<std::size_t>(i)] =
+      i % 7 == 3
+        ? std::string{}
+        : std::string(static_cast<std::size_t>(1 + i % 12), static_cast<char>('a' + i % 26));
+  }
+  return texts;
+}
+
+}  // namespace
+
+// H2 item 4 (Codex r1 M1): a slice staged where it lies, from a row at which the byte offset of
+// its first offsets entry passes 2^31 (row 2^28 of INT64 offsets, row 2^29 of INT32 offsets), is
+// the old host copy of its rows: in pinned memory and in a result region, with and without NULLs,
+// and with a first offset after filler characters (rebased on the host). The rows start 32 rows
+// before the boundary, and the slices start below, at and above it. Without 64-bit arithmetic the
+// first offset would be read 2 GiB before the offsets.
+TEST_F(PlanExecutorTest, PinnedResultSliceWithKnownStringBoundsPastTwoGigabytesOfOffsets)
+{
+  using gqe::task_manager::pinned_result_slice;
+  using gqe::task_manager::string_bounds;
+  constexpr int rows = 96;
+  auto const stream  = cudf::get_default_stream();
+  auto const mr      = cudf::get_current_device_resource_ref();
+  auto const texts   = far_texts(rows);
+  pinned_region region(std::int64_t{1} << 20);
+  for (bool const wide : {true, false}) {
+    for (bool const with_nulls : {false, true}) {
+      SCOPED_TRACE(std::string(wide ? "INT64" : "INT32") + (with_nulls ? ", NULLs" : ""));
+      cudf::size_type const boundary = wide ? cudf::size_type{1} << 28 : cudf::size_type{1} << 29;
+      std::vector<int> const nulls =
+        with_nulls ? std::vector<int>{0, 5, 31, 32, 33, 64, 95} : std::vector<int>{};
+      far_strings const far(texts, nulls, boundary - 32, wide, /*pad=*/5);
+      cudf::table_view const far_table({far.column});
+      cudf::table_view const near_table({far.near->view()});
+      auto const names = column_names_of(far_table);
+      // [0, 96): from row boundary - 32; [32, 96): from the boundary; [33, 70): above it.
+      std::vector<cudf::size_type> const cuts{0, rows, 32, rows, 33, 70, 31, 33};
+      auto const far_parts  = cudf::slice(far_table, cuts);
+      auto const near_parts = cudf::slice(near_table, cuts);
+      for (std::size_t k = 0; k < far_parts.size(); ++k) {
+        auto const& part = far_parts[k];
+        SCOPED_TRACE(std::to_string(part.column(0).offset()) + " + " +
+                     std::to_string(part.num_rows()));
+        auto const [first, last] = cudf::strings::detail::get_first_and_last_offset(
+          cudf::strings_column_view(part.column(0)), stream);
+        std::vector<string_bounds> const bounds{{first, last}};
+        auto const reference = reference_batch(near_parts[k]);
+        {
+          pinned_result_slice staging(part, names, stream, mr, nullptr, {}, bounds);
+          expect_same_host_copy(*staging.finish(), *reference);
+        }
+        {
+          gqe::task_manager::result_region_writer writer(region.data, region.bytes);
+          pinned_result_slice staging(part, names, stream, mr, &writer, {}, bounds);
+          ASSERT_TRUE(staging.is_in_region());
+          auto const layout = staging.finish_shared();
+          auto const batch  = gqe::rpc::make_flat_batch(
+            layout.schema,
+            layout.rows,
+            layout.columns,
+            [&](std::int64_t offset, std::int64_t size) {
+              return std::make_shared<arrow::Buffer>(
+                reinterpret_cast<std::uint8_t const*>(region.data) + offset, size);
+            });
+          expect_same_host_copy(*batch, *reference);
+        }
+      }
+    }
+  }
+}
+
+// H2 item 4 (Codex r1 M1): the v2 path sends a result whose rows cross the 2^31-byte boundary of
+// its offsets (as a large result does past row 268435456 or 536870912) in the same slices as the
+// same rows at row 0, with and without batched readbacks, and in ranges that start below, at and
+// above the boundary.
+TEST_F(PlanExecutorTest, BatchedResultReadbacksSendRowsPastTwoGigabytesOfOffsets)
+{
+  constexpr auto max_bytes = gqe::rpc::max_result_message_bytes;
+  constexpr int rows       = 96;
+  auto const texts         = far_texts(rows);
+  for (bool const wide : {true, false}) {
+    SCOPED_TRACE(wide ? "INT64" : "INT32");
+    cudf::size_type const boundary = wide ? cudf::size_type{1} << 28 : cudf::size_type{1} << 29;
+    std::vector<int> const nulls{2, 30, 31, 32, 63, 80};
+    far_strings const far(texts, nulls, boundary - 32, wide, /*pad=*/3);
+    std::vector<cudf::table_view> const far_views{
+      cudf::table_view({far.column}),
+      cudf::slice(cudf::table_view({far.column}), {32, 50}).front()};
+    std::vector<cudf::table_view> const near_views{
+      cudf::table_view({far.near->view()}),
+      cudf::slice(cudf::table_view({far.near->view()}), {32, 50}).front()};
+    for (std::int64_t const slice_bytes :
+         {std::int64_t{1}, std::int64_t{100}, std::int64_t{1} << 30}) {
+      SCOPED_TRACE(slice_bytes);
+      auto const batched   = send_all_with(far_views, slice_bytes, max_bytes, true);
+      auto const per_range = send_all_with(far_views, slice_bytes, max_bytes, false);
+      auto const near      = send_all_with(near_views, slice_bytes, max_bytes, true);
+      EXPECT_EQ(batched, near);
+      EXPECT_EQ(batched, per_range);
+      expect_reference_bytes(near_views, batched, "far strings");
+    }
+  }
 }
 
 // H2 item 4: the v3 path sends the same batches with and without batched readbacks: all through
