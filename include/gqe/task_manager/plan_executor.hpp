@@ -265,6 +265,16 @@ struct shared_result_slice_layout {
 };
 
 /**
+ * @brief H2 item 4: where the characters of a STRING column's rows lie in its (unsliced)
+ * characters: `[first, last)`, as `cudf::strings::detail::get_first_and_last_offset` gives them
+ * (`first` is 0 for a column at offset 0).
+ */
+struct string_bounds {
+  std::int64_t first = 0;
+  std::int64_t last  = 0;
+};
+
+/**
  * @brief P-RESULT v2: the host copy of one result slice, staged in pinned memory.
  *
  * `cudf::to_arrow_host` copies each buffer into fresh pageable host memory, which the driver
@@ -344,6 +354,28 @@ class pinned_result_slice {
                       result_region_writer* region,
                       std::string_view evidence_slice);
 
+  /**
+   * @brief H2 item 4: as the constructor above, with the character bounds of every STRING column
+   * known to the caller (who read them back for many slices at once).
+   *
+   * A sliced STRING column is then not copied on the device first (@ref compact_sliced_strings):
+   * its `rows + 1` offsets and its characters `[first, last)` are copied to the host as they lie,
+   * and @ref finish (@ref finish_shared) subtracts `first` from the host copy of the offsets once
+   * the copies completed, as the device copy did. No offset is read back and no device copy is
+   * made, so the constructor waits on the host only for `bools_to_mask`'s count. The bytes, the
+   * copies' total and the evidence range are those of the constructor above.
+   *
+   * @param[in] known_bounds Empty (as the constructor above), or one entry per column of @p view:
+   *            for a STRING column the bounds of its rows' characters, ignored for other columns.
+   */
+  pinned_result_slice(cudf::table_view view,
+                      std::span<std::string const> column_names,
+                      cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr,
+                      result_region_writer* region,
+                      std::string_view evidence_slice,
+                      std::span<string_bounds const> known_bounds);
+
   ~pinned_result_slice() = default;
 
   pinned_result_slice(pinned_result_slice const&)            = delete;
@@ -375,8 +407,17 @@ class pinned_result_slice {
   /// Where one column's buffers lie in the allocation (byte offsets; -1: no buffer).
   using column_layout = rpc::flat_column_layout;
 
-  /// Waits for the copies and releases the device temporaries.
+  /// Waits for the copies, rebases the offsets in @ref _rebases, and releases the device
+  /// temporaries.
   void wait_for_copies();
+
+  /// H2 item 4: host-copied offsets of a STRING column that start at its first character.
+  struct offsets_rebase {
+    std::int64_t offset = 0;  ///< The offsets' byte offset in the host copy.
+    std::int64_t count  = 0;  ///< `rows + 1`.
+    std::int32_t width  = 4;  ///< 4 (INT32) or 8 (INT64).
+    std::int64_t first  = 0;  ///< Subtracted from each.
+  };
 
   std::int64_t _rows = 0;
   std::shared_ptr<arrow::Schema> _schema;
@@ -384,6 +425,8 @@ class pinned_result_slice {
   compacted_result_view _compacted;              ///< Device copies of sliced STRING columns.
   std::vector<rmm::device_buffer> _temporaries;  ///< Device masks (sliced null masks, BOOL8 bits).
   std::shared_ptr<rmm::device_buffer> _pinned;   ///< Host-accessible (cuDF pinned pool).
+  std::uint8_t* _host = nullptr;         ///< The copies' first byte (pinned memory or the region).
+  std::vector<offsets_rebase> _rebases;  ///< H2 item 4: applied once the copies completed.
   std::int64_t _region_offset = -1;  ///< CP7: the slice's offset in the region; -1: not there.
   std::int64_t _total         = 0;   ///< The slice's extent, padding included.
   std::int64_t _payload       = 0;   ///< The bytes copied from the device.
@@ -455,12 +498,20 @@ inline constexpr std::int64_t prefetch_max_bytes = std::int64_t{128} << 20;
  * are copied on their own. Other ranges (LIST, STRUCT, ...) and an empty result use the old host
  * copy.
  *
+ * H2 item 4 (@p batch_readbacks, `GQE_BATCH_RESULT_READBACKS`): each view is sliced once into all
+ * its planned ranges, the string offsets at their boundaries are read back with one batched copy
+ * and one synchronization per view (one more for a view of several ranges), and the planned
+ * ranges are staged with those bounds (@ref pinned_result_slice, no device copy of sliced
+ * strings). The slices are the same bytes. A halved range's halves are sliced and staged as
+ * before.
+ *
  * @param[in] views The result views of the root tasks, all of one schema. Must not be empty.
  * @param[in] slice_bytes The target device bytes of one slice (`rpc::task_result_slice_bytes()`).
  * @param[in] max_message_bytes The largest serialized slice (`rpc::max_result_message_bytes`).
  * @param[in] stream The stream of the device-to-host copies.
  * @param[in] mr The memory resource of the copies.
  * @param[in] send_slice Takes one serialized slice.
+ * @param[in] batch_readbacks H2 item 4 (see above); false: each range reads back on its own.
  * @return The number of slices sent.
  */
 std::int64_t send_result_views(std::span<cudf::table_view const> views,
@@ -468,7 +519,8 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                std::int64_t max_message_bytes,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr,
-                               service::result_sink const& send_slice);
+                               service::result_sink const& send_slice,
+                               bool batch_readbacks = true);
 
 /**
  * @brief CP7 result path v3: sends the result views as @ref send_result_views does, but through
@@ -493,6 +545,8 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
  * @param[in] region The result region, open.
  * @param[in] transport Takes the slices; `send_shared` must be set.
  * @param[in] evidence_query The query id for the evidence marks; empty for none.
+ * @param[in] batch_readbacks H2 item 4, as in the overload above (also for the ranges that take
+ *            the gRPC path); the slices, ranges and marks are the same either way.
  * @return The number of slices sent, of both kinds.
  */
 std::int64_t send_result_views(std::span<cudf::table_view const> views,
@@ -502,6 +556,7 @@ std::int64_t send_result_views(std::span<cudf::table_view const> views,
                                rmm::device_async_resource_ref mr,
                                result_region_writer& region,
                                service::result_transport const& transport,
-                               std::string_view evidence_query = {});
+                               std::string_view evidence_query = {},
+                               bool batch_readbacks            = true);
 
 }  // namespace gqe::task_manager

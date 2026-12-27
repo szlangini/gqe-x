@@ -359,6 +359,9 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
 
     p.zone_map_bind_once = parse_env_variable("GQE_ZONE_MAP_BIND_ONCE", p.zone_map_bind_once);
 
+    p.batch_result_readbacks =
+      parse_env_variable("GQE_BATCH_RESULT_READBACKS", p.batch_result_readbacks);
+
     p.read_use_zero_copy = parse_env_variable("GQE_READ_USE_ZERO_COPY", p.read_use_zero_copy);
     p.source_reader      = parse_env_variable("GQE_SOURCE_READER", p.source_reader);
 

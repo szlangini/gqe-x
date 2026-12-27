@@ -26,6 +26,7 @@
 #include <gqe/rpc/serialization/statistics.hpp>
 #include <gqe/storage/descriptor.hpp>
 #include <gqe/utility/cudf_to_arrow.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe/utility/uuid.hpp>
 #include <gqe_test/base_fixture.hpp>
 
@@ -54,10 +55,12 @@
 #include <arrow/ipc/api.h>
 #include <malloc.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1208,7 +1211,8 @@ struct shared_delivery {
 shared_delivery send_shared(std::vector<cudf::table_view> const& views,
                             std::int64_t slice_bytes,
                             pinned_region& region,
-                            std::int64_t max_message_bytes = gqe::rpc::max_result_message_bytes)
+                            std::int64_t max_message_bytes = gqe::rpc::max_result_message_bytes,
+                            bool batch_readbacks           = true)
 {
   shared_delivery delivery;
   std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
@@ -1242,7 +1246,8 @@ shared_delivery send_shared(std::vector<cudf::table_view> const& views,
                                                        cudf::get_current_device_resource_ref(),
                                                        writer,
                                                        transport,
-                                                       "test-query");
+                                                       "test-query",
+                                                       batch_readbacks);
   delivery.used = writer.used();
   if (!batches.empty()) {
     delivery.rows =
@@ -1255,7 +1260,8 @@ shared_delivery send_shared(std::vector<cudf::table_view> const& views,
 std::vector<std::string> send_v2_slices(
   std::vector<cudf::table_view> const& views,
   std::int64_t slice_bytes,
-  std::int64_t max_message_bytes = gqe::rpc::max_result_message_bytes)
+  std::int64_t max_message_bytes = gqe::rpc::max_result_message_bytes,
+  bool batch_readbacks           = true)
 {
   std::vector<std::string> slices;
   std::ignore = gqe::task_manager::send_result_views(
@@ -1264,7 +1270,8 @@ std::vector<std::string> send_v2_slices(
     max_message_bytes,
     cudf::get_default_stream(),
     cudf::get_current_device_resource_ref(),
-    [&](std::string ipc) { slices.push_back(std::move(ipc)); });
+    [&](std::string ipc) { slices.push_back(std::move(ipc)); },
+    batch_readbacks);
   return slices;
 }
 
@@ -1539,4 +1546,340 @@ TEST_F(PlanExecutorTest, SendResultViewsSharedRegionNonFlatTypesFallBack)
   EXPECT_EQ(delivery.used, 0);
   ASSERT_NE(delivery.rows, nullptr);
   EXPECT_TRUE(delivery.rows->Equals(*send_v2(views, 32)));
+}
+
+// ----- H2 item 4: batched result readbacks (GQE_BATCH_RESULT_READBACKS) -----
+
+namespace {
+
+/// Sends @p views on the v2 path, with or without H2 item 4's batched readbacks.
+std::vector<std::string> send_all_with(
+  std::vector<cudf::table_view> const& views,
+  std::int64_t slice_bytes,
+  std::int64_t max_message_bytes,
+  bool batch_readbacks,
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+{
+  std::vector<std::string> slices;
+  auto const sent = gqe::task_manager::send_result_views(
+    views,
+    slice_bytes,
+    max_message_bytes,
+    cudf::get_default_stream(),
+    mr,
+    [&](std::string ipc) { slices.push_back(std::move(ipc)); },
+    batch_readbacks);
+  EXPECT_EQ(sent, static_cast<std::int64_t>(slices.size()));
+  return slices;
+}
+
+/// @p rows rows of an INT64 key and three STRING columns of the same texts: INT32 offsets with
+/// NULLs (inside and across null-mask words), INT64 offsets with the same NULLs, and without a
+/// mask. The texts are empty in rows 0 to 4 and in runs of four rows, so that a range can start
+/// with empty strings after row 0 or hold only empty ones.
+struct string_result {
+  explicit string_result(int rows)
+  {
+    std::vector<std::int64_t> values(static_cast<std::size_t>(rows));
+    std::vector<std::string> texts(static_cast<std::size_t>(rows));
+    std::vector<int> nulls;
+    for (int i = 0; i < rows; ++i) {
+      values[i]        = i * 3 - 100;
+      bool const empty = i < 5 || (i / 4) % 10 == 3;
+      texts[i] =
+        empty ? std::string{}
+              : std::string(static_cast<std::size_t>(1 + i % 11), static_cast<char>('A' + i % 26));
+      if (i % 13 == 2 || (i >= 64 && i < 70)) { nulls.push_back(i); }
+    }
+    columns.push_fixed<std::int64_t>(values, cudf::test::iterators::no_nulls());
+    columns.views.push_back(
+      columns.own(cudf::test::strings_column_wrapper(
+                    texts.begin(), texts.end(), cudf::test::iterators::nulls_at(nulls))
+                    .release()));
+    columns.views.push_back(columns.own(make_large_strings(texts, nulls)));
+    columns.views.push_back(
+      columns.own(cudf::test::strings_column_wrapper(texts.begin(), texts.end()).release()));
+    whole = cudf::table_view(columns.views);
+  }
+  template_columns columns;
+  cudf::table_view whole;
+};
+
+// Evidence capture (as in qep_chain_task_test).
+using evidence_event = gqe::utility::detail::evidence_event;
+
+std::mutex& recorded_events_mutex()
+{
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::vector<std::pair<evidence_event, std::string>>& recorded_events()
+{
+  static std::vector<std::pair<evidence_event, std::string>> events;
+  return events;
+}
+
+void record_event(evidence_event event, std::string_view message) noexcept
+{
+  try {
+    std::lock_guard const lock{recorded_events_mutex()};
+    recorded_events().emplace_back(event, std::string{message});
+  } catch (...) {
+  }
+}
+
+/// Captures the evidence events while in scope, framed as one query.
+class evidence_capture {
+ public:
+  evidence_capture()
+  {
+    recorded_events().clear();
+    gqe::utility::detail::set_evidence_sink(&record_event);
+    _start = gqe::utility::evidence_begin_query();
+  }
+
+  ~evidence_capture()
+  {
+    gqe::utility::evidence_end_query(_start);
+    gqe::utility::detail::set_evidence_sink(nullptr);
+  }
+
+  evidence_capture(evidence_capture const&)            = delete;
+  evidence_capture& operator=(evidence_capture const&) = delete;
+
+  [[nodiscard]] std::vector<std::pair<evidence_event, std::string>> take()
+  {
+    std::lock_guard const lock{recorded_events_mutex()};
+    return std::exchange(recorded_events(), {});
+  }
+
+ private:
+  gqe::utility::evidence_counters _start{};
+};
+
+}  // namespace
+
+// H2 item 4: with batched readbacks (each view sliced once into all its planned ranges, the string
+// offsets at their boundaries read back in one batch per view, the ranges staged without device
+// copies of their sliced strings), the v2 path sends the same slices, byte for byte, as with
+// per-range readbacks, and both are the reference host copy of their rows. Views: every flat type
+// sliced at row 3 and inside a null-mask word; STRING views at offset 0 but shorter than their
+// columns (the offsets child is longer than rows + 1), at offset 2 with empty first strings (the
+// first character offset is 0 after row 0), with INT64 offsets, and whole. Slice sizes from one row
+// per slice to one slice per view, halved slices, and the pipelined sender.
+TEST_F(PlanExecutorTest, BatchedResultReadbacksSendTheSameSlices)
+{
+  constexpr auto max_bytes = gqe::rpc::max_result_message_bytes;
+  constexpr int rows       = 77;
+  std::vector<int> const null_rows{1, 5, 6, 9, 13, 19, 22, 29, 35, 40, 47, 53, 59, 64, 71, 76};
+  template_columns columns;
+  push_every_flat_type(rows, null_rows, columns);
+  cudf::table_view const whole(columns.views);
+  auto const parts = cudf::slice(whole, {3, 37, 37, 37, 37, rows});
+  string_result const strings(300);
+  auto const string_parts = cudf::slice(strings.whole, {0, 150, 2, 290, 150, 300});
+  std::vector<std::pair<std::string, std::vector<cudf::table_view>>> const cases{
+    {"every flat type", {parts[0], parts[1], parts[2]}},
+    {"strings at offset 0, shorter than their columns", {string_parts[0]}},
+    {"strings at offset 2, empty first strings; then rows 150 on",
+     {string_parts[1], string_parts[2]}},
+    {"whole strings", {strings.whole}}};
+  for (auto const& [name, views] : cases) {
+    SCOPED_TRACE(name);
+    for (std::int64_t const slice_bytes : {std::int64_t{1},
+                                           std::int64_t{64},
+                                           std::int64_t{700},
+                                           std::int64_t{4096},
+                                           std::int64_t{1} << 30}) {
+      SCOPED_TRACE(slice_bytes);
+      auto const batched   = send_all_with(views, slice_bytes, max_bytes, true);
+      auto const per_range = send_all_with(views, slice_bytes, max_bytes, false);
+      EXPECT_EQ(batched, per_range);
+      expect_reference_bytes(views, batched, name);
+    }
+    // Halving: the largest whole slice exceeds the bound.
+    auto const whole_slices = send_all_with(views, std::int64_t{1} << 30, max_bytes, true);
+    ASSERT_FALSE(whole_slices.empty());
+    auto const largest   = std::ranges::max(whole_slices, {}, [](std::string const& slice) {
+                           return slice.size();
+                         }).size();
+    auto const bound     = static_cast<std::int64_t>(largest) * 2 / 3;
+    auto const batched   = send_all_with(views, std::int64_t{1} << 30, bound, true);
+    auto const per_range = send_all_with(views, std::int64_t{1} << 30, bound, false);
+    EXPECT_GT(batched.size(), whole_slices.size());
+    EXPECT_EQ(batched, per_range);
+    expect_reference_bytes(views, batched, name + ", halving");
+  }
+  // Many slices of one wide view, so that the pipelined sender delivers some of them.
+  {
+    constexpr int wide_rows = 6000;
+    std::vector<int> wide_nulls;
+    for (int i = 0; i < wide_rows; ++i) {
+      if (i % 7 == 1 || i % 64 == 63) { wide_nulls.push_back(i); }
+    }
+    template_columns wide_columns;
+    push_every_flat_type(wide_rows, wide_nulls, wide_columns);
+    cudf::table_view const wide(wide_columns.views);
+    std::vector<cudf::table_view> const one{cudf::slice(wide, {5, wide_rows}).front()};
+    std::int64_t const slice_bytes = std::int64_t{32} << 10;
+    auto const batched             = send_all_with(one, slice_bytes, max_bytes, true);
+    auto const per_range           = send_all_with(one, slice_bytes, max_bytes, false);
+    EXPECT_GT(batched.size(), 16U);
+    EXPECT_EQ(batched, per_range);
+    expect_reference_bytes(one, batched, "one wide view, 32 KiB");
+  }
+}
+
+// H2 item 4: GQE_BATCH_RESULT_READBACKS is on by default.
+TEST_F(PlanExecutorTest, BatchedResultReadbacksAreOnByDefault)
+{
+  EXPECT_TRUE(gqe::make_optimization_parameters(/*only_defaults=*/true).batch_result_readbacks);
+}
+
+// H2 item 4: a slice staged with the character bounds of its STRING columns known (copied as they
+// lie, the offsets rebased on the host) is the old host copy of its rows, in pinned memory and in
+// a result region, for slices at offset 0, inside a null-mask word, with empty first strings and
+// with INT64 offsets. The bounds are those `get_first_and_last_offset` reads.
+TEST_F(PlanExecutorTest, PinnedResultSliceWithKnownStringBoundsIsTheHostCopyOfItsRows)
+{
+  using gqe::task_manager::pinned_result_slice;
+  using gqe::task_manager::string_bounds;
+  string_result const result(300);
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const names  = column_names_of(result.whole);
+  auto const parts =
+    cudf::slice(result.whole, {0, 300, 0, 40, 2, 9, 37, 120, 12, 16, 64, 70, 299, 300});
+  pinned_region region(std::int64_t{1} << 20);
+  for (auto const& part : parts) {
+    SCOPED_TRACE(std::to_string(part.column(0).offset()) + " + " + std::to_string(part.num_rows()));
+    ASSERT_TRUE(pinned_result_slice::supports(part));
+    std::vector<string_bounds> bounds(static_cast<std::size_t>(part.num_columns()));
+    for (cudf::size_type c = 0; c < part.num_columns(); ++c) {
+      if (part.column(c).type().id() != cudf::type_id::STRING) { continue; }
+      auto const [first, last] = cudf::strings::detail::get_first_and_last_offset(
+        cudf::strings_column_view(part.column(c)), stream);
+      bounds[static_cast<std::size_t>(c)] = {first, last};
+    }
+    auto const reference = reference_batch(part);
+    {
+      pinned_result_slice staging(part, names, stream, mr, nullptr, {}, bounds);
+      expect_same_host_copy(*staging.finish(), *reference);
+    }
+    {
+      gqe::task_manager::result_region_writer writer(region.data, region.bytes);
+      pinned_result_slice staging(part, names, stream, mr, &writer, {}, bounds);
+      ASSERT_TRUE(staging.is_in_region());
+      auto const layout = staging.finish_shared();
+      auto const batch  = gqe::rpc::make_flat_batch(
+        layout.schema, layout.rows, layout.columns, [&](std::int64_t offset, std::int64_t size) {
+          return std::make_shared<arrow::Buffer>(
+            reinterpret_cast<std::uint8_t const*>(region.data) + offset, size);
+        });
+      expect_same_host_copy(*batch, *reference);
+    }
+  }
+}
+
+// H2 item 4: the batched path copies no sliced STRING column on the device. A result of strings
+// without a null mask (so nothing else is allocated per range) allocates nothing from the result
+// path's memory resource, while per-range readbacks copy every range's offsets and characters
+// first (`compact_sliced_strings`: two allocations per range). The slices are the same.
+TEST_F(PlanExecutorTest, BatchedResultReadbacksMakeNoDeviceCopiesOfSlicedStrings)
+{
+  constexpr int rows = 2000;
+  std::vector<std::string> texts(rows);
+  for (int i = 0; i < rows; ++i) {
+    texts[i] = std::string(static_cast<std::size_t>(1 + i % 17), static_cast<char>('a' + i % 26));
+  }
+  cudf::test::strings_column_wrapper words(texts.begin(), texts.end());
+  cudf::table_view const table({words});
+  // Sliced at row 3: every range starts at a non-zero offset.
+  std::vector<cudf::table_view> const views{cudf::slice(table, {3, rows}).front()};
+  std::int64_t const slice_bytes = 4096;
+  auto const send_counting       = [&](bool batch_readbacks) {
+    auto shared = std::make_shared<nth_allocation_fails::state>();  // fail_at 0: only counts
+    cuda::mr::any_resource<cuda::mr::device_accessible> counting{
+      nth_allocation_fails{cudf::get_current_device_resource_ref(), shared}};
+    auto slices = send_all_with(
+      views, slice_bytes, gqe::rpc::max_result_message_bytes, batch_readbacks, counting);
+    return std::pair{std::move(slices), shared->allocations.load()};
+  };
+  auto const [batched, batched_allocations]     = send_counting(true);
+  auto const [per_range, per_range_allocations] = send_counting(false);
+  ASSERT_GT(per_range.size(), 4U);
+  EXPECT_EQ(batched, per_range);
+  expect_reference_bytes(views, batched, "strings without a mask");
+  EXPECT_EQ(batched_allocations, 0);
+  EXPECT_GE(per_range_allocations, 2 * static_cast<int>(per_range.size()));
+}
+
+// H2 item 4: the v3 path sends the same batches with and without batched readbacks: all through
+// the region (views sliced, an empty view between them), and when the region overflows mid-result
+// and the rest resumes on the v2 path over the plan's ranges.
+TEST_F(PlanExecutorTest, BatchedResultReadbacksSendTheSameSharedSlices)
+{
+  constexpr auto max_bytes = gqe::rpc::max_result_message_bytes;
+  {
+    constexpr int rows = 20'000;
+    flat_result const result(rows);
+    auto const parts = cudf::slice(result.whole, {5, 9'000, 9'000, 9'000, 9'000, rows});
+    std::vector<cudf::table_view> const views{parts[0], parts[1], parts[2]};
+    pinned_region region(std::int64_t{16} << 20);
+    for (std::int64_t const slice_bytes : {std::int64_t{16} << 10, std::int64_t{1} << 20}) {
+      SCOPED_TRACE(slice_bytes);
+      auto const batched   = send_shared(views, slice_bytes, region, max_bytes, true);
+      auto const per_range = send_shared(views, slice_bytes, region, max_bytes, false);
+      EXPECT_EQ(batched.kinds, std::string(batched.kinds.size(), 's'));
+      EXPECT_EQ(batched.kinds, per_range.kinds);
+      EXPECT_EQ(batched.sent, per_range.sent);
+      EXPECT_EQ(batched.used, per_range.used);
+      EXPECT_EQ(batched.batch_ipc, per_range.batch_ipc);
+      expect_v2_batches(batched, send_v2_slices(views, slice_bytes, max_bytes, false));
+    }
+  }
+  {
+    constexpr int rows = 40'000;
+    skewed_result const result(rows);
+    std::vector<cudf::table_view> const views{cudf::slice(result.whole, {7, rows}).front()};
+    constexpr std::int64_t slice_bytes = std::int64_t{16} << 10;
+    auto const v2                      = send_v2_slices(views, slice_bytes, max_bytes, false);
+    for (std::int64_t const region_bytes : {std::int64_t{40} << 10, std::int64_t{400} << 10}) {
+      SCOPED_TRACE(region_bytes);
+      pinned_region region(region_bytes);
+      auto const batched   = send_shared(views, slice_bytes, region, max_bytes, true);
+      auto const per_range = send_shared(views, slice_bytes, region, max_bytes, false);
+      EXPECT_NE(batched.kinds.find('g'), std::string::npos) << batched.kinds;
+      EXPECT_EQ(batched.kinds, per_range.kinds);
+      expect_v2_batches(batched, v2);
+      expect_v2_batches(per_range, v2);
+    }
+  }
+}
+
+// H2 item 4: the evidence events of a result are the same with and without batched readbacks:
+// the `gqe_result_copy` ranges with their payload bytes, the `result_slice` and `result_end`
+// marks, through the region and on the v2 rest after an overflow. They are recorded with
+// GQE_EVIDENCE=1 (ctest plan_executor_batched_readbacks_evidence); without it, none are.
+TEST_F(PlanExecutorTest, BatchedResultReadbacksKeepTheEvidence)
+{
+  constexpr int rows = 40'000;
+  skewed_result const result(rows);
+  std::vector<cudf::table_view> const views{cudf::slice(result.whole, {7, rows}).front()};
+  constexpr std::int64_t slice_bytes = std::int64_t{16} << 10;
+  for (std::int64_t const region_bytes : {std::int64_t{40} << 10, std::int64_t{16} << 20}) {
+    SCOPED_TRACE(region_bytes);
+    auto const capture_run = [&](bool batch_readbacks) {
+      pinned_region region(region_bytes);
+      evidence_capture capture;
+      std::ignore = send_shared(
+        views, slice_bytes, region, gqe::rpc::max_result_message_bytes, batch_readbacks);
+      return capture.take();
+    };
+    auto const batched   = capture_run(true);
+    auto const per_range = capture_run(false);
+    EXPECT_EQ(batched, per_range);
+    if (gqe::utility::evidence_enabled()) { EXPECT_FALSE(batched.empty()); }
+  }
 }

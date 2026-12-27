@@ -1801,6 +1801,11 @@ target_link_libraries(
   PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS} GTest::gtest_main GTest::gmock
           cudf::cudftestutil cudf::cudftestutil_impl)
 add_test(NAME plan_executor_test COMMAND plan_executor_test)
+# H2 item 4: batched result readbacks leave the result path's evidence events unchanged.
+add_test(NAME plan_executor_batched_readbacks_evidence
+         COMMAND plan_executor_test --gtest_filter=PlanExecutorTest.BatchedResultReadbacks*)
+set_tests_properties(plan_executor_batched_readbacks_evidence
+                     PROPERTIES ENVIRONMENT_MODIFICATION GQE_EVIDENCE=set:1)
 
 add_executable(
   owner_thread_test task_manager/owner_thread_test.cpp

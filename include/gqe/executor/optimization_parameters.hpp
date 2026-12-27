@@ -191,6 +191,15 @@ struct optimization_parameters_data {
            ///< and equal schema, instead of once per task and row group. Each row group still
            ///< evaluates it on its own zone map. The memo belongs to that read of one query.
            ///< Pruning and results are the same. Overridable via GQE_ZONE_MAP_BIND_ONCE.
+  bool batch_result_readbacks =
+    true;  ///< H2 item 4: the task manager's result path reads the string offsets at a result
+           ///< view's slice boundaries with one batched copy and one stream synchronization per
+           ///< view (at most two), slices each view once into all its planned ranges (one null
+           ///< count per nullable column and view), and copies a sliced STRING column's offsets and
+           ///< characters to the host without a device copy of the slice first, rebasing the
+           ///< offsets on the host. Before, each range read its offsets back one at a time, counted
+           ///< its nulls and copied its sliced strings on the device. The slices' bytes, their
+           ///< evidence ranges and marks are the same. Overridable via GQE_BATCH_RESULT_READBACKS.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
   source_reader_type source_reader =
