@@ -184,6 +184,13 @@ struct optimization_parameters_data {
            ///< and freeing every literal scalar per batch. The scalars belong to that operator of
            ///< one query and are freed with it. Results are the same. Overridable via
            ///< GQE_CACHE_LITERAL_SCALARS.
+  bool zone_map_bind_once =
+    true;  ///< H2 item 3: the partition tasks split from one in-memory read share the zone-map
+           ///< form of the read's partial filter and its Arrow bindings to the zone-map schema
+           ///< (`zone_map_filter_memo`): it is transformed once per read and bound once per read
+           ///< and equal schema, instead of once per task and row group. Each row group still
+           ///< evaluates it on its own zone map. The memo belongs to that read of one query.
+           ///< Pruning and results are the same. Overridable via GQE_ZONE_MAP_BIND_ONCE.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
   source_reader_type source_reader =

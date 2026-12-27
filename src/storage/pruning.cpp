@@ -101,7 +101,8 @@ std::unique_ptr<pruning_results_t> evaluate_in_memory_pruning(
   std::span<cudf::size_type const> column_indexes,
   std::optional<arrow::compute::Expression> const& partial_filter,
   bool use_partition_pruning,
-  cudf::size_type partition_size)
+  cudf::size_type partition_size,
+  zone_map_filter_memo* memo)
 {
   GQE_EXPECTS(partition_size >= 0, "partition_size must be non-negative");
 
@@ -135,7 +136,8 @@ std::unique_ptr<pruning_results_t> evaluate_in_memory_pruning(
   if (partial_filter && partition_size != 0 && use_partition_pruning) {
     std::for_each(row_groups.begin(),
                   row_groups.end(),
-                  [&pruning_results, &partial_filter, &unpruned, partition_size](auto const* rg) {
+                  [&pruning_results, &partial_filter, &unpruned, partition_size, memo](
+                    auto const* rg) {
                     if (!rg->zone_map()) {
                       // P-PRUNE: a row group without a zone map (statistics tables, a table written
                       // with zone_map_partition_size 0) is read whole: pruning is a hint, the
@@ -144,7 +146,7 @@ std::unique_ptr<pruning_results_t> evaluate_in_memory_pruning(
                       pruning_results->push_back(unpruned(rg));
                       return;
                     }
-                    auto const partitions = rg->zone_map()->evaluate(*partial_filter);
+                    auto const partitions = rg->zone_map()->evaluate(*partial_filter, memo);
                     const auto has_unpruned_partitions =
                       std::find_if(partitions.begin(), partitions.end(), [](const auto& partition) {
                         return !partition.pruned;

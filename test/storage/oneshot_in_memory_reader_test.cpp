@@ -26,6 +26,7 @@
 #include <gqe/storage/chunked_in_memory_reader.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/storage/zone_map.hpp>
+#include <gqe/utility/evidence.hpp>
 #include <gqe_test/base_fixture.hpp>
 
 #include <cudf_test/column_utilities.hpp>
@@ -40,14 +41,17 @@
 #include <rmm/mr/managed_memory_resource.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -930,4 +934,202 @@ TEST_F(OneshotInMemoryReaderTest, RuntimeJoinFilterPublishesOnlyCompleteNonNullB
       std::make_shared<gqe::qep::runtime_join_filter>(cudf::data_type{cudf::type_id::INT32}, 0), 1),
     std::invalid_argument);
   EXPECT_TRUE(task.runtime_join_filters().empty());
+}
+
+// ----- H2 item 3: one zone-map transform per read, one binding per read and schema -----
+
+namespace {
+
+using zone_map_evidence_event = gqe::utility::detail::evidence_event;
+
+std::mutex& zone_map_events_mutex()
+{
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::vector<std::pair<zone_map_evidence_event, std::string>>& zone_map_events()
+{
+  static std::vector<std::pair<zone_map_evidence_event, std::string>> events;
+  return events;
+}
+
+void record_zone_map_event(zone_map_evidence_event event, std::string_view message) noexcept
+{
+  try {
+    std::lock_guard const lock{zone_map_events_mutex()};
+    zone_map_events().emplace_back(event, std::string{message});
+  } catch (...) {
+  }
+}
+
+/** @brief Capture evidence events while in scope, framed as one query. */
+class zone_map_evidence_capture {
+ public:
+  zone_map_evidence_capture()
+  {
+    zone_map_events().clear();
+    gqe::utility::detail::set_evidence_sink(&record_zone_map_event);
+    _start = gqe::utility::evidence_begin_query();
+  }
+
+  ~zone_map_evidence_capture()
+  {
+    gqe::utility::evidence_end_query(_start);
+    gqe::utility::detail::set_evidence_sink(nullptr);
+  }
+
+  zone_map_evidence_capture(zone_map_evidence_capture const&)            = delete;
+  zone_map_evidence_capture& operator=(zone_map_evidence_capture const&) = delete;
+
+  [[nodiscard]] std::vector<std::pair<zone_map_evidence_event, std::string>> take()
+  {
+    std::lock_guard const lock{zone_map_events_mutex()};
+    return std::exchange(zone_map_events(), {});
+  }
+
+ private:
+  gqe::utility::evidence_counters _start{};
+};
+
+std::unique_ptr<gqe::expression> greater_than_15()
+{
+  return std::make_unique<gqe::greater_expression>(
+    std::make_unique<gqe::column_reference_expression>(0),
+    std::make_unique<gqe::literal_expression<int32_t>>(15));
+}
+
+}  // namespace
+
+class OneshotZoneMapBindOnceTest : public OneshotInMemoryReaderTest {
+ protected:
+  OneshotZoneMapBindOnceTest()
+  {
+    get_query_ctx()->parameters.use_partition_pruning   = true;
+    get_query_ctx()->parameters.zone_map_partition_size = 2;
+    // Four row groups of four rows, two zone-map partitions each: {0..3}, {10..13}, {20..23},
+    // {30..33}. `value > 15` prunes the first two row groups and keeps the last two.
+    for (int32_t base = 0; base < 40; base += 10) {
+      append_row_group(row_groups, {{base, base + 1, base + 2, base + 3}}, 2);
+    }
+  }
+
+  ~OneshotZoneMapBindOnceTest() override
+  {
+    get_query_ctx()->parameters.zone_map_bind_once =
+      gqe::make_optimization_parameters(/*only_defaults=*/true).zone_map_bind_once;
+  }
+
+  /** @brief The rows of each split of `task`: one per row group, then all row groups at once. */
+  std::vector<std::vector<int32_t>> read_splits(gqe::storage::oneshot_in_memory_read_task& task)
+  {
+    std::vector<std::vector<int32_t>> rows;
+    for (std::size_t row_group = 0; row_group < row_groups.size(); ++row_group) {
+      auto const split = task.split({row_group, row_group + 1});
+      rows.push_back(int32_rows(execute_once(*split, ctx_ref())));
+    }
+    rows.push_back(int32_rows(execute_once(task, ctx_ref())));
+    return rows;
+  }
+
+  gqe::storage::oneshot_in_memory_read_task make_task()
+  {
+    return gqe::storage::oneshot_in_memory_read_task{
+      row_group_refs(row_groups), {0}, {cudf::data_type{cudf::type_id::INT32}}, greater_than_15()};
+  }
+
+  row_group_storage row_groups;
+};
+
+TEST_F(OneshotZoneMapBindOnceTest, IsOnByDefault)
+{
+  EXPECT_TRUE(gqe::make_optimization_parameters(/*only_defaults=*/true).zone_map_bind_once);
+}
+
+TEST_F(OneshotZoneMapBindOnceTest, SplitTasksShareOneTransformAndOneBinding)
+{
+  get_query_ctx()->parameters.zone_map_bind_once = true;
+  auto shared                                    = make_task();
+  auto const shared_rows                         = read_splits(shared);
+
+  get_query_ctx()->parameters.zone_map_bind_once = false;
+  auto separate                                  = make_task();
+  auto const separate_rows                       = read_splits(separate);
+
+  EXPECT_EQ(shared_rows, separate_rows);
+  EXPECT_EQ(shared_rows.back(), (std::vector<int32_t>{20, 21, 22, 23, 30, 31, 32, 33}));
+  EXPECT_TRUE(shared_rows.front().empty());
+  // Five tasks and eight row-group evaluations: one transform, one binding (equal schemas).
+  EXPECT_EQ(shared.shared_zone_map_filter_memo().transforms(), 1u);
+  EXPECT_EQ(shared.shared_zone_map_filter_memo().binds(), 1u);
+  EXPECT_EQ(separate.shared_zone_map_filter_memo().transforms(), 0u);
+  EXPECT_EQ(separate.shared_zone_map_filter_memo().binds(), 0u);
+}
+
+TEST_F(OneshotZoneMapBindOnceTest, ReadsDoNotShareTheirMemos)
+{
+  get_query_ctx()->parameters.zone_map_bind_once = true;
+  auto first                                     = make_task();
+  auto second                                    = make_task();
+  std::ignore                                    = execute_once(first, ctx_ref());
+  std::ignore                                    = execute_once(second, ctx_ref());
+  EXPECT_EQ(first.shared_zone_map_filter_memo().transforms(), 1u);
+  EXPECT_EQ(second.shared_zone_map_filter_memo().transforms(), 1u);
+  EXPECT_NE(&first.shared_zone_map_filter_memo(), &second.shared_zone_map_filter_memo());
+  auto const split = first.split({0, 1});
+  EXPECT_EQ(&dynamic_cast<gqe::storage::oneshot_in_memory_read_task const&>(*split)
+               .shared_zone_map_filter_memo(),
+            &first.shared_zone_map_filter_memo());
+}
+
+TEST_F(OneshotZoneMapBindOnceTest, APublishedRuntimeFilterIsBoundAsANewFilter)
+{
+  auto const int32_type = cudf::data_type{cudf::type_id::INT32};
+  auto const run        = [&](bool bind_once) {
+    get_query_ctx()->parameters.zone_map_bind_once = bind_once;
+    auto filter = std::make_shared<gqe::qep::runtime_join_filter>(int32_type, 0);
+    auto task   = make_task();
+    task.add_runtime_join_filter(filter, 0);
+    std::vector<std::vector<int32_t>> rows;
+    // Unpublished: only the static filter.
+    rows.push_back(int32_rows(execute_once(task, ctx_ref())));
+    // Published [12, 21]: the static filter AND the range keeps the partition {20, 21} only.
+    cudf::test::fixed_width_column_wrapper<int32_t> keys({12, 21});
+    filter->publish(cudf::column_view{keys});
+    rows.push_back(int32_rows(execute_once(task, ctx_ref())));
+    auto const split = task.split({2, 4});
+    rows.push_back(int32_rows(execute_once(*split, ctx_ref())));
+    return std::make_pair(rows, task.shared_zone_map_filter_memo().binds());
+  };
+  auto const [shared_rows, shared_binds]     = run(true);
+  auto const [separate_rows, separate_binds] = run(false);
+  EXPECT_EQ(shared_rows, separate_rows);
+  EXPECT_EQ(shared_rows[0], (std::vector<int32_t>{20, 21, 22, 23, 30, 31, 32, 33}));
+  EXPECT_EQ(shared_rows[1], (std::vector<int32_t>{20, 21}));
+  EXPECT_EQ(shared_rows[2], (std::vector<int32_t>{20, 21}));
+  // The static filter, then the static filter with the range; the split reuses the latter.
+  EXPECT_EQ(shared_binds, 2u);
+  EXPECT_EQ(separate_binds, 0u);
+}
+
+TEST_F(OneshotZoneMapBindOnceTest, EvidenceIsTheSameWithAndWithoutTheMemo)
+{
+  auto const capture_run = [&](bool bind_once) {
+    get_query_ctx()->parameters.zone_map_bind_once = bind_once;
+    auto task                                      = make_task();
+    zone_map_evidence_capture capture;
+    std::ignore = read_splits(task);
+    return capture.take();
+  };
+  auto const shared   = capture_run(true);
+  auto const separate = capture_run(false);
+  EXPECT_EQ(shared, separate);
+  if (gqe::utility::evidence_enabled()) {
+    // One `host_partition_filter` mark per row-group evaluation, with or without the memo.
+    auto const marks = std::ranges::count_if(shared, [](auto const& event) {
+      return event.first == zone_map_evidence_event::mark &&
+             event.second.find("host_partition_filter:zone_map") != std::string::npos;
+    });
+    EXPECT_EQ(marks, 8);
+  }
 }

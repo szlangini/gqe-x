@@ -357,6 +357,8 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.cache_literal_scalars =
       parse_env_variable("GQE_CACHE_LITERAL_SCALARS", p.cache_literal_scalars);
 
+    p.zone_map_bind_once = parse_env_variable("GQE_ZONE_MAP_BIND_ONCE", p.zone_map_bind_once);
+
     p.read_use_zero_copy = parse_env_variable("GQE_READ_USE_ZERO_COPY", p.read_use_zero_copy);
     p.source_reader      = parse_env_variable("GQE_SOURCE_READER", p.source_reader);
 

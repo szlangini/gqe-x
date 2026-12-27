@@ -91,13 +91,17 @@ namespace detail {
  * If @ref partial_filter exists, evaluate it on the zone maps of all row groups, and pair each row
  * group with the evaluation result. Otherwise, pair each row group with a partition which covers
  * the entire row group.
+ *
+ * @param memo H2 item 3: the read's bindings of `partial_filter` to reuse
+ * (`zone_map::evaluate`), or null.
  */
 [[nodiscard]] std::unique_ptr<pruning_results_t> evaluate_in_memory_pruning(
   std::span<row_group_interface const* const> row_groups,
   std::span<cudf::size_type const> column_indexes,
   std::optional<arrow::compute::Expression> const& partial_filter,
   bool use_partition_pruning,
-  cudf::size_type partition_size);
+  cudf::size_type partition_size,
+  zone_map_filter_memo* memo = nullptr);
 
 }  // namespace detail
 

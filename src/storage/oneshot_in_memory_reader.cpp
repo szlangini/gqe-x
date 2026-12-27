@@ -172,9 +172,15 @@ qep::state_container oneshot_in_memory_read_task::initialize(
     }
   }
 
-  auto partial_filter = _partial_filter
-                          ? zone_map_expression_transformer::transform(*_partial_filter)
-                          : std::optional<arrow::compute::Expression>{};
+  // H2 item 3: the read's split tasks share the transform of the static filter and its bindings.
+  auto* const zone_map_memo =
+    ctx_ref._query_context->parameters.zone_map_bind_once ? _zone_map_filter_memo.get() : nullptr;
+  std::optional<arrow::compute::Expression> partial_filter;
+  if (_partial_filter && zone_map_memo != nullptr) {
+    partial_filter = zone_map_memo->transform_static_filter(*_partial_filter);
+  } else if (_partial_filter) {
+    partial_filter = zone_map_expression_transformer::transform(*_partial_filter);
+  }
   // CP3 runtime join filters: each published build range is one more conjunct of the zone-map
   // filter. Each is transformed on its own, so a static filter that cannot be mapped does not
   // discard it; `and_kleene` keeps a partition whose result is unknown, as the transformer's AND.
@@ -204,7 +210,8 @@ qep::state_container oneshot_in_memory_read_task::initialize(
                                        _column_indexes,
                                        partial_filter,
                                        ctx_ref._query_context->parameters.use_partition_pruning,
-                                       ctx_ref._query_context->parameters.zone_map_partition_size);
+                                       ctx_ref._query_context->parameters.zone_map_partition_size,
+                                       zone_map_memo);
 
   // CP3: what this read kept, recorded on each of its runtime join filters (diagnostics, tests).
   if (!_runtime_join_filters.empty()) {
@@ -371,6 +378,7 @@ std::unique_ptr<qep::iterate_task> oneshot_in_memory_read_task::split(
   task->set_device_cache_identity(_device_cache_identity);
   task->_runtime_join_filters = _runtime_join_filters;
   task->set_scan_topk_hint(_scan_topk_hint);
+  task->_zone_map_filter_memo = _zone_map_filter_memo;
   return task;
 }
 

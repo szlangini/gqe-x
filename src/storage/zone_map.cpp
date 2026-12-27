@@ -91,6 +91,46 @@ arrow::compute::Expression make_zone_map_decimal_literal(
 
 }  // namespace
 
+std::optional<arrow::compute::Expression> gqe::zone_map_filter_memo::transform_static_filter(
+  gqe::expression const& partial_filter)
+{
+  std::lock_guard const lock(_mutex);
+  if (!_static_transformed) {
+    _static_filter      = zone_map_expression_transformer::transform(partial_filter);
+    _static_transformed = true;
+    ++_transforms;
+  }
+  return _static_filter;
+}
+
+arrow::Result<arrow::compute::Expression> gqe::zone_map_filter_memo::bind(
+  arrow::compute::Expression const& filter, std::shared_ptr<arrow::Schema> const& schema)
+{
+  std::lock_guard const lock(_mutex);
+  for (auto const& entry : _bound) {
+    if ((entry.schema == schema || entry.schema->Equals(*schema, /*check_metadata=*/true)) &&
+        entry.filter.Equals(filter)) {
+      return entry.bound;
+    }
+  }
+  auto bound = filter.Bind(*schema);
+  ++_binds;
+  _bound.push_back(bound_filter{.filter = filter, .schema = schema, .bound = bound});
+  return bound;
+}
+
+std::size_t gqe::zone_map_filter_memo::transforms() const
+{
+  std::lock_guard const lock(_mutex);
+  return _transforms;
+}
+
+std::size_t gqe::zone_map_filter_memo::binds() const
+{
+  std::lock_guard const lock(_mutex);
+  return _binds;
+}
+
 std::optional<arrow::compute::Expression> gqe::zone_map_expression_transformer::transform(
   const gqe::expression& input_expression)
 {
@@ -858,7 +898,7 @@ gqe::basic_zone_map<StorageHandle>::basic_zone_map(Args&&... args)
 
 template <class StorageHandle>
 std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evaluate(
-  const arrow::compute::Expression& partial_filter) const
+  const arrow::compute::Expression& partial_filter, zone_map_filter_memo* memo) const
 {
   utility::nvtx_scoped_range range{"zone_map_evaluate"};
   // Opt-in evidence: partition pruning evaluates a predicate over zone-map statistics on the host.
@@ -875,7 +915,10 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
   // of aborting the process in ValueOrDie(): the filter relation above the read still filters.
   std::shared_ptr<arrow::BooleanArray> mask_array;
   try {
-    auto bound_expr = partial_filter.Bind(*_zone_map_cache->schema());
+    // H2 item 3: the binding of an equal filter to an equal schema, by another partition task of
+    // this read or for an earlier row group.
+    auto bound_expr = memo != nullptr ? memo->bind(partial_filter, _zone_map_cache->schema())
+                                      : partial_filter.Bind(*_zone_map_cache->schema());
     if (bound_expr.ok()) {
       arrow::compute::ExecBatch exec_batch(*_zone_map_cache);
       // P-PRUNE: no pruning on floating-point columns. cuDF's MIN / MAX reductions select with

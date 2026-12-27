@@ -1266,6 +1266,11 @@ target_link_libraries(oneshot_in_memory_reader_test PUBLIC GTest::gtest_main
 target_link_libraries(oneshot_in_memory_reader_test
                       PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
 add_test(NAME oneshot_in_memory_reader COMMAND oneshot_in_memory_reader_test)
+# H2 item 3: the zone-map memo leaves the evidence events unchanged.
+add_test(NAME oneshot_zone_map_bind_once_evidence
+         COMMAND oneshot_in_memory_reader_test --gtest_filter=OneshotZoneMapBindOnceTest.*)
+set_tests_properties(oneshot_zone_map_bind_once_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                                   GQE_EVIDENCE=set:1)
 
 add_executable(hive_partitioning_test storage/hive_partitioning_test.cpp)
 target_include_directories(hive_partitioning_test

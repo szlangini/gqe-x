@@ -31,13 +31,18 @@
 
 #include <arrow/compute/expression.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 namespace arrow {
 class RecordBatch;
+class Schema;
 }  // namespace arrow
 
 namespace gqe {
@@ -290,6 +295,77 @@ class zone_map_storage {
 using shared_zone_map_storage = zone_map_storage<gqe::storage::shared_memory_allocator>;
 
 /**
+ * @brief H2 item 3: the zone-map form of one read's partial filter and its bindings, shared by the
+ * partition tasks split from that read.
+ *
+ * Every partition task of a read transformed the read's static partial filter for the zone maps
+ * (`zone_map_expression_transformer::transform`) and bound it to the zone-map schema of each of its
+ * row groups (`arrow::compute::Expression::Bind`), the same work for each task. A read task owns a
+ * memo, its `split` tasks share it, and each transform or binding is done once.
+ *
+ * Request scope: the memo belongs to one read task of one query plan and the tasks split from it,
+ * and is freed with them. It holds no zone-map data: each row group still evaluates the bound
+ * filter on its own statistics (`basic_zone_map::evaluate`).
+ *
+ * Correctness: the static filter of every task sharing the memo is a copy of the same expression
+ * (`split` clones it), and the transform is a function of the expression, so the first task's
+ * transform is every task's. A binding is reused only for a filter that `Expression::Equals` the
+ * bound one (this also covers runtime join filters, whose conjuncts may differ between tasks) and
+ * a schema that `Schema::Equals` the bound one, including metadata; `Bind` resolves the field
+ * references and kernels from these alone. A failed binding is reused as the same failure; an
+ * exception is not stored. Arrow evaluates a bound expression concurrently from many threads
+ * (as Acero's filter node does), so the tasks may share one.
+ */
+class zone_map_filter_memo {
+ public:
+  zone_map_filter_memo() = default;
+
+  zone_map_filter_memo(zone_map_filter_memo const&)            = delete;
+  zone_map_filter_memo& operator=(zone_map_filter_memo const&) = delete;
+  zone_map_filter_memo(zone_map_filter_memo&&)                 = delete;
+  zone_map_filter_memo& operator=(zone_map_filter_memo&&)      = delete;
+
+  /**
+   * @brief `zone_map_expression_transformer::transform(partial_filter)`, transformed at the first
+   * call.
+   *
+   * @param[in] partial_filter The read's static partial filter; the same expression (or a copy of
+   * it) at every call.
+   */
+  [[nodiscard]] std::optional<arrow::compute::Expression> transform_static_filter(
+    gqe::expression const& partial_filter);
+
+  /**
+   * @brief `filter.Bind(*schema)`, bound at the first call with an equal filter and schema.
+   *
+   * @param[in] filter The zone-map filter.
+   * @param[in] schema The zone-map schema of a row group.
+   */
+  [[nodiscard]] arrow::Result<arrow::compute::Expression> bind(
+    arrow::compute::Expression const& filter, std::shared_ptr<arrow::Schema> const& schema);
+
+  /** @brief Test hook: how often `transform_static_filter` transformed. */
+  [[nodiscard]] std::size_t transforms() const;
+
+  /** @brief Test hook: how often `bind` bound. */
+  [[nodiscard]] std::size_t binds() const;
+
+ private:
+  struct bound_filter {
+    arrow::compute::Expression filter;
+    std::shared_ptr<arrow::Schema> schema;
+    arrow::Result<arrow::compute::Expression> bound;
+  };
+
+  mutable std::mutex _mutex;
+  bool _static_transformed = false;
+  std::optional<arrow::compute::Expression> _static_filter;
+  std::vector<bound_filter> _bound;
+  std::size_t _transforms = 0;
+  std::size_t _binds      = 0;
+};
+
+/**
  * @brief Runtime interface for zone maps.
  *
  * Given a transformed filter expression, a zone map indicates which partitions of the original
@@ -349,11 +425,13 @@ class zone_map {
    * </pre>
    *
    * @param partial_filter Filter expression transformed for zone-map evaluation.
+   * @param memo H2 item 3: the read's bindings of the filter to reuse, or null to bind it here.
    * @return Information about every partition, including start and end offsets, null counts, and
    * pruning status.
    */
   [[nodiscard]] virtual std::vector<partition> evaluate(
-    const arrow::compute::Expression& partial_filter) const = 0;
+    const arrow::compute::Expression& partial_filter,
+    zone_map_filter_memo* memo = nullptr) const = 0;
 
   /**
    * @brief The partitions of the zone map with the MIN and MAX of one signed integer column.
@@ -473,7 +551,8 @@ class basic_zone_map : public zone_map {
   using storage_type = typename StorageHandle::storage_type;
 
   [[nodiscard]] std::vector<partition> evaluate(
-    const arrow::compute::Expression& partial_filter) const override;
+    const arrow::compute::Expression& partial_filter,
+    zone_map_filter_memo* memo = nullptr) const override;
 
   [[nodiscard]] std::optional<integer_bounds_t> integer_bounds(
     cudf::size_type column) const override;

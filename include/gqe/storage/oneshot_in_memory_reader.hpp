@@ -23,6 +23,7 @@
 #include <gqe/qep/traits/splittable_source_trait.hpp>
 #include <gqe/storage/device_cache_identity.hpp>
 #include <gqe/storage/scan_topk.hpp>
+#include <gqe/storage/zone_map.hpp>
 
 #include <cudf/types.hpp>
 
@@ -173,6 +174,12 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
     return _runtime_join_filters;
   }
 
+  /** @brief H2 item 3 test hook: the zone-map filter memo this task shares with its splits. */
+  [[nodiscard]] zone_map_filter_memo const& shared_zone_map_filter_memo() const noexcept
+  {
+    return *_zone_map_filter_memo;
+  }
+
   /**
    * @copydoc gqe::storage::topk_prunable_source::set_scan_topk_hint
    *
@@ -198,6 +205,10 @@ class oneshot_in_memory_read_task final : public qep::iterate_task,
   std::optional<device_cache_table_identity> _device_cache_identity;  ///< See the setter.
   std::vector<runtime_join_filter_binding> _runtime_join_filters;     ///< See the adder.
   std::optional<scan_topk_hint> _scan_topk_hint;                      ///< See the setter.
+  /// H2 item 3: the zone-map form and bindings of the partial filter, shared with the tasks
+  /// `split` from this one; used when `zone_map_bind_once` is set.
+  std::shared_ptr<zone_map_filter_memo> _zone_map_filter_memo =
+    std::make_shared<zone_map_filter_memo>();
 };
 
 }  // namespace storage
