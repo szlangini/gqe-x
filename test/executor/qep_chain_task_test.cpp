@@ -24,15 +24,13 @@
  * are compared event by event (test entry `qep_chain_task_evidence`, which sets `GQE_EVIDENCE=1`).
  */
 
-#include <gqe/executor/qep_adapter.hpp>
-#include <gqe/executor/qep_task_graph_transformation.hpp>
-
-#include <gqe/executor/optimization_parameters.hpp>
-
 #include "../utility.hpp"
 #include "utilities.hpp"
 
 #include <gqe/context_reference.hpp>
+#include <gqe/executor/optimization_parameters.hpp>
+#include <gqe/executor/qep_adapter.hpp>
+#include <gqe/executor/qep_task_graph_transformation.hpp>
 #include <gqe/executor/task.hpp>
 #include <gqe/executor/task_graph.hpp>
 #include <gqe/expression/binary_op.hpp>
@@ -55,12 +53,16 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cuda/memory_resource>
+#include <cuda/stream_ref>
 #include <cudf/column/column.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -795,6 +797,211 @@ TEST_F(QepChainTaskTest, MemberExceptionPropagates)
     EXPECT_EQ(executions->load(), 1);
     EXPECT_EQ(calls->load(), 1);
     EXPECT_FALSE(tail->qep_state_result().has_value());
+  }
+}
+
+// ----- H2 item 2: literal scalars across the partitions of one operator -----
+
+namespace {
+
+/** @brief A device resource that counts its allocations of exactly `bytes` bytes. */
+class size_counting_resource {
+ public:
+  struct state {
+    std::size_t bytes = 0;
+    std::atomic<int> matches{0};
+  };
+
+  size_counting_resource(rmm::device_async_resource_ref upstream, std::shared_ptr<state> shared)
+    : _upstream(upstream), _state(std::move(shared))
+  {
+  }
+
+  void* allocate(cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    if (bytes == _state->bytes) { ++_state->matches; }
+    return _upstream.allocate(stream, bytes, alignment);
+  }
+
+  void deallocate(cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    _upstream.deallocate(stream, ptr, bytes, alignment);
+  }
+
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    return allocate(cuda::stream_ref{cudf::get_default_stream().get()}, bytes, alignment);
+  }
+
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    deallocate(cuda::stream_ref{cudf::get_default_stream().get()}, ptr, bytes, alignment);
+  }
+
+  friend void get_property(size_counting_resource const&, cuda::mr::device_accessible) noexcept {}
+
+  [[nodiscard]] bool operator==(size_counting_resource const& other) const noexcept
+  {
+    return _state == other._state;
+  }
+  [[nodiscard]] bool operator!=(size_counting_resource const& other) const noexcept
+  {
+    return !(*this == other);
+  }
+
+ private:
+  rmm::device_async_resource_ref _upstream;
+  std::shared_ptr<state> _state;
+};
+
+/**
+ * @brief While it lives, the current device resource counts its allocations of `bytes` bytes over
+ * the previous one. Everything allocated meanwhile must be freed before it ends.
+ */
+class counting_current_resource {
+ public:
+  explicit counting_current_resource(std::size_t bytes)
+    : _state(std::make_shared<size_counting_resource::state>())
+  {
+    _state->bytes = bytes;
+    _previous.emplace(rmm::mr::reset_current_device_resource());
+    rmm::mr::set_current_device_resource(cuda::mr::any_resource<cuda::mr::device_accessible>{
+      size_counting_resource{*_previous, _state}});
+  }
+
+  ~counting_current_resource() { rmm::mr::set_current_device_resource(std::move(*_previous)); }
+
+  counting_current_resource(counting_current_resource const&)            = delete;
+  counting_current_resource& operator=(counting_current_resource const&) = delete;
+
+  /** @brief The allocations counted since the last call. */
+  int take() { return _state->matches.exchange(0); }
+
+ private:
+  std::shared_ptr<size_counting_resource::state> _state;
+  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> _previous;
+};
+
+/// The length of the filter's string literal; no other allocation of the plan has this size.
+constexpr std::size_t literal_bytes = 97;
+
+/**
+ * @brief `source -> filter(name <> 'zz...z') -> project(key, value * 2)`, the string literal
+ * `literal_bytes` characters long (as `i_category = 'Shoes'` in query_3, whose scalar each
+ * partition rebuilt).
+ */
+test_plan string_literal_plan()
+{
+  auto source = std::make_unique<partitioned_source_task>(make_partitions());
+  auto filter = std::make_unique<gqe::qep::filter_task>(std::make_unique<gqe::not_equal_expression>(
+    col(2),
+    std::make_shared<gqe::literal_expression<std::string>>(std::string(literal_bytes, 'z'))));
+  std::vector<std::unique_ptr<gqe::expression>> expressions;
+  expressions.push_back(std::make_unique<gqe::column_reference_expression>(0));
+  expressions.push_back(std::make_unique<gqe::multiply_expression>(
+    col(1), std::make_shared<gqe::literal_expression<double>>(2.0)));
+  auto project            = std::make_unique<gqe::qep::project_task>(std::move(expressions));
+  auto const* source_ptr  = source.get();
+  auto const* filter_ptr  = filter.get();
+  auto const* project_ptr = project.get();
+  auto plan               = gqe::qep::query_execution_plan_builder()
+                .add_task(std::move(source))
+                .add_task(std::move(filter))
+                .add_task(std::move(project))
+                .add_successor(source_ptr, filter_ptr)
+                .add_successor(filter_ptr, project_ptr)
+                .build();
+  return {std::move(plan),
+          {{project_ptr,
+            {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::FLOAT64}}}}};
+}
+
+}  // namespace
+
+// H2 item 2 (Codex r1 M2): the lowering gives every partition a clone of the filter, and each clone
+// runs `next` once. The literal's scalar is built once per worker thread for all partitions of the
+// operator, not once per partition: with chain tasks and without, on one thread (the stage roots
+// run in turn) and on two workers (`execute_task_graph_single_gpu`). The results are those without
+// the cache. Counted: the device allocations of the literal's 97 characters.
+TEST_F(QepChainTaskTest, LiteralScalarsAreBuiltOncePerWorkerAcrossPartitions)
+{
+  auto& parameters         = get_query_ctx()->parameters;
+  auto const saved_cache   = parameters.cache_literal_scalars;
+  auto const saved_chain   = parameters.use_chain_tasks;
+  auto const saved_workers = parameters.num_workers;
+  std::shared_ptr<void> const restore(nullptr, [&](void*) {
+    parameters.cache_literal_scalars = saved_cache;
+    parameters.use_chain_tasks       = saved_chain;
+    parameters.num_workers           = saved_workers;
+  });
+  counting_current_resource counting(literal_bytes);
+  struct run {
+    std::unique_ptr<cudf::table> sorted;
+    int literal_allocations = 0;
+  };
+  auto const lower_and_execute = [&](bool cache, bool chain, std::size_t workers) {
+    parameters.cache_literal_scalars = cache;
+    parameters.use_chain_tasks       = chain;
+    parameters.num_workers           = workers;
+    run result;
+    {
+      auto plan       = string_literal_plan();
+      auto normalized = gqe::qep::pipeline_normalization(
+        plan.plan, plan.output_types, make_dataflow_stable_keys(plan.plan), {});
+      auto graph = gqe::qep_task_graph_transform(ctx_ref, normalized);
+      EXPECT_NE(graph, nullptr);
+      if (graph == nullptr) { return result; }
+      if (workers == 1) {
+        gqe::test::execute_stage_roots(*graph);
+      } else {
+        gqe::execute_task_graph_single_gpu(ctx_ref, graph.get());
+      }
+      EXPECT_EQ(graph->root_tasks.size(), 1u);
+      auto const state = graph->root_tasks.front()->qep_state_result();
+      EXPECT_TRUE(state.has_value());
+      if (!state.has_value()) { return result; }
+      auto const view = gqe::qep::to_table_view(*state);
+      EXPECT_TRUE(view.has_value());
+      if (!view.has_value()) { return result; }
+      result.sorted = cudf::sort(*view);
+      cudf::get_default_stream().sync();
+    }  // The graph, its operators and their scalars are released here.
+    result.literal_allocations = counting.take();
+    return result;
+  };
+
+  auto const reference = lower_and_execute(/*cache=*/false, /*chain=*/false, 1);
+  ASSERT_NE(reference.sorted, nullptr);
+  // Partitions 0, 1 and 3 have rows; each partition's clone builds the scalar without the cache.
+  EXPECT_GE(reference.literal_allocations, 3);
+  for (bool const chain : {false, true}) {
+    SCOPED_TRACE(chain ? "chain tasks" : "adapters");
+    auto const uncached = lower_and_execute(/*cache=*/false, chain, 1);
+    auto const cached   = lower_and_execute(/*cache=*/true, chain, 1);
+    ASSERT_NE(uncached.sorted, nullptr);
+    ASSERT_NE(cached.sorted, nullptr);
+    EXPECT_EQ(uncached.literal_allocations, reference.literal_allocations);
+    EXPECT_EQ(cached.literal_allocations, 1);
+    expect_tables_bitwise_equal(reference.sorted->view(), uncached.sorted->view());
+    expect_tables_bitwise_equal(reference.sorted->view(), cached.sorted->view());
+
+    // Two workers: one scalar per worker that evaluated a partition with rows.
+    auto const workers_uncached = lower_and_execute(/*cache=*/false, chain, 2);
+    auto const workers_cached   = lower_and_execute(/*cache=*/true, chain, 2);
+    ASSERT_NE(workers_uncached.sorted, nullptr);
+    ASSERT_NE(workers_cached.sorted, nullptr);
+    EXPECT_EQ(workers_uncached.literal_allocations, reference.literal_allocations);
+    EXPECT_GE(workers_cached.literal_allocations, 1);
+    EXPECT_LE(workers_cached.literal_allocations, 2);
+    expect_tables_bitwise_equal(reference.sorted->view(), workers_uncached.sorted->view());
+    expect_tables_bitwise_equal(reference.sorted->view(), workers_cached.sorted->view());
   }
 }
 
