@@ -41,11 +41,16 @@
 #include <cudf/wrappers/timestamps.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -170,6 +175,101 @@ class expression_input {
 [[nodiscard]] cudf::ast::ast_operator cudf_to_ast_operator(
   std::variant<cudf::binary_operator, cudf::unary_operator> op);
 
+/**
+ * @brief H2 item 2: the literal scalars of one operator, shared by the evaluators it creates for
+ * its batches.
+ *
+ * An evaluator turns each literal of its expression into a `cudf::scalar` (a device allocation, a
+ * host-to-device copy, and for a string a synchronizing copy; its destruction waits for the stream
+ * as it frees the pinned bounce buffer). Operators create one evaluator per batch, so the same
+ * literal scalars were built and destroyed for every batch. An operator that owns a cache passes
+ * it to its evaluators, which then reuse the scalar built for the first batch of that operator on
+ * that host thread.
+ *
+ * Request scope: an operator owns its cache, so the scalars live as long as that operator of one
+ * query plan and are freed with it. They are never shared between operators, plans or queries,
+ * and nothing is built ahead of the batches.
+ *
+ * Correctness: a scalar is found by the literal's type, NULL flag and value bytes (for a string its
+ * characters), so it holds exactly what a fresh scalar would hold, and by the calling host thread.
+ * Only evaluators on cuDF's default stream that allocate from the current device resource use the
+ * cache (`admits`): with per-thread default streams each thread's scalars are created and read in
+ * that thread's stream order, and the bounce buffer that `cudf::scalar::is_valid` and
+ * `numeric_scalar::value` read through is never used by two threads at once. Evaluators read
+ * cached scalars and never change them. The scalars are freed when the operator is destroyed with
+ * its plan, after every task of the plan has synchronized its stream (`task::emit_result`).
+ */
+class literal_scalar_cache {
+ public:
+  /** @brief The identity of a literal scalar. */
+  struct key {
+    std::thread::id thread;  ///< Host thread that creates and reads the scalar.
+    cudf::type_id type;      ///< Type of the scalar.
+    std::int32_t scale;      ///< Scale of a fixed-point scalar; 0 otherwise.
+    bool is_null;            ///< Whether the literal is NULL.
+    std::string value;       ///< The value's bytes (a string's characters).
+
+    /** @brief Order keys member by member, for `std::map`. */
+    [[nodiscard]] bool operator<(key const& other) const noexcept
+    {
+      return std::tie(thread, type, scale, is_null, value) <
+             std::tie(other.thread, other.type, other.scale, other.is_null, other.value);
+    }
+  };
+
+  literal_scalar_cache() = default;
+
+  literal_scalar_cache(literal_scalar_cache const&)            = delete;
+  literal_scalar_cache& operator=(literal_scalar_cache const&) = delete;
+  literal_scalar_cache(literal_scalar_cache&&)                 = delete;
+  literal_scalar_cache& operator=(literal_scalar_cache&&)      = delete;
+
+  /**
+   * @brief Whether an evaluator on `stream` that allocates from `mr` may use a cache.
+   *
+   * @return True for cuDF's default stream and the current device resource.
+   */
+  [[nodiscard]] static bool admits(cuda::stream_ref stream,
+                                   rmm::device_async_resource_ref mr) noexcept;
+
+  /**
+   * @brief The scalar stored for `literal`, or the one `create` returns, which is then stored.
+   *
+   * `create` runs without the lock: only the thread named in `literal` creates or reads its
+   * entry.
+   *
+   * @param[in] literal The literal's identity; `literal.thread` must be the calling thread.
+   * @param[in] create Builds the scalar on the calling thread's default stream.
+   */
+  template <typename Create>
+  [[nodiscard]] std::shared_ptr<cudf::scalar> find_or_create(key const& literal, Create&& create)
+  {
+    {
+      std::lock_guard const lock(_mutex);
+      if (auto const found = _scalars.find(literal); found != _scalars.end()) {
+        return found->second;
+      }
+    }
+    std::shared_ptr<cudf::scalar> scalar = std::forward<Create>(create)();
+    std::lock_guard const lock(_mutex);
+    ++_created;
+    _scalars.emplace(literal, scalar);
+    return scalar;
+  }
+
+  /** @brief Test hook: how many scalars the cache created. */
+  [[nodiscard]] std::size_t created() const
+  {
+    std::lock_guard const lock(_mutex);
+    return _created;
+  }
+
+ private:
+  mutable std::mutex _mutex;
+  std::map<key, std::shared_ptr<cudf::scalar>> _scalars;
+  std::size_t _created = 0;
+};
+
 class expression_evaluator : public expression_visitor {
  public:
   /**
@@ -181,6 +281,9 @@ class expression_evaluator : public expression_visitor {
    * @param[in] use_ast_jit Whether AST-compatible expressions use JIT evaluation.
    * @param[in] stream CUDA stream used for all device work.
    * @param[in] result_mr Memory resource used for returned and temporary expression columns.
+   * @param[in] literal_scalars H2 item 2: the operator's literal scalars to reuse, or null to build
+   * them for this evaluator. Must outlive the evaluator. Used only if
+   * `literal_scalar_cache::admits(stream, result_mr)`.
    *
    * @throws std::invalid_argument If `root_expression` is null.
    * @throws std::out_of_range If the expression references a logical column absent from `input`.
@@ -190,7 +293,8 @@ class expression_evaluator : public expression_visitor {
     expression const* root_expression,
     bool use_ast_jit                         = false,
     cuda::stream_ref stream                  = cudf::get_default_stream(),
-    rmm::device_async_resource_ref result_mr = cudf::get_current_device_resource_ref());
+    rmm::device_async_resource_ref result_mr = cudf::get_current_device_resource_ref(),
+    literal_scalar_cache* literal_scalars    = nullptr);
 
   /**
    * @brief Evaluate an expression on a table.
@@ -450,9 +554,9 @@ class expression_evaluator : public expression_visitor {
       cudf_ast_expression;  ///< The equivalent `cudf::ast` expression, if available.
     std::vector<std::unique_ptr<cudf::ast::expression>>
       cudf_ast_dependencies;  ///< Any expression the `cudf::ast`expression depends on.
-    std::optional<std::unique_ptr<cudf::scalar>>
+    std::optional<std::shared_ptr<cudf::scalar>>
       cudf_scalar;  ///< Stores the equivalent `cudf::scalar`, in case the expression is a
-                    ///< `literal_expression`.
+                    ///< `literal_expression`. Shared with a `literal_scalar_cache`, if any.
     std::optional<cudf::size_type>
       column_idx;  ///< Holds the index of the target column if the expression is either a
                    ///< `column_reference_expression` or is evaluated as a sub-task.
@@ -544,6 +648,7 @@ class expression_evaluator : public expression_visitor {
   cuda::stream_ref _stream;                    ///< Stream used for all device work.
   rmm::device_async_resource_ref _result_mr;   ///< Resource for the root result.
   rmm::device_async_resource_ref _temporary_mr;  ///< Resource for evaluator temporaries.
+  literal_scalar_cache* _literal_scalars;  ///< H2 item 2: the operator's literal scalars, or null.
   evaluation_context const* _root_context;       ///< Context that produces the root result.
   std::vector<evaluation_context const*>
     _tasks;                    ///< Sub-expressions which need to be executed in order.

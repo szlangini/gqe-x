@@ -87,6 +87,12 @@ class project_task : public stateless_transform_task {
   [[nodiscard]] std::optional<cudf::size_type> passthrough_input_column(
     std::size_t output_index) const noexcept;
 
+  /** @brief H2 item 2 test hook: the output expressions' literal scalar cache. */
+  [[nodiscard]] literal_scalar_cache const& literal_scalars() const noexcept
+  {
+    return *_literal_scalars;
+  }
+
  private:
   /**
    * @brief Fill the reference-free output expressions to the row count of a count-only input.
@@ -128,6 +134,9 @@ class project_task : public stateless_transform_task {
   std::vector<cudf::size_type> _all_column_indices;
   std::vector<cudf::size_type> _computed_column_indices;
   expression_binding _expression_binding;
+  /// H2 item 2: the output expressions' literal scalars, reused across this operator's batches
+  /// when `cache_literal_scalars` is set. Freed with the operator.
+  std::shared_ptr<literal_scalar_cache> _literal_scalars = std::make_shared<literal_scalar_cache>();
 };
 
 }  // namespace qep

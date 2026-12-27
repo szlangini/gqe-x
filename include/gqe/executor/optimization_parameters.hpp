@@ -177,6 +177,13 @@ struct optimization_parameters_data {
            ///< deriving them again from the whole subtree at every request. The store lives on the
            ///< stack of that one parse or lowering and is gone when it returns. The plans and
            ///< therefore every result are the same. Overridable via GQE_MEMOIZE_PLAN_TYPES.
+  bool cache_literal_scalars =
+    true;  ///< H2 item 2: a QEP filter or project operator keeps the `cudf::scalar` of each literal
+           ///< of its expressions that it built for its first batch on a worker thread, and its
+           ///< later batches on that thread reuse it (`literal_scalar_cache`), instead of building
+           ///< and freeing every literal scalar per batch. The scalars belong to that operator of
+           ///< one query and are freed with it. Results are the same. Overridable via
+           ///< GQE_CACHE_LITERAL_SCALARS.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
   source_reader_type source_reader =

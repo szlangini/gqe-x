@@ -156,11 +156,13 @@ std::optional<state_container> project_task::next_over_row_count(
   expression_input const expression_columns(cudf::table_view{}, _expression_binding, row_count);
   state_container_builder builder;
   for (std::size_t i = 0; i < _output_expressions.size(); ++i) {
-    expression_evaluator evaluator(expression_columns,
-                                   _output_expressions[i].get(),
-                                   ctx_ref._query_context->parameters.use_ast_jit,
-                                   stream_handle.ref(),
-                                   mr);
+    expression_evaluator evaluator(
+      expression_columns,
+      _output_expressions[i].get(),
+      ctx_ref._query_context->parameters.use_ast_jit,
+      stream_handle.ref(),
+      mr,
+      ctx_ref._query_context->parameters.cache_literal_scalars ? _literal_scalars.get() : nullptr);
     if (gqe::utility::evidence_enabled()) { evaluator.set_evidence_ordinal(i); }
     auto [view, owner] =
       evaluator.evaluate(ctx_ref._query_context->parameters.filter_use_like_shift_and);
@@ -230,7 +232,12 @@ std::optional<state_container> project_task::next(state_container_view inputs,
   for (auto const* expression : computed_expressions) {
     std::unique_ptr<cudf::column> output;
     expression_evaluator evaluator(
-      expression_columns, expression, ctx_ref._query_context->parameters.use_ast_jit, stream, mr);
+      expression_columns,
+      expression,
+      ctx_ref._query_context->parameters.use_ast_jit,
+      stream,
+      mr,
+      ctx_ref._query_context->parameters.cache_literal_scalars ? _literal_scalars.get() : nullptr);
     if (gqe::utility::evidence_enabled()) {
       // Computed roots keep output order, so advance to this root's output index.
       while (evidence_root_index < _output_expressions.size() &&
@@ -302,6 +309,7 @@ std::optional<state_container> project_task::try_next_over_indirect(
 {
   auto const& parameters = ctx_ref._query_context->parameters;
   if (!parameters.use_indirect_consumption || parameters.use_ast_jit) { return std::nullopt; }
+  auto* const literal_scalars = parameters.cache_literal_scalars ? _literal_scalars.get() : nullptr;
   auto const* source = shared_indirect_source(logical, _computed_column_indices);
   if (source == nullptr) { return std::nullopt; }
   auto const stream = stream_handle.ref();
@@ -332,7 +340,7 @@ std::optional<state_container> project_task::try_next_over_indirect(
   evaluators.reserve(computed_expressions.size());
   for (auto const* expression : computed_expressions) {
     auto evaluator = std::make_unique<expression_evaluator>(
-      source_input, expression, parameters.use_ast_jit, stream, mr);
+      source_input, expression, parameters.use_ast_jit, stream, mr, literal_scalars);
     if (!evaluator->can_try_evaluate_indirect()) { return std::nullopt; }
     evaluators.push_back(std::move(evaluator));
   }
@@ -384,7 +392,8 @@ std::optional<state_container> project_task::try_next_over_indirect(
         gathered = materialize_columns(logical, _computed_column_indices, stream_handle, mr);
         gathered_input.emplace(gathered->table_view(), _expression_binding, logical.row_count());
       }
-      expression_evaluator fallback(*gathered_input, expression, parameters.use_ast_jit, stream, mr);
+      expression_evaluator fallback(
+        *gathered_input, expression, parameters.use_ast_jit, stream, mr, literal_scalars);
       if (ordinal.has_value()) { fallback.set_evidence_ordinal(*ordinal); }
       auto [view, owner] = fallback.evaluate(parameters.filter_use_like_shift_and);
       GQE_EXPECTS(owner != nullptr,

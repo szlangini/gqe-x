@@ -354,6 +354,9 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
 
     p.memoize_plan_types = parse_env_variable("GQE_MEMOIZE_PLAN_TYPES", p.memoize_plan_types);
 
+    p.cache_literal_scalars =
+      parse_env_variable("GQE_CACHE_LITERAL_SCALARS", p.cache_literal_scalars);
+
     p.read_use_zero_copy = parse_env_variable("GQE_READ_USE_ZERO_COPY", p.read_use_zero_copy);
     p.source_reader      = parse_env_variable("GQE_SOURCE_READER", p.source_reader);
 

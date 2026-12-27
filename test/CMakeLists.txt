@@ -369,6 +369,20 @@ target_link_libraries(qep_filter_task_test PUBLIC cudf::cudftestutil
                                                   cudf::cudftestutil_impl)
 add_test(NAME qep_filter COMMAND qep_filter_task_test)
 
+# H2 item 2: literal scalars reused across a filter's or project's batches.
+add_executable(qep_literal_scalar_cache_test qep/operator/literal_scalar_cache_test.cpp)
+target_include_directories(qep_literal_scalar_cache_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qep_literal_scalar_cache_test PUBLIC gqe)
+target_link_libraries(qep_literal_scalar_cache_test PUBLIC GTest::gtest_main
+                                                           GTest::gmock)
+target_link_libraries(qep_literal_scalar_cache_test PUBLIC cudf::cudftestutil
+                                                           cudf::cudftestutil_impl)
+add_test(NAME qep_literal_scalar_cache COMMAND qep_literal_scalar_cache_test)
+add_test(NAME qep_literal_scalar_cache_evidence COMMAND qep_literal_scalar_cache_test)
+set_tests_properties(qep_literal_scalar_cache_evidence PROPERTIES ENVIRONMENT_MODIFICATION
+                                                                GQE_EVIDENCE=set:1)
+
 add_executable(qep_reduce_aggregate_task_test
                qep/operator/reduce_aggregate_task_test.cpp)
 target_include_directories(qep_reduce_aggregate_task_test

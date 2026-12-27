@@ -88,11 +88,13 @@ std::optional<state_container> filter_task::next(state_container_view inputs,
   expression_input const expression_columns(input_table, _expression_binding, logical->row_count());
   auto const input_mask = logical->valid_mask();
   std::unique_ptr<cudf::column> output_mask;
-  expression_evaluator evaluator(expression_columns,
-                                 _condition.get(),
-                                 ctx_ref._query_context->parameters.use_ast_jit,
-                                 stream,
-                                 mr);
+  expression_evaluator evaluator(
+    expression_columns,
+    _condition.get(),
+    ctx_ref._query_context->parameters.use_ast_jit,
+    stream,
+    mr,
+    ctx_ref._query_context->parameters.cache_literal_scalars ? _literal_scalars.get() : nullptr);
   // Opt-in evidence: the condition is the single root, with ordinal 0.
   if (utility::evidence_enabled()) {
     utility::evidence_expression_inventory(1);

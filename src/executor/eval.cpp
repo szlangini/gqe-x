@@ -2071,7 +2071,8 @@ expression_evaluator::expression_evaluator(expression_input const& input,
                                            expression const* root_expression,
                                            bool use_ast_jit,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref result_mr)
+                                           rmm::device_async_resource_ref result_mr,
+                                           literal_scalar_cache* literal_scalars)
   : _input{input},
     _table{input.table()},
     _root_expression{root_expression},
@@ -2079,6 +2080,9 @@ expression_evaluator::expression_evaluator(expression_input const& input,
     _stream{stream},
     _result_mr{result_mr},
     _temporary_mr{result_mr},
+    _literal_scalars{literal_scalars != nullptr && literal_scalar_cache::admits(stream, result_mr)
+                       ? literal_scalars
+                       : nullptr},
     _root_context{nullptr},
     _next_task{_table.num_columns()}
 {
@@ -3822,6 +3826,44 @@ std::pair<expression_evaluator::evaluation_context&, bool> expression_evaluator:
   return search->second;
 }
 
+namespace {
+
+/**
+ * @brief H2 item 2: the identity of the scalar `create_literal_context` builds for `literal` on
+ * the calling thread: its type, NULL flag and value bytes.
+ */
+template <typename T>
+literal_scalar_cache::key literal_scalar_key(literal_expression<T> const& literal)
+{
+  auto const value = literal.value();
+  literal_scalar_cache::key key{.thread  = std::this_thread::get_id(),
+                                .type    = cudf::type_id::EMPTY,
+                                .scale   = 0,
+                                .is_null = literal.is_null(),
+                                .value   = {}};
+  auto const append_bytes = [&key](auto const& bytes) {
+    key.value.append(reinterpret_cast<char const*>(&bytes), sizeof(bytes));
+  };
+  if constexpr (std::is_same_v<T, std::string>) {
+    key.type  = cudf::type_id::STRING;
+    key.value = value;
+  } else if constexpr (std::is_same_v<T, cudf::timestamp_D>) {
+    key.type = cudf::type_id::TIMESTAMP_DAYS;
+    append_bytes(value.time_since_epoch().count());
+  } else if constexpr (cudf::is_fixed_point<T>()) {
+    key.type  = cudf::type_to_id<T>();
+    key.scale = static_cast<std::int32_t>(value.scale());
+    append_bytes(value.value());
+  } else {
+    static_assert(std::is_arithmetic_v<T>, "literal_scalar_key: unexpected literal type");
+    key.type = cudf::type_to_id<T>();
+    append_bytes(value);
+  }
+  return key;
+}
+
+}  // namespace
+
 template <typename T>
 void expression_evaluator::create_literal_context(literal_expression<T> const* expression) noexcept
 {
@@ -3835,13 +3877,33 @@ void expression_evaluator::create_literal_context(literal_expression<T> const* e
                                                              cudf::numeric_scalar<T>>>>;
   auto [context, is_new] = this->emplace_context(expression, expression->clone());
   if (is_new) {
-    auto scalar = std::make_unique<cudf_scalar_type>(
-      expression->value(), !expression->is_null(), _stream, _temporary_mr);
-    context.cudf_ast_expression = std::make_unique<cudf::ast::literal>(*scalar);
+    auto const create = [&]() -> std::shared_ptr<cudf::scalar> {
+      return std::make_shared<cudf_scalar_type>(
+        expression->value(), !expression->is_null(), _stream, _temporary_mr);
+    };
+    // H2 item 2: the scalar the operator built for an earlier batch on this thread, if any. It
+    // holds the same type, NULL flag and value bytes as a fresh one.
+    std::shared_ptr<cudf::scalar> scalar =
+      _literal_scalars != nullptr
+        ? _literal_scalars->find_or_create(literal_scalar_key(*expression), create)
+        : create();
+    auto* typed = dynamic_cast<cudf_scalar_type*>(scalar.get());
+    if (typed == nullptr) {
+      scalar = create();
+      typed  = static_cast<cudf_scalar_type*>(scalar.get());
+    }
+    context.cudf_ast_expression = std::make_unique<cudf::ast::literal>(*typed);
     context.cudf_scalar         = std::move(scalar);
     context.result_data_type    = expression->data_type({});
     context.literal_is_null     = expression->is_null();
   }
+}
+
+bool literal_scalar_cache::admits(cuda::stream_ref stream,
+                                  rmm::device_async_resource_ref mr) noexcept
+{
+  return stream.get() == cudf::get_default_stream().get() &&
+         mr == cudf::get_current_device_resource_ref();
 }
 
 evaluated_expressions evaluate_expressions(gqe::optimization_parameters const& parameters,
