@@ -29,7 +29,7 @@ namespace physical {
   if (_output_expressions.empty()) { return {}; }
 
   // Reuse the child schema so nested Projects do not recompute it for every output column.
-  auto const child_rel_dtypes = this->children_unsafe()[0]->output_data_types();
+  auto const child_rel_dtypes = output_types_of(*this->children_unsafe()[0]);
   std::vector<cudf::data_type> data_types;
   for (auto const& output_expression : _output_expressions) {
     auto exp_data_types = output_expression->data_type(child_rel_dtypes);

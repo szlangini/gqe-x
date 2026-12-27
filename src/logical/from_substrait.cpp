@@ -98,6 +98,12 @@ std::string gqe::substrait_parser::get_function_name(uint32_t reference) const
 
 std::vector<gqe::parsed_query> gqe::substrait_parser::from_plan(substrait::Plan& query_plan)
 {
+  // H2 item 1: each logical relation's types are derived once while this request's plan is parsed
+  // (and printed for the trace line below). The store is dropped when this function returns,
+  // before any optimizer rule rewrites the relations.
+  gqe::logical::data_types_memo_scope const data_types_memo(
+    _optimization_parameters->memoize_plan_types);
+
   // Register functions
   for (auto& extension : query_plan.extensions()) {
     assert(extension.mapping_type_case() ==
@@ -408,7 +414,7 @@ std::function<std::vector<cudf::data_type>(gqe::expression const&)> resolve_rela
     if (!cache->has_value()) {
       std::vector<cudf::data_type> types;
       for (auto const* relation : relations) {
-        auto const relation_types = relation->data_types();
+        auto const relation_types = gqe::logical::data_types_of(*relation);
         types.insert(types.end(), relation_types.begin(), relation_types.end());
       }
       *cache = std::move(types);
@@ -2446,7 +2452,7 @@ std::unique_ptr<gqe::logical::relation> gqe::substrait_parser::parse_project_rel
         expression.window_function(), std::move(input_relation), subquery_relations);
       // Replace window function expression with column reference
       output_expressions.push_back(std::make_unique<gqe::column_reference_expression>(
-        input_relation->data_types().size() - 1));
+        gqe::logical::data_types_of(*input_relation).size() - 1));
     } else {
       output_expressions.push_back(parse_expression(expression, subquery_relations));
     }

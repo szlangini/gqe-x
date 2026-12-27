@@ -27,7 +27,7 @@ namespace physical {
 
 std::vector<cudf::data_type> window_relation::output_data_types() const
 {
-  auto data_types = this->children_unsafe()[0]->output_data_types();
+  auto data_types = output_types_of(*this->children_unsafe()[0]);
   auto args       = arguments_unsafe();
   // F19a: the kept input columns and the window column (BIGINT for RANK, ROW_NUMBER and (F34) a
   // running SUM, the argument's type for LAG and a running MIN or MAX).

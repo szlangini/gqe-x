@@ -68,7 +68,7 @@ top_k_relation::top_k_relation(std::shared_ptr<relation> input,
 
 std::vector<cudf::data_type> top_k_relation::output_data_types() const
 {
-  return children_unsafe().front()->output_data_types();
+  return output_types_of(*children_unsafe().front());
 }
 
 std::string top_k_relation::to_string() const

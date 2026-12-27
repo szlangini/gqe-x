@@ -68,7 +68,7 @@ bounded_hash_aggregate_relation::bounded_hash_aggregate_relation(
 [[nodiscard]] std::vector<cudf::data_type> bounded_hash_aggregate_relation::output_data_types()
   const
 {
-  auto const input_types = children_unsafe()[0]->output_data_types();
+  auto const input_types = output_types_of(*children_unsafe()[0]);
 
   std::vector<cudf::data_type> data_types;
   data_types.reserve(_key_indices.size() + _values.size());

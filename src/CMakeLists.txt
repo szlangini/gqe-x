@@ -49,6 +49,7 @@ add_library(
   logical/project.cpp
   logical/read.cpp
   logical/relation.cpp
+  logical/data_types_memo.cpp
   logical/set.cpp
   logical/sort.cpp
   logical/top_k.cpp
@@ -152,6 +153,7 @@ add_library(
   physical/filter.cpp
   physical/gen_ident_col.cpp
   physical/join.cpp
+  physical/output_types_memo.cpp
   physical/plan.cpp
   physical/project.cpp
   physical/read.cpp

@@ -82,6 +82,10 @@ task_graph_builder::task_graph_builder(context_reference ctx_ref,
 
 std::unique_ptr<task_graph> task_graph_builder::build(physical::relation* root_relation)
 {
+  // H2 item 1: each physical relation's output types are derived once while the graph is built.
+  // The store lives until this function returns; the plan does not change meanwhile.
+  physical::output_types_memo_scope const output_types_memo(
+    _ctx_ref._query_context != nullptr && _ctx_ref._query_context->parameters.memoize_plan_types);
   auto generated_tasks = generate_tasks(root_relation);
 
   // Update _stage_root_tasks with tasks in the last stage
@@ -442,7 +446,7 @@ void task_graph_builder::generate_task_graph_visitor::visit(physical::read_relat
     concatenated_subquery_task = {_builder->concatenate(subquery_tasks)};
   }
 
-  auto const data_types = relation->output_data_types();
+  auto const data_types = physical::output_types_of(*relation);
 
   auto tbl = _builder->_table_provider->get_table(relation->table_name());
   if (!tbl || !tbl->is_readable()) {
@@ -487,7 +491,7 @@ void task_graph_builder::generate_task_graph_visitor::visit(physical::write_rela
   if (is_cached(relation)) return;
 
   auto const column_names = relation->column_names();
-  auto const data_types   = relation->output_data_types();
+  auto const data_types   = physical::output_types_of(*relation);
 
   auto tbl = _builder->_table_provider->get_table(relation->table_name());
   if (!tbl || !tbl->is_writeable()) {

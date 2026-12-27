@@ -86,7 +86,7 @@ bool filter_relation::operator==(const relation& other) const
 std::vector<cudf::data_type> filter_relation::data_types() const
 {
   // For each column materialized, the output data type is the same as the input data type.
-  std::vector<cudf::data_type> input_data_types = this->children_unsafe()[0]->data_types();
+  std::vector<cudf::data_type> input_data_types = data_types_of(*this->children_unsafe()[0]);
   std::vector<cudf::data_type> data_types;
   data_types.reserve(_projection_indices.size());
   for (auto const& column_idx : _projection_indices)

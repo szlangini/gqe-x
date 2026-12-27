@@ -29,6 +29,7 @@
 #include <gqe/logical/join.hpp>
 #include <gqe/logical/project.hpp>
 #include <gqe/logical/read.hpp>
+#include <gqe/logical/relation.hpp>
 #include <gqe/optimizer/physical_transformation.hpp>
 #include <gqe/optimizer/statistics.hpp>
 #include <gqe/physical/join.hpp>
@@ -347,4 +348,33 @@ TEST_F(SubstraitJoinTest, KeylessSemiAndAntiJoinsUseTheMarkJoinWhenTheLeftIsSmal
 TEST_F(SubstraitJoinTest, KeylessSemiAndAntiJoinsBroadcastTheRightWhenItIsSmaller)
 {
   expect_keyless_semi_anti_policy(catalog, opms, 25, 5, /*is_broadcast_left=*/false);
+}
+
+// H2 item 1: `from_plan` derives each relation's types once (`memoize_plan_types`). The parsed
+// plan, its types and its printed form are the same with the memo on and off.
+TEST_F(SubstraitJoinTest, MemoizedPlanTypesParseTheSamePlan)
+{
+  auto const parse_with = [&](bool memoize) {
+    auto parameters               = gqe::make_optimization_parameters(true);
+    parameters.memoize_plan_types = memoize;
+    gqe::substrait_parser parser(&catalog, &parameters);
+    auto parsed = parser.from_json(join_plan(
+      "JOIN_TYPE_INNER", {"k", "r", "name"}, R"(, "postJoinFilter": )" + less_than(1, 0)));
+    EXPECT_EQ(parsed.size(), 1u);
+    return parsed.empty() ? nullptr : parsed[0].relation;
+  };
+  EXPECT_TRUE(opms.memoize_plan_types);
+  auto const memoized   = parse_with(true);
+  auto const unmemoized = parse_with(false);
+  ASSERT_NE(memoized, nullptr);
+  ASSERT_NE(unmemoized, nullptr);
+  EXPECT_TRUE(*memoized == *unmemoized);
+  EXPECT_EQ(memoized->data_types(), unmemoized->data_types());
+  EXPECT_EQ(memoized->to_string(), unmemoized->to_string());
+
+  // The parse's store ended with it: later requests derive the types afresh.
+  gqe::logical::data_types_memo_scope const scope(/*enabled=*/true);
+  EXPECT_TRUE(scope.owns_store());
+  EXPECT_EQ(gqe::logical::data_types_of(*memoized), unmemoized->data_types());
+  EXPECT_GT(scope.derivations(), 1u);
 }

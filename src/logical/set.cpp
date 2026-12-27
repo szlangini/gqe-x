@@ -35,8 +35,8 @@ std::vector<cudf::data_type> set_relation::data_types() const
   auto const child_relations = children_unsafe();
   assert(child_relations.size() == 2);
 
-  auto const left_types                   = child_relations[0]->data_types();
-  [[maybe_unused]] auto const right_types = child_relations[1]->data_types();
+  auto const left_types                   = data_types_of(*child_relations[0]);
+  [[maybe_unused]] auto const right_types = data_types_of(*child_relations[1]);
 
   assert(left_types == right_types);
 

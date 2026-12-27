@@ -97,7 +97,7 @@ bool sort_relation::operator==(const relation& other) const
 std::vector<cudf::data_type> sort_relation::data_types() const
 {
   // Output data types are the same as input data types
-  return this->children_unsafe()[0]->data_types();
+  return data_types_of(*this->children_unsafe()[0]);
 }
 
 }  // namespace logical

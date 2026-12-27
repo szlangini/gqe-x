@@ -24,7 +24,7 @@ namespace physical {
 std::vector<cudf::data_type> fetch_relation::output_data_types() const
 {
   // Output data types are the same as input data types
-  return this->children_unsafe()[0]->output_data_types();
+  return output_types_of(*this->children_unsafe()[0]);
 }
 
 std::string fetch_relation::to_string() const

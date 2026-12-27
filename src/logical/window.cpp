@@ -164,7 +164,7 @@ bool window_relation::operator==(const relation& other) const
 
 std::vector<cudf::data_type> window_relation::data_types() const
 {
-  auto data_types = this->children_unsafe()[0]->data_types();
+  auto data_types = data_types_of(*this->children_unsafe()[0]);
   auto args       = arguments_unsafe();
   // F19a: RANK and ROW_NUMBER are BIGINT, as in DuckDB 1.5.6 (Codex F19 design review #8); LAG
   // has the type of its argument.

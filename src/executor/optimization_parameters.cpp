@@ -352,6 +352,8 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.use_indirect_consumption =
       parse_env_variable("GQE_USE_INDIRECT_CONSUMPTION", p.use_indirect_consumption);
 
+    p.memoize_plan_types = parse_env_variable("GQE_MEMOIZE_PLAN_TYPES", p.memoize_plan_types);
+
     p.read_use_zero_copy = parse_env_variable("GQE_READ_USE_ZERO_COPY", p.read_use_zero_copy);
     p.source_reader      = parse_env_variable("GQE_SOURCE_READER", p.source_reader);
 

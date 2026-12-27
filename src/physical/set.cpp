@@ -30,7 +30,7 @@ std::vector<cudf::data_type> union_all_relation::output_data_types() const
   // The union's types are its left input's. Evaluating the right input as well would visit a
   // shared union chain `Ui = UNION ALL(Ui-1, Ui-1)` 2^i times; one child keeps the lookup linear
   // in the chain depth. The QEP lowering checks every input's lowered types against these.
-  return child_relations[0]->output_data_types();
+  return output_types_of(*child_relations[0]);
 }
 
 std::string union_all_relation::to_string() const

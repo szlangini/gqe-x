@@ -433,7 +433,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
       }
     }
 
-    auto const output_data_types = rel->output_data_types();
+    auto const output_data_types = physical::output_types_of(*rel);
     auto reader                  = tbl->readable_view()->get_read_pipeline(
       _parameters.source_reader,
       table_name,
@@ -503,11 +503,11 @@ class qep_lowering_visitor : public physical::relation_visitor {
     // `projection_indices`. As the project passes the filter's valid mask through, the result stays
     // masked unless `materialize_if_early` gathers it.
     auto const& projection_indices = rel->projection_indices();
-    auto const child_column_count  = children[0]->output_data_types().size();
-    auto projected =
-      is_identity_projection(projection_indices, child_column_count)
-        ? filter_result
-        : lower_into_project(filter_result, projection_indices, rel->output_data_types(), rel);
+    auto const child_column_count  = physical::output_types_of(*children[0]).size();
+    auto projected                 = is_identity_projection(projection_indices, child_column_count)
+                                       ? filter_result
+                                       : lower_into_project(
+                           filter_result, projection_indices, physical::output_types_of(*rel), rel);
     _result = materialize_if_early(std::move(projected), rel);
   }
 
@@ -523,13 +523,14 @@ class qep_lowering_visitor : public physical::relation_visitor {
     // Besides being no-ops, projections are pipelined operators and thus cannot be applied to
     // materialized edges (e.g. re-emitting an aggregate's output).
     auto const output_expressions = rel->output_expressions_unsafe();
-    if (is_identity_projection(output_expressions, children[0]->output_data_types().size())) {
+    if (is_identity_projection(output_expressions,
+                               physical::output_types_of(*children[0]).size())) {
       _result = child;
       return;
     }
 
     _result = lower_into_project(
-      child, clone_expressions(output_expressions), rel->output_data_types(), rel);
+      child, clone_expressions(output_expressions), physical::output_types_of(*rel), rel);
   }
 
   void visit(physical::concatenate_aggregate_relation* rel) override
@@ -583,7 +584,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
         }
       }
 
-      auto const output_data_types = rel->output_data_types();
+      auto const output_data_types = physical::output_types_of(*rel);
       auto reduce_task =
         std::make_unique<reduce_aggregate_task>(std::move(value_indices), output_data_types);
       auto* reduce_ptr =
@@ -629,7 +630,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
       auto const partial_output_types =
         derive_partial_output_types(child.output_data_types, key_indices, value_indices);
-      auto const output_data_types = rel->output_data_types();
+      auto const output_data_types = physical::output_types_of(*rel);
 
       task* partial_ptr = nullptr;
       task* combine_ptr = nullptr;
@@ -690,12 +691,12 @@ class qep_lowering_visitor : public physical::relation_visitor {
       rel->desired_load_factor().has_value()
         ? std::make_unique<bounded_hash_aggregate_build_task>(rel->key_indices().front(),
                                                               aggregation,
-                                                              rel->output_data_types(),
+                                                              physical::output_types_of(*rel),
                                                               rel->group_count_bound(),
                                                               *rel->desired_load_factor())
         : std::make_unique<bounded_hash_aggregate_build_task>(rel->key_indices().front(),
                                                               aggregation,
-                                                              rel->output_data_types(),
+                                                              physical::output_types_of(*rel),
                                                               rel->group_count_bound());
 
     // The build task's output is the map state, not a relational chunk shape, so it registers
@@ -709,7 +710,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
     auto scan_task = std::make_unique<bounded_hash_aggregate_scan_task>(
       bounded_hash_aggregate_scan_task::single_output);
-    auto scan_output_data_types = rel->output_data_types();
+    auto scan_output_data_types = physical::output_types_of(*rel);
     auto* scan_ptr =
       add_task(std::move(scan_task), rel, scan_output_data_types, lowering_role::aggregate_scan);
     _qep_builder->add_successor(build_ptr, scan_ptr);
@@ -736,7 +737,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
     // input and removes any mask or indirection without representation analysis in lowering.
     auto const upstream = gather_for_ordinary_boundary(child, rel);
 
-    auto const output_data_types = rel->output_data_types();
+    auto const output_data_types = physical::output_types_of(*rel);
     auto fold      = tbl->writeable_view()->get_fold_task(rel->column_names(), output_data_types);
     auto* fold_ptr = add_task(std::move(fold), rel, output_data_types, lowering_role::write);
     _qep_builder->add_successor(upstream.terminal, fold_ptr);
@@ -751,7 +752,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
                 "physical_qep_transformation: top_k_relation must have exactly one child");
     auto const child = lower(children[0]);
 
-    auto const output_data_types = rel->output_data_types();
+    auto const output_data_types = physical::output_types_of(*rel);
     auto top_k                   = std::make_unique<top_k_task>(rel->key_index(),
                                               rel->column_order(),
                                               rel->null_precedence(),
@@ -847,8 +848,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
                 "physical_qep_transformation: broadcast join input filters are not supported in "
                 "QEP lowering");
 
-    auto const left_column_count_size  = children[0]->output_data_types().size();
-    auto const right_column_count_size = children[1]->output_data_types().size();
+    auto const left_column_count_size  = physical::output_types_of(*children[0]).size();
+    auto const right_column_count_size = physical::output_types_of(*children[1]).size();
     auto const max_column_count =
       static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
     GQE_EXPECTS(left_column_count_size <= max_column_count &&
@@ -868,8 +869,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
                   "physical_qep_transformation: semi/anti requires broadcast-right");
       auto const right_column_count = static_cast<cudf::size_type>(right_column_count_size);
       auto const& keys              = condition_analysis->keys;
-      auto const& left_types        = children[0]->output_data_types();
-      auto const& right_types       = children[1]->output_data_types();
+      auto const& left_types        = physical::output_types_of(*children[0]);
+      auto const& right_types       = physical::output_types_of(*children[1]);
       GQE_EXPECTS(keys.left.size() == keys.right.size(), "semi/anti key counts differ");
       for (std::size_t i = 0; i < keys.left.size(); ++i) {
         GQE_EXPECTS(keys.left[i] >= 0 && keys.left[i] < left_column_count && keys.right[i] >= 0 &&
@@ -908,7 +909,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
                                      detail::is_supported_semi_anti_column(left_types[index]);
                             }),
         "semi/anti projects supported logical-left columns only");
-      auto output_types = rel->output_data_types();
+      auto output_types = physical::output_types_of(*rel);
       std::unique_ptr<task> build_task;
       std::unique_ptr<task> probe_task;
       if (is_mixed_join) {
@@ -966,12 +967,14 @@ class qep_lowering_visitor : public physical::relation_visitor {
       GQE_EXPECTS(!left_operands.empty() && !right_operands.empty(),
                   "conditional inner predicate must reference both inputs");
       for (auto index : left_operands) {
-        GQE_EXPECTS(detail::is_supported_semi_anti_column(children[0]->output_data_types()[index]),
-                    "conditional inner left operand type unsupported");
+        GQE_EXPECTS(
+          detail::is_supported_semi_anti_column(physical::output_types_of(*children[0])[index]),
+          "conditional inner left operand type unsupported");
       }
       for (auto index : right_operands) {
-        GQE_EXPECTS(detail::is_supported_semi_anti_column(children[1]->output_data_types()[index]),
-                    "conditional inner right operand type unsupported");
+        GQE_EXPECTS(
+          detail::is_supported_semi_anti_column(physical::output_types_of(*children[1])[index]),
+          "conditional inner right operand type unsupported");
       }
       std::vector<cudf::size_type> build_projection;
       for (auto index : rel->projection_indices()) {
@@ -984,7 +987,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
         is_build_left ? left_column_count : right_column_count,
         is_build_left ? std::move(left_operands) : std::move(right_operands),
         std::move(build_projection));
-      auto output_types = rel->output_data_types();
+      auto output_types = physical::output_types_of(*rel);
       auto probe_task =
         std::make_unique<conditional_inner_join_probe_task>(left_column_count,
                                                             right_column_count,
@@ -1037,8 +1040,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
                 "physical_qep_transformation: broadcast join must have at least one key");
     GQE_EXPECTS(keys.left.size() == keys.right.size(),
                 "physical_qep_transformation: broadcast join key counts differ");
-    auto const& left_data_types  = children[0]->output_data_types();
-    auto const& right_data_types = children[1]->output_data_types();
+    auto const& left_data_types  = physical::output_types_of(*children[0]);
+    auto const& right_data_types = physical::output_types_of(*children[1]);
     // Diagnostic for Prod-DS query_46 ("broadcast join key types differ", F24b): with
     // GQE_DEBUG_JOIN_KEYS set, log the join, its key pairs and both inputs' column types.
     if (std::getenv("GQE_DEBUG_JOIN_KEYS") != nullptr) {
@@ -1122,7 +1125,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
           if (index < left_column_count) { build_predicate_columns.push_back(index); }
         }
       }
-      auto output_types = rel->output_data_types();
+      auto output_types = physical::output_types_of(*rel);
       auto* build =
         add_task(std::make_unique<mark_join_build_task>(
                    std::move(keys.left), keys.null_equality, std::move(build_predicate_columns)),
@@ -1170,7 +1173,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
       optimizer::utility::swap_projection_indices_inplace(
         execution_projection_indices, left_column_count, right_column_count);
     }
-    auto output_data_types = rel->output_data_types();
+    auto output_data_types = physical::output_types_of(*rel);
     std::vector<cudf::data_type> probe_output_data_types;
     if (is_mixed_join) {
       probe_output_data_types.reserve(mixed_layout->logical_candidate_indices.size());
@@ -1405,7 +1408,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
     auto const max_column_count =
       static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
-    auto output_data_types        = children[0]->output_data_types();
+    auto output_data_types        = physical::output_types_of(*children[0]);
     auto const input_column_count = output_data_types.size();
     GQE_EXPECTS(input_column_count <= max_column_count,
                 "physical_qep_transformation: concatenate_sort_relation input has too many "
@@ -1441,7 +1444,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
                 "physical_qep_transformation: fetch_relation must have exactly one child");
     auto const child = lower(children[0]);
 
-    auto const output_data_types = rel->output_data_types();
+    auto const output_data_types = physical::output_types_of(*rel);
     // No producer validates the bounds, so validate the offset before any arithmetic on it. The
     // Substrait parser encodes an unset count as -1, meaning ALL rows after the offset. Translate
     // any negative count to that sentinel and clamp a too-large count to the largest expressible
@@ -1535,7 +1538,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
     auto const children = rel->children_unsafe();
     GQE_EXPECTS(children.size() == 1,
                 "physical_qep_transformation: window_relation must have exactly one child");
-    auto const input_types  = children[0]->output_data_types();
+    auto const input_types  = physical::output_types_of(*children[0]);
     auto const column_index = [&](expression const* operand) {
       GQE_EXPECTS(
         operand != nullptr && operand->type() == expression::expression_type::column_reference,
@@ -1587,7 +1590,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
                                                         *rel->kept_columns(),
                                                         input_types);
     auto output_data_types = window->output_data_types();
-    GQE_EXPECTS(output_data_types == rel->output_data_types(),
+    GQE_EXPECTS(output_data_types == physical::output_types_of(*rel),
                 "physical_qep_transformation: ordered window output types do not match the "
                 "relation",
                 std::logic_error);
@@ -2062,7 +2065,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
   {
     constexpr std::size_t max_depth = 256;
     for (std::size_t depth = 0; depth < max_depth && rel != nullptr; ++depth) {
-      auto const types = rel->output_data_types();
+      auto const types = physical::output_types_of(*rel);
       if (column < 0 || static_cast<std::size_t>(column) >= types.size()) { return std::nullopt; }
       auto const children = rel->children_unsafe();
       switch (rel->type()) {
@@ -2214,6 +2217,10 @@ physical_qep_transformation_result physical_qep_transformation(
   GQE_EXPECTS(table_provider != nullptr,
               "physical_qep_transformation: table_provider must not be null",
               std::invalid_argument);
+
+  // H2 item 1: each physical relation's output types are derived once during this lowering. The
+  // store lives until this function returns; the plan does not change meanwhile.
+  physical::output_types_memo_scope const output_types_memo(parameters.memoize_plan_types);
 
   query_execution_plan_builder qep_bld;
   task_output_data_types output_data_types;

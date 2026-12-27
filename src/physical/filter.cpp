@@ -24,7 +24,7 @@ namespace physical {
 std::vector<cudf::data_type> filter_relation::output_data_types() const
 {
   // For each column materialized, the output data type is the same as the input data type.
-  std::vector<cudf::data_type> input_data_types = this->children_unsafe()[0]->output_data_types();
+  std::vector<cudf::data_type> input_data_types = output_types_of(*this->children_unsafe()[0]);
   std::vector<cudf::data_type> data_types;
   data_types.reserve(_projection_indices.size());
   // It's possible for some handcoded query, they don't pass the column types

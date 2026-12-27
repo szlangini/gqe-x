@@ -32,11 +32,11 @@ namespace physical {
   auto input_relation = children_unsafe()[0];
   std::vector<cudf::data_type> data_types;
   for (auto const& key : _keys)
-    data_types.push_back(key->data_type(input_relation->output_data_types()));
+    data_types.push_back(key->data_type(output_types_of(*input_relation)));
 
   for (auto [aggregation_kind, value] : values_unsafe()) {
     if (aggregation_kind == cudf::aggregation::MEAN) {
-      auto const value_type = value->data_type(input_relation->output_data_types());
+      auto const value_type = value->data_type(output_types_of(*input_relation));
 
       cudf::data_type sum_type =
         gqe::detail::compute_target_type(value_type, cudf::aggregation::Kind::SUM);
@@ -54,7 +54,7 @@ namespace physical {
       // All other aggregations do not need post-processing, so the output type is the data type of
       // the second aggregation in apply-concat-apply.
       cudf::data_type output_type = gqe::detail::compute_target_type(
-        value->data_type(input_relation->output_data_types()), aggregation_kind);
+        value->data_type(output_types_of(*input_relation)), aggregation_kind);
       output_type = gqe::detail::compute_target_type(output_type,
                                                      get_second_aggregation_kind(aggregation_kind));
       data_types.push_back(output_type);

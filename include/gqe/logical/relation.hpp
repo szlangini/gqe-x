@@ -27,11 +27,13 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cstddef>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -131,7 +133,13 @@ class relation {
   relation(std::vector<std::shared_ptr<relation>> children,
            std::vector<std::shared_ptr<relation>> subqueries);
 
-  virtual ~relation()                  = default;
+  /**
+   * @brief Destroy the relation.
+   *
+   * H2 item 1: removes the relation's entry from a `data_types_memo_scope` active on this thread,
+   * so that a relation built later at the same address is computed afresh.
+   */
+  virtual ~relation();
   relation(const relation&)            = delete;
   relation& operator=(const relation&) = delete;
 
@@ -154,6 +162,9 @@ class relation {
    * @return A vector whose size is equal to the number of columns in the
    * output relation. Element `i` of the vector records the type of column
    * `i`.
+   *
+   * @note Overrides ask for their children's types through `data_types_of`, so that a parse that
+   * holds a `data_types_memo_scope` derives each relation's types only once.
    */
   [[nodiscard]] virtual std::vector<cudf::data_type> data_types() const = 0;
 
@@ -263,6 +274,75 @@ class relation {
   // Property traits accessible by the optimizers
   std::unique_ptr<optimizer::relation_traits> _relation_traits;
 };
+
+/**
+ * @brief H2 item 1: memoize `relation::data_types` per relation on this thread while the scope
+ * lives.
+ *
+ * `data_types` derives a relation's types from its children's, recursively, and the Substrait
+ * parser asks for the types of inputs while it builds each parent (`num_columns`, the input types
+ * of expressions), and once more for the whole plan in its trace line. Each request derives the
+ * whole subtree again. While a scope is active on the calling thread, `data_types_of` derives each
+ * relation's types once, stores them, and returns copies; the overrides ask for their children's
+ * types through `data_types_of`, so the recursion is memoized too.
+ *
+ * Request scope: `substrait_parser::from_plan` holds the scope on its stack for one request's plan
+ * and drops it when it returns, before any optimizer rule runs. Optimizer rules rewrite logical
+ * relations in place, so no scope may be active while they run. The parser builds each relation
+ * from finished children and does not change it afterwards, so its stored types stay its types
+ * while the scope lives. A relation destroyed while the scope is active on this thread removes its
+ * entry (`~relation`), so a relation built later at the same address is derived afresh.
+ *
+ * A scope created while another one is active on this thread, or with `enabled` false, is inert:
+ * `data_types_of` then behaves as `data_types` (with the outer scope's store, if any).
+ */
+class data_types_memo_scope {
+ public:
+  /**
+   * @brief Start memoizing on this thread, unless `enabled` is false or a scope is already active.
+   *
+   * @param[in] enabled `optimization_parameters::memoize_plan_types`.
+   */
+  explicit data_types_memo_scope(bool enabled);
+
+  /** @brief Stop memoizing on this thread if this scope started it, and drop the store. */
+  ~data_types_memo_scope();
+
+  data_types_memo_scope(data_types_memo_scope const&)            = delete;
+  data_types_memo_scope& operator=(data_types_memo_scope const&) = delete;
+  data_types_memo_scope(data_types_memo_scope&&)                 = delete;
+  data_types_memo_scope& operator=(data_types_memo_scope&&)      = delete;
+
+  /** @brief Whether this scope owns the thread's store (it is the active, outermost scope). */
+  [[nodiscard]] bool owns_store() const noexcept { return _owns; }
+
+  /**
+   * @brief Test hook: how often `data_types_of` called `data_types` while this scope owned the
+   * store (the misses). 0 for an inert scope.
+   */
+  [[nodiscard]] std::size_t derivations() const noexcept { return _derivations; }
+
+  /** @brief Test hook: how many relations the store holds. 0 for an inert scope. */
+  [[nodiscard]] std::size_t size() const noexcept { return _types.size(); }
+
+ private:
+  friend std::vector<cudf::data_type> data_types_of(relation const& rel);
+  friend class relation;
+
+  bool _owns               = false;
+  std::size_t _derivations = 0;
+  std::unordered_map<relation const*, std::vector<cudf::data_type>> _types;
+};
+
+/**
+ * @brief The output types of `rel`: `rel.data_types()`, derived once per relation while a
+ * `data_types_memo_scope` is active on this thread.
+ *
+ * @param[in] rel The relation. Must not change while the scope is active.
+ *
+ * @return A copy of the relation's output types.
+ */
+[[nodiscard]] std::vector<cudf::data_type> data_types_of(relation const& rel);
 
 }  // namespace logical
 }  // namespace gqe

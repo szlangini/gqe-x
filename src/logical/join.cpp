@@ -46,12 +46,12 @@ std::vector<cudf::data_type> join_relation::data_types() const
   std::vector<cudf::data_type> full_data_types;  // Data types of all columns before the projection
   if (_join_type == join_type_type::inner || _join_type == join_type_type::full ||
       _join_type == join_type_type::left || _join_type == join_type_type::single) {
-    for (auto const& column_type : left->data_types())
+    for (auto const& column_type : data_types_of(*left))
       full_data_types.push_back(column_type);
-    for (auto const& column_type : right->data_types())
+    for (auto const& column_type : data_types_of(*right))
       full_data_types.push_back(column_type);
   } else if (_join_type == join_type_type::left_semi || _join_type == join_type_type::left_anti) {
-    full_data_types = left->data_types();
+    full_data_types = data_types_of(*left);
   } else {
     throw std::runtime_error("JoinRelation: Unsupported join type");
   }

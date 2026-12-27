@@ -3656,3 +3656,105 @@ TEST_F(QepTopkHintTest, DeclinedShapesGetNoHint)
     EXPECT_FALSE(lowered_hint(&both).has_value());
   }
 }
+
+namespace {
+
+/** @brief One lowered task as both settings of `memoize_plan_types` must produce it. */
+struct lowered_task_description {
+  qep::stable_task_key key;
+  std::string task_type;
+  std::vector<cudf::data_type> output_data_types;
+  std::vector<qep::stable_task_key> predecessors;
+
+  bool operator==(lowered_task_description const&) const = default;
+};
+
+/** @brief The lowered plan as a list of task descriptions, ordered by stable key and task type. */
+std::vector<lowered_task_description> describe_lowering(
+  qep::physical_qep_transformation_result const& lowered)
+{
+  std::vector<lowered_task_description> tasks;
+  for (auto const* task : lowered.plan.tasks()) {
+    lowered_task_description description{.key               = lowered.stable_keys.at(task),
+                                         .task_type         = typeid(*task).name(),
+                                         .output_data_types = lowered.output_data_types.at(task),
+                                         .predecessors      = {}};
+    for (auto const* predecessor : lowered.plan.predecessors(task)) {
+      description.predecessors.push_back(lowered.stable_keys.at(predecessor));
+    }
+    tasks.push_back(std::move(description));
+  }
+  std::ranges::sort(tasks, [](auto const& lhs, auto const& rhs) {
+    return std::tie(lhs.key, lhs.task_type) < std::tie(rhs.key, rhs.task_type);
+  });
+  return tasks;
+}
+
+}  // namespace
+
+TEST(PhysicalQepTransformationTest, MemoizedPlanTypesLowerTheSamePlanWithOneLeafDerivation)
+{
+  // H2 item 1: FETCH(JOIN(FILTER(PROJECT(AGGREGATE(PROJECT^6(leaf)))), read)). Lowering asks for
+  // the types of every relation, and of the join's inputs again; each request derived the whole
+  // subtree down to the leaf. With `memoize_plan_types` the leaf is derived once per lowering, and
+  // the lowered plan is the same task for task.
+  auto const provider = make_provider_with_parquet_table("t");
+  auto leaf           = std::make_shared<counting_read_relation>(/*limit=*/1'000'000);
+  std::shared_ptr<physical::relation> rel = leaf;
+  for (int level = 0; level < 6; ++level) {
+    std::vector<std::unique_ptr<gqe::expression>> outputs;
+    outputs.push_back(col_ref(0));
+    outputs.push_back(col_ref(level == 0 ? 0 : 1));
+    rel = std::make_shared<physical::project_relation>(
+      rel, std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  }
+  std::vector<std::unique_ptr<gqe::expression>> keys;
+  keys.push_back(col_ref(0));
+  std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> values;
+  values.emplace_back(cudf::aggregation::SUM, col_ref(1));
+  auto aggregate = std::make_shared<physical::concatenate_aggregate_relation>(
+    rel, std::vector<std::shared_ptr<physical::relation>>{}, std::move(keys), std::move(values));
+  std::vector<std::unique_ptr<gqe::expression>> outputs;
+  outputs.push_back(
+    std::make_unique<gqe::add_expression>(std::make_shared<gqe::column_reference_expression>(0),
+                                          std::make_shared<gqe::column_reference_expression>(1)));
+  outputs.push_back(col_ref(0));
+  auto project = std::make_shared<physical::project_relation>(
+    aggregate, std::vector<std::shared_ptr<physical::relation>>{}, std::move(outputs));
+  auto filter =
+    std::make_shared<physical::filter_relation>(project,
+                                                std::vector<std::shared_ptr<physical::relation>>{},
+                                                less_condition(1, 0),
+                                                identity_indices(2));
+  auto join = std::make_shared<physical::broadcast_join_relation>(
+    filter,
+    make_read("t", 3, nullptr),
+    std::vector<std::shared_ptr<physical::relation>>{},
+    gqe::join_type_type::inner,
+    equal_condition(1, 2),
+    std::vector<cudf::size_type>{0, 1, 3, 4},
+    physical::broadcast_policy::right);
+  physical::fetch_relation fetch{join, /*offset=*/0, /*count=*/5};
+
+  auto parameters = gqe::make_optimization_parameters(/*only_defaults=*/true);
+  EXPECT_TRUE(parameters.memoize_plan_types);
+  parameters.memoize_plan_types = false;
+  auto const before_off         = leaf->lookups();
+  auto const unmemoized         = make_physical_qep_transformation(&fetch, &provider, parameters);
+  auto const off_lookups        = leaf->lookups() - before_off;
+
+  parameters.memoize_plan_types = true;
+  auto const before_on          = leaf->lookups();
+  auto const memoized           = make_physical_qep_transformation(&fetch, &provider, parameters);
+  auto const on_lookups         = leaf->lookups() - before_on;
+
+  EXPECT_EQ(describe_lowering(memoized), describe_lowering(unmemoized));
+  EXPECT_FALSE(describe_lowering(memoized).empty());
+  EXPECT_EQ(on_lookups, 1u);
+  EXPECT_GT(off_lookups, 10u * on_lookups);
+
+  // Nothing outlives the lowering: a request afterwards derives the leaf again.
+  auto const after_lowering = leaf->lookups();
+  EXPECT_EQ(physical::output_types_of(fetch), std::vector<cudf::data_type>(4, int64_type()));
+  EXPECT_GT(leaf->lookups(), after_lowering);
+}

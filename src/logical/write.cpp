@@ -43,7 +43,7 @@ std::vector<cudf::data_type> write_relation::data_types() const
 {
   auto const child_relation = children_unsafe();
   assert(child_relation.size() == 1);
-  auto const child_types = child_relation[0]->data_types();
+  auto const child_types = data_types_of(*child_relation[0]);
 
   assert(_column_types == child_types);
 

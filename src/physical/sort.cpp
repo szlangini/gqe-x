@@ -25,7 +25,7 @@ namespace physical {
 std::vector<cudf::data_type> sort_relation_base::output_data_types() const
 {
   // Output data types are the same as input data types
-  return this->children_unsafe()[0]->output_data_types();
+  return output_types_of(*this->children_unsafe()[0]);
 }
 
 std::string sort_relation_base::print() const

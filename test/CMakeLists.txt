@@ -1329,6 +1329,11 @@ add_executable(project_relation_test logical/project_relation_test.cpp
 target_link_libraries(project_relation_test PRIVATE gqe GTest::gtest_main)
 add_test(NAME project_relation_test COMMAND project_relation_test)
 
+# H2 item 1: request-scoped memo of logical and physical relation types.
+add_executable(plan_types_memo_test physical/plan_types_memo_test.cpp)
+target_link_libraries(plan_types_memo_test PRIVATE gqe GTest::gtest_main)
+add_test(NAME plan_types_memo_test COMMAND plan_types_memo_test)
+
 add_executable(
   groupby_test
   executor/groupby/argmax_tests.cpp

@@ -169,6 +169,14 @@ struct optimization_parameters_data {
            ///< join null extension) and, in the project, an input without a valid mask. Results
            ///< are the same. Ignored by the legacy backend. Overridable via
            ///< GQE_USE_INDIRECT_CONSUMPTION.
+  bool memoize_plan_types =
+    true;  ///< H2 item 1: while one plan is parsed from Substrait (node manager) or lowered into a
+           ///< task graph (QEP lowering and the legacy builder), compute each logical relation's
+           ///< `data_types` and each physical relation's `output_data_types` once and reuse them
+           ///< (`logical::data_types_memo_scope`, `physical::output_types_memo_scope`), instead of
+           ///< deriving them again from the whole subtree at every request. The store lives on the
+           ///< stack of that one parse or lowering and is gone when it returns. The plans and
+           ///< therefore every result are the same. Overridable via GQE_MEMOIZE_PLAN_TYPES.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
   source_reader_type source_reader =

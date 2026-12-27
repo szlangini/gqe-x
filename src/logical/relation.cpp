@@ -27,7 +27,7 @@ relation::relation(std::vector<std::shared_ptr<relation>> children,
   _relation_traits = std::make_unique<optimizer::relation_traits>();
 }
 
-[[nodiscard]] cudf::size_type relation::num_columns() const { return data_types().size(); }
+[[nodiscard]] cudf::size_type relation::num_columns() const { return data_types_of(*this).size(); }
 
 [[nodiscard]] std::vector<std::shared_ptr<relation>> relation::children_safe() const noexcept
 {

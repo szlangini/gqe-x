@@ -24,7 +24,7 @@ namespace physical {
 std::vector<cudf::data_type> shuffle_relation::output_data_types() const
 {
   // The output data type is the same as the input data type.
-  return this->children_unsafe()[0]->output_data_types();
+  return output_types_of(*this->children_unsafe()[0]);
 }
 
 std::string shuffle_relation::to_string() const

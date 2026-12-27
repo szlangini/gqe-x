@@ -24,7 +24,7 @@ namespace physical {
 std::vector<cudf::data_type> gen_ident_col_relation::output_data_types() const
 {
   // the output data types should be the input data type + new uid (unique row identifer) column
-  auto output = this->children_unsafe()[0]->output_data_types();
+  auto output = output_types_of(*this->children_unsafe()[0]);
   // since this relation is to generate an uid, it should always be 64bit integer
   // for this new columns
   output.push_back(cudf::data_type{cudf::type_id::INT64});
