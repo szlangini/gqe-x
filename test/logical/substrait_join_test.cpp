@@ -350,24 +350,32 @@ TEST_F(SubstraitJoinTest, KeylessSemiAndAntiJoinsBroadcastTheRightWhenItIsSmalle
   expect_keyless_semi_anti_policy(catalog, opms, 25, 5, /*is_broadcast_left=*/false);
 }
 
-// H2 item 1: `from_plan` derives each relation's types once (`memoize_plan_types`). The parsed
-// plan, its types and its printed form are the same with the memo on and off.
+// H2 item 1: `from_plan` derives each relation's types once (`memoize_plan_types`). The parse with
+// the memo serves stored types (it hits the store) and the parse without it does not; the parsed
+// plan, its types and its printed form are the same.
 TEST_F(SubstraitJoinTest, MemoizedPlanTypesParseTheSamePlan)
 {
-  auto const parse_with = [&](bool memoize) {
+  std::size_t memoized_hits   = 0;
+  std::size_t unmemoized_hits = 0;
+  auto const parse_with       = [&](bool memoize, std::size_t& hits) {
     auto parameters               = gqe::make_optimization_parameters(true);
     parameters.memoize_plan_types = memoize;
     gqe::substrait_parser parser(&catalog, &parameters);
-    auto parsed = parser.from_json(join_plan(
+    auto const before = gqe::logical::data_types_memo_scope::hits_on_this_thread();
+    auto parsed       = parser.from_json(join_plan(
       "JOIN_TYPE_INNER", {"k", "r", "name"}, R"(, "postJoinFilter": )" + less_than(1, 0)));
+    hits              = gqe::logical::data_types_memo_scope::hits_on_this_thread() - before;
     EXPECT_EQ(parsed.size(), 1u);
     return parsed.empty() ? nullptr : parsed[0].relation;
   };
   EXPECT_TRUE(opms.memoize_plan_types);
-  auto const memoized   = parse_with(true);
-  auto const unmemoized = parse_with(false);
+  auto const memoized   = parse_with(true, memoized_hits);
+  auto const unmemoized = parse_with(false, unmemoized_hits);
   ASSERT_NE(memoized, nullptr);
   ASSERT_NE(unmemoized, nullptr);
+  // Observed during the parse: the memo served types; without it nothing was stored.
+  EXPECT_GT(memoized_hits, 0u);
+  EXPECT_EQ(unmemoized_hits, 0u);
   EXPECT_TRUE(*memoized == *unmemoized);
   EXPECT_EQ(memoized->data_types(), unmemoized->data_types());
   EXPECT_EQ(memoized->to_string(), unmemoized->to_string());

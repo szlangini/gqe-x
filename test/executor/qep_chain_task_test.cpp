@@ -1005,6 +1005,38 @@ TEST_F(QepChainTaskTest, LiteralScalarsAreBuiltOncePerWorkerAcrossPartitions)
   }
 }
 
+// H2 item 2: the lowering makes one literal scalar cache per QEP filter or project, which every
+// partition clone uses and the task graph keeps until it is destroyed; none without the switch.
+TEST_F(QepChainTaskTest, LoweringSharesOneLiteralScalarCachePerOperator)
+{
+  auto& parameters       = get_query_ctx()->parameters;
+  auto const saved_cache = parameters.cache_literal_scalars;
+  auto const saved_chain = parameters.use_chain_tasks;
+  std::shared_ptr<void> const restore(nullptr, [&](void*) {
+    parameters.cache_literal_scalars = saved_cache;
+    parameters.use_chain_tasks       = saved_chain;
+  });
+  for (bool const chain : {false, true}) {
+    for (bool const cache : {false, true}) {
+      SCOPED_TRACE(std::string(chain ? "chain tasks" : "adapters") + (cache ? ", cache" : ""));
+      parameters.use_chain_tasks       = chain;
+      parameters.cache_literal_scalars = cache;
+      auto plan                        = string_literal_plan();
+      auto normalized                  = gqe::qep::pipeline_normalization(
+        plan.plan, plan.output_types, make_dataflow_stable_keys(plan.plan), {});
+      auto const graph = gqe::qep_task_graph_transform(ctx_ref, normalized);
+      ASSERT_NE(graph, nullptr);
+      EXPECT_EQ(graph->literal_scalar_caches.size(), cache ? 2U : 0U);  // the filter, the project
+      for (auto const& shared : graph->literal_scalar_caches) {
+        ASSERT_NE(shared, nullptr);
+        // The graph and one clone per partition.
+        EXPECT_EQ(shared.use_count(), 1 + num_partitions);
+        EXPECT_EQ(shared->created(), 0U);  // nothing is built ahead of the batches
+      }
+    }
+  }
+}
+
 // ----- Evidence (test entry qep_chain_task_evidence, GQE_EVIDENCE=1) -----
 
 /**

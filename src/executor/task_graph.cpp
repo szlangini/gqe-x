@@ -62,7 +62,10 @@
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/thread_entry.hpp>
 
+#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/traits.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <exception>
@@ -71,6 +74,7 @@
 #include <stack>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 namespace gqe {
 
@@ -204,6 +208,10 @@ void execute_task_graph_single_gpu(context_reference ctx_ref,
             cudf::get_default_stream().sync();
           } catch (const std::exception& e) {
             worker_exception = std::current_exception();
+            // H2 item 2: the work this worker enqueued finishes before the error is handed on, as
+            // after its last task, so that nothing it enqueued still uses the graph's state (the
+            // literal scalars its operators share) when that is released on another thread.
+            std::ignore = cudaStreamSynchronize(cudf::get_default_stream().get());
             // Another worker's error may replace this one, so record poisoning now.
             record_if_shared_memory_unrecoverable(worker_exception, "task graph worker");
             GQE_LOG_ERROR("Error on worker {}: {}", worker_idx, e.what());
@@ -372,6 +380,9 @@ void execute_task_graph_multi_process(context_reference ctx_ref, task_graph cons
             cudf::get_default_stream().sync();
           } catch (const std::exception&) {
             worker_exception = std::current_exception();
+            // H2 item 2: drain this worker's stream before the error is handed on (see the
+            // single-GPU executor).
+            std::ignore = cudaStreamSynchronize(cudf::get_default_stream().get());
             // Another worker's error may replace this one, so record poisoning now.
             record_if_shared_memory_unrecoverable(worker_exception, "task graph worker");
           }

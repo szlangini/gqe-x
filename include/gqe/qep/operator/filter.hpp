@@ -63,19 +63,28 @@ class filter_task : public stateless_transform_task {
    */
   [[nodiscard]] std::unique_ptr<task> clone() const override;
 
-  /** @brief H2 item 2 test hook: the condition's literal scalar cache. */
-  [[nodiscard]] literal_scalar_cache const& literal_scalars() const noexcept
+  /** @brief H2 item 2: the condition builds literal scalars. */
+  [[nodiscard]] bool evaluates_literal_scalars() const noexcept override { return true; }
+
+  /** @brief H2 item 2: see `stateless_transform_task::share_literal_scalars`. */
+  void share_literal_scalars(std::shared_ptr<literal_scalar_cache> cache) override
   {
-    return *_literal_scalars;
+    _literal_scalars = std::move(cache);
+  }
+
+  /** @brief H2 item 2 test hook: the condition's literal scalar cache, or null. */
+  [[nodiscard]] literal_scalar_cache const* literal_scalars() const noexcept
+  {
+    return _literal_scalars.get();
   }
 
  private:
   std::unique_ptr<gqe::expression> _condition;
   std::vector<cudf::size_type> _condition_column_indices;
   expression_binding _expression_binding;
-  /// H2 item 2: the condition's literal scalars, reused across this operator's batches when
-  /// `cache_literal_scalars` is set. Freed with the operator.
-  std::shared_ptr<literal_scalar_cache> _literal_scalars = std::make_shared<literal_scalar_cache>();
+  /// H2 item 2: the condition's literal scalars, shared by the partition clones of this operator in
+  /// one task graph (`share_literal_scalars`); null unless `cache_literal_scalars` is set.
+  std::shared_ptr<literal_scalar_cache> _literal_scalars;
 };
 
 }  // namespace qep

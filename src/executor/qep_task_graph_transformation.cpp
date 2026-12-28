@@ -17,6 +17,7 @@
 
 #include <gqe/executor/qep_task_graph_transformation.hpp>
 
+#include <gqe/executor/eval.hpp>
 #include <gqe/executor/qep_adapter.hpp>
 #include <gqe/executor/task.hpp>
 #include <gqe/executor/task_graph.hpp>
@@ -177,6 +178,9 @@ struct transform_state {
   std::vector<qep::task const*>
     chain_heads;  ///< CP9 C0: the first QEP task of each chain of two or more stateless
                   ///< transforms, in lowering order. Its outputs are the chain adapters.
+  std::vector<std::shared_ptr<literal_scalar_cache>>
+    literal_scalar_caches;  ///< H2 item 2: one per QEP operator whose clones share one; moved
+                            ///< into the task graph.
 
   /** @brief The depth-layered stage of the pipeline that owns QEP task `qt`. */
   [[nodiscard]] int32_t stage_of(qep::task const* qt) const
@@ -355,7 +359,8 @@ class transform_visitor : public qep::qep_visitor {
 
     // Each adapter is a pure pipeline stage (not a pipeline breaker), so it stays in its
     // predecessors' stage.
-    auto const stage = _state->stage_of(&qep_task);
+    auto const stage           = _state->stage_of(&qep_task);
+    auto const literal_scalars = literal_scalars_for(qep_task);
     std::vector<std::shared_ptr<task>> adapters;
     adapters.reserve(num_partitions);
     for (std::size_t chunk = 0; chunk < num_partitions; ++chunk) {
@@ -370,7 +375,7 @@ class transform_visitor : public qep::qep_visitor {
         _state->current_task_id++,
         stage,
         std::move(deps),
-        qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task)));
+        clone_sharing_literal_scalars(qep_task, literal_scalars)));
     }
     for (std::size_t index = 0; index < adapters.size(); ++index) {
       assign_evidence_identity(qep_task, adapters[index].get(), index);
@@ -564,11 +569,12 @@ class transform_visitor : public qep::qep_visitor {
    */
   void append_to_chain(qep::stateless_transform_task const& qep_task, qep::task const* pred)
   {
-    auto adapters = _state->outputs.at(pred);
+    auto adapters              = _state->outputs.at(pred);
+    auto const literal_scalars = literal_scalars_for(qep_task);
     for (std::size_t index = 0; index < adapters.size(); ++index) {
       auto* const chain = static_cast<stateless_transform_adapter_task*>(adapters[index].get());
       if (chain->chain_length() == 1 && index == 0) { record_chain_head(pred); }
-      chain->append_chain_member(qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task));
+      chain->append_chain_member(clone_sharing_literal_scalars(qep_task, literal_scalars));
       assign_chain_member_evidence_identity(qep_task, *chain, index);
     }
     GQE_LOG_TRACE(
@@ -577,6 +583,33 @@ class transform_visitor : public qep::qep_visitor {
       adapters.size(),
       static_cast<stateless_transform_adapter_task*>(adapters.front().get())->chain_length());
     _state->outputs[&qep_task] = std::move(adapters);
+  }
+
+  /**
+   * @brief H2 item 2: the literal scalar cache all partition clones of `qep_task` share, kept by
+   * the task graph; null unless `cache_literal_scalars` is set and the operator builds literal
+   * scalars.
+   */
+  [[nodiscard]] std::shared_ptr<literal_scalar_cache> literal_scalars_for(
+    qep::stateless_transform_task const& qep_task)
+  {
+    if (!_state->ctx_ref._query_context->parameters.cache_literal_scalars ||
+        !qep_task.evaluates_literal_scalars()) {
+      return nullptr;
+    }
+    auto cache = std::make_shared<literal_scalar_cache>();
+    _state->literal_scalar_caches.push_back(cache);
+    return cache;
+  }
+
+  /** @brief A clone of `qep_task` for one partition, given `literal_scalars` if not null. */
+  [[nodiscard]] static std::unique_ptr<qep::stateless_transform_task> clone_sharing_literal_scalars(
+    qep::stateless_transform_task const& qep_task,
+    std::shared_ptr<literal_scalar_cache> const& literal_scalars)
+  {
+    auto clone = qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task);
+    if (literal_scalars != nullptr) { clone->share_literal_scalars(literal_scalars); }
+    return clone;
   }
 
   /**
@@ -871,7 +904,10 @@ std::unique_ptr<task_graph> qep_task_graph_transform(
                               state);
 
   return std::make_unique<task_graph>(
-    task_graph{std::move(root_tasks), state.build_stage_root_tasks(), nullptr});
+    task_graph{.root_tasks            = std::move(root_tasks),
+               .stage_root_tasks      = state.build_stage_root_tasks(),
+               .write_statistics      = nullptr,
+               .literal_scalar_caches = std::move(state.literal_scalar_caches)});
 }
 
 }  // namespace gqe

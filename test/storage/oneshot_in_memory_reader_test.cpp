@@ -1038,6 +1038,13 @@ class OneshotZoneMapBindOnceTest : public OneshotInMemoryReaderTest {
       row_group_refs(row_groups), {0}, {cudf::data_type{cudf::type_id::INT32}}, greater_than_15()};
   }
 
+  /// H2 item 3: gives `task` a memo when `zone_map_bind_once` is set, as
+  /// `physical_qep_transformation` does for the reads it lowers.
+  void lower(gqe::storage::oneshot_in_memory_read_task& task)
+  {
+    if (get_query_ctx()->parameters.zone_map_bind_once) { task.share_zone_map_filter_memo(); }
+  }
+
   row_group_storage row_groups;
 };
 
@@ -1050,36 +1057,52 @@ TEST_F(OneshotZoneMapBindOnceTest, SplitTasksShareOneTransformAndOneBinding)
 {
   get_query_ctx()->parameters.zone_map_bind_once = true;
   auto shared                                    = make_task();
+  lower(shared);
   auto const shared_rows                         = read_splits(shared);
 
   get_query_ctx()->parameters.zone_map_bind_once = false;
   auto separate                                  = make_task();
+  lower(separate);
   auto const separate_rows                       = read_splits(separate);
 
   EXPECT_EQ(shared_rows, separate_rows);
   EXPECT_EQ(shared_rows.back(), (std::vector<int32_t>{20, 21, 22, 23, 30, 31, 32, 33}));
   EXPECT_TRUE(shared_rows.front().empty());
   // Five tasks and eight row-group evaluations: one transform, one binding (equal schemas).
-  EXPECT_EQ(shared.shared_zone_map_filter_memo().transforms(), 1u);
-  EXPECT_EQ(shared.shared_zone_map_filter_memo().binds(), 1u);
-  EXPECT_EQ(separate.shared_zone_map_filter_memo().transforms(), 0u);
-  EXPECT_EQ(separate.shared_zone_map_filter_memo().binds(), 0u);
+  ASSERT_NE(shared.shared_zone_map_filter_memo(), nullptr);
+  EXPECT_EQ(shared.shared_zone_map_filter_memo()->transforms(), 1u);
+  EXPECT_EQ(shared.shared_zone_map_filter_memo()->binds(), 1u);
+  // Without the switch there is no memo, in the read or its splits.
+  EXPECT_EQ(separate.shared_zone_map_filter_memo(), nullptr);
+  auto const split = separate.split({0, 1});
+  EXPECT_EQ(dynamic_cast<gqe::storage::oneshot_in_memory_read_task const&>(*split)
+              .shared_zone_map_filter_memo(),
+            nullptr);
 }
 
 TEST_F(OneshotZoneMapBindOnceTest, ReadsDoNotShareTheirMemos)
 {
   get_query_ctx()->parameters.zone_map_bind_once = true;
   auto first                                     = make_task();
+  lower(first);
   auto second                                    = make_task();
+  lower(second);
   std::ignore                                    = execute_once(first, ctx_ref());
   std::ignore                                    = execute_once(second, ctx_ref());
-  EXPECT_EQ(first.shared_zone_map_filter_memo().transforms(), 1u);
-  EXPECT_EQ(second.shared_zone_map_filter_memo().transforms(), 1u);
-  EXPECT_NE(&first.shared_zone_map_filter_memo(), &second.shared_zone_map_filter_memo());
+  ASSERT_NE(first.shared_zone_map_filter_memo(), nullptr);
+  ASSERT_NE(second.shared_zone_map_filter_memo(), nullptr);
+  EXPECT_EQ(first.shared_zone_map_filter_memo()->transforms(), 1u);
+  EXPECT_EQ(second.shared_zone_map_filter_memo()->transforms(), 1u);
+  EXPECT_NE(first.shared_zone_map_filter_memo(), second.shared_zone_map_filter_memo());
   auto const split = first.split({0, 1});
-  EXPECT_EQ(&dynamic_cast<gqe::storage::oneshot_in_memory_read_task const&>(*split)
-               .shared_zone_map_filter_memo(),
-            &first.shared_zone_map_filter_memo());
+  EXPECT_EQ(dynamic_cast<gqe::storage::oneshot_in_memory_read_task const&>(*split)
+              .shared_zone_map_filter_memo(),
+            first.shared_zone_map_filter_memo());
+  // Sharing again keeps the memo the splits already share.
+  first.share_zone_map_filter_memo();
+  EXPECT_EQ(first.shared_zone_map_filter_memo(),
+            dynamic_cast<gqe::storage::oneshot_in_memory_read_task const&>(*split)
+              .shared_zone_map_filter_memo());
 }
 
 TEST_F(OneshotZoneMapBindOnceTest, APublishedRuntimeFilterIsBoundAsANewFilter)
@@ -1089,6 +1112,7 @@ TEST_F(OneshotZoneMapBindOnceTest, APublishedRuntimeFilterIsBoundAsANewFilter)
     get_query_ctx()->parameters.zone_map_bind_once = bind_once;
     auto filter = std::make_shared<gqe::qep::runtime_join_filter>(int32_type, 0);
     auto task   = make_task();
+    lower(task);
     task.add_runtime_join_filter(filter, 0);
     std::vector<std::vector<int32_t>> rows;
     // Unpublished: only the static filter.
@@ -1099,7 +1123,8 @@ TEST_F(OneshotZoneMapBindOnceTest, APublishedRuntimeFilterIsBoundAsANewFilter)
     rows.push_back(int32_rows(execute_once(task, ctx_ref())));
     auto const split = task.split({2, 4});
     rows.push_back(int32_rows(execute_once(*split, ctx_ref())));
-    return std::make_pair(rows, task.shared_zone_map_filter_memo().binds());
+    auto const* const memo = task.shared_zone_map_filter_memo();
+    return std::make_pair(rows, memo != nullptr ? memo->binds() : std::size_t{0});
   };
   auto const [shared_rows, shared_binds]     = run(true);
   auto const [separate_rows, separate_binds] = run(false);
@@ -1117,6 +1142,7 @@ TEST_F(OneshotZoneMapBindOnceTest, EvidenceIsTheSameWithAndWithoutTheMemo)
   auto const capture_run = [&](bool bind_once) {
     get_query_ctx()->parameters.zone_map_bind_once = bind_once;
     auto task                                      = make_task();
+    lower(task);
     zone_map_evidence_capture capture;
     std::ignore = read_splits(task);
     return capture.take();

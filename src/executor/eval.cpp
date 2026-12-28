@@ -38,8 +38,8 @@
 #include <cudf/reduction.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/round.hpp>
-#include <cudf/search.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/search.hpp>
 #include <cudf/strings/attributes.hpp>
 #include <cudf/strings/case.hpp>
 #include <cudf/strings/combine.hpp>
@@ -54,6 +54,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_checks.hpp>
+#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
@@ -3830,13 +3831,14 @@ namespace {
 
 /**
  * @brief H2 item 2: the identity of the scalar `create_literal_context` builds for `literal` on
- * the calling thread: its type, NULL flag and value bytes.
+ * the calling thread and its current device: its type, NULL flag and value bytes.
  */
 template <typename T>
 literal_scalar_cache::key literal_scalar_key(literal_expression<T> const& literal)
 {
   auto const value = literal.value();
   literal_scalar_cache::key key{.thread  = std::this_thread::get_id(),
+                                .device  = rmm::get_current_cuda_device().value(),
                                 .type    = cudf::type_id::EMPTY,
                                 .scale   = 0,
                                 .is_null = literal.is_null(),
@@ -3877,25 +3879,31 @@ void expression_evaluator::create_literal_context(literal_expression<T> const* e
                                                              cudf::numeric_scalar<T>>>>;
   auto [context, is_new] = this->emplace_context(expression, expression->clone());
   if (is_new) {
-    auto const create = [&]() -> std::shared_ptr<cudf::scalar> {
-      return std::make_shared<cudf_scalar_type>(
+    if (_literal_scalars == nullptr) {
+      // Without a cache, as before H2 item 2: the context owns its scalar.
+      auto scalar = std::make_unique<cudf_scalar_type>(
         expression->value(), !expression->is_null(), _stream, _temporary_mr);
-    };
-    // H2 item 2: the scalar the operator built for an earlier batch on this thread, if any. It
-    // holds the same type, NULL flag and value bytes as a fresh one.
-    std::shared_ptr<cudf::scalar> scalar =
-      _literal_scalars != nullptr
-        ? _literal_scalars->find_or_create(literal_scalar_key(*expression), create)
-        : create();
-    auto* typed = dynamic_cast<cudf_scalar_type*>(scalar.get());
-    if (typed == nullptr) {
-      scalar = create();
-      typed  = static_cast<cudf_scalar_type*>(scalar.get());
+      context.cudf_ast_expression = std::make_unique<cudf::ast::literal>(*scalar);
+      context.cudf_scalar = context_scalar{std::unique_ptr<cudf::scalar>{std::move(scalar)}};
+    } else {
+      // H2 item 2: the scalar this operator built for an earlier partition or batch on this thread,
+      // if any. It holds the same type, NULL flag and value bytes as a fresh one.
+      auto const create = [&]() -> std::shared_ptr<cudf::scalar> {
+        return std::make_shared<cudf_scalar_type>(
+          expression->value(), !expression->is_null(), _stream, _temporary_mr);
+      };
+      std::shared_ptr<cudf::scalar> scalar =
+        _literal_scalars->find_or_create(literal_scalar_key(*expression), _temporary_mr, create);
+      auto* typed = dynamic_cast<cudf_scalar_type*>(scalar.get());
+      if (typed == nullptr) {
+        scalar = create();
+        typed  = static_cast<cudf_scalar_type*>(scalar.get());
+      }
+      context.cudf_ast_expression = std::make_unique<cudf::ast::literal>(*typed);
+      context.cudf_scalar         = context_scalar{std::move(scalar)};
     }
-    context.cudf_ast_expression = std::make_unique<cudf::ast::literal>(*typed);
-    context.cudf_scalar         = std::move(scalar);
-    context.result_data_type    = expression->data_type({});
-    context.literal_is_null     = expression->is_null();
+    context.result_data_type = expression->data_type({});
+    context.literal_is_null  = expression->is_null();
   }
 }
 

@@ -24,6 +24,9 @@ namespace {
 /// H2 item 1: the scope that owns this thread's store, or null when none is active.
 thread_local data_types_memo_scope* active_data_types_memo = nullptr;
 
+/// H2 item 1: `data_types_memo_scope::hits_on_this_thread`.
+thread_local std::size_t data_types_memo_hits = 0;
+
 }  // namespace
 
 relation::~relation()
@@ -44,6 +47,8 @@ data_types_memo_scope::~data_types_memo_scope()
   if (_owns && active_data_types_memo == this) { active_data_types_memo = nullptr; }
 }
 
+std::size_t data_types_memo_scope::hits_on_this_thread() noexcept { return data_types_memo_hits; }
+
 data_types_memo_suspension::data_types_memo_suspension() noexcept : _paused(active_data_types_memo)
 {
   if (_paused != nullptr) {
@@ -63,6 +68,7 @@ std::vector<cudf::data_type> data_types_of(relation const& rel)
   auto* const memo = active_data_types_memo;
   if (memo == nullptr) { return rel.data_types(); }
   if (auto const found = memo->_types.find(&rel); found != memo->_types.end()) {
+    ++data_types_memo_hits;
     return found->second;
   }
   // Derive outside the store: the override asks for its children's types through this function,

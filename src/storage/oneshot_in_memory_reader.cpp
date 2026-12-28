@@ -382,6 +382,13 @@ std::unique_ptr<qep::iterate_task> oneshot_in_memory_read_task::split(
   return task;
 }
 
+void oneshot_in_memory_read_task::share_zone_map_filter_memo()
+{
+  if (_zone_map_filter_memo == nullptr) {
+    _zone_map_filter_memo = std::make_shared<zone_map_filter_memo>();
+  }
+}
+
 bool oneshot_in_memory_read_task::has_zone_map() const
 {
   return std::ranges::any_of(

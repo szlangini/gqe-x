@@ -32,6 +32,8 @@
 
 namespace gqe {
 
+class literal_scalar_cache;
+
 struct task_graph {
   /**
    * @brief Root tasks of the task graph.
@@ -60,6 +62,17 @@ struct task_graph {
    * Null for non-write plans.
    */
   std::unique_ptr<table_statistics_manager> write_statistics;
+
+  /**
+   * @brief H2 item 2: the literal scalar caches the operators of this graph share across their
+   * partitions, one per QEP filter or project (`qep_task_graph_transform`); empty unless
+   * `cache_literal_scalars` is set.
+   *
+   * The operators drop their clones while the graph runs; the graph keeps the caches, so that their
+   * device scalars are released with the graph after execution, when every worker has synchronized
+   * its stream (`execute_task_graph_single_gpu`), whichever thread releases them.
+   */
+  std::vector<std::shared_ptr<literal_scalar_cache>> literal_scalar_caches;
 };
 
 /**

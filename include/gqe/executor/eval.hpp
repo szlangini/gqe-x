@@ -176,34 +176,46 @@ class expression_input {
   std::variant<cudf::binary_operator, cudf::unary_operator> op);
 
 /**
- * @brief H2 item 2: the literal scalars of one operator, shared by the evaluators it creates for
- * its batches.
+ * @brief H2 item 2: the literal scalars of one operator, shared by the evaluators of all its
+ * partitions and batches within one task graph.
  *
  * An evaluator turns each literal of its expression into a `cudf::scalar` (a device allocation, a
  * host-to-device copy, and for a string a synchronizing copy; its destruction waits for the stream
- * as it frees the pinned bounce buffer). Operators create one evaluator per batch, so the same
- * literal scalars were built and destroyed for every batch. An operator that owns a cache passes
- * it to its evaluators, which then reuse the scalar built for the first batch of that operator on
- * that host thread.
+ * as it frees the pinned bounce buffer). Operators create one evaluator per batch, and the lowering
+ * gives every partition its own clone of the operator, so the same literal scalars were built and
+ * destroyed for every partition and batch. The lowering hands all partition clones of one operator
+ * one cache (`qep::stateless_transform_task::share_literal_scalars`), whose evaluators then reuse
+ * the scalar built for the first partition on that worker thread.
  *
- * Request scope: an operator owns its cache, so the scalars live as long as that operator of one
- * query plan and are freed with it. They are never shared between operators, plans or queries,
- * and nothing is built ahead of the batches.
+ * Request scope: the task graph keeps the cache (`task_graph::literal_scalar_caches`), so the
+ * scalars live as long as one execution of one query plan and are freed with its task graph. They
+ * are never shared between operators, task graphs or queries, and nothing is built ahead of the
+ * batches. With `cache_literal_scalars` off no cache exists and evaluators build their scalars as
+ * before.
  *
  * Correctness: a scalar is found by the literal's type, NULL flag and value bytes (for a string its
- * characters), so it holds exactly what a fresh scalar would hold, and by the calling host thread.
- * Only evaluators on cuDF's default stream that allocate from the current device resource use the
- * cache (`admits`): with per-thread default streams each thread's scalars are created and read in
- * that thread's stream order, and the bounce buffer that `cudf::scalar::is_valid` and
- * `numeric_scalar::value` read through is never used by two threads at once. Evaluators read
- * cached scalars and never change them. The scalars are freed when the operator is destroyed with
- * its plan, after every task of the plan has synchronized its stream (`task::emit_result`).
+ * characters), so it holds exactly what a fresh scalar would hold, and by the calling host thread
+ * and its current device. Only evaluators on cuDF's default stream that allocate from the current
+ * device resource use the cache (`admits`): with per-thread default streams each thread's scalars
+ * are created and read in that thread's stream order, and the bounce buffer that
+ * `cudf::scalar::is_valid` and `numeric_scalar::value` read through is never used by two threads at
+ * once. Evaluators read cached scalars and never change them.
+ *
+ * Context: every entry belongs to one device (in the key) and one memory resource. The cache binds
+ * to the resource of its first scalar; a request with another resource gets a scalar of its own,
+ * which the cache does not keep.
+ *
+ * Release: the task graph is destroyed after execution, on the thread that ran it. By then every
+ * worker has synchronized its stream, at the end of its tasks or, on an exception, before handing
+ * it on (`execute_task_graph_single_gpu`, `execute_task_graph_multi_process`), so no stream still
+ * reads or writes a scalar when another thread's stream frees it.
  */
 class literal_scalar_cache {
  public:
   /** @brief The identity of a literal scalar. */
   struct key {
     std::thread::id thread;  ///< Host thread that creates and reads the scalar.
+    int device;              ///< CUDA device current on that thread.
     cudf::type_id type;      ///< Type of the scalar.
     std::int32_t scale;      ///< Scale of a fixed-point scalar; 0 otherwise.
     bool is_null;            ///< Whether the literal is NULL.
@@ -212,8 +224,9 @@ class literal_scalar_cache {
     /** @brief Order keys member by member, for `std::map`. */
     [[nodiscard]] bool operator<(key const& other) const noexcept
     {
-      return std::tie(thread, type, scale, is_null, value) <
-             std::tie(other.thread, other.type, other.scale, other.is_null, other.value);
+      return std::tie(thread, device, type, scale, is_null, value) <
+             std::tie(
+               other.thread, other.device, other.type, other.scale, other.is_null, other.value);
     }
   };
 
@@ -236,38 +249,89 @@ class literal_scalar_cache {
    * @brief The scalar stored for `literal`, or the one `create` returns, which is then stored.
    *
    * `create` runs without the lock: only the thread named in `literal` creates or reads its
-   * entry.
+   * entry. If the cache is bound to a resource other than `mr`, the scalar `create` returns is
+   * returned and not stored.
    *
-   * @param[in] literal The literal's identity; `literal.thread` must be the calling thread.
+   * @param[in] literal The literal's identity; `literal.thread` must be the calling thread and
+   * `literal.device` its current device.
+   * @param[in] mr The resource `create` allocates from.
    * @param[in] create Builds the scalar on the calling thread's default stream.
    */
   template <typename Create>
-  [[nodiscard]] std::shared_ptr<cudf::scalar> find_or_create(key const& literal, Create&& create)
+  [[nodiscard]] std::shared_ptr<cudf::scalar> find_or_create(key const& literal,
+                                                             rmm::device_async_resource_ref mr,
+                                                             Create&& create)
   {
     {
       std::lock_guard const lock(_mutex);
+      if (_resource.has_value() && !(*_resource == mr)) {
+        ++_unbound;
+        return std::forward<Create>(create)();
+      }
       if (auto const found = _scalars.find(literal); found != _scalars.end()) {
         return found->second;
       }
     }
     std::shared_ptr<cudf::scalar> scalar = std::forward<Create>(create)();
     std::lock_guard const lock(_mutex);
+    if (!_resource.has_value()) { _resource.emplace(mr); }
     ++_created;
     _scalars.emplace(literal, scalar);
     return scalar;
   }
 
-  /** @brief Test hook: how many scalars the cache created. */
+  /** @brief Test hook: how many scalars the cache created and keeps. */
   [[nodiscard]] std::size_t created() const
   {
     std::lock_guard const lock(_mutex);
     return _created;
   }
 
+  /** @brief Test hook: how many scalars were built for another resource and not kept. */
+  [[nodiscard]] std::size_t unbound() const
+  {
+    std::lock_guard const lock(_mutex);
+    return _unbound;
+  }
+
  private:
   mutable std::mutex _mutex;
   std::map<key, std::shared_ptr<cudf::scalar>> _scalars;
+  std::optional<rmm::device_async_resource_ref> _resource;  ///< Of every kept scalar.
   std::size_t _created = 0;
+  std::size_t _unbound = 0;
+};
+
+/**
+ * @brief The `cudf::scalar` of an evaluation context: owned by the context (as without H2 item 2),
+ * or shared with a `literal_scalar_cache`.
+ */
+class context_scalar {
+ public:
+  /** @brief A scalar the context owns. */
+  context_scalar(
+    std::unique_ptr<cudf::scalar> owned) noexcept  // NOLINT(google-explicit-constructor)
+    : _owned(std::move(owned))
+  {
+  }
+
+  /** @brief A scalar shared with a cache. */
+  context_scalar(
+    std::shared_ptr<cudf::scalar> shared) noexcept  // NOLINT(google-explicit-constructor)
+    : _shared(std::move(shared))
+  {
+  }
+
+  [[nodiscard]] cudf::scalar* get() const noexcept
+  {
+    return _owned != nullptr ? _owned.get() : _shared.get();
+  }
+  [[nodiscard]] cudf::scalar* operator->() const noexcept { return get(); }
+  [[nodiscard]] cudf::scalar& operator*() const noexcept { return *get(); }
+
+ private:
+  std::unique_ptr<cudf::scalar> _owned;
+  std::shared_ptr<cudf::scalar> _shared;
 };
 
 class expression_evaluator : public expression_visitor {
@@ -554,7 +618,7 @@ class expression_evaluator : public expression_visitor {
       cudf_ast_expression;  ///< The equivalent `cudf::ast` expression, if available.
     std::vector<std::unique_ptr<cudf::ast::expression>>
       cudf_ast_dependencies;  ///< Any expression the `cudf::ast`expression depends on.
-    std::optional<std::shared_ptr<cudf::scalar>>
+    std::optional<context_scalar>
       cudf_scalar;  ///< Stores the equivalent `cudf::scalar`, in case the expression is a
                     ///< `literal_expression`. Shared with a `literal_scalar_cache`, if any.
     std::optional<cudf::size_type>

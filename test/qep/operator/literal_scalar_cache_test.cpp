@@ -39,6 +39,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
@@ -193,6 +194,13 @@ class LiteralScalarCacheTest : public gqe::test::BaseFixture {
 
   void set_cache(bool on) { get_query_ctx()->parameters.cache_literal_scalars = on; }
 
+  /// Gives `task` a cache of its own, as the lowering gives the clones of one operator.
+  template <typename Task>
+  static void share_cache(Task& task)
+  {
+    task.share_literal_scalars(std::make_shared<gqe::literal_scalar_cache>());
+  }
+
   /** @brief The filter's mask of each batch, copied. */
   std::vector<std::unique_ptr<cudf::column>> run_filter(gqe::qep::filter_task const& task)
   {
@@ -238,6 +246,7 @@ TEST_F(LiteralScalarCacheTest, FilterBuildsEachLiteralOncePerThreadWithTheSameMa
 {
   gqe::qep::filter_task cached{filter_condition()};
   gqe::qep::filter_task uncached{filter_condition()};
+  share_cache(cached);
   set_cache(true);
   auto const cached_masks = run_filter(cached);
   set_cache(false);
@@ -248,15 +257,17 @@ TEST_F(LiteralScalarCacheTest, FilterBuildsEachLiteralOncePerThreadWithTheSameMa
   for (int batch = 0; batch < num_batches; ++batch) {
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(cached_masks[batch]->view(), uncached_masks[batch]->view());
   }
-  // Without the cache: one scalar per literal node and batch, none from the cache.
-  EXPECT_EQ(cached.literal_scalars().created(), filter_distinct_literals);
-  EXPECT_EQ(uncached.literal_scalars().created(), 0u);
+  // Without the cache: one scalar per literal node and batch, and no cache object.
+  ASSERT_NE(cached.literal_scalars(), nullptr);
+  EXPECT_EQ(cached.literal_scalars()->created(), filter_distinct_literals);
+  EXPECT_EQ(uncached.literal_scalars(), nullptr);
 }
 
 TEST_F(LiteralScalarCacheTest, ProjectBuildsEachLiteralOncePerThreadWithTheSameOutput)
 {
   gqe::qep::project_task cached{project_expressions()};
   gqe::qep::project_task uncached{project_expressions()};
+  share_cache(cached);
   set_cache(true);
   auto const cached_outputs = run_project(cached);
   set_cache(false);
@@ -270,14 +281,16 @@ TEST_F(LiteralScalarCacheTest, ProjectBuildsEachLiteralOncePerThreadWithTheSameO
   // The NULL literal is its own scalar: the last column is NULL where col0 <= 2.
   auto const& last = cached_outputs.front()->get_column(3);
   EXPECT_GT(last.null_count(), 0);
-  EXPECT_EQ(cached.literal_scalars().created(), project_distinct_literals);
-  EXPECT_EQ(uncached.literal_scalars().created(), 0u);
+  ASSERT_NE(cached.literal_scalars(), nullptr);
+  EXPECT_EQ(cached.literal_scalars()->created(), project_distinct_literals);
+  EXPECT_EQ(uncached.literal_scalars(), nullptr);
 }
 
 TEST_F(LiteralScalarCacheTest, EachThreadBuildsItsOwnScalars)
 {
   set_cache(true);
   gqe::qep::filter_task task{filter_condition()};
+  share_cache(task);
   constexpr int num_threads = 2;
   std::vector<std::vector<std::unique_ptr<cudf::column>>> masks(num_threads);
   std::vector<std::thread> threads;
@@ -291,7 +304,8 @@ TEST_F(LiteralScalarCacheTest, EachThreadBuildsItsOwnScalars)
   for (auto& thread : threads) {
     thread.join();
   }
-  EXPECT_EQ(task.literal_scalars().created(), num_threads * filter_distinct_literals);
+  ASSERT_NE(task.literal_scalars(), nullptr);
+  EXPECT_EQ(task.literal_scalars()->created(), num_threads * filter_distinct_literals);
 
   set_cache(false);
   gqe::qep::filter_task uncached{filter_condition()};
@@ -363,6 +377,10 @@ TEST_F(LiteralScalarCacheTest, EvidenceIsTheSameWithAndWithoutTheCache)
     set_cache(on);
     gqe::qep::filter_task filter{filter_condition()};
     gqe::qep::project_task project{project_expressions()};
+    if (on) {
+      share_cache(filter);
+      share_cache(project);
+    }
     evidence_capture capture;
     std::ignore = run_filter(filter);
     std::ignore = run_project(project);
@@ -372,4 +390,66 @@ TEST_F(LiteralScalarCacheTest, EvidenceIsTheSameWithAndWithoutTheCache)
   auto const uncached = capture_run(false);
   EXPECT_EQ(cached, uncached);
   if (gqe::utility::evidence_enabled()) { EXPECT_FALSE(cached.empty()); }
+}
+
+// H2 item 2 (Codex r1 M2): `clone` does not copy the cache; only the lowering shares one between
+// an operator's partition clones (`share_literal_scalars`). Without it there is none.
+TEST_F(LiteralScalarCacheTest, ClonesGetTheCacheOnlyFromTheLowering)
+{
+  gqe::qep::filter_task filter{filter_condition()};
+  gqe::qep::project_task project{project_expressions()};
+  EXPECT_TRUE(filter.evaluates_literal_scalars());
+  EXPECT_TRUE(project.evaluates_literal_scalars());
+  EXPECT_EQ(filter.literal_scalars(), nullptr);
+  EXPECT_EQ(project.literal_scalars(), nullptr);
+  auto const cache = std::make_shared<gqe::literal_scalar_cache>();
+  filter.share_literal_scalars(cache);
+  project.share_literal_scalars(cache);
+  EXPECT_EQ(filter.literal_scalars(), cache.get());
+  auto const filter_clone  = filter.clone();
+  auto const project_clone = project.clone();
+  EXPECT_EQ(dynamic_cast<gqe::qep::filter_task const&>(*filter_clone).literal_scalars(), nullptr);
+  EXPECT_EQ(dynamic_cast<gqe::qep::project_task const&>(*project_clone).literal_scalars(), nullptr);
+}
+
+// H2 item 2 (Codex r1 B2): a cache's entries belong to one device (in the key) and one memory
+// resource. The cache binds to the resource of its first scalar; a scalar for another resource is
+// built for the caller and not kept, so no entry is served under another allocation context.
+TEST_F(LiteralScalarCacheTest, EntriesBelongToOneDeviceAndOneResource)
+{
+  auto const stream  = cudf::get_default_stream();
+  auto const current = cudf::get_current_device_resource_ref();
+  rmm::mr::tracking_resource_adaptor other{current};
+  auto const build = [&](rmm::device_async_resource_ref mr) {
+    return [stream, mr]() -> std::shared_ptr<cudf::scalar> {
+      return std::make_shared<cudf::numeric_scalar<int64_t>>(5, true, stream, mr);
+    };
+  };
+  gqe::literal_scalar_cache::key const five{.thread  = std::this_thread::get_id(),
+                                            .device  = rmm::get_current_cuda_device().value(),
+                                            .type    = cudf::type_id::INT64,
+                                            .scale   = 0,
+                                            .is_null = false,
+                                            .value   = std::string(8, '\x05')};
+  gqe::literal_scalar_cache cache;
+  auto const first = cache.find_or_create(five, current, build(current));
+  auto const again = cache.find_or_create(five, current, build(current));
+  EXPECT_EQ(first, again);
+  EXPECT_EQ(cache.created(), 1u);
+  {
+    auto const foreign = cache.find_or_create(five, other, build(other));
+    EXPECT_NE(foreign, first);
+    EXPECT_EQ(cache.created(), 1u);
+    EXPECT_EQ(cache.unbound(), 1u);
+    EXPECT_FALSE(other.get_outstanding_allocations().empty());  // built from `other`
+  }
+  EXPECT_EQ(other.get_outstanding_allocations().size(), 0u);
+  // The same literal on another device is another entry.
+  auto elsewhere_key   = five;
+  elsewhere_key.device = five.device + 1;
+  auto const elsewhere = cache.find_or_create(elsewhere_key, current, build(current));
+  EXPECT_NE(elsewhere, first);
+  EXPECT_EQ(cache.created(), 2u);
+  EXPECT_EQ(cache.find_or_create(five, current, build(current)), first);
+  stream.sync();
 }

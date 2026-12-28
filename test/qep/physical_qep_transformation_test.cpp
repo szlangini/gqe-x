@@ -3582,6 +3582,26 @@ class QepTopkHintTest : public gqe::test::BaseFixture {
   map_table_provider _provider;
 };
 
+// H2 item 3: the lowering gives a one-shot read its zone-map filter memo only with
+// `zone_map_bind_once` set; without it no memo is allocated (Codex r1: the switch off matches the
+// base).
+TEST_F(QepTopkHintTest, ZoneMapBindOnceGivesOneShotReadsAMemoOnlyWhenSet)
+{
+  for (bool const bind_once : {true, false}) {
+    SCOPED_TRACE(bind_once);
+    auto [read, filter]           = filtered_read();
+    auto parameters               = gqe::make_optimization_parameters(true);
+    parameters.source_reader      = gqe::source_reader_type::oneshot;
+    parameters.zone_map_bind_once = bind_once;
+    auto const lowered = make_physical_qep_transformation(filter.get(), &_provider, parameters);
+    auto const* task   = single_task_of_type<storage::oneshot_in_memory_read_task>(lowered.plan);
+    ASSERT_NE(task, nullptr);
+    auto const* memo =
+      static_cast<storage::oneshot_in_memory_read_task const*>(task)->shared_zone_map_filter_memo();
+    EXPECT_EQ(memo != nullptr, bind_once);
+  }
+}
+
 // ClickBench q23: the root Top-K (ORDER BY key LIMIT 10) directly over the filter and the read.
 TEST_F(QepTopkHintTest, RootTopKOverFilterHintsTheRead)
 {

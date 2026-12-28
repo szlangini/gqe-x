@@ -452,6 +452,14 @@ class qep_lowering_visitor : public physical::relation_visitor {
       }
       cacheable->set_device_cache_identity(std::move(identity));
     }
+    // H2 item 3: the tasks split from a one-shot read share one transform and binding of its
+    // zone-map filter. Without the switch no memo is made.
+    if (_parameters.zone_map_bind_once) {
+      if (auto* oneshot = dynamic_cast<storage::oneshot_in_memory_read_task*>(reader.source.get());
+          oneshot != nullptr) {
+        oneshot->share_zone_map_filter_memo();
+      }
+    }
     // CP4: a read below a Top-K may skip partitions that cannot reach it.
     if (auto const hint = _topk_hints.find(rel); hint != _topk_hints.end()) {
       if (auto* prunable = dynamic_cast<storage::topk_prunable_source*>(reader.source.get());

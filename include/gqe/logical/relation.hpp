@@ -331,6 +331,13 @@ class data_types_memo_scope {
   /** @brief Test hook: how many relations the store holds. 0 for an inert scope. */
   [[nodiscard]] std::size_t size() const noexcept { return _types.size(); }
 
+  /**
+   * @brief Test hook: how often `data_types_of` on this thread has returned stored types (the
+   * hits), over all scopes so far. It grows only while a scope's store is active, so a parse with
+   * `memoize_plan_types` raises it and one without leaves it unchanged.
+   */
+  [[nodiscard]] static std::size_t hits_on_this_thread() noexcept;
+
  private:
   friend std::vector<cudf::data_type> data_types_of(relation const& rel);
   friend class relation;

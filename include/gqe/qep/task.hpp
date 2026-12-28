@@ -30,6 +30,9 @@
 #include <type_traits>
 
 namespace gqe {
+
+class literal_scalar_cache;
+
 namespace qep {
 
 class qep_visitor;
@@ -325,6 +328,26 @@ class stateless_transform_task : public task {
     context_reference ctx_ref,
     query_stream const& stream_handle = query_stream::default_stream(),
     rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const = 0;
+
+  /**
+   * @brief H2 item 2: whether this operator's evaluators build literal scalars that
+   * `share_literal_scalars` can share. False unless overridden.
+   */
+  [[nodiscard]] virtual bool evaluates_literal_scalars() const noexcept { return false; }
+
+  /**
+   * @brief H2 item 2: use `cache` for the literal scalars of this operator's evaluators.
+   *
+   * The lowering gives every partition's clone of one QEP operator the same cache, one per
+   * operator and task graph, when `cache_literal_scalars` is set; the task graph keeps it (see
+   * `task_graph::literal_scalar_caches`). `clone` does not copy it. Ignored unless overridden.
+   *
+   * @param[in] cache The cache, or null for none.
+   */
+  virtual void share_literal_scalars(std::shared_ptr<literal_scalar_cache> cache)
+  {
+    static_cast<void>(cache);
+  }
 
  protected:
   /** @brief Allow derived tasks to select their intrinsic row-ordering policy. */
